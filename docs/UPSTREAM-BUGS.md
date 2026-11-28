@@ -1093,7 +1093,8 @@ too: reusing them means discarding the old block before the new one is safe.
 A write of data to a compressed named stream is still refused, with
 `-EOPNOTSUPP` from the punch, which does not handle named streams. It is now
 refused only after its block has been allocated and written, and on a volume
-without room it gets `-ENOSPC` instead.
+without room it gets `-ENOSPC` instead. (Since U22 the refusal comes first,
+before anything is allocated: see below.)
 
 The tests are in `core/tests/test_compress.c`:
 
@@ -1123,29 +1124,118 @@ tests (the other 2 are the `eb67671cd814` test, which pins the same order);
 the page revert fails 5, 4 of them here (the fifth is the same test's
 same-mount read).
 
+### A failure after the punch (fixed 2026-11-25, U22)
+
+The fix above punched the old block out and then merged the new runs in, with
+a mapping-pairs update each, as mainline does. A failure between the two lost
+the block. That was finding 32's last open path. A block of zeroes written over
+one that holds data is punched on its own (U7), and that punch had the same
+single update.
+
+Three cases reach it. In each, the file's base record is filled with the
+largest resident xattr, so that more mapping pairs need an attribute list, and
+with it an extent record. Every read of `$MFT` is refused during the rewrite,
+on a fresh mount, so that record cannot be mapped. The update then fails inside
+`ntfs_inode_add_attrlist()`, before any mapping pairs are written, and
+`ntfs_error()` takes the volume read-only.
+
+* Block 1 of `random-1m.bin`, which is one run of 256 clusters. Taking the
+  block out splits the run, so the punch's own update failed. The run list
+  kept the hole, and the block read back as zeroes on the same mount. The
+  failed update had also rewritten the compressed size, and that reached the
+  disk: 983,040 bytes where the runs hold 1,048,576, after a remount too. The
+  runs on the disk were still the old ones, so the data read back.
+* The same block, rewritten with zeroes. The U7 punch failed the same way,
+  with the same results.
+* Block 1 of `text-1m.txt`, 2 clusters and a hole, with the free space in
+  2-cluster gaps, so that the new raw block lies in 8 runs. The punch
+  succeeded, and the second update failed. The block read back as zeroes on
+  the same mount and after a remount, with 2 more clusters free and the
+  compressed size 8 KiB smaller.
+
+`ntfsck -n` was clean after all three. It does not compare a compressed size
+with the run list (U22), so the cases that can break that check it themselves.
+The read-only volume did not keep the hole off the disk. `ntfs_unmount()`
+skips its own sync on a read-only volume, but `ntfs_glue_teardown()` then
+calls `sync_filesystem()`, and the platform's, unlike Linux's, does not return
+early for one: it writes every dirty inode, the file's record included, and
+`ntfs_sync_fs()` clears `VOLUME_IS_DIRTY`. That is an issue of its own, not
+fixed here (see below).
+
+The fix is `ntfs_write_cb_swap()`. The old block's runs are swapped for the new
+ones in memory (`ntfs_rl_punch_hole()`, then `ntfs_runlists_merge()`), and the
+mapping pairs are written once. If that fails, the run list is put back from a
+copy taken first, and the mapping pairs are written again, so that the record
+describes the old block again, sizes included. That is what mainline's
+`ntfs_attr_map_cluster()` does since 91709ba5d6d7. The old block's clusters are
+freed only once the new runs are recorded, and any failure before that gives
+the new clusters back. If writing the old pairs back fails too, the record may
+map either set of runs or part of one. Then neither set is freed, a leak
+rather than clusters that another file can take while a record maps them.
+`NVolSetErrors()` flags the volume too, but only in memory: the sync at
+unmount clears `VOLUME_IS_DIRTY` all the same (the third open item below). The
+U7 punch goes through the same function, with no new runs. `attrib.c` is
+unchanged. `PORT:` comments.
+
+The punch was also what refused a compressed named stream. The swap does not
+use it, so `ntfs_write_cb()` now refuses one itself with `-EOPNOTSUPP`, before
+anything is allocated. Writing a compressed named stream has never been
+tested.
+
+The tests are `test_split_run_update_fails`, `test_zero_block_update_fails` and
+`test_fragmented_update_fails` in `core/tests/test_compress.c`, the three cases
+above. The rewrite must fail with `-EIO`, and the device must have refused a
+read of `$MFT`, or the case tested nothing. Then, on the same mount and after a
+remount, the block must read back as it was, and the free count and the
+compressed size must not have moved. `ntfsck -n` must be clean. Without the
+fix they fail 12 checks; with it, none. They check that the run list and the
+sizes are put back. Without the second write of the pairs, the zero-block and
+fragmented cases fail on their compressed size, the only part of the record the
+failed update had changed, and the split case passes: a raw block for a raw
+block leaves the size as it was.
+
+The other failure points were driven with hooks in a scratch copy, on the
+rewrite and on the U7 punch:
+
+* the copies of the run lists, the mapping of the run list, the punch in
+  memory, the merge, and an allocation failing part way through the loop;
+* the update failing before it writes anything, and after it has written
+  everything, with the second write of the pairs succeeding.
+
+Each left the old block, the free count and the compressed size as they were,
+on the same mount and after two remounts, and `ntfsck -n` was clean. The two
+cases where the second write of the pairs fails too are the first open item
+below.
+
 Still open, not fixed:
 
-* **A failure after the punch still loses the block, as in mainline.** The
-  punch can fail after it has taken the old block out of the run list. If
-  writing the mapping pairs is what failed, the block reads as a hole on that
-  mount. It can come back after a remount, if the failed update had not yet
-  changed the MFT record and nothing writes the file's mapping pairs first.
-  Otherwise it is lost and its clusters leak. If freeing the old clusters
-  failed, they leak at once, and the error takes the volume read-only. The
-  new block, already on the disk, is given back too. If the new block's
-  mapping pairs cannot be written after the punch, the block is punched
-  again, so that the run list, the mapping pairs and the bitmap agree.
-  Each case takes an I/O error, a failed memory allocation, or an MFT record
-  that cannot get an extent. Closing them means swapping the old runs for the
-  new ones in one mapping-pairs update. Neither v7.1 nor mainline does that.
-  U22 closes this path.
-* **No CI test reaches a failure inside the driver.** That covers the punch
-  failing, the merge or the mapping-pairs update after it, the merge into the
-  new block's run list, and an allocation failing part way through the loop.
-  The device wrapper can only refuse data writes. The independent review drove
-  each of them once, with faults injected in a private build. A failure before
-  the punch kept the old block and the free count, and `ntfsck -n` was clean.
-  After the punch, the results were as described above. `ntfsck -n` was clean
-  except where a failed punch leaked clusters, which it reported as a cluster
-  bitmap that differs from the disk's. U22's tests reach the mapping-pairs
-  update failure; the rest are still unreached.
+* **A failure that comes after the update, or on top of a failed one, leaks
+  clusters.** If freeing the old clusters fails once the new runs are recorded,
+  the new block is complete and the old clusters leak. If the update and its
+  retry both fail, neither set of clusters is freed. In the two shapes the
+  hooks made, the block read back as the old data on the same mount and as
+  the old or the new data after a remount, and a later write elsewhere did not
+  change that. One of them left the new compressed size on the disk with the
+  old runs, which `ntfsck -n` does not flag. A record left half written could
+  read as neither. `ntfs_error()` takes the volume read-only in both cases, and
+  `ntfsck -n` reports a cluster bitmap that differs from the disk's. No order avoids
+  the first, because freeing first would let another file take the clusters
+  while the old block still points to them. The first takes a `$Bitmap` page
+  that cannot be read when it is needed, and the mount reads the whole bitmap
+  through the page cache. The second takes two failures in a row.
+* **`ntfs_non_resident_attr_punch_hole()` keeps the single-update form.**
+  `ntfs_write_cb()` no longer calls it, but the punch hole of `fallocate()` on
+  an uncompressed file does. When its mapping-pairs update fails, the run list
+  keeps the hole, the old clusters stay allocated, and the sizes may already be
+  rewritten. Mainline has the same function.
+* **A volume that an error took read-only is still synced at unmount.** The
+  sync writes every dirty inode and clears `VOLUME_IS_DIRTY`, so Windows is not
+  asked to run chkdsk. Skipping the sync is not enough: in the review, the
+  dirty inode was then written back after `ntfs_put_super()` had freed the
+  volume, and the process crashed. Found while measuring this case; it needs
+  its own entry. Finding 33 takes it.
+* **No CI test reaches a failure inside the driver other than the update, nor
+  an update that fails after it has written pairs.** The device wrapper can
+  refuse reads and writes, but the bitmap and the run lists are in memory by
+  the time they are used, and the only update failure it reaches comes before
+  anything is written. Only the hooks reached the rest.
