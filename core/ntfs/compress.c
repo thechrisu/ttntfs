@@ -1307,6 +1307,45 @@ static bool cb_is_allocated(struct ntfs_inode *ni, s64 cb_vcn)
 	return allocated;
 }
 
+/*
+ * ntfs_write_cb_runs - write @len bytes of a compression block to its clusters
+ *
+ * PORT: upstream writes the block in one bio from the first allocated
+ * cluster. The port writes it a run at a time, looking each run up in
+ * @runlist from @vcn on, because the block's clusters need not be contiguous
+ * (see the allocation in ntfs_write_cb()). @runlist holds the block's new
+ * clusters and nothing else. It is not the attribute's run list yet, so no
+ * one else can see it and it needs no lock.
+ */
+static int ntfs_write_cb_runs(struct ntfs_volume *vol, struct runlist *runlist, s64 vcn,
+		const void *data, u32 len)
+{
+	const u8 *buf = data;
+
+	while (len) {
+		struct runlist_element *rl;
+		s64 lcn, count;
+		u32 n;
+		int err;
+
+		rl = __ntfs_attr_find_vcn_nolock(runlist, vcn);
+		if (IS_ERR(rl))
+			return PTR_ERR(rl);
+		lcn = ntfs_rl_vcn_to_lcn(rl, vcn);
+		count = rl->length - (vcn - rl->vcn);
+		if (lcn < 0 || count <= 0)
+			return -EIO;
+		n = min_t(u64, len, ntfs_cluster_to_bytes(vol, count));
+		err = ntfs_bdev_write(vol->sb, buf, ntfs_cluster_to_bytes(vol, lcn), n);
+		if (err)
+			return err;
+		buf += n;
+		len -= n;
+		vcn += count;
+	}
+	return 0;
+}
+
 struct ntfs_compress_workspace {
 	struct page **pages;
 	char *outbuf;
@@ -1388,8 +1427,9 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 	static char twozeroes[] = {0x02, 0xb0, 0x00, 0x00, 0x00};
 	/* more compressed zeroes, to be followed by some count */
 	static char morezeroes[] = {0x03, 0xb0, 0x02, 0x00};
-	s64 bio_lcn;
+	s64 got = 0, rlc_length = 0;
 	struct runlist_element *rlc, *rl;
+	struct runlist new_rl;
 	int err;
 	size_t new_rl_count;
 	loff_t new_length;
@@ -1481,60 +1521,123 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 
 	new_length = ntfs_bytes_to_cluster(vol, round_up(bio_size, vol->cluster_size));
 
-	rlc = ntfs_cluster_alloc(vol, new_vcn, new_length, -1, DATA_ZONE,
-			false, true, true);
-	if (IS_ERR(rlc)) {
-		err = PTR_ERR(rlc);
-		goto out;
-	}
-
-	bio_lcn = rlc->lcn;
-
 	/*
-	 * PORT: no bio in user space. The clusters were allocated as one run
-	 * above and the data already sits in the workspace's contiguous
-	 * outbuf (compressed, or copied there by ntfs_copy_cb when the
-	 * block did not compress), so write it directly.
+	 * PORT: upstream (7.1 and mainline) asks once for new_length contiguous
+	 * clusters and writes the whole block from rlc->lcn. A contiguous
+	 * request comes back short when a cluster in use ends the longest free
+	 * range the allocator found, and in two runs when that range reaches
+	 * the end of a bitmap page or a zone. The rest of the block then went
+	 * onto clusters the file does not own, over another file's data, and
+	 * the block itself, left short of clusters, read back as a corrupt
+	 * compressed block. Ask again for whatever is still missing, and write
+	 * each run its own part of the block: a compression block may lie in
+	 * several runs, and the reader maps it a cluster at a time. The runs
+	 * are collected in @new_rl, because the attribute's run list still maps
+	 * the old block at new_vcn.
+	 *
+	 * PORT: no bio in user space. The data already sits in the workspace's
+	 * contiguous outbuf (compressed, or copied there by ntfs_copy_cb when
+	 * the block did not compress), so write it directly, a run at a time.
 	 *
 	 * Upstream eb67671cd814: do not discard the old compression block
 	 * until the new one is safe. The punch and the runlist merge used to
 	 * run before this write, so a failed write left the old block already
 	 * freed and the runlist pointing at clusters that never received the
-	 * new data.
+	 * new data. The new clusters are asked for while the old block still
+	 * holds its own, so they cannot be the same clusters, and a rewrite
+	 * needs room for both. Until the punch, a failure gives the new
+	 * clusters back and leaves the old block as it was. Finding 30 in
+	 * docs/UPSTREAM-BUGS.md.
 	 */
-	err = ntfs_bdev_write(vol->sb, outbuf,
-			      ntfs_cluster_to_bytes(vol, bio_lcn), bio_size);
-	if (err)
-		goto free_rlc;
+	ntfs_init_runlist(&new_rl);
+	for (got = 0; got < new_length; got += rlc_length) {
+		rlc = ntfs_cluster_alloc(vol, new_vcn + got, new_length - got, -1,
+				DATA_ZONE, false, true, true);
+		if (IS_ERR(rlc)) {
+			err = PTR_ERR(rlc);
+			goto free_new;
+		}
+		for (rlc_length = 0, rl = rlc; rl->length; rl++)
+			rlc_length += rl->length;
 
+		rl = ntfs_runlists_merge(&new_rl, rlc, 0, &new_rl_count);
+		if (IS_ERR(rl)) {
+			ntfs_error(vol->sb, "Failed to merge runlists");
+			err = PTR_ERR(rl);
+			if (ntfs_cluster_free_from_rl(vol, rlc))
+				ntfs_error(vol->sb, "Failed to free hot clusters.");
+			kvfree(rlc);
+			goto free_new;
+		}
+		new_rl.count = new_rl_count;
+		new_rl.rl = rl;
+	}
+
+	err = ntfs_write_cb_runs(vol, &new_rl, new_vcn, outbuf, bio_size);
+	if (err)
+		goto free_new;
+
+	/* Do not discard the old compression block until the new one is safe. */
 	err = ntfs_non_resident_attr_punch_hole(ni, new_vcn,
 			ni->itype.compressed.block_clusters);
-	if (err)
-		goto free_rlc;
+	if (err < 0)
+		goto free_new;
 
 	down_write(&ni->runlist.lock);
-	rl = ntfs_runlists_merge(&ni->runlist, rlc, 0, &new_rl_count);
+	rl = ntfs_runlists_merge(&ni->runlist, new_rl.rl, 0, &new_rl_count);
 	if (IS_ERR(rl)) {
 		up_write(&ni->runlist.lock);
 		ntfs_error(vol->sb, "Failed to merge runlists");
 		err = PTR_ERR(rl);
-		goto free_rlc;
+		goto free_new;
 	}
-
 	ni->runlist.count = new_rl_count;
 	ni->runlist.rl = rl;
-	rlc = NULL;
-
+	new_rl.rl = NULL;	/* the merge took it over */
 	err = ntfs_attr_update_mapping_pairs(ni, 0);
 	up_write(&ni->runlist.lock);
-	if (err)
-		err = -EIO;
-	goto out;
+	if (!err)
+		goto out;
+	err = -EIO;
+	/*
+	 * PORT: the punch wrote the block's mapping pairs as a hole and freed
+	 * the old clusters. The new ones are in the run list but not in the
+	 * mapping pairs on the disk. Punch the block again, so that the run
+	 * list, the mapping pairs and the bitmap agree that it is a hole; the
+	 * block is lost. Mainline keeps the new runs in the run list, where the
+	 * next mapping-pairs update of the file may still save the block. Until
+	 * then the bitmap holds clusters that nothing on the disk points to,
+	 * and they leak if no update comes. Finding 32's last open path; U22
+	 * closes it.
+	 */
+	{
+		int err2 = ntfs_non_resident_attr_punch_hole(ni, new_vcn,
+				ni->itype.compressed.block_clusters);
 
-free_rlc:
-	if (ntfs_cluster_free_from_rl(vol, rlc))
-		ntfs_error(vol->sb, "Failed to free hot clusters.");
-	kvfree(rlc);
+		if (err2 < 0)
+			ntfs_error(vol->sb, "Failed to release a compression block's clusters (%d).",
+				   err2);
+	}
+	goto out;
+free_new:
+	/*
+	 * The new clusters never reached the attribute's run list. Give them
+	 * back. A failure before the punch leaves the old block as it was.
+	 * The punch itself can fail after it has taken the old block out of
+	 * the run list, as in mainline. If writing the mapping pairs failed,
+	 * the block reads as a hole on this mount. It can come back after a
+	 * remount, if the failed update had not yet changed the MFT record
+	 * and nothing writes the file's mapping pairs first. Otherwise it is
+	 * lost and its clusters leak. If freeing the old clusters failed, they
+	 * leak, and the block is lost. It is lost too if the merge after the
+	 * punch fails, which only a failed memory allocation can cause.
+	 * Finding 32's last open path; U22 closes it.
+	 */
+	if (new_rl.rl) {
+		if (ntfs_cluster_free_from_rl(vol, new_rl.rl))
+			ntfs_error(vol->sb, "Failed to free hot clusters.");
+		kvfree(new_rl.rl);
+	}
 out:
 	/* The workspace (outbuf + its pages) belongs to the caller and is
 	 * freed in ntfs_compress_write()'s out:. */

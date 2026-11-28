@@ -43,7 +43,7 @@ tools/ci.sh --list       # what it will run
 * **`names`** (448) — the three name and xattr decisions in PORTING.md §6:
   Windows-illegal names refused, case-insensitive and case-preserving lookup
   through a real `$UpCase` table, and xattrs as alternate data streams.
-* **`compress`** (327) — compressed writes, including appending across
+* **`compress`** (677) — compressed writes, including appending across
   compression-block boundaries, and the sparse read, seek and `fallocate` paths.
 * **`bigdir`** (480) — the index B-tree: growth to four levels, deletion in
   creation, reverse and shuffled order, and six collation shapes.
