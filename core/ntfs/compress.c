@@ -1540,13 +1540,16 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 	 * the block did not compress), so write it directly, a run at a time.
 	 *
 	 * Upstream eb67671cd814: do not discard the old compression block
-	 * until the new one is safe. The punch and the runlist merge used to
-	 * run before this write, so a failed write left the old block already
-	 * freed and the runlist pointing at clusters that never received the
-	 * new data. The new clusters are asked for while the old block still
+	 * until the new one is safe. v7.1 punched the old block out here,
+	 * before it asked for the new clusters, and gave nothing back when
+	 * the allocation or the write failed. On a volume without room for
+	 * the new block, a rewrite returned -ENOSPC and the block it was
+	 * rewriting read back as zeroes. Mainline allocates and writes the
+	 * new block first and punches the old one last, and so does the port
+	 * now. The new clusters are asked for while the old block still
 	 * holds its own, so they cannot be the same clusters, and a rewrite
-	 * needs room for both. Until the punch, a failure gives the new
-	 * clusters back and leaves the old block as it was. Finding 30 in
+	 * needs room for both. A failure gives the new clusters back and
+	 * leaves the old block as it was. Finding 32 in
 	 * docs/UPSTREAM-BUGS.md.
 	 */
 	ntfs_init_runlist(&new_rl);
@@ -1795,6 +1798,15 @@ release_pages:
 				folio_clear_dirty(folio);
 				folio_mark_uptodate(folio);
 			} else {
+				/*
+				 * PORT: v7.1 left these uptodate when
+				 * ntfs_write_cb() failed, holding bytes that
+				 * never reached the disk. A read returned them,
+				 * and the next write to the block encoded them
+				 * with its own bytes and put them on the disk.
+				 * Mainline drops them, so that the block is
+				 * read from the disk again. Finding 32.
+				 */
 				folio_clear_uptodate(folio);
 			}
 			folio_unlock(folio);
