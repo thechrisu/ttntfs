@@ -159,11 +159,14 @@ static int cluster_bitmap_coords(struct ntfs_volume *vol, u64 bit,
  * dropped: retirement is best-effort, correctness never depends on
  * it (an unretired entry only costs log space).
  *
- * Takes only the writer lock (inside the emitter), never
- * log_txn_lock — taking the driver's transaction lock from writeback
- * would invert against a commit blocked on a folio lock. The run-list
- * read lock is taken and released per vcn inside attr_coords, never
- * nested with the writer lock.
+ * PORT (finding 33): nothing is retired once the volume is read-only
+ * or shut down. Retiring appends a DeleteDirtyClusters record to the
+ * log, and the unmount of a volume an error took read-only must write
+ * nothing but $Volume's record: the record write itself (in
+ * ntfs_glue_stop_writes(), before shutdown is set) fires this through
+ * ntfs_write_mft_block(), and the append is what the unmount would
+ * otherwise add. After the error the log is abandoned, not closed, so
+ * the entries stay for the next mount's replay, which handles them.
  */
 void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 				 struct ntfs_inode *attr_ni,
@@ -173,6 +176,8 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 	uint32_t nranges = 0;
 	u64 vcn, end_vcn;
 
+	if (!vol || NVolShutdown(vol) || (vol->sb && sb_rdonly(vol->sb)))
+		return;
 	if (!vol->log_writer || !attr_ni || !len)
 		return;
 	if (byte_off + len < byte_off)

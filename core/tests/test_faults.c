@@ -421,6 +421,32 @@ static int mount_rw(struct ntfs_bdev **dev_out, ntfs_volume_t **vol_out)
 	return 0;
 }
 
+/*
+ * As mount_rw(), but a volume marked dirty mounts read-only instead of
+ * failing. For checks that only read, after an error took the volume
+ * read-only: its unmount then leaves it marked dirty, so that Windows runs
+ * chkdsk (finding 33).
+ */
+static int mount_rw_or_ro(struct ntfs_bdev **dev_out, ntfs_volume_t **vol_out)
+{
+	static const struct ntfs_mount_options opts = {
+		.flags = NTFS_MOUNT_RDONLY_FALLBACK, .uid = 0, .gid = 0,
+		.fmask = 022, .dmask = 022
+	};
+	struct ntfs_bdev *dev = fault_open(false);
+	int err;
+
+	if (!dev)
+		return -ENOENT;
+	err = ntfs_mount(dev, &opts, vol_out);
+	if (err) {
+		ntfs_bdev_close(dev);
+		return err;
+	}
+	*dev_out = dev;
+	return 0;
+}
+
 /* Create @name and fill it with @len bytes of @fill, through a clean mount. */
 static int seed_file(const char *name, size_t len, uint8_t fill, const uint8_t *marker,
 		     size_t markerlen)
@@ -1278,15 +1304,26 @@ static int volume_flags_and_torn(uint16_t *flags, bool *torn)
 	return -ENOENT;
 }
 
+/*
+ * After a write that landed half on the disk: the volume must be left
+ * dirty, so that Windows runs chkdsk, and $Volume's record must be
+ * whole again. Before finding 33 the record stayed torn (its two sector
+ * USNs disagreed) and ntfsck reported it, which was the damage this
+ * checked. Finding 33 rewrites the record whole: the sync sets the
+ * dirty flag on errors, and the unmount writes $Volume's record alone
+ * (ntfs_glue_stop_writes()), so the tear does not survive — the in-memory
+ * record holds the correct new contents, and rewriting it restores them.
+ * What survives is the dirty flag, which is what asks for chkdsk; ntfsck
+ * then calls the volume clean, because it is consistent, just dirty.
+ * Upstream's test_write_fail_midtransfer checks only that (check_image);
+ * this one pins the fork's side of it: dirty, whole, and clean.
+ */
 static void check_torn_volume_left_dirty(const char *tag)
 {
 	char cmd[2048], out[1024];
 	uint16_t flags = 0;
 	bool torn = false;
 	int rc;
-	FILE *f;
-	char line[512];
-	bool saw_rec3 = false;
 
 	rc = volume_flags_and_torn(&flags, &torn);
 	CHECK(rc == 0);
@@ -1297,35 +1334,21 @@ static void check_torn_volume_left_dirty(const char *tag)
 			tag, flags);
 	}
 	checks++;
-	if (!torn) {
+	if (torn) {
 		failures++;
-		fprintf(stderr, "FAIL %s: $MFT record 3 is not torn (both sector USNs agree) -- the sync rewrote it\n",
+		fprintf(stderr, "FAIL %s: $MFT record 3 is still torn (sector USNs disagree) -- finding 33 rewrites it whole at unmount\n",
 			tag);
 	}
-	/* ntfsck -n must report the torn record instead of a clean image. */
+	/* ntfsck -n must call the volume clean: consistent, just dirty. */
 	snprintf(out, sizeof(out), "%s/ttntfs-faults-%d-fsck.txt", scratch_dir(), (int)getpid());
 	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >'%s' 2>&1",
 		 tool("NTFS_NTFSCK", "tools/.local-plus/sbin/ntfsck"), img, out);
 	rc = system(cmd);
 	checks++;
-	if (rc == 0) {
+	if (rc != 0) {
 		failures++;
-		fprintf(stderr, "FAIL %s: ntfsck calls the torn volume clean\n", tag);
-	} else {
-		f = fopen(out, "r");
-		if (f) {
-			while (fgets(line, sizeof(line), f)) {
-				if (strstr(line, "Record 3 has no FILE magic"))
-					saw_rec3 = true;
-			}
-			fclose(f);
-		}
-		checks++;
-		if (!saw_rec3) {
-			failures++;
-			fprintf(stderr, "FAIL %s: ntfsck failed but did not report record 3 (exit %d)\n",
-				tag, rc);
-		}
+		fprintf(stderr, "FAIL %s: ntfsck does not call the volume clean (exit %d)\n",
+			tag, rc);
 	}
 	unlink(out);
 }
@@ -2569,7 +2592,8 @@ unmount:
  * the cluster of the write that failed, and a read on the same mount returns
  * 'D'. ntfs_error() takes the volume read-only meanwhile (errors=remount-ro),
  * so nothing reaches the disk and a remount reads the hole either way: the
- * same-mount read is the evidence.
+ * same-mount read is the evidence. That remount may come up read-only, since
+ * the unmount after the error leaves the volume marked dirty.
  */
 #define FILL_XATTR "fill"
 #define HOLE_END 64	/* full.bin's hole is [1, HOLE_END) */
@@ -2708,8 +2732,8 @@ static void test_failed_mapping_pairs_update(void)
 	ntfs_unmount(vol);
 	ntfs_bdev_close(dev);
 
-	/* After a remount: the hole, and a clean volume. */
-	err = mount_rw(&dev, &vol);
+	/* After a remount, read-only or not: the hole, and a clean volume. */
+	err = mount_rw_or_ro(&dev, &vol);
 	CHECK(err == 0);
 	if (err)
 		goto out;

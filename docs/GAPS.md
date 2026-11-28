@@ -3180,6 +3180,20 @@ Porting progress (one commit per item, in the order above):
   move the Linux pin — the pin tracks torvalds/linux `fs/ntfs`, and
   this delta is maintainer work, not Linux drift.
 
+- 2026-11-28: upstream 0.5.0, finding 33 landed on branch
+  `upstream-0.5.0-prep` (stream F): the unmount of a read-only
+  volume writes nothing (teardown skips the platform sync, evicts
+  before `put_super`; on an error-read-only volume it writes
+  $Volume's record alone with the dirty flag set, U23's set-on-errors
+  half in `ntfs_sync_fs`). Fork adaptation with no upstream
+  counterpart: the journal's flush notification retires nothing once
+  the volume is shut down or read-only. Tests
+  `test_ro_unmount_keeps_dirty` / `test_error_ro_unmount` /
+  `test_errors_rw_unmount` in `core/tests/test_mount.c` (mount 111
+  → 226 checks; faults 424 → 423, the torn-volume check loses one
+  check in its rework); the U20 fault test remounts read-only afterwards
+  (`9ef95bf`). Only finding 34 remains of the 0.5.0 port queue.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

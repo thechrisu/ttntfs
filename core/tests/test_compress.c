@@ -300,6 +300,47 @@ static int mount_scratch(void)
 	return 0;
 }
 
+/*
+ * As mount_scratch(), but the volume is expected to come up read-only:
+ * after a failed rewrite the volume is marked dirty, and finding 33
+ * leaves it that way at unmount, so a read-write remount is refused
+ * and only the read-only fallback mounts it. The checks after such a
+ * remount only read, so read-only is enough; and the read-only mount
+ * itself pins finding 33, since the old unmount cleared the flag and
+ * the same remount came up read-write.
+ */
+static int mount_scratch_ro(void)
+{
+	struct ntfs_mount_options o = { .flags = NTFS_MOUNT_RDONLY_FALLBACK, .uid = 0, .gid = 0,
+					.fmask = 022, .dmask = 022 };
+	struct ntfs_volume_info info;
+	int err;
+
+	g_dev = ntfs_bdev_open_path(scratch, false);
+	if (!g_dev)
+		return -ENOENT;
+	if (g_refusing) {
+		real_ops = g_dev->ops;
+		refuse_ops = *real_ops;
+		refuse_ops.pwrite = refuse_pwrite;
+		refuse_ops.pread = refuse_pread;
+		g_dev->ops = &refuse_ops;
+	}
+	err = ntfs_mount(g_dev, &o, &g_vol);
+	if (err) {
+		ntfs_bdev_close(g_dev);
+		g_dev = NULL;
+		return err;
+	}
+	ntfs_volume_get_info(g_vol, &info);
+	if (!info.read_only) {
+		fprintf(stderr, "FAIL: fixture mounted read-write after the failed rewrite; "
+			"expected read-only (finding 33 leaves it dirty)\n");
+		failures++; checks++;
+	}
+	return 0;
+}
+
 static void umount_scratch(void)
 {
 	if (g_vol)
@@ -2396,7 +2437,14 @@ static void rewrite_refused(const struct refused_rewrite *r, unsigned char *orig
 	umount_scratch();
 	fsck(tag);
 
-	CHECK_EQ(mount_scratch(), 0, label(tag, "remount"));
+	/* Read-only when the failure took the volume read-only, and finding 33
+	 * leaves it marked dirty at unmount, so a read-write remount is
+	 * refused. The checks below only read. Otherwise the volume never
+	 * went read-only and the remount is a plain read-write one. */
+	if (r->read_only)
+		CHECK_EQ(mount_scratch_ro(), 0, label(tag, "remount"));
+	else
+		CHECK_EQ(mount_scratch(), 0, label(tag, "remount"));
 	f = g_vol ? open_file("compressed", r->file) : NULL;
 	CHECK(f != NULL);
 	if (!f)
