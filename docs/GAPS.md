@@ -3358,6 +3358,30 @@ Porting progress (one commit per item, in the order above):
   already said "0 port items remain". All four rows now say
   `**landed**`, matching the §5.3 tally.
 
+- 2026-11-29: upstream 0.5.0 companion rows `9379a53`, `cba67a4`,
+  `74ec94a` adjudicated (round 37): all three already-covered, no
+  code change. `9379a53` (rebuild finding 26's test on genuinely full
+  volumes): the fork's `enospc_names()` is byte-identical to upstream's
+  rebuilt version (copied verbatim from upstream main `92cc626` with
+  the finding-26 port, round 36; test_faults 423/0, 277 names at the
+  index wall, 11 at the $MFT wall), and the `mft.c` 2^32-limit comment
+  is identical; the U11/Finding-26 ledger hunks have no fork
+  counterpart (BUGS table covers U1–U9 only) and the TESTING.md hunk
+  does not apply (fork's faults count is 423). `cba67a4`: the
+  `test_alloc.c` names-wall comment already has the new wording
+  verbatim. `74ec94a`: the fork's `mount_scratch_ro()` + the
+  `r->read_only` gate in `rewrite_refused()` cover the same three
+  update_fails cases (test_compress 847/0), and the fork's helper is
+  stricter than upstream's `mount_scratch_after()` (it requires the
+  remount read-only, pinning finding 33). Tally over 38 now: 16 landed
+  + 1 landed (partial), 6 already-covered, 6 needs-work, 7
+  not-applicable, 0 port, 2 with (both tied to the unported `0e89ccc`).
+  Still open, recorded in the triage row for `9379a53`: a new folder on
+  a disk with no free cluster still sets the volume read-only, through
+  `ntfs_ir_make_space()` reporting a failed `ntfs_ir_reparent()` via
+  `ntfs_error()` — on purpose, until upstream `0bb508fb` (PR #8)
+  resizes first.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
