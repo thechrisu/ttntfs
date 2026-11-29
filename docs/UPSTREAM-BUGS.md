@@ -957,3 +957,70 @@ Still open:
   tests `if (err > 0)` after `ntfs_dio_zero_range()`, which returns a negative
   errno, so on an I/O error the clusters it maps under `initialized_size` keep
   their old contents. Same in v7.1. Mainline checks the error.
+
+## Finding 30 **FIXED** (= U18): a compressed block was written over another file
+
+Found 2026-11-24 by reading the code beside the allocator backports, and
+reproduced here. Present in 0.4.2, v7.1 and mainline. Upstream `cb9995b`.
+
+The reproduction uses the `compressed-sparse` fixture:
+
+1. Write 64 files of 8 clusters, fill the rest of the volume, then delete every
+   other small file. That leaves 32 gaps of 8 clusters and nothing else free.
+2. Rewrite block 1 of `/compressed/text-1m.txt` (2 clusters, compressed) with
+   random bytes. They do not compress, so the block is stored raw and needs 16
+   clusters.
+3. The allocator returned the first 8-cluster gap, `ntfs_write_cb()` wrote
+   64 KiB from it, and the write returned 65536.
+
+After a remount the block had 8 of its 16 clusters, so it read as compressed,
+and it failed with `-EILSEQ`. The next small file held the block's second half.
+`ntfsck -n` was clean.
+
+Before U14 a contiguous request could also come back in two runs, which the
+same code wrote from the first cluster too. U14 turns that into a short run, so
+the fix has to cover both.
+
+The writer now asks again for whatever the block still lacks, and writes each
+run its own part, looking the runs up in the block's own run list
+(`ntfs_write_cb_runs()`). A block in several runs is valid NTFS, and the reader
+maps it a cluster at a time. Only a concurrent allocation, or a memory or I/O
+error, can make a later request in the loop fail, because the allocator refuses
+up front unless the whole count is free.
+
+PORT: upstream's fix merges the new runs into the attribute's run list as they
+are allocated, because upstream punches the old block out first. The fork
+already punches the old block last (upstream `eb67671cd814`), so the runs are
+collected in a run list of the block's own until the old block is punched, and
+the write goes from there. A failure before the punch gives the new clusters
+back and leaves the old block as it was. If the mapping pairs cannot be written
+after the punch, the block is punched again and left a hole, as a failure
+always left it, rather than holding clusters with nothing of it written to
+them. That last path is finding 32's, closed by U22.
+
+The test is `test_fragmented_rewrite` in `core/tests/test_compress.c`: the
+reproduction above, then after a remount:
+
+* the whole file is compared: the new block, and every other byte unchanged;
+* the 32 remaining small files are compared;
+* `ntfsck -n` must be clean.
+
+Before the write it checks the free count: the 32 gaps, plus less than one gap
+more. After it, the block's 16 clusters are found on the image by their
+contents, and must lie in two runs at least. A block that got 16 contiguous
+clusters would have tested nothing, and the free count alone cannot rule that
+out. Without the fix it fails four ways, on 0.4.2's allocator and on the
+allocator branch's. With the fix it passes on both.
+
+Still open, found beside it, not fixed:
+
+* **From reading the code, not reproduced: the compressed reader can see
+  device pages older than the last write.** `ntfs_read_compressed_block()`
+  reads clusters through the device's page cache (`bd_mapping`). The port's bio
+  layer invalidates that cache on every write, but `ntfs_write_cb()` writes
+  with `ntfs_bdev_write()`, which does not, before this fix and after it. A
+  block written onto clusters whose device pages are still cached from an
+  earlier compressed read would then decompress from the old bytes. This
+  happens only when the file's own pages have been evicted, since reads are
+  served from those first. Nothing on the disk is wrong, and a remount clears
+  it.
