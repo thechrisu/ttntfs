@@ -3344,6 +3344,11 @@ Porting progress (one commit per item, in the order above):
   UPSTREAM-BUGS.md compressed-writer item is covered by the fork's
   Finding 30 FIXED section.
 
+- 2026-11-29: upstream 0.5.0 companion row `c445b4f` adjudicated
+  (round 36): ported on main as its own commit — fill_volume()'s
+  comment in core/tests/test_compress.c now says what U13 changed
+  (the old wording described the allocator before U13).
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
