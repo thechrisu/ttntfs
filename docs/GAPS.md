@@ -3317,6 +3317,25 @@ Porting progress (one commit per item, in the order above):
   check in its rework); the U20 fault test remounts read-only afterwards
   (`9ef95bf`). Only finding 34 remains of the 0.5.0 port queue.
 
+- 2026-11-28: upstream 0.5.0, finding 34 landed on branch
+  `upstream-0.5.0-prep` (stream F): a failed discard of the
+  hibernation image now leaves the volume read-only
+  (`sb->s_flags |= SB_RDONLY` on the `ntfs_glue_zero_hiberfil()`
+  failure in `ntfs_mount()`; before, the read-only decision below
+  only named the reason and nothing switched the volume back, so a
+  mount with the read-only fallback succeeded writable, and without
+  it the teardown's sync set `VOLUME_IS_DIRTY` on the hibernated
+  volume via U23). Test `test_failed_discard_stays_read_only` in
+  `core/tests/test_mount.c` (mount 240 → 280 checks on main, 226 → 266
+  on the branch; 11 failures
+  without the fix — fallback case writable with 16 device writes
+  after the refused one, header overwritten, dirty flag set in both
+  copies; no-fallback case 2 writes, dirty flag set). Companion
+  `84a62a6` records what stays open after findings 33/34, including
+  the user's 2026-11-26 decision to leave writes-after-an-error as
+  in 0.4.2. The 0.5.0 port queue is now empty: U13/U14, findings
+  26–29, U20, U18/U21/U22, findings 33/34 all landed on the branch.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

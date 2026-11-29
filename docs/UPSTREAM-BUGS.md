@@ -1387,11 +1387,17 @@ chkdsk. That is a change of policy, left for a decision of its own.
 
 Still open:
 
-* **Writes after an error, before the unmount.** Finding 35 is to stop them.
-  None of these paths tests the read-only state: the page-cache and `$MFT`
-  writeback test only `NVolShutdown()`, which the teardown sets, and
-  `write_mft_record()` tests neither. Measured on a volume an error had taken
-  read-only:
+* **Writes after an error, before the unmount.** Left as in 0.4.2 on purpose,
+  by the user's decision of 2026-11-26. Stopping them can leave a disk that
+  chkdsk must repair where finishing them would not.
+  `test_write_fail_midtransfer` (`test_faults.c`) showed it with a barrier that
+  refused every write after the error: its sync stopped at the torn write,
+  leaving root's index naming a record past the end of `$MFT`, while a sync
+  allowed to finish leaves an image that `ntfsck -n` finds clean. Either way
+  the dirty mark makes Windows check the disk. None of these paths tests the
+  read-only state: the page-cache and `$MFT` writeback test only
+  `NVolShutdown()`, which the teardown sets, and `write_mft_record()` tests
+  neither. Measured on a volume an error had taken read-only:
   * The rest of the failing operation. In `test_error_ro_unmount` the device
     refused a.bin's record, and the fsync made 8 more writes after it, root's
     index among them. That index names b.bin, whose record never reached the
@@ -1401,5 +1407,81 @@ Still open:
     after the error.
   * The last put of a deleted file that was still open freed its record
     through `write_mft_record()`. FSKit's reclaimItem makes that last put.
-  * From reading only: the inode cache's shrink past 4096 inodes writes dirty
-    records.
+  * The inode cache's shrink past `NTFS_INODE_CACHE_MAX` writes back each
+    dirty inode it drops: 1 write for one dirty inode.
+* **The inode cache's shrink can deadlock, before any error.** `iput()` shrinks
+  the cache synchronously, eviction calls `iput()` again
+  (`ntfs_evict_big_inode()`), and writing back a dirty inode runs
+  `ntfs_inode_sync_filename()`, whose index lookup calls `iput()` again. With
+  many dirty inodes in one directory the recursion blocks on a mutex held
+  further up the same stack. Measured on main (`bfd3eb1`): creating more than
+  4096 files in one directory, each written to, with no sync in between, hangs
+  at about file 4096, with no progress for 60 s and 2 s of CPU in 10 minutes.
+  It needs more than `NTFS_INODE_CACHE_MAX` dirty, unreferenced inodes. FSKit
+  syncs often enough that the app is unlikely to reach it; `ntfscli` and other
+  callers of the API can. To be fixed after 0.5.0 (the user's decision,
+  2026-11-26).
+
+## Finding 34 **FIXED**: a failed discard of the hibernation image left the volume writable
+
+Found 2026-11-25 by the review of finding 33. Present in 0.4.2. It is in the
+port's own code, `core/vfs/super_glue.c`, so it has no U number.
+
+With `NTFS_MOUNT_DISCARD_HIBERNATION`, `ntfs_mount()` discards the saved Windows
+session of a hibernated volume that is otherwise clean. It switches the volume
+read-write with `ntfs_glue_make_rw()`, which retires the journal, then zeroes
+the header of `hiberfil.sys`. When the zeroing failed, a comment said the
+read-only decision below would keep the volume read-only. That decision only
+names the reason, and nothing switched the volume back:
+
+* With `NTFS_MOUNT_RDONLY_FALLBACK`, as the app always asks, the mount
+  succeeded with the volume writable, while the log said "staying read-only".
+  `ntfs_volume_get_info()` reported it read-write, with no reason. Measured: a
+  create and a write both went through, and 16 device writes followed the
+  refused one, among them the hibernation header and `VOLUME_IS_DIRTY`.
+* Without the fallback, the mount failed, and its teardown synced the
+  read-write volume. With U23 that sync set `VOLUME_IS_DIRTY` on the
+  hibernated volume: 2 writes.
+
+The fix puts `SB_RDONLY` back when the zeroing fails. The volume is then
+read-only for `NTFS_RO_HIBERNATED`, and nothing more reaches it.
+
+`test_failed_discard_stays_read_only` in `test_mount.c` makes its own
+hibernated volume: `empty.img` with a `hiberfil.sys` whose header starts
+"hibr". The device refuses the header's write, which the discard makes
+straight to the disk. With the fallback, the mount must succeed read-only for
+`NTFS_RO_HIBERNATED` and refuse a create and a write with `-EROFS`. Without
+it, the mount must fail with `-EROFS`. Either way no device write may follow
+the refused one, the header must still read "hibr", and `VOLUME_IS_DIRTY` must
+stay clear in both copies. Without the fix the test fails 11 checks.
+
+Still open:
+
+* **The journal stays retired.** Before the zeroing is tried,
+  `ntfs_glue_make_rw()` rewrites the journal's two restart pages, or erases
+  the whole journal when it cannot parse it, and a failed zeroing puts neither
+  back. Windows then resumes onto a journal it did not write.
+* **A successful discard hides other errors found at load.** The discard
+  clears `NVolErrors()`, which the hibernation check sets to keep a hibernated
+  volume read-only. But the `$MFTMirr` comparison (`super.c:1462`) and the
+  `$Quota` load (`super.c:1719`) set it too, so a hibernated volume with one of
+  those errors mounts read-write once its image is discarded. The review of
+  this finding reproduced it: with one byte flipped in `$MFTMirr`'s copy of
+  record 3, a mount with `NTFS_MOUNT_DISCARD_HIBERNATION` came up read-write,
+  with reason `NTFS_RO_NONE`, and a create succeeded. Without the discard flag
+  the same volume stays read-only. Present in 0.4.2; deferred on 2026-11-26.
+* **A failed discard leaves its request behind.** `discardHibernation()` in
+  `fskit/NTFS/DiskInventory.swift` does not withdraw its one-shot request when
+  the unmount or the remount fails, and the request is keyed by BSD name, which
+  macOS reuses. A different disk that later gets the same name would have its
+  saved Windows session discarded at its first writable mount, without anyone
+  agreeing to it. Mount Read-Write Anyway withdraws its own request for that
+  reason. Present in 0.4.2; deferred on 2026-11-26.
+* **Discard Session… is offered where the discard cannot succeed.** The menu
+  offers it for every hibernated disk mounted read-only, but `ntfs_mount()`
+  discards only when the disk is not marked dirty and its journal is clean,
+  and otherwise does nothing and says nothing. Measured: a hibernated disk that
+  is also dirty, or has an unclean journal, or both, stays read-only for reason
+  4 with no device write and its header kept, and the user only sees "Still
+  read-only". Replay and Close Journal are not offered for a hibernated disk
+  either. Present in 0.4.2; deferred on 2026-11-26.
