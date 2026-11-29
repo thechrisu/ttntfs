@@ -1012,6 +1012,14 @@ clusters would have tested nothing, and the free count alone cannot rule that
 out. Without the fix it fails four ways, on 0.4.2's allocator and on the
 allocator branch's. With the fix it passes on both.
 
+Finding 32 (U21) pins the two things this fix relies on but does not itself
+change: the old block is punched last, not first, so a failed rewrite keeps
+it, and a failed write drops the block's pages, so they do not hand back
+bytes that never reached the disk. Both were already the fork's behaviour
+(the punch-last order came with upstream `eb67671cd814`, the page handling
+with the compressed writer's release path, and the runs' separation with
+this fix); U21 adds the tests. See below.
+
 Still open, found beside it, not fixed:
 
 * **From reading the code, not reproduced: the compressed reader can see
@@ -1024,3 +1032,120 @@ Still open, found beside it, not fixed:
   happens only when the file's own pages have been evicted, since reads are
   served from those first. Nothing on the disk is wrong, and a remount clears
   it.
+
+## Finding 32 **FIXED** (= U21): a compressed rewrite that failed lost the block
+
+Found 2026-11-24 beside finding 30, and reproduced here. Present in 0.4.2 and
+v7.1. Mainline has the fix. Upstream `ab78590`.
+
+The reproduction uses the `compressed-sparse` fixture:
+
+1. Fill the volume until a fresh file cannot get one cluster. That leaves none
+   free.
+2. Rewrite block 1 of `/compressed/text-1m.txt` (2 clusters, compressed) with
+   random bytes. They do not compress, so the block is stored raw and needs 16
+   clusters.
+3. `ntfs_write_cb()` punched the block, which freed its 2 clusters, and then
+   asked for 16. The allocator refused, and the write returned `-ENOSPC`.
+
+After a remount the block read back as 65,536 zeroes where it had held text,
+and 2 more clusters were free. `ntfsck -n` was clean.
+
+A device that refuses the block's write loses it as well. In 0.4.2 and v7.1
+the write is the last step, after the new clusters are mapped and their
+mapping pairs written. A refused write therefore leaves the block mapped to 16
+clusters that were never written. Measured: 14 fewer free clusters (2 freed, 16
+kept), and `ntfsck -n` clean. From the code, the block then reads back
+whatever those clusters held, which can be a deleted file's data, as in
+finding 29. Finding 30's fix punched the block again instead, which left a
+hole.
+
+The failed write got a second thing wrong. `ntfs_compress_write()` copies the
+new bytes into the block's pages before it calls `ntfs_write_cb()`, and it left
+them uptodate when that failed. On the same mount the block read back as the
+refused bytes, whatever the order of the punch. A later write into the block
+took the rest of the block from those pages and put the refused bytes on the
+disk.
+
+The fix is mainline's, in both functions:
+
+* `ntfs_write_cb()` asks for the new clusters while the old block still holds
+  its own, writes the block to them, and only then punches the old block and
+  merges the new runs in. Until then the new runs are kept in a run list of
+  their own, because the attribute's run list still maps the old block. A
+  failure before the punch gives the new clusters back and leaves the old block
+  as it was.
+* `ntfs_compress_write()` marks the block's pages not uptodate when the write
+  fails, so the block is read from the disk again.
+
+PORT: in the fork, both halves were already in place before this commit: the
+punch-last order came with upstream `eb67671cd814`, the page handling with the
+compressed writer's release path, and the run list of the block's own with
+U18. This commit adds the tests that pin them, the `PORT:` comments that say
+so, and this section. U7's punch of a block that compresses to nothing is
+unchanged. So are finding 30's allocation loop and `ntfs_write_cb_runs()`.
+
+A rewrite now needs room for both blocks at once. On a volume with fewer free
+clusters than the new block needs, it fails with `-ENOSPC` even when the new
+block would have fitted in the old block's clusters. That is mainline's choice
+too: reusing them means discarding the old block before the new one is safe.
+
+A write of data to a compressed named stream is still refused, with
+`-EOPNOTSUPP` from the punch, which does not handle named streams. It is now
+refused only after its block has been allocated and written, and on a volume
+without room it gets `-ENOSPC` instead.
+
+The tests are in `core/tests/test_compress.c`:
+
+* `test_full_volume_rewrite` is the reproduction above, on a volume that must
+  have no cluster free. The write must fail
+  with `-ENOSPC` and leave the free count as it was. The block must read back
+  unchanged on the same mount and after a remount, and `ntfsck -n` must be
+  clean. A second rewrite follows with one repeated byte, which compresses to a
+  single cluster that the block's own 2 could hold. It must be refused the same
+  way, which pins the trade-off above. Last, the block is zeroed to count its
+  clusters. The free clusters and the block's must come to fewer than the 16
+  the first rewrite needs, or the old order would have succeeded and the case
+  tested nothing.
+* `test_rewrite_write_error` makes the same rewrite with room to spare, on a
+  device that refuses the write that carries the block. The device must refuse
+  it once, and the new clusters must be given back. A small write into the
+  block follows on the same mount. The file must read back as before with only
+  that write in it, on the same mount and after a remount.
+
+Before the fix they fail 12 checks, and the old order lets the small rewrite
+through. With the new order alone they fail 4: the three same-mount reads, and
+the small write that put the refused bytes on the disk. With the page change
+alone they fail 12. Measured in the fork by reverting each half in a scratch
+copy (the punch order, then the page handling), on byte-identical code
+otherwise: the order revert fails 14 checks in all, 12 of them in these two
+tests (the other 2 are the `eb67671cd814` test, which pins the same order);
+the page revert fails 5, 4 of them here (the fifth is the same test's
+same-mount read).
+
+Still open, not fixed:
+
+* **A failure after the punch still loses the block, as in mainline.** The
+  punch can fail after it has taken the old block out of the run list. If
+  writing the mapping pairs is what failed, the block reads as a hole on that
+  mount. It can come back after a remount, if the failed update had not yet
+  changed the MFT record and nothing writes the file's mapping pairs first.
+  Otherwise it is lost and its clusters leak. If freeing the old clusters
+  failed, they leak at once, and the error takes the volume read-only. The
+  new block, already on the disk, is given back too. If the new block's
+  mapping pairs cannot be written after the punch, the block is punched
+  again, so that the run list, the mapping pairs and the bitmap agree.
+  Each case takes an I/O error, a failed memory allocation, or an MFT record
+  that cannot get an extent. Closing them means swapping the old runs for the
+  new ones in one mapping-pairs update. Neither v7.1 nor mainline does that.
+  U22 closes this path.
+* **No CI test reaches a failure inside the driver.** That covers the punch
+  failing, the merge or the mapping-pairs update after it, the merge into the
+  new block's run list, and an allocation failing part way through the loop.
+  The device wrapper can only refuse data writes. The independent review drove
+  each of them once, with faults injected in a private build. A failure before
+  the punch kept the old block and the free count, and `ntfsck -n` was clean.
+  After the punch, the results were as described above. `ntfsck -n` was clean
+  except where a failed punch leaked clusters, which it reported as a cluster
+  bitmap that differs from the disk's. U22's tests reach the mapping-pairs
+  update failure; the rest are still unreached.
