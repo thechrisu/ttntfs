@@ -35,6 +35,33 @@ int ntfs_sd_dacl_mode(const void *sd, size_t len, bool is_dir,
 		      unsigned int *mode_out);
 
 /*
+ * ntfs_sd_rewrite_dacl - build a new SD whose DACL grants @mode
+ * (docs/ACL-DESIGN.md §3.1, the §2.2 write path's first step).
+ *
+ * Pure function: no I/O, no globals. The owner/group SIDs and the SACL
+ * are preserved verbatim; ACEs for principals outside the interactive
+ * set (unknown/domain SIDs, SYSTEM, Administrators), audit/alarm/object
+ * ACEs and inherit-only ACEs are kept byte-identical, in order; the
+ * interactive ALLOW/DENY ACEs are dropped and replaced with fresh ACEs
+ * for the new mode (specific rights only, so the result round-trips
+ * exactly through ntfs_sd_dacl_mode()). The owner class is the union of
+ * the owner SID and the interactive principals, so when other has bits
+ * the owner lacks, those bits are denied to the owner SID; the group
+ * class falls back to other when no group ACE was seen, so a zero group
+ * with nonzero other is denied to the group SID. Mode 000 is a single
+ * DENY to Everyone. A NULL or empty DACL builds a fresh one from the
+ * SIDs (owner SID, else Creator Owner; group SID, else Creator Group).
+ *
+ * Returns 0 with a kvmalloc'd SD in *@out (@out_len bytes; the caller
+ * frees it with kvfree()), or a negative errno: -EINVAL for a malformed
+ * SD (same validation as the parser) or a mode above 0777, -ENOMEM.
+ * Every error means "fail open": the caller leaves the SD untouched
+ * and the chmod writes $LXMOD only.
+ */
+int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
+			 unsigned int mode, u8 **out, size_t *out_len);
+
+/*
  * ntfs_sd_mode - the SD for a security_id, mapped to Unix mode bits.
  *
  * Looks the descriptor up in $Secure:$SDS (linear scan; the stream is

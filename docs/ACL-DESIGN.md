@@ -1,9 +1,11 @@
 # ACL / security-descriptor mapping — design (stream B, §2.2)
 
-Written 2026-11-27, stream B. Status: design first; v1 (read path) to
-follow on branch `acl-work`. This doc decides the mapping before any code
-lands, because the wrong mapping locks users out of their own files or
-silently grants access Windows denies.
+Written 2026-11-27, stream B. Status: v1 (read path) live since
+round 34; §3.1 (DACL rewrite) landed round 37; §3.2 (`$Secure`
+allocation) and §3.3 (journal hook) designed, not yet implemented.
+This doc decides the mapping before any code lands, because the
+wrong mapping locks users out of their own files or silently
+grants access Windows denies.
 
 ## 0. The finding that decides everything: FSKit has no ACL surface
 
@@ -140,7 +142,11 @@ interactive Windows user**, because that is the user at the keyboard:
   (64 entries, FIFO eviction), storing the computed perm bits.
   Inode load then costs one cache hit per file after the first of
   each SD. SDs never change through this driver in v1, so no
-  invalidation is needed in v1; the write path (§3) must invalidate.
+  invalidation is needed in v1. The write path (§3) does not need
+  invalidation either: it never mutates an existing SD, it mints a
+  new SD with a new `security_id`, so every cached id's perm bits
+  stay valid; the chmod'd inode reports via `$LXMOD`, which wins
+  in `mode_of()` anyway.
 - If the first `$SDS` copy fails validation, try the second copy at
   +0x40000 before giving up — Windows keeps both for exactly this.
 - Computed once at inode load (one `ntfs_inode` flag + perm bits,
@@ -148,28 +154,130 @@ interactive Windows user**, because that is the user at the keyboard:
   getattr. Inode load is once per icache entry; getattr is hot.
   Never look the SD up per getattr.
 
-## 3. Write path (v2, designed, NOT implemented in stream B)
+## 3. Write path (v2)
 
 `chmod` today writes the mode to the `$LXMOD` EA (WSL form) and
-leaves the SD untouched — Windows still sees the old DACL. A real
-write path would update the DACL to match the new mode, preserving
-ACEs for principals outside the interactive-user set and rewriting
-the interactive-user ACEs. That needs `$Secure` write machinery
-that does not exist in this port: allocate a new SD in `$SDS`
-(dedup via the `$SDH` hash), update the `$SDH`/`$SII` indexes, and
-set the file's `security_id` in `$SI`.
+leaves the SD untouched — Windows still sees the old DACL. The v2
+write path updates the DACL to match the new mode, in three steps:
+§3.1 the DACL rewrite (pure function, landed round 37), §3.2 the
+`$Secure` allocation, §3.3 the journal hook. One journaled
+transaction per chmod; fail-open on corrupt/unknown SDs (the chmod
+writes `$LXMOD` only, SD untouched).
 
-Journal hook (for the journal line, not this stream): ACL/SD sets
-call `ntfs_set_ea` directly (EA class note, JOURNAL-DESIGN.md §5).
-The `$EA` part follows the EA-class pattern (begin outside
-`ntfs_set_ea`, stage the `$EA` pair net effect + `$SI`). But the
-`$Secure` mutation and the `security_id` change in the file record
-need **new journal builders** (an `UpdateResidentValue` for the
-`$SI` `security_id` field, plus builders for the `$SDS` append and
-the `$SDH`/`$SII` index updates) — those belong to the journal line
-(Phase 4 or a later class). Stream B must not touch the journal
-transaction machinery; this doc records the hook point so the
-journal line can pick it up.
+### 3.1 DACL rewrite — `ntfs_sd_rewrite_dacl()` (landed round 37)
+
+Pure function, no I/O, no globals — `core/ntfs/security.c`, tested
+in `core/tests/test_sd.c` (including a sweep of all 512 modes for
+files and directories, which pins the deny construction). It takes
+an SD + a mode and returns a new SD whose DACL grants exactly that
+mode when re-parsed by `ntfs_sd_dacl_mode()`:
+
+- Validation mirrors the parser exactly (same order, same errors);
+  any failure returns `-EINVAL` and the caller fails open.
+- Owner/group SIDs and the SACL are preserved verbatim. Control
+  flags are preserved except `SE_DACL_PRESENT` is set and
+  `SE_DACL_DEFAULTED` is cleared (the new DACL is explicit); the
+  DACL revision is preserved (2 or 4), a fresh DACL is revision 2.
+  A SACL is present only when the bit is set and the offset is
+  nonzero, and must fit the buffer, else `-EINVAL`.
+- Kept, byte-identical and in order: ACEs for principals outside
+  the interactive set (unknown/domain SIDs, SYSTEM, Administrators),
+  audit/alarm/object ACEs (not access ACEs), and inherit-only ACEs
+  (they do not affect this file, only children, so a chmod must not
+  remove them).
+- Dropped: ALLOW/DENY, non-inherit-only ACEs for the interactive
+  principals (owner / Creator Owner, group / Creator Group,
+  Everyone, Authenticated Users, Users, Interactive).
+- New ACEs use specific rights only (`FILE_READ_DATA` /
+  `FILE_WRITE_DATA|FILE_APPEND_DATA` / `FILE_EXECUTE`, plus
+  `FILE_DELETE_CHILD` for write on directories) — no `GENERIC_*` —
+  so the result round-trips exactly through `ntfs_mask_to_rwx()`.
+  New ACEs are explicit (`flags` 0, non-inheriting; chmod is
+  per-file), denies first (canonical order), then allows.
+- The new ACEs, per class (SID = the file's owner/group SID, else
+  Creator Owner / Creator Group; other is always Everyone):
+  - owner ALLOW when owner rwx != 0; group ALLOW when group rwx
+    != 0; other ALLOW when other rwx != 0.
+  - The owner class is the union of the owner SID and the
+    interactive principals, so an Everyone ALLOW also grants the
+    owner: when other has bits the owner lacks, those bits are
+    denied to the owner SID (`other & ~owner`).
+  - The group class falls back to other when no group ACE was
+    seen, so a zero group with nonzero other needs a DENY to the
+    group SID (full mask, which also marks the group seen).
+  - Mode 000 is a single DENY to Everyone (it zeroes owner and
+    other through the deny, and the group through the other
+    fallback). A NULL or empty DACL builds a fresh DACL from the
+    SIDs on the same rules.
+- Output is `kvmalloc`'d; the caller frees it with `kvfree()`
+  (same convention as the `$SDS` lookup). A DACL near 64 KiB whose
+  new size or ACE count would overflow the u16 header fields fails
+  with `-EINVAL` instead of emitting a truncated size.
+
+### 3.2 `$Secure` allocation (planned)
+
+Allocate a new SD in `$SDS` (dedup via the `$SDH` hash), update
+the `$SDH`/`$SII` indexes, and set the file's `security_id` in
+`$SI`. All the formats are verified against
+`tools/images/basic-4k.img` (round 37):
+
+- Hash: `ntfs_security_hash`, ported from the vendored ntfs-3g
+  (`tools/.local/src/ntfs-3g-2026.7.7/libntfs-3g/security.c`:
+  sum of LE32 words, `rol(hash, 3)` per word). Verified exactly
+  against the image's entries 256 (`0xf80312f0`) and 257
+  (`0x00b32451`); copy 2 at +0x40000 is byte-identical; data size
+  `0x400FC`.
+- Dedup by a linear `$SDS` scan comparing SD bytes (the v1
+  pattern); a hash collision falls back to the byte compare.
+- New id: max existing `security_id` + 1, floor
+  `FIRST_SECURITY_ID` (`0x100`). Append at the end of copy 1 and
+  copy 2 (+0x40000), 16-byte aligned, data size `0x40000 + used1`,
+  gap zero-filled, first-entry-in-a-new-block stuffing per ntfs-3g
+  (avoids a sparse `$SDS`). Grow via `ntfs_attr_fallocate` +
+  `ntfs_inode_attr_pwrite` on the `$SDS` attribute inode.
+- `$SDH`/`$SII` inserts via `ntfs_index_ctx_get` + `ntfs_ie_add`
+  with the ntfs-3g entry images, verified against the image's
+  `$Secure` roots: `$SII` 40 bytes (`data_off` 20, key =
+  `security_id`), `$SDH` 48 bytes (`data_off` 24, key =
+  hash+`security_id`, `fill3 0x00490049` in the tail padding);
+  payload 20 bytes (hash, securid, dataoffsl, dataoffsh,
+  datasize); `$SDH` sorted by (hash, id), `$SII` by id; both roots
+  resident, root-only on a fresh volume.
+- Set the file's `$SI` `security_id` (v3 offset 52). The driver
+  creates v1.2 `$SI` (48 bytes, `core/vfs/namei.c`), so a
+  driver-created file must grow `$SI` 48→72 first, via
+  `ntfs_resident_attr_value_resize` (zero-filled v3 fields).
+- Fail-open: no `$Secure` / no `$SDS` / lookup failure /
+  malformed SD / `$SDS` full / index-block spill → chmod writes
+  `$LXMOD` only, SD untouched.
+
+### 3.3 Journal hook (planned)
+
+One transaction per chmod, joining the setattr class: `$LXMOD`
+via the existing `stage_setattr_ea`; a NEW `UpdateResidentValue`
+for the `$SI` bytes 52..56 (`security_id` — the setattr class's
+36-byte snapshot does not reach it); the `$SI` v1→v3 growth via
+the `UpdateResidentValue` length-change path (proven by the xattr
+class for `$EA`). The `$SDS` append uses the extend-class staging
+(`UpdateMappingPairs` + `SetNewAttributeSizes` + `$Bitmap`
+records) on `$Secure`'s record. `$SDH`/`$SII` use
+`AddIndexEntryRoot` when the entry lands in the root; `-ENOENT`
+(block spill) aborts the `$Secure` half and the chmod proceeds
+`$LXMOD`-only (the established pattern, `core/vfs/journal.c`).
+Multi-record transaction (file + `$Secure`), same as the create
+class; `MR_LSN` stamping follows the create class. Crash
+contract: before commit → old mode everywhere; after commit →
+new mode everywhere (the `$LXMOD` write and the SD rewrite are
+ONE transaction). Second replay no-op.
+
+ACL-sets note: `CONFIG_NTFS_FS_POSIX_ACL` is not defined in this
+port, so `ntfs_set_acl_ex` is compiled out and there is no live
+ACL-sets path — the chmod path (`ntfs_setattr` →
+`ntfs_vfs_setattr` → `ntfs_ea_set_wsl_inode`) IS the v2 write
+path, and its `$EA` half is already journaled by the setattr
+class. If POSIX ACLs are ever enabled, `ntfs_set_acl_ex`'s direct
+`ntfs_set_ea` calls need the EA-class hook (begin outside
+`ntfs_set_ea`, in the caller) — same pattern as the xattr handler.
 
 Also out of v1: enabling `CONFIG_NTFS_FS_POSIX_ACL` (WSL interop,
 separate decision), a `strict_acl` mount option, the `$SII` index

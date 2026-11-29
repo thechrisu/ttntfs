@@ -7,7 +7,11 @@
  * the exact error) for each. Positive cases fail if the parser is a
  * stub returning -EINVAL; malformed cases fail if the parser reads
  * past a boundary instead of refusing (run under ASan + UBSan via
- * pre-push stage 9 / the asan ctest stage).
+ * pre-push stage 9 / the asan ctest stage). The rewrite tests
+ * (test_rewrite_*) do the same for ntfs_sd_rewrite_dacl()
+ * (docs/ACL-DESIGN.md §3.1): rewrite to a mode, re-parse, and check
+ * the mode comes back exactly, including a sweep of all 512 modes
+ * for files and directories.
  *
  * Well-known SIDs used below (docs/ACL-DESIGN.md §2.1):
  *   Everyone S-1-1-0, Authenticated Users S-1-5-11, Users S-1-5-32-545,
@@ -17,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <linux/slab.h> /* kvmalloc/kvfree for the rewritten SD */
 
 #include "layout.h"
 #include "security.h"
@@ -447,6 +452,581 @@ static void test_dir_delete_child(void)
 	CHECK(err == 0 && mode == 0000);
 }
 
+/* ---- DACL rewrite tests (docs/ACL-DESIGN.md §3.1) -------------------- */
+/*
+ * The rewrite takes an SD + a mode and returns a new SD whose DACL
+ * grants that mode. Every test below rewrites, then re-parses the
+ * result with the read path: a test fails if the rewrite is a stub
+ * (link error), if it returns an error, or if the re-parsed mode is
+ * not the requested one. The sweep at the end covers all 512 modes
+ * for files and directories, which pins the deny construction (the
+ * owner class is the union of the owner SID and the interactive
+ * principals, so other-bits the owner lacks must be denied to the
+ * owner SID; the group falls back to other when no group ACE was
+ * seen, so a zero group with nonzero other needs a group DENY).
+ */
+
+static u16 get16(const u8 *p)
+{
+	return (u16)p[0] | ((u16)p[1] << 8);
+}
+
+static u32 get32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+		((u32)p[3] << 24);
+}
+
+/* Rewrite @b to @mode; on success return the new SD (kvfree it) and
+ * check it re-parses to @mode. Returns NULL (with a CHECK fired) on
+ * any failure. */
+static u8 *rewrite_ok(struct sd_builder *b, bool is_dir, unsigned int mode,
+		       size_t *out_len)
+{
+	u8 *out = NULL;
+	size_t len = 0;
+	unsigned int got;
+	int err;
+
+	err = ntfs_sd_rewrite_dacl(b->buf, b->len, is_dir, mode, &out, &len);
+	CHECK(err == 0);
+	if (err)
+		return NULL;
+	CHECK(out != NULL);
+	CHECK(len > 0);
+	err = ntfs_sd_dacl_mode(out, len, is_dir, &got);
+	CHECK(err == 0);
+	CHECK(got == mode);
+	if (out_len)
+		*out_len = len;
+	return out;
+}
+
+/* Find the first ACE in @sd (length @len) with type @type whose SID
+ * equals @sid; returns its offset, or 0 when absent. The SID bytes
+ * are built with sid_write into a scratch buffer for comparison. */
+static size_t find_ace(const u8 *sd, size_t len, const struct sid_spec *sid,
+		       u8 type, size_t *ace_len_out)
+{
+	u8 want[80];
+	size_t want_len, dacl_off, acl_size, ace_count, pos;
+	u16 i;
+
+	want_len = sid_write(want, 0, sid);
+	if (len < sizeof(struct security_descriptor_relative))
+		return 0;
+	dacl_off = get32(sd + 16);
+	if (dacl_off + 8 > len)
+		return 0;
+	acl_size = get16(sd + dacl_off + 2);
+	ace_count = get16(sd + dacl_off + 4);
+	if (dacl_off + acl_size > len)
+		return 0;
+	pos = dacl_off + sizeof(struct ntfs_acl);
+	for (i = 0; i < ace_count; i++) {
+		u16 ace_size;
+
+		if (pos + 8 > dacl_off + acl_size)
+			return 0;
+		ace_size = get16(sd + pos + 2);
+		if (ace_size < 8 || pos + ace_size > dacl_off + acl_size)
+			return 0;
+		if (sd[pos] == type && ace_size >= 8 + want_len &&
+		    !memcmp(sd + pos + 8, want, want_len)) {
+			if (ace_len_out)
+				*ace_len_out = ace_size;
+			return pos;
+		}
+		pos += ace_size;
+	}
+	return 0;
+}
+
+/* Count ACEs in @sd (length @len) with the given type; 0 on a bad SD. */
+static unsigned int count_aces(const u8 *sd, size_t len, u8 type)
+{
+	size_t dacl_off, acl_size, ace_count, pos;
+	unsigned int n = 0;
+	u16 i;
+
+	if (len < sizeof(struct security_descriptor_relative))
+		return 0;
+	dacl_off = get32(sd + 16);
+	if (dacl_off + 8 > len)
+		return 0;
+	acl_size = get16(sd + dacl_off + 2);
+	ace_count = get16(sd + dacl_off + 4);
+	if (dacl_off + acl_size > len)
+		return 0;
+	pos = dacl_off + sizeof(struct ntfs_acl);
+	for (i = 0; i < ace_count; i++) {
+		u16 ace_size;
+
+		if (pos + 8 > dacl_off + acl_size)
+			return 0;
+		ace_size = get16(sd + pos + 2);
+		if (ace_size < 8 || pos + ace_size > dacl_off + acl_size)
+			return 0;
+		if (sd[pos] == type)
+			n++;
+		pos += ace_size;
+	}
+	return n;
+}
+
+/* Append a SACL holding one audit ACE for SYSTEM, and point the SD
+ * header at it (SE_SACL_PRESENT). The SACL is written after the DACL. */
+static void sb_add_sacl(struct sd_builder *b)
+{
+	size_t off = b->len;
+	size_t size;
+	u16 control;
+
+	/* ACL header + one ACE: 8 + (8 + SID_SYSTEM length). */
+	size = sizeof(struct ntfs_acl) + 8 + sid_len(&SID_SYSTEM);
+	b->buf[off] = 2; /* ACL revision */
+	put16(b->buf + off + 2, size);
+	put16(b->buf + off + 4, 1);
+	{
+		struct ntfs_ace *ace =
+			(struct ntfs_ace *)(b->buf + off +
+					    sizeof(struct ntfs_acl));
+
+		ace->type = SYSTEM_AUDIT_ACE_TYPE;
+		ace->flags = 0;
+		put16(b->buf + off + sizeof(struct ntfs_acl) + 2,
+		      8 + sid_len(&SID_SYSTEM));
+		put32(b->buf + off + sizeof(struct ntfs_acl) + 4,
+		      GENERIC_ALL);
+		sid_write(b->buf, off + sizeof(struct ntfs_acl) + 8,
+			  &SID_SYSTEM);
+	}
+	put32(b->buf + 12, off); /* sacl offset */
+	control = get16(b->buf + 2);
+	put16(b->buf + 2, control | le16_to_cpu(SE_SACL_PRESENT));
+	b->len += size;
+}
+
+static void test_rewrite_typical(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off, ace_len;
+	u32 mask;
+
+	/* Users read: mode 0400. Rewrite to 644. */
+	build_typical(&b, GENERIC_READ);
+	out = rewrite_ok(&b, false, 0644, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+
+	/* SYSTEM and Administrators ACEs survive byte-identical. */
+	ace_off = find_ace(b.buf, b.len, &SID_SYSTEM,
+			   ACCESS_ALLOWED_ACE_TYPE, &ace_len);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		size_t out_off = find_ace(out, len, &SID_SYSTEM,
+					  ACCESS_ALLOWED_ACE_TYPE, NULL);
+		CHECK(out_off != 0);
+		if (out_off)
+			CHECK(!memcmp(b.buf + ace_off, out + out_off,
+				      ace_len));
+	}
+	ace_off = find_ace(b.buf, b.len, &SID_ADMINS,
+			   ACCESS_ALLOWED_ACE_TYPE, &ace_len);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		size_t out_off = find_ace(out, len, &SID_ADMINS,
+					  ACCESS_ALLOWED_ACE_TYPE, NULL);
+		CHECK(out_off != 0);
+		if (out_off)
+			CHECK(!memcmp(b.buf + ace_off, out + out_off,
+				      ace_len));
+	}
+
+	/* The new ACEs use specific rights, not GENERIC_*. */
+	ace_off = find_ace(out, len, &SID_OWNER, ACCESS_ALLOWED_ACE_TYPE,
+			   NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK(mask == (le32_to_cpu(FILE_READ_DATA) |
+			       le32_to_cpu(FILE_WRITE_DATA) |
+			       le32_to_cpu(FILE_APPEND_DATA)));
+	}
+	ace_off = find_ace(out, len, &SID_GROUP, ACCESS_ALLOWED_ACE_TYPE,
+			   NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK(mask == le32_to_cpu(FILE_READ_DATA));
+	}
+	ace_off = find_ace(out, len, &SID_EVERYONE, ACCESS_ALLOWED_ACE_TYPE,
+			   NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK(mask == le32_to_cpu(FILE_READ_DATA));
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_deny(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off;
+
+	/* Everyone full, then Everyone denied write: 0555. */
+	sb_init(&b);
+	sb_begin_acl(&b);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL, &SID_EVERYONE);
+	sb_add_ace(&b, ACCESS_DENIED_ACE_TYPE, 0, FILE_WRITE_DATA, &SID_EVERYONE);
+	sb_finish(&b);
+	out = rewrite_ok(&b, false, 0750, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	/* The old deny is gone: no DENY ACE for Everyone remains. */
+	ace_off = find_ace(out, len, &SID_EVERYONE,
+			   ACCESS_DENIED_ACE_TYPE, NULL);
+	CHECK(ace_off == 0);
+	kvfree(out);
+}
+
+static void test_rewrite_null_empty(void)
+{
+	struct sd_builder b;
+	u8 *out;
+
+	/* NULL DACL: a fresh DACL is built from the SIDs. */
+	sb_init(&b);
+	{
+		size_t owner_off = sb_add_sid(&b, &SID_OWNER);
+		size_t group_off = sb_add_sid(&b, &SID_GROUP);
+		sb_set_owner(&b, owner_off);
+		sb_set_group(&b, group_off);
+	}
+	b.len = sizeof(struct security_descriptor_relative) +
+		sid_len(&SID_OWNER) + sid_len(&SID_GROUP);
+	out = rewrite_ok(&b, false, 0640, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+
+	/* Empty DACL: same, a fresh DACL. */
+	sb_init(&b);
+	sb_begin_acl(&b);
+	sb_finish(&b);
+	out = rewrite_ok(&b, false, 0755, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+}
+
+static void test_rewrite_mode000(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off;
+	u32 mask;
+
+	build_typical(&b, GENERIC_ALL);
+	out = rewrite_ok(&b, false, 0000, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	/* Exactly one DENY ACE: to Everyone. The kept SYSTEM /
+	 * Administrators ALLOWs stay (they are outside the
+	 * interactive set), so ALLOWs are not counted here — but no
+	 * ALLOW for an interactive principal may remain. */
+	CHECK(count_aces(out, len, ACCESS_DENIED_ACE_TYPE) == 1);
+	CHECK(find_ace(out, len, &SID_EVERYONE, ACCESS_ALLOWED_ACE_TYPE,
+		       NULL) == 0);
+	CHECK(find_ace(out, len, &SID_OWNER, ACCESS_ALLOWED_ACE_TYPE,
+		       NULL) == 0);
+	CHECK(find_ace(out, len, &SID_GROUP, ACCESS_ALLOWED_ACE_TYPE,
+		       NULL) == 0);
+	ace_off = find_ace(out, len, &SID_EVERYONE,
+			   ACCESS_DENIED_ACE_TYPE, NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK(mask == (le32_to_cpu(FILE_READ_DATA) |
+			       le32_to_cpu(FILE_WRITE_DATA) |
+			       le32_to_cpu(FILE_APPEND_DATA) |
+			       le32_to_cpu(FILE_EXECUTE)));
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_owner_subset(void)
+{
+	struct sd_builder b;
+	u8 *out;
+
+	/* Everyone full: the owner class would inherit other's bits
+	 * without a deny. These modes need the owner DENY. */
+	sb_init(&b);
+	{
+		size_t owner_off = sb_add_sid(&b, &SID_OWNER);
+		size_t group_off = sb_add_sid(&b, &SID_GROUP);
+		sb_set_owner(&b, owner_off);
+		sb_set_group(&b, group_off);
+	}
+	sb_begin_acl(&b);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL, &SID_EVERYONE);
+	sb_finish(&b);
+	out = rewrite_ok(&b, false, 0407, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+	out = rewrite_ok(&b, false, 0047, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+	out = rewrite_ok(&b, false, 0070, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+	out = rewrite_ok(&b, false, 0007, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+	out = rewrite_ok(&b, false, 0755, NULL);
+	CHECK(out != NULL);
+	if (out)
+		kvfree(out);
+}
+
+static void test_rewrite_dir(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off;
+	u32 mask;
+
+	/* Directory: the write ACEs carry FILE_DELETE_CHILD. */
+	build_typical(&b, GENERIC_ALL);
+	out = rewrite_ok(&b, true, 0755, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	ace_off = find_ace(out, len, &SID_OWNER, ACCESS_ALLOWED_ACE_TYPE,
+			   NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK((mask & le32_to_cpu(FILE_DELETE_CHILD)) != 0);
+	}
+	kvfree(out);
+
+	/* File: same mode, no FILE_DELETE_CHILD in the write ACEs. */
+	build_typical(&b, GENERIC_ALL);
+	out = rewrite_ok(&b, false, 0755, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	ace_off = find_ace(out, len, &SID_OWNER, ACCESS_ALLOWED_ACE_TYPE,
+			   NULL);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		mask = get32(out + ace_off + 4);
+		CHECK((mask & le32_to_cpu(FILE_DELETE_CHILD)) == 0);
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_preserved(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off, ace_len, sacl_off, sacl_len;
+
+	/* Unknown domain SID + a SACL: both survive byte-identical. */
+	build_typical(&b, GENERIC_READ);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL,
+		   &SID_DOMAIN_UNKNOWN);
+	sb_finish(&b);
+	sb_add_sacl(&b);
+	out = rewrite_ok(&b, false, 0600, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	ace_off = find_ace(b.buf, b.len, &SID_DOMAIN_UNKNOWN,
+			   ACCESS_ALLOWED_ACE_TYPE, &ace_len);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		size_t out_off = find_ace(out, len, &SID_DOMAIN_UNKNOWN,
+					  ACCESS_ALLOWED_ACE_TYPE, NULL);
+		CHECK(out_off != 0);
+		if (out_off)
+			CHECK(!memcmp(b.buf + ace_off, out + out_off,
+				      ace_len));
+	}
+	sacl_off = get32(b.buf + 12);
+	sacl_len = get16(b.buf + sacl_off + 2);
+	{
+		size_t out_sacl_off = get32(out + 12);
+		size_t out_sacl_len = get16(out + out_sacl_off + 2);
+		CHECK(out_sacl_len == sacl_len);
+		if (out_sacl_len == sacl_len)
+			CHECK(!memcmp(b.buf + sacl_off, out + out_sacl_off,
+				      sacl_len));
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_no_group_sid(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off;
+
+	/* Owner SID only: the group ACE falls back to Creator Group. */
+	sb_init(&b);
+	{
+		size_t owner_off = sb_add_sid(&b, &SID_OWNER);
+		sb_set_owner(&b, owner_off);
+	}
+	sb_begin_acl(&b);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL, &SID_USERS);
+	sb_finish(&b);
+	out = rewrite_ok(&b, false, 0750, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	ace_off = find_ace(out, len, &SID_CREATOR_OWNER,
+			   ACCESS_ALLOWED_ACE_TYPE, NULL);
+	/* No Creator Owner ACE: the owner SID exists, so it is used. */
+	CHECK(ace_off == 0);
+	{
+		static const struct sid_spec SID_CREATOR_GROUP = { 3, { 1 }, 1 };
+
+		ace_off = find_ace(out, len, &SID_CREATOR_GROUP,
+				   ACCESS_ALLOWED_ACE_TYPE, NULL);
+		CHECK(ace_off != 0);
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_inherit_only_kept(void)
+{
+	struct sd_builder b;
+	u8 *out;
+	size_t len, ace_off, ace_len;
+
+	/* Inherit-only Everyone full + effective Users read: the
+	 * inherit-only ACE survives byte-identical (chmod is per-file). */
+	sb_init(&b);
+	sb_begin_acl(&b);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, INHERIT_ONLY_ACE,
+		   GENERIC_ALL, &SID_EVERYONE);
+	sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_READ, &SID_USERS);
+	sb_finish(&b);
+	out = rewrite_ok(&b, false, 0700, &len);
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	ace_off = find_ace(b.buf, b.len, &SID_EVERYONE,
+			   ACCESS_ALLOWED_ACE_TYPE, &ace_len);
+	CHECK(ace_off != 0);
+	if (ace_off) {
+		/* find_ace does not filter on flags: locate the kept
+		 * ACE by scanning the output for an inherit-only ACE
+		 * for Everyone and compare bytes. */
+		size_t dacl_off = get32(out + 16);
+		size_t acl_size = get16(out + dacl_off + 2);
+		size_t ace_count = get16(out + dacl_off + 4);
+		size_t pos = dacl_off + sizeof(struct ntfs_acl);
+		size_t found = 0;
+		u16 i;
+
+		for (i = 0; i < ace_count; i++) {
+			u16 sz = get16(out + pos + 2);
+
+			if (sz < 8 || pos + sz > dacl_off + acl_size)
+				break;
+			if (out[pos] == ACCESS_ALLOWED_ACE_TYPE &&
+			    (out[pos + 1] & INHERIT_ONLY_ACE) &&
+			    sz == ace_len &&
+			    !memcmp(b.buf + ace_off, out + pos, ace_len))
+				found = 1;
+			pos += sz;
+		}
+		CHECK(found != 0);
+	}
+	kvfree(out);
+}
+
+static void test_rewrite_sweep(void)
+{
+	struct sd_builder b;
+	unsigned int mode;
+	bool is_dir;
+
+	/* All 512 modes, files and directories: rewrite then re-parse
+	 * must give back exactly the requested mode. */
+	for (mode = 0; mode <= 0777; mode++) {
+		for (is_dir = false; ; is_dir = true) {
+			u8 *out;
+
+			sb_init(&b);
+			{
+				size_t owner_off = sb_add_sid(&b, &SID_OWNER);
+				size_t group_off = sb_add_sid(&b, &SID_GROUP);
+				sb_set_owner(&b, owner_off);
+				sb_set_group(&b, group_off);
+			}
+			sb_begin_acl(&b);
+			sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0,
+				   GENERIC_ALL, &SID_EVERYONE);
+			sb_finish(&b);
+			out = rewrite_ok(&b, is_dir, mode, NULL);
+			CHECK(out != NULL);
+			if (out)
+				kvfree(out);
+			if (is_dir)
+				break;
+		}
+	}
+}
+
+static void test_rewrite_malformed(void)
+{
+	struct sd_builder b;
+	u8 *out = NULL;
+	size_t len = 0;
+	int err;
+
+	/* Shorter than the SD header. */
+	build_typical(&b, GENERIC_READ);
+	err = ntfs_sd_rewrite_dacl(b.buf, 10, false, 0644, &out, &len);
+	CHECK(err == -EINVAL);
+
+	/* Bad revision. */
+	build_typical(&b, GENERIC_READ);
+	b.buf[0] = 2;
+	err = ntfs_sd_rewrite_dacl(b.buf, b.len, false, 0644, &out, &len);
+	CHECK(err == -EINVAL);
+
+	/* Mode above 0777. */
+	build_typical(&b, GENERIC_READ);
+	err = ntfs_sd_rewrite_dacl(b.buf, b.len, false, 01000, &out, &len);
+	CHECK(err == -EINVAL);
+
+	/* NULL inputs. */
+	err = ntfs_sd_rewrite_dacl(NULL, 100, false, 0644, &out, &len);
+	CHECK(err == -EINVAL);
+	build_typical(&b, GENERIC_READ);
+	err = ntfs_sd_rewrite_dacl(b.buf, b.len, false, 0644, NULL, &len);
+	CHECK(err == -EINVAL);
+	err = ntfs_sd_rewrite_dacl(b.buf, b.len, false, 0644, &out, NULL);
+	CHECK(err == -EINVAL);
+	CHECK(out == NULL);
+}
+
 static void test_malformed(void)
 {
 	struct sd_builder b;
@@ -555,6 +1135,17 @@ int main(void)
 	test_generic_mapping();
 	test_group_and_creator();
 	test_dir_delete_child();
+	test_rewrite_typical();
+	test_rewrite_deny();
+	test_rewrite_null_empty();
+	test_rewrite_mode000();
+	test_rewrite_owner_subset();
+	test_rewrite_dir();
+	test_rewrite_preserved();
+	test_rewrite_no_group_sid();
+	test_rewrite_inherit_only_kept();
+	test_rewrite_sweep();
+	test_rewrite_malformed();
 	test_malformed();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

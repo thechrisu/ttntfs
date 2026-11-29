@@ -315,6 +315,409 @@ next:
 	return 0;
 }
 
+/* ---- DACL rewrite (docs/ACL-DESIGN.md §3.1) --------------------------- */
+
+/*
+ * Map rwx bits to a Windows access mask of specific rights only (no
+ * GENERIC_*), so the result round-trips exactly through
+ * ntfs_mask_to_rwx(). FILE_DELETE_CHILD grants write on directories
+ * (delete a child) and is meaningless on files.
+ */
+static u32 ntfs_rwx_to_mask(unsigned int rwx, bool is_dir)
+{
+	u32 mask = 0;
+
+	if (rwx & 4)
+		mask |= le32_to_cpu(FILE_READ_DATA);
+	if (rwx & 2) {
+		mask |= le32_to_cpu(FILE_WRITE_DATA) |
+			le32_to_cpu(FILE_APPEND_DATA);
+		if (is_dir)
+			mask |= le32_to_cpu(FILE_DELETE_CHILD);
+	}
+	if (rwx & 1)
+		mask |= le32_to_cpu(FILE_EXECUTE);
+	return cpu_to_le32(mask);
+}
+
+/*
+ * Walk the DACL at @dacl_off (which ends at @acl_end) and, for each ACE,
+ * decide keep or drop. A kept ACE is one whose SID is outside the
+ * interactive set, or an audit/alarm/object ACE, or an inherit-only ACE
+ * (it does not affect this file, only children, so a chmod must not
+ * remove it); a dropped ACE is an ALLOW/DENY, non-inherit-only ACE for
+ * an interactive principal. When @dst is NULL the kept ACEs are only
+ * measured (*@kept_len grows, *@kept_count counts); otherwise each kept
+ * ACE is copied to *@dst and *@dst advances past it.
+ *
+ * The validation mirrors ntfs_sd_dacl_mode's loop in the same order:
+ * bounds, size, alignment, inherit-only skip, type skip, SID
+ * validation, classification. A kept ACE's SID is never validated (it
+ * is copied verbatim, bounded by the validated ace_size, exactly as
+ * the parser tolerates skipped ACEs); a dropped ACE's SID must be
+ * valid, or the SD is malformed and the whole rewrite fails.
+ */
+static int sd_rewrite_walk_dacl(const u8 *buf, size_t dacl_off,
+				size_t acl_end,
+				const struct ntfs_sid *owner_sid,
+				size_t owner_len,
+				const struct ntfs_sid *group_sid,
+				size_t group_len,
+				u8 **dst, size_t *kept_len,
+				unsigned int *kept_count)
+{
+	const struct ntfs_acl *dacl;
+	u16 ace_count, i;
+	size_t pos;
+
+	dacl = (const struct ntfs_acl *)(buf + dacl_off);
+	ace_count = le16_to_cpu(dacl->ace_count);
+	pos = dacl_off + sizeof(*dacl);
+	for (i = 0; i < ace_count; i++) {
+		const struct ntfs_ace *ace;
+		u16 ace_size;
+		size_t sid_off;
+		unsigned int cls;
+
+		if (pos + 4 > acl_end)
+			return -EINVAL;
+		ace = (const struct ntfs_ace *)(buf + pos);
+		ace_size = le16_to_cpu(ace->size);
+		if (ace_size < 8 || pos + ace_size > acl_end)
+			return -EINVAL;
+		if (ace_size & 3)
+			return -EINVAL;
+
+		/* Kept without SID validation: inherit-only ACEs and
+		 * audit/alarm/object ACEs (see the header comment). */
+		if ((ace->flags & INHERIT_ONLY_ACE) ||
+		    (ace->type != ACCESS_ALLOWED_ACE_TYPE &&
+		     ace->type != ACCESS_DENIED_ACE_TYPE))
+			goto keep;
+		sid_off = pos + 8;
+		if (!ntfs_sid_valid(buf, sid_off, pos + ace_size))
+			return -EINVAL;
+		cls = ntfs_sid_classify(buf, sid_off, pos + ace_size,
+					owner_sid, owner_len,
+					group_sid, group_len);
+		if (cls & (SD_CLS_OWNER | SD_CLS_GROUP |
+			   SD_CLS_EVERYONE | SD_CLS_INTERACTIVE))
+			goto next; /* dropped: rewritten below */
+keep:
+		if (dst) {
+			memcpy(*dst, buf + pos, ace_size);
+			*dst += ace_size;
+		}
+		if (kept_len)
+			*kept_len += ace_size;
+		if (kept_count)
+			(*kept_count)++;
+next:
+		pos += ace_size;
+	}
+	return 0;
+}
+
+/* One new ACE to append: its type, SID bytes and mask. */
+struct sd_new_ace {
+	u8 type;
+	const u8 *sid;
+	size_t sid_len;
+	u32 mask; /* CPU order; stored little-endian on write */
+};
+
+int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
+			 unsigned int mode, u8 **out, size_t *out_len)
+{
+	const struct security_descriptor_relative *hdr;
+	const struct ntfs_sid *owner_sid = NULL, *group_sid = NULL;
+	size_t owner_len = 0, group_len = 0;
+	const u8 *sacl = NULL;
+	size_t sacl_len = 0;
+	u16 control, dacl_revision = 2;
+	u32 dacl_off;
+	size_t kept_len = 0, new_len = 0, total_len;
+	unsigned int kept_count = 0;
+	struct sd_new_ace new_aces[5];
+	unsigned int new_count = 0;
+	unsigned int owner_rwx, group_rwx, other_rwx;
+	u8 known_owner[16], known_group[16], known_everyone[16];
+	size_t known_owner_len = 0, known_group_len = 0, known_everyone_len;
+	u8 *res;
+	size_t pos;
+	unsigned int i;
+	int err;
+
+	if (!sd || !out || !out_len)
+		return -EINVAL;
+	if (mode > 0777)
+		return -EINVAL;
+	if (len < sizeof(*hdr))
+		return -EINVAL;
+
+	hdr = (const struct security_descriptor_relative *)sd;
+	if (hdr->revision != 1)
+		return -EINVAL;
+	control = le16_to_cpu(hdr->control);
+	if (!(control & le16_to_cpu(SE_SELF_RELATIVE)))
+		return -EINVAL;
+
+	/* Owner / group SIDs: offset 0 means absent (same as the parser). */
+	if (hdr->owner) {
+		u32 off = le32_to_cpu(hdr->owner);
+
+		owner_len = ntfs_sid_valid((const u8 *)sd, off, len);
+		if (!owner_len)
+			return -EINVAL;
+		owner_sid = (const struct ntfs_sid *)((const u8 *)sd + off);
+	}
+	if (hdr->group) {
+		u32 off = le32_to_cpu(hdr->group);
+
+		group_len = ntfs_sid_valid((const u8 *)sd, off, len);
+		if (!group_len)
+			return -EINVAL;
+		group_sid = (const struct ntfs_sid *)((const u8 *)sd + off);
+	}
+
+	/* SACL: present only when the bit is set and the offset is
+	 * nonzero; copied verbatim, bounded by its declared size. A
+	 * present-but-truncated SACL is corrupt: fail, do not emit a
+	 * half SACL. */
+	if ((control & le16_to_cpu(SE_SACL_PRESENT)) && hdr->sacl) {
+		const struct ntfs_acl *sacl_acl;
+		u32 off = le32_to_cpu(hdr->sacl);
+		u16 sacl_size;
+
+		if (off + sizeof(*sacl_acl) > len)
+			return -EINVAL;
+		sacl_acl = (const struct ntfs_acl *)((const u8 *)sd + off);
+		if (sacl_acl->revision != 2 && sacl_acl->revision != 4)
+			return -EINVAL;
+		sacl_size = le16_to_cpu(sacl_acl->size);
+		if (sacl_size < sizeof(*sacl_acl) || off + sacl_size > len)
+			return -EINVAL;
+		sacl = (const u8 *)sd + off;
+		sacl_len = sacl_size;
+	}
+
+	/* DACL: NULL (bit clear, or offset 0) means "build fresh", the
+	 * same as the parser's 0777 case; otherwise validate it like
+	 * the parser and measure the kept ACEs. */
+	if ((control & le16_to_cpu(SE_DACL_PRESENT)) && hdr->dacl) {
+		const struct ntfs_acl *dacl;
+		u16 acl_size;
+
+		dacl_off = le32_to_cpu(hdr->dacl);
+		if (dacl_off + sizeof(*dacl) > len)
+			return -EINVAL;
+		dacl = (const struct ntfs_acl *)((const u8 *)sd + dacl_off);
+		if (dacl->revision != 2 && dacl->revision != 4)
+			return -EINVAL;
+		acl_size = le16_to_cpu(dacl->size);
+		if (acl_size < sizeof(*dacl) || dacl_off + acl_size > len)
+			return -EINVAL;
+		dacl_revision = dacl->revision;
+		err = sd_rewrite_walk_dacl((const u8 *)sd, dacl_off,
+					   dacl_off + acl_size,
+					   owner_sid, owner_len,
+					   group_sid, group_len,
+					   NULL, &kept_len, &kept_count);
+		if (err)
+			return err;
+	} else {
+		dacl_off = 0;
+	}
+
+	/* SIDs for the new ACEs: the file's own owner/group SIDs, or
+	 * Creator Owner / Creator Group when the SD has none. Everyone
+	 * is always S-1-1-0. */
+	if (owner_sid) {
+		known_owner_len = 0; /* unused: owner_sid points at the input */
+	} else {
+		known_owner_len = ntfs_sid_known(known_owner, 3, 0, 0, 1);
+	}
+	if (group_sid) {
+		known_group_len = 0;
+	} else {
+		known_group_len = ntfs_sid_known(known_group, 3, 1, 0, 1);
+	}
+	known_everyone_len = ntfs_sid_known(known_everyone, 1, 0, 0, 1);
+
+	owner_rwx = (mode >> 6) & 7;
+	group_rwx = (mode >> 3) & 7;
+	other_rwx = mode & 7;
+
+	/*
+	 * The new ACEs. The owner class is the union of the owner SID
+	 * and the interactive principals, so an Everyone ALLOW also
+	 * grants the owner: when other has bits the owner lacks, deny
+	 * exactly those bits to the owner SID. The group class has no
+	 * such union, but it falls back to other when no group ACE was
+	 * seen, so a zero group with nonzero other needs a DENY to the
+	 * group SID (full mask, which also marks the group seen).
+	 * Mode 000 is one DENY to Everyone: it zeroes owner and other
+	 * through the deny, and the group through the other fallback.
+	 * Denies first (canonical order), then allows.
+	 */
+	if (mode == 0) {
+		new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
+		new_aces[new_count].sid = known_everyone;
+		new_aces[new_count].sid_len = known_everyone_len;
+		new_aces[new_count].mask = ntfs_rwx_to_mask(7, is_dir);
+		new_count++;
+	} else {
+		if (other_rwx & ~owner_rwx) {
+			new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
+			new_aces[new_count].sid = owner_sid ?
+				(const u8 *)owner_sid : known_owner;
+			new_aces[new_count].sid_len = owner_sid ?
+				owner_len : known_owner_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(other_rwx & ~owner_rwx,
+						 is_dir);
+			new_count++;
+		}
+		if (group_rwx == 0 && other_rwx != 0) {
+			new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
+			new_aces[new_count].sid = group_sid ?
+				(const u8 *)group_sid : known_group;
+			new_aces[new_count].sid_len = group_sid ?
+				group_len : known_group_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(7, is_dir);
+			new_count++;
+		}
+		if (owner_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = owner_sid ?
+				(const u8 *)owner_sid : known_owner;
+			new_aces[new_count].sid_len = owner_sid ?
+				owner_len : known_owner_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(owner_rwx, is_dir);
+			new_count++;
+		}
+		if (group_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = group_sid ?
+				(const u8 *)group_sid : known_group;
+			new_aces[new_count].sid_len = group_sid ?
+				group_len : known_group_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(group_rwx, is_dir);
+			new_count++;
+		}
+		if (other_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = known_everyone;
+			new_aces[new_count].sid_len = known_everyone_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(other_rwx, is_dir);
+			new_count++;
+		}
+	}
+	for (i = 0; i < new_count; i++)
+		new_len += 8 + new_aces[i].sid_len;
+
+	/* The DACL header fields are u16: a pathological input DACL
+	 * near 64 KiB plus the new ACEs could overflow them. Fail
+	 * instead of emitting a truncated size or count. */
+	if (sizeof(struct ntfs_acl) + kept_len + new_len > 0xffff ||
+	    kept_count + new_count > 0xffff)
+		return -EINVAL;
+
+	/* Layout: header, owner SID, group SID, SACL, DACL. Offsets
+	 * are recomputed; absent components get offset 0. */
+	total_len = sizeof(*hdr) + owner_len + group_len + sacl_len +
+		sizeof(struct ntfs_acl) + kept_len + new_len;
+	res = kvmalloc(total_len, GFP_NOFS);
+	if (!res)
+		return -ENOMEM;
+
+	{
+		struct security_descriptor_relative *oh =
+			(struct security_descriptor_relative *)res;
+		u16 ncontrol;
+
+		oh->revision = 1;
+		oh->alignment = 0;
+		ncontrol = control | le16_to_cpu(SE_DACL_PRESENT);
+		ncontrol &= ~le16_to_cpu(SE_DACL_DEFAULTED);
+		if (!sacl)
+			ncontrol &= ~le16_to_cpu(SE_SACL_PRESENT);
+		oh->control = cpu_to_le16(ncontrol);
+		pos = sizeof(*hdr);
+		if (owner_sid) {
+			memcpy(res + pos, owner_sid, owner_len);
+			oh->owner = cpu_to_le32(pos);
+			pos += owner_len;
+		} else {
+			oh->owner = 0;
+		}
+		if (group_sid) {
+			memcpy(res + pos, group_sid, group_len);
+			oh->group = cpu_to_le32(pos);
+			pos += group_len;
+		} else {
+			oh->group = 0;
+		}
+		if (sacl) {
+			memcpy(res + pos, sacl, sacl_len);
+			oh->sacl = cpu_to_le32(pos);
+			pos += sacl_len;
+		} else {
+			oh->sacl = 0;
+		}
+		oh->dacl = cpu_to_le32(pos);
+	}
+
+	/* DACL header + kept ACEs (second walk, same decision) + new ACEs. */
+	{
+		struct ntfs_acl *odacl = (struct ntfs_acl *)(res + pos);
+		u8 *dst = res + pos + sizeof(*odacl);
+
+		odacl->revision = dacl_revision;
+		odacl->alignment1 = 0;
+		odacl->size = cpu_to_le16(sizeof(*odacl) + kept_len +
+					  new_len);
+		odacl->ace_count = cpu_to_le16(kept_count + new_count);
+		odacl->alignment2 = 0;
+		if (dacl_off) {
+			const struct ntfs_acl *dacl =
+				(const struct ntfs_acl *)((const u8 *)sd +
+							 dacl_off);
+			u16 acl_size = le16_to_cpu(dacl->size);
+
+			err = sd_rewrite_walk_dacl((const u8 *)sd, dacl_off,
+						   dacl_off + acl_size,
+						   owner_sid, owner_len,
+						   group_sid, group_len,
+						   &dst, NULL, NULL);
+			if (err) {
+				kvfree(res);
+				return err;
+			}
+		}
+		for (i = 0; i < new_count; i++) {
+			struct ntfs_ace *ace = (struct ntfs_ace *)dst;
+			size_t ace_len = 8 + new_aces[i].sid_len;
+
+			ace->type = new_aces[i].type;
+			ace->flags = 0;
+			ace->size = cpu_to_le16(ace_len);
+			ace->mask = new_aces[i].mask;
+			memcpy(dst + 8, new_aces[i].sid,
+			       new_aces[i].sid_len);
+			dst += ace_len;
+		}
+	}
+
+	*out = res;
+	*out_len = total_len;
+	return 0;
+}
+
 /* ---- $SDS lookup + per-volume cache (docs/ACL-DESIGN.md §2.3) ---------- */
 
 /*

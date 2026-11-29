@@ -176,7 +176,10 @@ if(NTFS_BUILD_TESTS)
   # SD -> Unix mode mapping (docs/ACL-DESIGN.md §2). The parser is pure,
   # so this runs on synthetic SDs only: typical Windows DACLs, NULL and
   # empty DACLs, deny/inherit-only/object ACEs, generic-right mapping,
-  # and a malformed case for every boundary the parser validates.
+  # and a malformed case for every boundary the parser validates. The
+  # rewrite tests cover ntfs_sd_rewrite_dacl() (docs/ACL-DESIGN.md §3.1)
+  # the same way, including a sweep of all 512 modes for files and
+  # directories.
   add_executable(test_sd core/tests/test_sd.c)
   target_link_libraries(test_sd ntfscore ntfsplatform)
   target_include_directories(test_sd PRIVATE

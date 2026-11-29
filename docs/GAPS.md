@@ -1492,7 +1492,7 @@ no longer creates attribute inodes for metadata files in the first
 place ($Volume's empty $DATA, $MFT, $LogFile, $UpCase are all ruled out
 by the record-level size check).
 
-### 2.2 No ACL / security-descriptor mapping — open, design written (2026-11-27, stream B)
+### 2.2 No ACL / security-descriptor mapping — open, read path live, DACL rewrite landed (2026-11-29, round 37)
 Permissions are effectively ignored (`noowners` semantics, SIDs
 preserved, nothing enforced). Paragon and Tuxera map NTFS ACLs to
 Unix permissions. Decide the mapping first; the v1 stance is recorded
@@ -1515,12 +1515,15 @@ unparseable falls back to today's `0777 & ~mask` behaviour and never
 fails the inode load. NULL DACL → `0777`; empty DACL deliberately
 falls back to today's behaviour (fail-open, recorded limitation —
 locking users out is the worse failure). Write path (chmod → DACL
-rewrite + `$Secure` allocation + `$SDH`/`$SII` updates) is designed
-but NOT implemented: it needs `$Secure` write machinery plus new
-journal builders for the `$SI` `security_id` change and the `$SDS` /
-index updates, which belong to the journal line. Enabling
-`CONFIG_NTFS_FS_POSIX_ACL` is a separate WSL-interop decision, not
-part of SD mapping (FSKit never calls `get_acl`/`set_acl`).
+rewrite + `$Secure` allocation + `$SDH`/`$SII` updates): the DACL
+rewrite is landed (round 37, commit 3 below); the `$Secure`
+allocation and the journal hook are designed (`docs/ACL-DESIGN.md`
+§3.2–3.3) but NOT implemented — they need `$Secure` write machinery
+plus new journal builders for the `$SI` `security_id` change and
+the `$SDS` / index updates, which belong to the journal line.
+Enabling `CONFIG_NTFS_FS_POSIX_ACL` is a separate WSL-interop
+decision, not part of SD mapping (FSKit never calls
+`get_acl`/`set_acl`).
 
 Wiring, commit 1 (2026-11-28, round 34): `$SDS` lookup + per-volume
 cache landed (`core/ntfs/security.c`: `ntfs_sd_mode()`; `struct
@@ -1552,8 +1555,32 @@ stripped via the `ntfs_ea_remove_lxmod_vfs` test hook in
 the test cannot strip it through the handler), `$SI` grown to v3
 and patched to 256/257 by `tools/mkfixtures/patch_sdmode.py`, then
 remounted — file reads 0440, dir 0660, unpatched control stays
-0755. Still to land: the write path (v2, needs `$Secure` write
-machinery + new journal builders).
+0755.
+
+Wiring, commit 3 (2026-11-29, round 37): the DACL rewrite landed
+(`core/ntfs/security.c`: `ntfs_sd_rewrite_dacl()`). Pure function:
+takes an SD + a mode and returns a new SD whose DACL grants
+exactly that mode, with ACEs for principals outside the
+interactive set, audit/alarm/object ACEs and inherit-only ACEs
+kept byte-identical, old interactive ALLOW/DENY ACEs dropped, and
+new ACEs built from specific rights only (no `GENERIC_*`) — denies
+first, then allows. The deny construction is the subtle part:
+the owner class is the union of the owner SID and the interactive
+principals, so other-bits the owner lacks are denied to the owner
+SID, and the group falls back to other when no group ACE was seen,
+so a zero group with nonzero other needs a group DENY; mode 000
+is a single DENY to Everyone. NULL and empty DACLs build a fresh
+DACL; SACL and control flags are preserved verbatim; any malformed
+SD or mode > 0777 fails with `-EINVAL` (fail-open: caller leaves
+the SD untouched). Pinned by `test_sd.c` (6331 checks, 0 failures):
+typical rewrite to 644 with SYSTEM/Admins ACEs byte-identical,
+deny dropping, NULL/empty DACL, mode 000, owner-subset modes
+(047/407/007/070), directory `FILE_DELETE_CHILD`, unknown-SID +
+SACL preservation, no-group-SID Creator Group fallback,
+inherit-only kept, malformed inputs, and a sweep of all 512 modes
+× file/dir (rewrite then re-parse returns the mode). Still to
+land: the `$Secure` allocation (commit C) and the journal hook
+(commit D) — designs in `docs/ACL-DESIGN.md` §3.2–3.3.
 
 ### 2.3 No TRIM for SSDs — open, re-examine (2026-11-26)
 Was blocked: no FSKit path to issue discards. Reopened by the
