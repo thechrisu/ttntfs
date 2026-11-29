@@ -3349,6 +3349,15 @@ Porting progress (one commit per item, in the order above):
   comment in core/tests/test_compress.c now says what U13 changed
   (the old wording described the allocator before U13).
 
+- 2026-11-29: triage-doc fix-up (round 36): four rows still said
+  `**port**` although their items had landed — `dbde2ff` (finding 26,
+  main commit 53b4703d3174), `b17eabb` + `bfd3eb1` (findings 27+28,
+  main commit fc3d76cbed84), `4d50b7d` (U13/U14, main commit
+  8966cbf01498). The branch commits that landed them never touched
+  the triage doc, and no later branch commit flipped them; GAPS.md
+  already said "0 port items remain". All four rows now say
+  `**landed**`, matching the §5.3 tally.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
