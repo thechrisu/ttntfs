@@ -3506,8 +3506,9 @@ Porting progress (one commit per item, in the order above):
   update_fails cases (test_compress 847/0), and the fork's helper is
   stricter than upstream's `mount_scratch_after()` (it requires the
   remount read-only, pinning finding 33). Tally over 38 now: 16 landed
-  + 1 landed (partial), 6 already-covered, 6 needs-work, 7
-  not-applicable, 0 port, 2 with (both tied to the unported `0e89ccc`).
+  + 1 landed (partial), 6 already-covered, 5 needs-work, 7
+  not-applicable, 0 port, 2 with (both tied to `0e89ccc`, queued for
+  round 39), 1 queued.
   Still open, recorded in the triage row for `9379a53`: a new folder on
   a disk with no free cluster still sets the volume read-only, through
   `ntfs_ir_make_space()` reporting a failed `ntfs_ir_reparent()` via

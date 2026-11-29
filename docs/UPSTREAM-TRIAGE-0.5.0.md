@@ -15,7 +15,8 @@ move: the pin stays at Linux v7.1 until this triage's "port" items land.
   (`552f962`, round 36).
 - **with** — a test/docs companion that rides with its fix commit; ported
   as part of that item, not separately. 10 items as triaged; 2 remain
-  (`2f9e578`, `8dc8f08`, both companions of the unported `0e89ccc`).
+  (`2f9e578`, `8dc8f08`, both companions of `0e89ccc`, queued with it
+  for round 39).
   The other 8 were adjudicated: 3 landed with their fixes (`9ef95bf`,
   `84a62a6`, `845c8e0`), 2 landed in round 36 (`552f962` partial,
   `c445b4f`), 3 already-covered in round 37 (`9379a53`, `cba67a4`,
@@ -25,7 +26,10 @@ move: the pin stays at Linux v7.1 until this triage's "port" items land.
   6 now: the 3 adjudicated in round 37 (`9379a53`, `cba67a4`,
   `74ec94a`) join them.
 - **needs-work** — a feature or fix that needs a design decision first.
-  6 items (1 safety-policy feature + 5 macOS 27 items, deferred to §4.3).
+  5 items (macOS 27 items, deferred to §4.3). The 6th was the `0e89ccc`
+  safety-policy feature, decided 29 Nov 2026 and queued for round 39.
+- **queued** — decided and designed, port scheduled for a named round.
+  1 item (`0e89ccc`, round 39, with companions `2f9e578` / `8dc8f08`).
 - **not-applicable** — upstream app marketing, release mechanics, or
   trivial labels with no driver effect; the fork's `fskit/` stays
   byte-identical to upstream v0.4.2 by stance. 7 items.
@@ -98,7 +102,7 @@ harness. Upstream's test files are otherwise the same harness shapes
 | `c445b4f` | test: say what U13 changed in fill_volume()'s comment | **landed** | Test-comment companion of U13. Ported round 36 as its own commit on main: fill_volume()'s comment now says what U13 changed. |
 | `4523d27` | fix: write nothing to a read-only volume at unmount (finding 33, U23) | **landed** | Two halves. (a) Teardown: unmount of a read-only volume clears `VOLUME_IS_DIRTY`, so Windows never runs chkdsk on it; the fix writes nothing once teardown begins (`core/vfs/super_glue.c`, `platform/src/inode.c` evict change). Fork has neither. (b) Sync: mainline no longer clears the flag in a sync at all and persists it while errors are set; the fork already has the clear-guard (`0e4c83990541`, `core/ntfs/super.c:2003`) — the set-on-errors half is the gap. Tests in `core/tests/test_mount.c` (691 lines). Landed on branch `upstream-0.5.0-prep` (stream F). Fork: teardown adapted — skip the platform sync on a read-only super block (it does not return early, unlike Linux's), re-test read-only after the sync, `ntfs_glue_stop_writes()` writes $Volume's record alone and sets shutdown; plus a journal adaptation the upstream patch has no counterpart for: `ntfs_journal_notify_flushed()` retires nothing once the volume is shut down or read-only, or the $Volume write itself would append a DeleteDirtyClusters record to the log. |
 | `3b43db9` | fix: stay read-only when discarding hibernation fails (finding 34) | **landed** | On `ntfs_glue_zero_hiberfil()` failure the fork restores the errors flag and relies on "the decision below" to keep the volume read-only — but that decision does not switch it back itself, so the volume can go read-write while still hibernated. Fix: set the errors flag back *and* the volume read-only. `core/vfs/super_glue.c`. Tests in `core/tests/test_mount.c`. Landed on branch `upstream-0.5.0-prep` (stream F): `sb->s_flags |= SB_RDONLY` on the zeroing failure, `test_failed_discard_stays_read_only` (mount 226 → 266 checks; 11 failures without the fix, exactly as documented). The patch's "12 device writes" after the refused write is 16 in the fork, measured. The fork's BUGS table covers U1–U9 only, so the U23-row hunk has no fork counterpart; the TESTING.md count was hand-set to the measured 266. |
-| `0e89ccc` | core+app: Mount Read-Write Anyway for a disk marked dirty | **needs-work** | New mount flag: clear `VOLUME_IS_DIRTY` and mount read-write when that flag is the one thing keeping the volume read-only, on an explicit user override. This is a safety-policy change, not a bug fix: writing before chkdsk can make existing damage worse, and clearing the flag stops Windows checking the volume. It also interacts with the fork's journal — a dirty volume's `$LogFile` is replayed at mount, and the override's interplay with replay + the fork's dirty-volume read-only rule (`docs/PORTING.md` §6) needs a design first. Do not port blindly; the decision is the parent's. Swift UI + `core/vfs/super_glue.c` + `core/include/ntfscore.h`. |
+| `0e89ccc` | core+app: Mount Read-Write Anyway for a disk marked dirty | **queued** | New mount flag: clear `VOLUME_IS_DIRTY` and mount read-write when that flag is the one thing keeping the volume read-only, on an explicit user override. This is a safety-policy change, not a bug fix: writing before chkdsk can make existing damage worse, and clearing the flag stops Windows checking the volume. Decided by the user 29 Nov 2026 (21:51 GMT): port it. Design recorded in `docs/CLEAR-DIRTY-DESIGN.md` (replay before clearing, the dirty flag checked last, cleared in memory only and written only once read-write; every upstream premise verified against the fork's code at `aaf78148`). Port is round 39's first item, in three commits: `0e89ccc`, then `2f9e578`, then `8dc8f08`. Swift UI + `core/vfs/super_glue.c` + `core/include/ntfscore.h`. |
 | `84a62a6` | docs: record what stays open after findings 33 and 34 | **landed** | Docs companion of findings 33 + 34. Landed on branch `upstream-0.5.0-prep` (stream F) with finding 34: the "writes after an error" item now records the user's 2026-11-26 decision to leave it as in 0.4.2 on purpose (with the `test_write_fail_midtransfer` evidence), the inode-cache shrink bullet names `NTFS_INODE_CACHE_MAX`, and three still-open items are added — the shrink deadlock (measured on main, deferred after 0.5.0 per the user's 2026-11-26 decision) and, under finding 34, the un-withdrawn discard request and the menu offering the discard where it cannot succeed. |
 | `845c8e0` | docs: what finding 33 changed for the notes about U22 | **landed** | Docs companion of finding 33 + U22. Landed on branch `upstream-0.5.0-prep` (stream F) with finding 33: the `ntfs_write_cb_swap()` comment, the Finding 32 section (12 checks on its own, 7 with finding 33 in), and the still-open unmount-sync item, now fixed as finding 33. The fork's BUGS table covers U1–U9 only, so no U22 row to update; the fork's TESTING.md never had the superseded unmount-writes trap paragraph, so nothing to remove there. The U22 tests' remount itself is fixed in `core/tests/test_compress.c` (`mount_scratch_ro()`), which has no upstream counterpart. |
 | `2f9e578` | test: skip the override's cases when there is no fixture | **with `0e89ccc`** | Test companion of the RW-anyway override. |
@@ -119,14 +123,16 @@ harness. Upstream's test files are otherwise the same harness shapes
 ## What the pin move needs
 
 The 12 "port" items, in the order above. The 3 "already-covered"
-items need nothing. The 6 "needs-work" items need decisions/designs
-(the RW-anyway safety call is the parent's; the macOS 27 items belong
-to §4.3). The 7 "not-applicable" items are dropped. When the 12 land,
-the fork has absorbed the whole 0.5.0 delta and the merge is done.
-Status 2026-11-29 (round 37): the 12 have landed (rounds 35–36) and
-the with-rows are adjudicated except the two tied to `0e89ccc`.
+items need nothing. The 5 "needs-work" items need decisions/designs
+(the macOS 27 items belong to §4.3). The 7 "not-applicable" items are
+dropped. When the 12 land, the fork has absorbed the whole 0.5.0
+delta and the merge is done.
+Status 2026-11-29 (round 38): the 12 have landed (rounds 35–36);
+`0e89ccc` was decided by the user (port it, 29 Nov 21:51 GMT), its
+design is recorded in `docs/CLEAR-DIRTY-DESIGN.md`, and it is queued
+with its two companions for round 39.
 Tally over 38: 16 landed + 1 landed (partial), 6 already-covered,
-6 needs-work, 7 not-applicable, 0 port, 2 with.
+5 needs-work, 7 not-applicable, 0 port, 2 with, 1 queued.
 Note: this does not move the Linux pin in `upstream/UPSTREAM.md` —
 the pin tracks torvalds/linux `fs/ntfs`, and this delta is the
 maintainer's own findings on top of v0.4.2, not Linux drift. The pin
