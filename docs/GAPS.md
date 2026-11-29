@@ -3336,6 +3336,14 @@ Porting progress (one commit per item, in the order above):
   in 0.4.2. The 0.5.0 port queue is now empty: U13/U14, findings
   26–29, U20, U18/U21/U22, findings 33/34 all landed on the branch.
 
+- 2026-11-29: upstream 0.5.0 companion row `552f962` adjudicated
+  (round 36): of its four hunks only the test_compress.c fill comment
+  needed porting (landed on main as its own commit). The test_alloc.c
+  header already said U18; the TESTING.md faults count is fork-specific
+  (423, already correct — upstream's 417 does not apply); the
+  UPSTREAM-BUGS.md compressed-writer item is covered by the fork's
+  Finding 30 FIXED section.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
