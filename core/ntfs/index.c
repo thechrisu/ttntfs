@@ -216,7 +216,23 @@ struct ntfs_index_context *ntfs_index_ctx_get(struct ntfs_inode *ni,
 	if (!ni)
 		return NULL;
 
-	if (ni->nr_extents == -1)
+	/*
+	 * An extent inode (nr_extents == -1, NInoAttr clear) is a shard
+	 * of the base record, so the context uses the base inode. An
+	 * ATTRIBUTE inode (NInoAttr set) also carries nr_extents == -1
+	 * -- ntfs_read_locked_attr_inode() attaches it to its base the
+	 * same way -- but it must NOT be substituted: the context's
+	 * idx_ni identifies the attribute, and ntfs_ir_truncate()
+	 * grows the root by looking it up by (type, name, name_len).
+	 * Substituting the base inode makes a non-directory index
+	 * (e.g. $Secure's $SDH/$SII, whose base is a file inode of
+	 * type AT_DATA) look up the unnamed $DATA instead, which
+	 * $Secure does not have, so the first root growth fails with
+	 * -ENOENT and the error path takes the volume read-only.
+	 * Directories are unaffected: their base inode IS the index
+	 * inode (type AT_INDEX_ROOT, name "$I30").
+	 */
+	if (ni->nr_extents == -1 && !NInoAttr(ni))
 		ni = ni->ext.base_ntfs_ino;
 
 	icx = kmem_cache_alloc(ntfs_index_ctx_cache, GFP_NOFS);
@@ -521,6 +537,15 @@ static struct index_root *ntfs_ir_lookup(struct ntfs_inode *ni, __le16 *name,
 	struct index_root *ir = NULL;
 
 	ntfs_debug("Entering\n");
+	/*
+	 * The search context describes the base record: an attribute
+	 * inode resolves to its base here, so ctx->ntfs_ino is a base
+	 * inode and mark_mft_record_dirty() on it does not trip its
+	 * WARN_ON(NInoAttr). The attribute identity is not needed --
+	 * the lookup below names the $INDEX_ROOT explicitly.
+	 */
+	if (NInoAttr(ni))
+		ni = ni->ext.base_ntfs_ino;
 	*ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!*ctx) {
 		ntfs_error(ni->vol->sb, "%s, Failed to get search context", __func__);

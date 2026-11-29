@@ -1492,7 +1492,7 @@ no longer creates attribute inodes for metadata files in the first
 place ($Volume's empty $DATA, $MFT, $LogFile, $UpCase are all ruled out
 by the record-level size check).
 
-### 2.2 No ACL / security-descriptor mapping — open, read path live, DACL rewrite landed (2026-11-29, round 37)
+### 2.2 No ACL / security-descriptor mapping — open, read path live, DACL rewrite + `$Secure` allocation landed (2026-11-29, round 37)
 Permissions are effectively ignored (`noowners` semantics, SIDs
 preserved, nothing enforced). Paragon and Tuxera map NTFS ACLs to
 Unix permissions. Decide the mapping first; the v1 stance is recorded
@@ -1516,11 +1516,12 @@ fails the inode load. NULL DACL → `0777`; empty DACL deliberately
 falls back to today's behaviour (fail-open, recorded limitation —
 locking users out is the worse failure). Write path (chmod → DACL
 rewrite + `$Secure` allocation + `$SDH`/`$SII` updates): the DACL
-rewrite is landed (round 37, commit 3 below); the `$Secure`
-allocation and the journal hook are designed (`docs/ACL-DESIGN.md`
-§3.2–3.3) but NOT implemented — they need `$Secure` write machinery
-plus new journal builders for the `$SI` `security_id` change and
-the `$SDS` / index updates, which belong to the journal line.
+rewrite is landed (round 37, commit 3 below) and the `$Secure`
+allocation is landed (round 37, commit 4 below — unjournaled; the
+allocation runs after the journaled setattr commits); the journal
+hook is designed (`docs/ACL-DESIGN.md` §3.3) but NOT implemented —
+it needs new journal builders for the `$SI` `security_id` change
+and the `$SDS` / index updates, which belong to the journal line.
 Enabling `CONFIG_NTFS_FS_POSIX_ACL` is a separate WSL-interop
 decision, not part of SD mapping (FSKit never calls
 `get_acl`/`set_acl`).
@@ -1578,9 +1579,45 @@ deny dropping, NULL/empty DACL, mode 000, owner-subset modes
 (047/407/007/070), directory `FILE_DELETE_CHILD`, unknown-SID +
 SACL preservation, no-group-SID Creator Group fallback,
 inherit-only kept, malformed inputs, and a sweep of all 512 modes
-× file/dir (rewrite then re-parse returns the mode). Still to
-land: the `$Secure` allocation (commit C) and the journal hook
-(commit D) — designs in `docs/ACL-DESIGN.md` §3.2–3.3.
+× file/dir (rewrite then re-parse returns the mode).
+
+Wiring, commit 4 (2026-11-29, round 37): the `$Secure`
+allocation landed (`core/ntfs/security.c`:
+`ntfs_sd_chmod_alloc()`, hooked into `ntfs_setattr` after the
+journal finish). A chmod on a file with an `$SI` security_id now
+rewrites the SD, dedups/appends it in `$SDS` (new id = max + 1,
+floor `0x100`, both copies, 16-byte aligned, block-straddle rule
++ zero-stuffing per ntfs-3g), inserts the `$SII`/`$SDH` entries,
+and points the file's `$SI` at the new id — pointer-last, so a
+crash mid-allocation leaves at most an orphaned `$SDS` entry or a
+partial index pair, both self-healing on the next chmod for the
+same mode. A file with no `$SI` security_id (driver-created,
+v1.2 `$SI`) mints nothing — fail-open, `$LXMOD`-only — so no
+`$SI` growth was needed in this commit. Serialization is a
+per-volume `secure_alloc_lock` around scan→append→indexes, with
+the `$Secure` record's `mrec_lock` held around the index
+lookup/insert. Three index-layer gaps had to be fixed first (all
+firsts for a non-directory index insert): the context must be
+built on the `$INDEX_ROOT` attribute inode (the base inode's
+(AT_DATA, unnamed) lookup misses when the root grows);
+`ntfs_index_ctx_get()` no longer substitutes the base inode for
+attribute inodes (`nr_extents == -1` is also their marker);
+`COLLATION_NTOFS_SECURITY_HASH` (0x12, the `$SDH` rule) gained a
+comparator. Two further fixes fell out of the same work: the
+`$SDS` copy-2 offset check (stored offsets are within-copy, so a
+missing id came back `-EINVAL` instead of `-ENODATA`), and a
+shared owner/group SID rewrite construction (mkntfs's default SDs
+carry Administrators for both — one ALLOW grants both classes, so
+the group bits go to the shared SID, owner-only bits to
+Authenticated Users, excess denied there too; the sweep now
+covers that shape as a second input). Pinned by `test_sd_alloc`
+in `core/tests/test_links.c` (file patched to id 256/0440,
+chmodded to 0600, `$LXMOD` stripped, remounted — reads 0600 from
+the new id 258; a second file sharing the original SD dedups to
+the same id, no 259; a file with no SD is the fail-open control;
+`ntfsck` clean) and by the doubled `test_sd.c` sweep (shared-SID
+shape × all 512 modes × file/dir). Still to land: the journal
+hook (commit D) — design in `docs/ACL-DESIGN.md` §3.3.
 
 ### 2.3 No TRIM for SSDs — open, re-examine (2026-11-26)
 Was blocked: no FSKit path to issue discards. Reopened by the

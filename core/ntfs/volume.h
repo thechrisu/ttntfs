@@ -119,11 +119,15 @@ struct ntfs_log_writer;
  * @sd_cache: $SDS lookup cache (docs/ACL-DESIGN.md §2.3): the computed
  *   perm bits per (security_id, is_dir), 64 entries FIFO, guarded by
  *   @sd_cache_lock. Only successful parses are cached; security_id 0
- *   marks an empty slot (0 is never looked up). SDs never change
- *   through this driver in v1, so no invalidation is needed; the write
- *   path (design §3) must invalidate. @sd_cache_next is the next slot
- *   to overwrite; @sd_cache_hits/@sd_cache_misses are lifetime
- *   counters, for tests.
+ *   marks an empty slot (0 is never looked up). SDs are immutable and
+ *   a chmod mints a new SD with a new id, so no invalidation is needed
+ *   (the §3 write path never mutates an existing SD). @sd_cache_next
+ *   is the next slot to overwrite; @sd_cache_hits/@sd_cache_misses
+ *   are lifetime counters, for tests.
+ * @secure_alloc_lock: Serializes $Secure allocation (docs/ACL-DESIGN.md
+ *   §3.2): the scan-alloc-write sequence in ntfs_sd_chmod_alloc()
+ *   must not interleave between two concurrent chmods, or both would
+ *   scan the same max id and append over each other.
  */
 #define NTFS_SD_CACHE_SIZE	64
 
@@ -205,6 +209,7 @@ struct ntfs_volume {
 	struct ntfs_sd_cache_entry sd_cache[NTFS_SD_CACHE_SIZE];
 	unsigned int sd_cache_next;
 	struct mutex sd_cache_lock;
+	struct mutex secure_alloc_lock;
 	unsigned long sd_cache_hits;
 	unsigned long sd_cache_misses;
 };

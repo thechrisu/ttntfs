@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * SD -> Unix mode mapping (docs/ACL-DESIGN.md §2).
+ * SD -> Unix mode mapping (docs/ACL-DESIGN.md §2) and the §2.2 write
+ * path (§3.1 DACL rewrite, §3.2 $Secure allocation).
  *
- * Pure functions: no I/O, no globals, so the parser is testable offline
- * on synthetic SDs. Every offset/length is validated against the buffer
- * before it is dereferenced; a crafted SD returns an error, never an
- * out-of-bounds read.
+ * The parser and the DACL rewrite are pure functions: no I/O, no
+ * globals, so they are testable offline on synthetic SDs. Every
+ * offset/length is validated against the buffer before it is
+ * dereferenced; a crafted SD returns an error, never an
+ * out-of-bounds read. The $SDS lookup and the $Secure allocation do
+ * I/O (they run under the volume's locks; see ntfs_sd_chmod_alloc()).
  */
 
+#include <linux/bitops.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include "attrib.h"
+#include "index.h"
 #include "layout.h"
+#include "mft.h"
 #include "security.h"
 #include "volume.h"
 #include "inode.h"
@@ -443,6 +450,11 @@ int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
 	unsigned int owner_rwx, group_rwx, other_rwx;
 	u8 known_owner[16], known_group[16], known_everyone[16];
 	size_t known_owner_len = 0, known_group_len = 0, known_everyone_len;
+	/* Shared-SID branch SIDs (declared here, not in the branch:
+	 * new_aces[] keeps pointers to them past the branch's scope,
+	 * and the emission loop below reads them there). */
+	u8 known_auth[16], known_cgroup[16];
+	size_t known_auth_len = 0, known_cgroup_len = 0;
 	u8 *res;
 	size_t pos;
 	unsigned int i;
@@ -559,6 +571,22 @@ int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
 	 * Mode 000 is one DENY to Everyone: it zeroes owner and other
 	 * through the deny, and the group through the other fallback.
 	 * Denies first (canonical order), then allows.
+	 *
+	 * Shared owner/group SID: mkntfs's default SDs (and many
+	 * Windows SDs) carry the same SID as owner and group
+	 * (Administrators, S-1-5-32-544). Then one ALLOW to that SID
+	 * grants BOTH the owner and the group class, so the two
+	 * classes cannot be set independently through it: grant the
+	 * group bits to the shared SID, the owner-only bits
+	 * (owner & ~group) to an interactive SID (Authenticated
+	 * Users, which feeds the owner class only), and deny the
+	 * excess ((group | other) & ~owner) to the same interactive
+	 * SID, which caps the owner without touching the group or
+	 * other class. A zero group with nonzero other still needs
+	 * the group marked seen, but a DENY to the shared SID would
+	 * deny the owner too, so it goes to Creator Group instead
+	 * (group class only). This is the exact inverse of the
+	 * parser's class model.
 	 */
 	if (mode == 0) {
 		new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
@@ -566,6 +594,55 @@ int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
 		new_aces[new_count].sid_len = known_everyone_len;
 		new_aces[new_count].mask = ntfs_rwx_to_mask(7, is_dir);
 		new_count++;
+	} else if (owner_sid && group_sid && owner_len == group_len &&
+		   !memcmp(owner_sid, group_sid, owner_len)) {
+		/* Shared owner/group SID (see the comment above). */
+		unsigned int over;
+
+		known_auth_len = ntfs_sid_known(known_auth, 5, 11, 0, 1);
+		known_cgroup_len = ntfs_sid_known(known_cgroup, 3, 1, 0, 1);
+		if (group_rwx == 0 && other_rwx != 0) {
+			new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
+			new_aces[new_count].sid = known_cgroup;
+			new_aces[new_count].sid_len = known_cgroup_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(7, is_dir);
+			new_count++;
+		}
+		over = (group_rwx | other_rwx) & ~owner_rwx;
+		if (over) {
+			new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
+			new_aces[new_count].sid = known_auth;
+			new_aces[new_count].sid_len = known_auth_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(over, is_dir);
+			new_count++;
+		}
+		if (group_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = (const u8 *)owner_sid;
+			new_aces[new_count].sid_len = owner_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(group_rwx, is_dir);
+			new_count++;
+		}
+		if (owner_rwx & ~group_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = known_auth;
+			new_aces[new_count].sid_len = known_auth_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(owner_rwx & ~group_rwx,
+						 is_dir);
+			new_count++;
+		}
+		if (other_rwx) {
+			new_aces[new_count].type = ACCESS_ALLOWED_ACE_TYPE;
+			new_aces[new_count].sid = known_everyone;
+			new_aces[new_count].sid_len = known_everyone_len;
+			new_aces[new_count].mask =
+				ntfs_rwx_to_mask(other_rwx, is_dir);
+			new_count++;
+		}
 	} else {
 		if (other_rwx & ~owner_rwx) {
 			new_aces[new_count].type = ACCESS_DENIED_ACE_TYPE;
@@ -768,9 +845,16 @@ static int ntfs_sds_scan_copy(struct inode *avi, s64 data_size, loff_t base,
 		if (!hdr.hash && !hdr.security_id && !hdr.offset && !hdr.length)
 			return -ENODATA;
 		length = le32_to_cpu(hdr.length);
+		/*
+		 * The stored offset is the entry's offset within its
+		 * copy: copy 2 is byte-identical to copy 1, so its
+		 * entries carry copy-1 offsets (0, 0x80, ...), not
+		 * their own stream positions. Compare against
+		 * pos - base, not pos.
+		 */
 		if (length < sizeof(hdr) ||
 		    pos + (loff_t)length > data_size ||
-		    le64_to_cpu(hdr.offset) != (u64)pos)
+		    le64_to_cpu(hdr.offset) != (u64)(pos - base))
 			return -EINVAL;
 		if (le32_to_cpu(hdr.security_id) != security_id) {
 			/* 64-bit step: a u32 (length + 15) could wrap to 0
@@ -900,4 +984,634 @@ void ntfs_sd_cache_stats(struct ntfs_volume *vol, unsigned long *hits,
 	if (misses)
 		*misses = vol->sd_cache_misses;
 	mutex_unlock(&vol->sd_cache_lock);
+}
+
+/* ---- $Secure allocation for chmod (docs/ACL-DESIGN.md §3.2) ---------- */
+/*
+ * Ported from ntfs-3g libntfs-3g/security.c (GPL, vendored at
+ * tools/.local/src/ntfs-3g-2026.7.7): the $SDS hash, the append
+ * layout (entries written to both copies 256 KiB apart, $SDS blocks
+ * alternating copy 1 / copy 2, an entry never straddling a block
+ * boundary, a fresh block stuffed with zeros so $SDS is not sparse),
+ * and the $SDH/$SII index entry images. The allocation itself is
+ * this port's own: the append point and the maximum id come from a
+ * direct $SDS scan (not the $SII walk ntfs-3g uses), so a stale $SII
+ * cannot misplace an append.
+ *
+ * Unjournaled (the journal hook is commit D). A crash mid-allocation
+ * can leave an orphaned $SDS entry or a partial index pair; both are
+ * harmless and self-healing (see ntfs_sd_chmod_alloc()).
+ */
+
+__le16 sdh_name[] = { cpu_to_le16('$'), cpu_to_le16('S'),
+		      cpu_to_le16('D'), cpu_to_le16('H'), 0 };
+__le16 sii_name[] = { cpu_to_le16('$'), cpu_to_le16('S'),
+		      cpu_to_le16('I'), cpu_to_le16('I'), 0 };
+
+/* $SDS blocks are 256 KiB; copy 1 lives in the even blocks, copy 2
+ * in the odd blocks, each entry's second copy one block after its
+ * first. The lowest security id Windows hands out. */
+#define NTFS_SDS_BLOCK		0x40000
+#define NTFS_FIRST_SECURITY_ID	0x100
+/* $SDS stuffing: one 256 KiB block, written in 16 KiB chunks. */
+#define NTFS_SDS_STUFF_CHUNK	0x4000
+
+/*
+ * ntfs_security_hash - the $SDS hash of @sd (@len bytes), ported from
+ * ntfs-3g: the sum of the little-endian 32-bit words, rotating the
+ * running hash left by 3 before adding each word. Trailing bytes
+ * below a full word are ignored, exactly as ntfs-3g does (end =
+ * pos + (len >> 2)). Verified against tools/images/basic-4k.img
+ * entries 256 (0xf80312f0) and 257 (0x00b32451).
+ */
+static u32 ntfs_security_hash(const u8 *sd, size_t len)
+{
+	const __le32 *pos = (const __le32 *)sd;
+	const __le32 *end = pos + (len >> 2);
+	u32 hash = 0;
+
+	while (pos < end) {
+		hash = le32_to_cpu(*pos) + rol32(hash, 3);
+		pos++;
+	}
+	return hash;
+}
+
+/*
+ * Read the file's security_id from its $SI (v3 offset 52). Returns 0
+ * with the id in *@id_out, or -ENODATA when the file has no $SI
+ * security_id field (driver-created v1.2 $SI, 48 bytes) or the field
+ * is 0, or another negative errno on lookup failure. The caller holds
+ * no locks; the record is mapped here under mrec_lock.
+ */
+static int ntfs_si_security_id(struct ntfs_inode *ni, u32 *id_out)
+{
+	struct mft_record *mrec;
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *a;
+	struct standard_information *si;
+	int err;
+
+	mutex_lock(&ni->mrec_lock);
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		goto out_unlock;
+	}
+	ctx = ntfs_attr_get_search_ctx(ni, mrec);
+	if (!ctx) {
+		err = -ENOMEM;
+		goto out_unmap;
+	}
+	ntfs_attr_reinit_search_ctx(ctx);
+	err = ntfs_attr_lookup(AT_STANDARD_INFORMATION, NULL, 0, 0, 0,
+			       NULL, 0, ctx);
+	if (err)
+		goto out_ctx;
+	a = ctx->attr;
+	if (a->non_resident ||
+	    le32_to_cpu(a->data.resident.value_length) <
+		    offsetof(struct standard_information, ver.v3.security_id) +
+		    sizeof(__le32)) {
+		err = -ENODATA;
+		goto out_ctx;
+	}
+	si = (struct standard_information *)((u8 *)a +
+		le16_to_cpu(a->data.resident.value_offset));
+	*id_out = le32_to_cpu(si->ver.v3.security_id);
+	err = *id_out ? 0 : -ENODATA;
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(ni);
+out_unlock:
+	mutex_unlock(&ni->mrec_lock);
+	return err;
+}
+
+/*
+ * Store @id in the file's $SI security_id field (v3 offset 52).
+ * The $SI must already be v3 (72 bytes); a v1.2 $SI returns -ENODATA
+ * (the caller mints nothing for such a file). Marks the record dirty
+ * and the inode dirty; writeback carries it to disk.
+ */
+static int ntfs_si_set_security_id(struct ntfs_inode *ni, u32 id)
+{
+	struct mft_record *mrec;
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *a;
+	struct standard_information *si;
+	int err;
+
+	mutex_lock(&ni->mrec_lock);
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		goto out_unlock;
+	}
+	ctx = ntfs_attr_get_search_ctx(ni, mrec);
+	if (!ctx) {
+		err = -ENOMEM;
+		goto out_unmap;
+	}
+	ntfs_attr_reinit_search_ctx(ctx);
+	err = ntfs_attr_lookup(AT_STANDARD_INFORMATION, NULL, 0, 0, 0,
+			       NULL, 0, ctx);
+	if (err)
+		goto out_ctx;
+	a = ctx->attr;
+	if (a->non_resident ||
+	    le32_to_cpu(a->data.resident.value_length) <
+		    offsetof(struct standard_information, ver.v3.security_id) +
+		    sizeof(__le32)) {
+		err = -ENODATA;
+		goto out_ctx;
+	}
+	si = (struct standard_information *)((u8 *)a +
+		le16_to_cpu(a->data.resident.value_offset));
+	si->ver.v3.security_id = cpu_to_le32(id);
+	mark_mft_record_dirty(ni);
+	err = 0;
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(ni);
+out_unlock:
+	mutex_unlock(&ni->mrec_lock);
+	return err;
+}
+
+/*
+ * Scan $SDS for the allocation info: whether an SD equal to @sd
+ * (@len bytes) already exists, the maximum security_id, and the
+ * append offset (end of the last entry in copy 1, 16-aligned).
+ * @avi is the open $SDS attribute inode; @data_size its size.
+ *
+ * Copy 1 lives in the even 256 KiB blocks; the walk skips the odd
+ * blocks (copy 2's territory) — a header read there would fail the
+ * offset check anyway, since copy 2's entries carry copy-1 offsets.
+ *
+ * Returns 0 on a clean scan. On a dedup hit *@found_id is the
+ * existing id, *@found_off its stream offset, and the scan stops
+ * (*@max_id / *@end_off are then unset). On a miss *@max_id is the
+ * largest id seen (0 when the stream holds no entries) and *@end_off
+ * the append point. -EINVAL on a corrupt entry (the caller fails
+ * open rather than appending over a corrupt tail), -ENOMEM, -EIO on
+ * a short pread. A zeroed entry ends the copy; a block exactly full
+ * of entries ends it at the block boundary.
+ */
+static int ntfs_sds_scan_alloc(struct inode *avi, s64 data_size,
+			       const u8 *sd, size_t len,
+			       u32 *found_id, loff_t *found_off,
+			       u32 *max_id, loff_t *end_off)
+{
+	loff_t pos = 0;
+	u32 max = 0;
+
+	*found_id = 0;
+	while (pos + (loff_t)sizeof(struct sds_entry) <= data_size) {
+		struct sds_entry hdr;
+		u64 step;
+		s64 got;
+		u32 length;
+
+		/* Odd 256 KiB block: copy 2's territory, skip it — but
+		 * only when the next even block can hold an entry;
+		 * otherwise this block is full and the scan ends here
+		 * (the caller pushes the append to the next even
+		 * block). */
+		if (pos & NTFS_SDS_BLOCK) {
+			if (pos + NTFS_SDS_BLOCK +
+			    (loff_t)sizeof(struct sds_entry) > data_size)
+				break;
+			pos += NTFS_SDS_BLOCK;
+			continue;
+		}
+		got = ntfs_inode_attr_pread(avi, pos, sizeof(hdr),
+					    (u8 *)&hdr);
+		if (got != (s64)sizeof(hdr))
+			return got < 0 ? (int)got : -EIO;
+		/* A zeroed entry is the end of the entries in this copy. */
+		if (!hdr.hash && !hdr.security_id && !hdr.offset &&
+		    !hdr.length)
+			break;
+		length = le32_to_cpu(hdr.length);
+		if (length < sizeof(hdr) ||
+		    pos + (loff_t)length > data_size ||
+		    le64_to_cpu(hdr.offset) != (u64)pos)
+			return -EINVAL;
+		if (le32_to_cpu(hdr.security_id) > max)
+			max = le32_to_cpu(hdr.security_id);
+		if (length - sizeof(hdr) == len) {
+			u8 *cand = kvmalloc(len, GFP_NOFS);
+
+			if (!cand)
+				return -ENOMEM;
+			got = ntfs_inode_attr_pread(avi,
+					pos + (loff_t)sizeof(hdr),
+					len, cand);
+			if (got != (s64)len) {
+				kvfree(cand);
+				return got < 0 ? (int)got : -EIO;
+			}
+			if (!memcmp(cand, sd, len)) {
+				*found_id =
+					le32_to_cpu(hdr.security_id);
+				*found_off = pos;
+				kvfree(cand);
+				return 0;
+			}
+			kvfree(cand);
+		}
+		/* 64-bit step: a u32 (length + 15) could wrap to 0 for
+		 * a crafted length and spin this loop forever. */
+		step = ((u64)length + 15) & ~15ULL;
+		pos += (loff_t)step;
+	}
+	*max_id = max;
+	*end_off = pos;
+	return 0;
+}
+
+/*
+ * Write one $SDS entry (20-byte header + @sd) at @offs (copy 1) and
+ * @offs + 256 KiB (copy 2). Returns 0, or a negative errno. A short
+ * write is -EIO; pwrite extends the stream (and its data_size) as
+ * needed, so no separate fallocate is required.
+ */
+static int ntfs_sds_write_entry(struct inode *avi, u32 hash, u32 id,
+				loff_t offs, const u8 *sd, size_t len)
+{
+	struct sds_entry hdr;
+	u8 *buf;
+	s64 got;
+	int err = 0;
+
+	buf = kvmalloc(sizeof(hdr) + len, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	hdr.hash = cpu_to_le32(hash);
+	hdr.security_id = cpu_to_le32(id);
+	hdr.offset = cpu_to_le64((u64)offs);
+	hdr.length = cpu_to_le32(sizeof(hdr) + len);
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), sd, len);
+	got = ntfs_inode_attr_pwrite(avi, offs, sizeof(hdr) + len, buf,
+				     false);
+	if (got != (s64)(sizeof(hdr) + len)) {
+		err = got < 0 ? (int)got : -EIO;
+		goto out;
+	}
+	got = ntfs_inode_attr_pwrite(avi, offs + NTFS_SDS_BLOCK,
+				     sizeof(hdr) + len, buf, false);
+	if (got != (s64)(sizeof(hdr) + len))
+		err = got < 0 ? (int)got : -EIO;
+out:
+	kvfree(buf);
+	return err;
+}
+
+/*
+ * Make sure copy 2 holds the entry found by a dedup hit at @offs:
+ * when an earlier allocation wrote copy 1 but died before copy 2
+ * (or before the indexes), the retry dedups to the same id and this
+ * heals copy 2 instead of appending a duplicate. Returns 0 when
+ * copy 2 already matches, or after writing it.
+ */
+static int ntfs_sds_ensure_copy2(struct inode *avi, u32 hash, u32 id,
+				 loff_t offs, const u8 *sd, size_t len)
+{
+	struct sds_entry hdr;
+	s64 got;
+	u8 *cand;
+	int err;
+
+	got = ntfs_inode_attr_pread(avi, offs + NTFS_SDS_BLOCK,
+				    sizeof(hdr), (u8 *)&hdr);
+	if (got == (s64)sizeof(hdr) &&
+	    hdr.hash == cpu_to_le32(hash) &&
+	    hdr.security_id == cpu_to_le32(id) &&
+	    hdr.offset == cpu_to_le64((u64)offs) &&
+	    hdr.length == cpu_to_le32(sizeof(hdr) + len)) {
+		cand = kvmalloc(len, GFP_NOFS);
+		if (!cand)
+			return -ENOMEM;
+		got = ntfs_inode_attr_pread(avi,
+				offs + NTFS_SDS_BLOCK + (loff_t)sizeof(hdr),
+				len, cand);
+		if (got == (s64)len && !memcmp(cand, sd, len)) {
+			kvfree(cand);
+			return 0;
+		}
+		kvfree(cand);
+		if (got < 0)
+			return (int)got;
+		/* Short read or differing bytes: rewrite the entry. */
+	}
+	/* Copy 2 is missing or differs: rewrite the whole entry. */
+	err = ntfs_sds_write_entry(avi, hash, id, offs, sd, len);
+	/* write_entry wrote copy 1 too (identical bytes); harmless. */
+	return err;
+}
+
+/*
+ * Stuff a fresh 256 KiB $SDS block with zeros, so $SDS is not left
+ * sparse when the second copy of the first entry in the block is
+ * written 256 KiB further ahead (ntfs-3g entersecurity_stuff).
+ * Returns 0, or a negative errno.
+ */
+static int ntfs_sds_stuff_block(struct inode *avi, loff_t offs)
+{
+	u8 *zero;
+	loff_t pos = offs;
+	int err = 0;
+
+	zero = kvmalloc(NTFS_SDS_STUFF_CHUNK, GFP_NOFS);
+	if (!zero)
+		return -ENOMEM;
+	memset(zero, 0, NTFS_SDS_STUFF_CHUNK);
+	while (pos < offs + NTFS_SDS_BLOCK) {
+		s64 got = ntfs_inode_attr_pwrite(avi, pos,
+				NTFS_SDS_STUFF_CHUNK, zero, false);
+
+		if (got != (s64)NTFS_SDS_STUFF_CHUNK) {
+			err = got < 0 ? (int)got : -EIO;
+			break;
+		}
+		pos += NTFS_SDS_STUFF_CHUNK;
+	}
+	kvfree(zero);
+	return err;
+}
+
+/*
+ * Build the $SII index entry image for (@hash, @id) at $SDS offset
+ * @offs with entry length @entry_len (header + SD). 40 bytes:
+ * header (data_offset 20, data_length 20), key (security_id),
+ * data (hash, securid, dataoffsl, dataoffsh, datasize).
+ * Layout verified against tools/images/basic-4k.img $Secure roots.
+ */
+static void ntfs_sd_build_sii(u8 *buf, u32 hash, u32 id, u64 offs,
+			      u32 entry_len)
+{
+	struct index_entry *ie = (struct index_entry *)buf;
+	__le32 *data;
+
+	memset(buf, 0, 40);
+	ie->data.vi.data_offset = cpu_to_le16(20);
+	ie->data.vi.data_length = cpu_to_le16(20);
+	ie->data.vi.reservedV = 0;
+	ie->length = cpu_to_le16(40);
+	ie->key_length = cpu_to_le16(4);
+	ie->flags = 0;
+	ie->reserved = 0;
+	ie->key.sii.security_id = cpu_to_le32(id);
+	data = (__le32 *)(buf + 20);
+	data[0] = cpu_to_le32(hash);
+	data[1] = cpu_to_le32(id);
+	data[2] = cpu_to_le32((u32)(offs & 0xFFFFFFFFU));
+	data[3] = cpu_to_le32((u32)(offs >> 32));
+	data[4] = cpu_to_le32(entry_len);
+}
+
+/*
+ * Build the $SDH index entry image for (@hash, @id) at $SDS offset
+ * @offs with entry length @entry_len. 48 bytes: header (data_offset
+ * 24, data_length 20), key (hash, security_id), data (hash, securid,
+ * dataoffsl, dataoffsh, datasize), fill3 0x00490049 in the tail
+ * padding (Windows generally fills it with that value).
+ */
+static void ntfs_sd_build_sdh(u8 *buf, u32 hash, u32 id, u64 offs,
+			      u32 entry_len)
+{
+	struct index_entry *ie = (struct index_entry *)buf;
+	__le32 *data;
+
+	memset(buf, 0, 48);
+	ie->data.vi.data_offset = cpu_to_le16(24);
+	ie->data.vi.data_length = cpu_to_le16(20);
+	ie->data.vi.reservedV = 0;
+	ie->length = cpu_to_le16(48);
+	ie->key_length = cpu_to_le16(8);
+	ie->flags = 0;
+	ie->reserved = 0;
+	ie->key.sdh.hash = cpu_to_le32(hash);
+	ie->key.sdh.security_id = cpu_to_le32(id);
+	data = (__le32 *)(buf + 24);
+	data[0] = cpu_to_le32(hash);
+	data[1] = cpu_to_le32(id);
+	data[2] = cpu_to_le32((u32)(offs & 0xFFFFFFFFU));
+	data[3] = cpu_to_le32((u32)(offs >> 32));
+	data[4] = cpu_to_le32(entry_len);
+	data[5] = cpu_to_le32(0x00490049);
+}
+
+/*
+ * Insert one index entry, treating -EEXIST as success: a torn
+ * earlier attempt may already have written this key, and the entry
+ * is for this id by construction. Returns 0, or a negative errno.
+ *
+ * The key is looked up first and the insert skipped when present:
+ * ntfs_ie_add() reports a present key with ntfs_error(), and the
+ * errors=remount-ro policy would take the volume read-only for
+ * what is an expected retry, not corruption. The lookup runs under
+ * the same mrec_lock as the insert (and the caller's
+ * secure_alloc_lock serializes allocators), so the key cannot
+ * appear between the check and the insert.
+ *
+ * The index context is built on the $INDEX_ROOT attribute inode, not
+ * on $Secure's base inode: ntfs_ir_truncate() grows the root via
+ * ntfs_attr_truncate(idx_ni), which looks the attribute up by
+ * (type, name, name_len). $Secure's base inode is a file inode
+ * (AT_DATA, unnamed), so a context built on it looks up the unnamed
+ * $DATA -- which $Secure does not have -- and the resize fails with
+ * -ENOENT the first time the root must grow (and the error path takes
+ * the volume read-only). Directories work because their base inode
+ * IS the index inode (type AT_INDEX_ROOT, name "$I30"). This is the
+ * first code to insert into a non-directory index root; upstream
+ * never did, so the latent mismatch never fired there.
+ */
+static int ntfs_sd_index_insert_one(struct ntfs_volume *vol,
+				    __le16 *name, struct index_entry *ie)
+{
+	struct inode *ir_vi;
+	struct ntfs_index_context *icx;
+	int err;
+
+	ir_vi = ntfs_attr_iget(vol->secure_ino, AT_INDEX_ROOT, name, 4);
+	if (IS_ERR(ir_vi))
+		return PTR_ERR(ir_vi);
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), name, 4);
+	if (!icx) {
+		iput(ir_vi);
+		return -ENOMEM;
+	}
+	/*
+	 * Directory callers hold the parent record's mrec_lock around
+	 * ntfs_ie_add (dir.c); the index code itself takes no mrec_lock.
+	 * Hold $Secure's base record lock the same way while the root
+	 * is looked up, resized or reparented.
+	 */
+	mutex_lock(&NTFS_I(vol->secure_ino)->mrec_lock);
+	err = ntfs_index_lookup(&ie->key, le16_to_cpu(ie->key_length), icx);
+	if (!err) {
+		/* Already present: a torn earlier attempt wrote it. */
+		mutex_unlock(&NTFS_I(vol->secure_ino)->mrec_lock);
+		ntfs_index_ctx_put(icx);
+		iput(ir_vi);
+		return 0;
+	}
+	if (err != -ENOENT) {
+		mutex_unlock(&NTFS_I(vol->secure_ino)->mrec_lock);
+		ntfs_index_ctx_put(icx);
+		iput(ir_vi);
+		return err;
+	}
+	/* Not present: reinit (the lookup leaves the context
+	 * positioned) and let ntfs_ie_add do its own lookup+insert. */
+	ntfs_index_ctx_reinit(icx);
+	err = ntfs_ie_add(icx, ie);
+	mutex_unlock(&NTFS_I(vol->secure_ino)->mrec_lock);
+	ntfs_index_ctx_put(icx);
+	iput(ir_vi);
+	return err;
+}
+
+/*
+ * Allocate @sd (@len bytes) in $Secure: dedup by byte compare, else
+ * append a new entry (both copies) and insert the $SII/$SDH entries.
+ * The new (or deduped) id is returned in *@id_out. The caller holds
+ * vol->secure_alloc_lock across the whole scan-alloc-write sequence;
+ * see ntfs_sd_chmod_alloc() for why. Returns 0, or a negative errno
+ * (fail-open for the caller).
+ */
+static int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
+			     size_t len, u32 *id_out)
+{
+	struct inode *avi;
+	s64 data_size;
+	u32 hash, found_id, max_id, new_id;
+	loff_t found_off, end_off, offs;
+	u32 entry_len;
+	int err;
+	u8 sii[40], sdh[48];
+
+	if (!vol->secure_ino)
+		return -ENODEV;
+	avi = ntfs_attr_iget(vol->secure_ino, AT_DATA, sds_name, 4);
+	if (IS_ERR(avi))
+		return PTR_ERR(avi);
+	data_size = NTFS_I(avi)->data_size;
+	err = ntfs_sds_scan_alloc(avi, data_size, sd, len, &found_id,
+				  &found_off, &max_id, &end_off);
+	if (err)
+		goto out_iput;
+	hash = ntfs_security_hash(sd, len);
+	entry_len = sizeof(struct sds_entry) + len;
+	if (found_id) {
+		/* Dedup hit: the SD is already in $SDS. Heal copy 2
+		 * when a torn earlier attempt left it missing, then
+		 * re-insert the indexes (a torn attempt may have
+		 * written one and not the other; -EEXIST is success). */
+		err = ntfs_sds_ensure_copy2(avi, hash, found_id, found_off,
+					    sd, len);
+		if (err)
+			goto out_iput;
+		new_id = found_id;
+		offs = found_off;
+	} else {
+		if (max_id == 0xFFFFFFFF) {
+			err = -ENOSPC;
+			goto out_iput;
+		}
+		new_id = max_id + 1;
+		if (new_id < NTFS_FIRST_SECURITY_ID)
+			new_id = NTFS_FIRST_SECURITY_ID;
+		offs = end_off;
+		/*
+		 * An entry never straddles a 256 KiB block boundary:
+		 * copy 1 lives in the even blocks, copy 2 in the odd
+		 * ones. offs is in an even block (the scan only walks
+		 * those), so the last byte crossing into the next block
+		 * pushes offs to the next even block start.
+		 */
+		if ((offs + entry_len - 1) & NTFS_SDS_BLOCK)
+			offs = ((offs + entry_len - 1) |
+				(NTFS_SDS_BLOCK - 1)) + 1;
+		/* Landing exactly on a block boundary: stuff the fresh
+		 * block with zeros before writing into it, so $SDS is
+		 * not left sparse. */
+		if (!(offs & (NTFS_SDS_BLOCK - 1))) {
+			err = ntfs_sds_stuff_block(avi, offs);
+			if (err)
+				goto out_iput;
+		}
+		err = ntfs_sds_write_entry(avi, hash, new_id, offs, sd, len);
+		if (err)
+			goto out_iput;
+	}
+	ntfs_sd_build_sii(sii, hash, new_id, (u64)offs, entry_len);
+	err = ntfs_sd_index_insert_one(vol, sii_name,
+				       (struct index_entry *)sii);
+	if (err)
+		goto out_iput;
+	ntfs_sd_build_sdh(sdh, hash, new_id, (u64)offs, entry_len);
+	err = ntfs_sd_index_insert_one(vol, sdh_name,
+				       (struct index_entry *)sdh);
+	if (err)
+		goto out_iput;
+	*id_out = new_id;
+	err = 0;
+out_iput:
+	iput(avi);
+	return err;
+}
+
+int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
+			unsigned int mode, bool is_dir)
+{
+	u32 old_id, new_id;
+	u8 *old_sd, *new_sd;
+	size_t old_len, new_len;
+	int err;
+
+	if (!vol || !ni)
+		return -EINVAL;
+	if (mode > 0777)
+		return -EINVAL;
+	if (!vol->secure_ino)
+		return -ENODEV;
+	err = ntfs_si_security_id(ni, &old_id);
+	if (err)
+		return err;
+	err = ntfs_sds_lookup(vol, old_id, &old_sd, &old_len);
+	if (err)
+		return err;
+	err = ntfs_sd_rewrite_dacl(old_sd, old_len, is_dir, mode,
+				   &new_sd, &new_len);
+	kvfree(old_sd);
+	if (err)
+		return err;
+	/*
+	 * Serialize the whole scan-alloc-write sequence: two concurrent
+	 * chmods must not scan the same max id and append over each
+	 * other. The $SI update below is per-file (and the chmod path
+	 * already holds the file's inode_lock), so it stays outside
+	 * this lock; only the shared $SDS/$SDH/$SII state is inside.
+	 */
+	mutex_lock(&vol->secure_alloc_lock);
+	err = ntfs_sd_alloc_new(vol, new_sd, new_len, &new_id);
+	mutex_unlock(&vol->secure_alloc_lock);
+	if (err) {
+		kvfree(new_sd);
+		return err;
+	}
+	kvfree(new_sd);
+	if (new_id == old_id)
+		return 0;
+	err = ntfs_si_set_security_id(ni, new_id);
+	if (err)
+		return err;
+	mark_inode_dirty(VFS_I(ni));
+	return 0;
 }

@@ -967,26 +967,52 @@ static void test_rewrite_sweep(void)
 	bool is_dir;
 
 	/* All 512 modes, files and directories: rewrite then re-parse
-	 * must give back exactly the requested mode. */
+	 * must give back exactly the requested mode. Two input shapes:
+	 * distinct owner/group SIDs, and the shared case where owner
+	 * and group are the same SID (mkntfs's default SDs carry
+	 * Administrators for both -- a single ALLOW to that SID grants
+	 * both classes, so the rewrite must split the bits through
+	 * an interactive SID instead; SD-256's exact shape, which
+	 * parses to 0440). */
 	for (mode = 0; mode <= 0777; mode++) {
 		for (is_dir = false; ; is_dir = true) {
 			u8 *out;
+			bool shared;
 
-			sb_init(&b);
-			{
-				size_t owner_off = sb_add_sid(&b, &SID_OWNER);
-				size_t group_off = sb_add_sid(&b, &SID_GROUP);
-				sb_set_owner(&b, owner_off);
-				sb_set_group(&b, group_off);
+			for (shared = false; ; shared = true) {
+				sb_init(&b);
+				if (!shared) {
+					size_t owner_off =
+						sb_add_sid(&b, &SID_OWNER);
+					size_t group_off =
+						sb_add_sid(&b, &SID_GROUP);
+					sb_set_owner(&b, owner_off);
+					sb_set_group(&b, group_off);
+					sb_begin_acl(&b);
+					sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE,
+						   0, GENERIC_ALL,
+						   &SID_EVERYONE);
+				} else {
+					size_t admins_off =
+						sb_add_sid(&b, &SID_ADMINS);
+					sb_set_owner(&b, admins_off);
+					sb_set_group(&b, admins_off);
+					sb_begin_acl(&b);
+					sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE,
+						   0, 0x00120089,
+						   &SID_SYSTEM);
+					sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE,
+						   0, 0x00120089,
+						   &SID_ADMINS);
+				}
+				sb_finish(&b);
+				out = rewrite_ok(&b, is_dir, mode, NULL);
+				CHECK(out != NULL);
+				if (out)
+					kvfree(out);
+				if (shared)
+					break;
 			}
-			sb_begin_acl(&b);
-			sb_add_ace(&b, ACCESS_ALLOWED_ACE_TYPE, 0,
-				   GENERIC_ALL, &SID_EVERYONE);
-			sb_finish(&b);
-			out = rewrite_ok(&b, is_dir, mode, NULL);
-			CHECK(out != NULL);
-			if (out)
-				kvfree(out);
 			if (is_dir)
 				break;
 		}

@@ -1116,6 +1116,192 @@ static void test_sdmode_wiring(void)
 	unlink(scratch);
 }
 
+/* §2.2 ACL test hook (security.c): the SD for a security_id, mapped
+ * to Unix mode bits. Declared here rather than including security.h:
+ * core/ntfs is NOT on this target's include path (see the time.h
+ * note above). Used to pin the id the allocation minted. NOTE: this
+ * takes the core struct ntfs_volume *, NOT the ntfs_volume_t handle
+ * ntfs_mount() returns -- callers must unwrap the handle first
+ * (((struct ntfs_volume_handle_test *)v.vol)->vol); passing the
+ * handle reads garbage (a dangling-looking vol pointer, -ENODEV or
+ * a segfault in ntfs_sd_mode). */
+int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
+		 unsigned int *mode_out);
+
+/*
+ * The §2.2 write path's $Secure allocation (docs/ACL-DESIGN.md
+ * §3.2). A file patched to security_id 256 (SD mode 0440) is
+ * chmodded to 0600: the driver must rewrite the SD, allocate it in
+ * $SDS as a new id (max 257 + 1 = 258), update $SDH/$SII, and point
+ * the file's $SI at the new id. Stripping $LXMOD and remounting
+ * forces mode_of() to read the new SD: the mode must come back 0600
+ * — with the $LXMOD strip, a missing allocation reads back 0440
+ * (the old SD), and a clobbered security_id reads back 0755 (the
+ * masks). A second file sharing the original SD chmodded to the
+ * same mode must dedup to the same new id (no id 259). A
+ * driver-created file with no security_id chmods $LXMOD-only and
+ * must mint nothing (no id 259 either). The $SDH/$SII entry images
+ * the driver built are validated by ntfsck (fsck_clean below), which
+ * checks $Secure index consistency; the $SDS entry itself is pinned
+ * by the ntfs_sd_mode(258) checks.
+ */
+static void test_sd_alloc(void)
+{
+	const char *py = getenv("NTFS_PATCH_SDMODE");
+	struct vol v;
+	ntfs_inode_t *f = NULL, *f2 = NULL, *c = NULL, *l = NULL;
+	struct ntfs_attr at, set;
+	char cmd[PATH_MAX * 2 + 256];
+	long mftno;
+	unsigned int mode;
+	int rc, err;
+
+	printf("test_sd_alloc\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_sd_alloc: NTFS_PATCH_SDMODE not set\n");
+		return;
+	}
+	if (copy_fixture("basic-4k.img") != 0) {
+		fprintf(stderr, "SKIP test_sd_alloc: no fixture\n");
+		return;
+	}
+
+	/* Phase 1: create three files with the driver, strip $LXMOD. */
+	if (vol_up(&v, 022, 022, 501, 20)) { unlink(scratch); return; }
+	CHECK(ntfs_create(v.root, "sfile.txt", 0100644, &f) == 0);
+	CHECK(ntfs_create(v.root, "sfile2.txt", 0100644, &f2) == 0);
+	CHECK(ntfs_create(v.root, "cfile.txt", 0100644, &c) == 0);
+	if (f) {
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)f) == 0);
+		ntfs_inode_put(f); f = NULL;
+	}
+	if (f2) {
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)f2) == 0);
+		ntfs_inode_put(f2); f2 = NULL;
+	}
+	if (c) {
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)c) == 0);
+		ntfs_inode_put(c); c = NULL;
+	}
+	vol_down(&v);
+
+	/* Phase 2: give sfile and sfile2 security_id 256 (the same SD,
+	 * the way Windows shares one SD between files). cfile stays
+	 * unpatched: no SD, the fail-open case. */
+	mftno = sdmode_mftno("sfile.txt");
+	CHECK_MSG(mftno > 0, "could not find the MFT number of sfile.txt");
+	if (mftno > 0) {
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 256 >/dev/null 2>&1",
+			 py, scratch, mftno);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_sdmode.py failed for sfile.txt (rc %d)", rc);
+	}
+	mftno = sdmode_mftno("sfile2.txt");
+	CHECK_MSG(mftno > 0, "could not find the MFT number of sfile2.txt");
+	if (mftno > 0) {
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 256 >/dev/null 2>&1",
+			 py, scratch, mftno);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_sdmode.py failed for sfile2.txt (rc %d)", rc);
+	}
+
+	/* Phase 3: remount; both read 0440 from the SD. Chmod sfile
+	 * to 0600 (reads 0600 via $LXMOD), strip $LXMOD, unmount. */
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "FAIL test_sd_alloc: remount failed\n");
+		failures++; checks++; unlink(scratch); return;
+	}
+	CHECK(ntfs_lookup(v.root, "sfile.txt", &l) == 0);
+	if (l) {
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0440,
+			  "sfile mode %o, expected 0440 (SD 256)", at.mode & 07777);
+		memset(&set, 0, sizeof(set));
+		set.mode = 0100600;
+		CHECK(ntfs_setattr(l, &set, NTFS_SETATTR_MODE) == 0);
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0600,
+			  "sfile after chmod mode %o, expected 0600 ($LXMOD)",
+			  at.mode & 07777);
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)l) == 0);
+		ntfs_inode_put(l); l = NULL;
+	}
+	vol_down(&v);
+
+	/* Phase 4: remount; sfile must read 0600 from its new SD. */
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "FAIL test_sd_alloc: remount failed\n");
+		failures++; checks++; unlink(scratch); return;
+	}
+	CHECK(ntfs_lookup(v.root, "sfile.txt", &l) == 0);
+	if (l) {
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0600,
+			  "sfile mode %o, expected 0600 (new SD)", at.mode & 07777);
+		ntfs_inode_put(l); l = NULL;
+	}
+	/* The new SD is id 258 (max 257 + 1) and parses to 0600. */
+	err = ntfs_sd_mode(((struct ntfs_volume_handle_test *)v.vol)->vol,
+			   258, false, &mode);
+	CHECK_MSG(err == 0 && mode == 0600,
+		  "id 258: err %d mode %o, expected 0600", err, mode);
+	err = ntfs_sd_mode(((struct ntfs_volume_handle_test *)v.vol)->vol,
+			   259, false, &mode);
+	CHECK_MSG(err == -ENODATA,
+		  "id 259: err %d, expected -ENODATA (no entry yet)", err);
+	/* Dedup: chmod sfile2 (same original SD) to 0600 too. */
+	CHECK(ntfs_lookup(v.root, "sfile2.txt", &l) == 0);
+	if (l) {
+		memset(&set, 0, sizeof(set));
+		set.mode = 0100600;
+		CHECK(ntfs_setattr(l, &set, NTFS_SETATTR_MODE) == 0);
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)l) == 0);
+		ntfs_inode_put(l); l = NULL;
+	}
+	/* Fail-open control: chmod cfile (no SD); must succeed
+	 * $LXMOD-only and mint nothing. */
+	CHECK(ntfs_lookup(v.root, "cfile.txt", &l) == 0);
+	if (l) {
+		memset(&set, 0, sizeof(set));
+		set.mode = 0100600;
+		CHECK(ntfs_setattr(l, &set, NTFS_SETATTR_MODE) == 0);
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0600,
+			  "cfile mode %o, expected 0600 ($LXMOD)", at.mode & 07777);
+		ntfs_inode_put(l); l = NULL;
+	}
+	vol_down(&v);
+
+	/* Phase 5: remount; sfile2 must read 0600 from the SAME new SD
+	 * (dedup: still no id 259), cfile still reads 0600 via $LXMOD. */
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "FAIL test_sd_alloc: remount failed\n");
+		failures++; checks++; unlink(scratch); return;
+	}
+	CHECK(ntfs_lookup(v.root, "sfile2.txt", &l) == 0);
+	if (l) {
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0600,
+			  "sfile2 mode %o, expected 0600 (deduped SD)", at.mode & 07777);
+		ntfs_inode_put(l); l = NULL;
+	}
+	err = ntfs_sd_mode(((struct ntfs_volume_handle_test *)v.vol)->vol,
+			   259, false, &mode);
+	CHECK_MSG(err == -ENODATA,
+		  "id 259 after dedup: err %d, expected -ENODATA", err);
+	CHECK(ntfs_lookup(v.root, "cfile.txt", &l) == 0);
+	if (l) {
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0600,
+			  "cfile mode %o, expected 0600 ($LXMOD)", at.mode & 07777);
+		ntfs_inode_put(l); l = NULL;
+	}
+	vol_down(&v);
+	/* The $SDS/$SDH/$SII bytes the driver wrote must be ntfsck-clean. */
+	fsck_clean("sd alloc");
+	unlink(scratch);
+}
+
 static void test_interix_symlinks(void)
 {
 	static const uint16_t uni_units[] =
@@ -4724,6 +4910,7 @@ int main(void)
 	test_reparse_index_failure_propagates();
 	test_windows_dir_links();
 	test_sdmode_wiring();
+	test_sd_alloc();
 	test_interix_symlinks();
 	test_symlink_ea_migration();
 	test_symlink_to_directory_is_a_directory_record();

@@ -394,6 +394,20 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 		}
 		mutex_unlock(&ni->mrec_lock);
 	}
+	/*
+	 * PORT (§2.2 ACL write path, docs/ACL-DESIGN.md §3.2): after the
+	 * journaled setattr has committed, allocate the rewritten SD in
+	 * $Secure and point the file's $SI at it, so Windows sees the
+	 * new DACL too. Runs after the transaction on purpose: the
+	 * allocation is unjournaled in commit C (the journal hook is
+	 * commit D), and it must not run inside the open transaction.
+	 * Fail-open: the return is ignored — the $LXMOD write above
+	 * already records the mode, so any allocation failure leaves
+	 * the SD stale, never the mode wrong.
+	 */
+	if ((ia.ia_valid & ATTR_MODE) && !err)
+		ntfs_sd_chmod_alloc(ni->vol, ni, ia.ia_mode & 0777,
+				    S_ISDIR(vi->i_mode));
 	inode_unlock(vi);
 	return err;
 }

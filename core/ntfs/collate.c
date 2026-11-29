@@ -135,6 +135,14 @@ int ntfs_collate(struct ntfs_volume *vol, __le32 cr,
 	case le32_to_cpu(COLLATION_NTOFS_ULONG):
 		return ntfs_collate_ntofs_ulong(vol, data1, data1_len,
 						data2, data2_len);
+	case le32_to_cpu(COLLATION_NTOFS_SECURITY_HASH):
+		/*
+		 * $SDH keys are (hash, security_id): two le32s, ordered
+		 * hash-first then security_id -- exactly the ULONGS
+		 * element-wise comparison.
+		 */
+		return ntfs_collate_ntofs_ulongs(vol, data1, data1_len,
+						 data2, data2_len);
 	case le32_to_cpu(COLLATION_NTOFS_ULONGS):
 		return ntfs_collate_ntofs_ulongs(vol, data1, data1_len,
 						 data2, data2_len);

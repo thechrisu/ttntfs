@@ -3,10 +3,12 @@
  * ntfs_sd_dacl_mode() - map a Windows security descriptor's DACL to Unix
  * permission bits (docs/ACL-DESIGN.md §2).
  *
- * v1 is the read path only: this file is pure (no I/O, no globals), so the
- * parser is testable offline on synthetic SDs. A crafted SD must produce
- * an error, never an out-of-bounds read: every offset/length is validated
- * against the buffer before it is dereferenced.
+ * The parser and the DACL rewrite are pure (no I/O, no globals), so
+ * they are testable offline on synthetic SDs. A crafted SD must
+ * produce an error, never an out-of-bounds read: every offset/length
+ * is validated against the buffer before it is dereferenced. The
+ * $SDS lookup and the $Secure allocation (ntfs_sd_mode(),
+ * ntfs_sd_chmod_alloc()) do I/O under the volume's locks.
  */
 #ifndef NTFS_SECURITY_H
 #define NTFS_SECURITY_H
@@ -60,6 +62,29 @@ int ntfs_sd_dacl_mode(const void *sd, size_t len, bool is_dir,
  */
 int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
 			 unsigned int mode, u8 **out, size_t *out_len);
+
+/*
+ * ntfs_sd_chmod_alloc - allocate (or dedup) the rewritten SD for a
+ * chmod in $Secure and point the file's $SI at it (docs/ACL-DESIGN.md
+ * §3.2). Reads the file's current security_id from its $SI, looks the
+ * SD up in $SDS, rewrites it to @mode with ntfs_sd_rewrite_dacl(),
+ * allocates the result in $SDS (dedup by byte compare, new id = max +
+ * 1, entries written to both copies, $SDH/$SII updated), then stores
+ * the new id in the file's $SI security_id field.
+ *
+ * Returns 0 on success, or a negative errno. Every error means
+ * fail-open: the chmod has already written $LXMOD, so the file's mode
+ * is correct and the SD is simply left stale. In particular a file
+ * with no $SI security_id (driver-created, v1.2 $SI) returns -ENODATA
+ * and mints nothing — no fresh SD is invented for a file that never
+ * had one. Unjournaled (the journal hook is commit D): a crash
+ * mid-allocation can leave an orphaned $SDS entry or a partial index
+ * pair, both harmless — the next chmod dedups the orphaned entry and
+ * retries the indexes, and an $SI pointing at a missing entry fails
+ * open in the read path.
+ */
+int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
+			unsigned int mode, bool is_dir);
 
 /*
  * ntfs_sd_mode - the SD for a security_id, mapped to Unix mode bits.

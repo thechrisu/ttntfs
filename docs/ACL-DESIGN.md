@@ -209,47 +209,130 @@ mode when re-parsed by `ntfs_sd_dacl_mode()`:
     other through the deny, and the group through the other
     fallback). A NULL or empty DACL builds a fresh DACL from the
     SIDs on the same rules.
+- Shared owner/group SID: mkntfs's default SDs (and many Windows
+  SDs) carry the same SID as owner and group (Administrators,
+  S-1-5-32-544). One ALLOW to that SID then grants BOTH the owner
+  and the group class, so the two classes cannot be set
+  independently through it: the group bits go to the shared SID,
+  the owner-only bits (owner & ~group) go to Authenticated Users
+  (which feeds the owner class only), and the excess ((group |
+  other) & ~owner) is denied to the same interactive SID, which
+  caps the owner without touching the group or other class. A zero
+  group with nonzero other still needs the group marked seen, but
+  a DENY to the shared SID would deny the owner too, so it goes to
+  Creator Group instead (group class only). This is the exact
+  inverse of the parser's class model; the sweep covers it with a
+  second input shape (owner = group = Administrators, SYSTEM +
+  Administrators read ACEs, as in the image's entries 256/257 —
+  which is how the bug was found: rewriting 256 to 0600 came back
+  0660 before this construction existed).
 - Output is `kvmalloc`'d; the caller frees it with `kvfree()`
   (same convention as the `$SDS` lookup). A DACL near 64 KiB whose
   new size or ACE count would overflow the u16 header fields fails
   with `-EINVAL` instead of emitting a truncated size.
 
-### 3.2 `$Secure` allocation (planned)
+### 3.2 `$Secure` allocation — `ntfs_sd_chmod_alloc()` (landed round 37)
 
-Allocate a new SD in `$SDS` (dedup via the `$SDH` hash), update
-the `$SDH`/`$SII` indexes, and set the file's `security_id` in
-`$SI`. All the formats are verified against
-`tools/images/basic-4k.img` (round 37):
+Allocate a new SD in `$SDS` (dedup by byte compare), update the
+`$SDH`/`$SII` indexes, and set the file's `security_id` in `$SI`.
+Hooked into `ntfs_setattr` (`core/vfs/api.c`): after the journal
+finish/abort block, before `inode_unlock`, gated on
+`(ia.ia_valid & ATTR_MODE) && !err`, return value ignored
+(fail-open — the `$LXMOD` write already records the mode). Runs
+after the transaction on purpose: the allocation is unjournaled
+in commit C (the journal hook is §3.3, commit D) and must not run
+inside the open transaction. The journal finish stages `$SI`
+bytes 0..35 only, so the offset-52 write cannot be clobbered by
+it.
 
+- No input SD → fail open, mint nothing: a file with no `$SI`
+  security_id (driver-created, v1.2 `$SI`) returns `-ENODATA`
+  and the chmod is `$LXMOD`-only. No fresh SD is invented for a
+  file that never had one — so the `$SI` v1.2→v3 growth
+  (`ntfs_resident_attr_value_resize`) is NOT needed in commit C;
+  it stays available for a later step if fresh SDs are ever
+  minted for driver-created files.
 - Hash: `ntfs_security_hash`, ported from the vendored ntfs-3g
   (`tools/.local/src/ntfs-3g-2026.7.7/libntfs-3g/security.c`:
   sum of LE32 words, `rol(hash, 3)` per word). Verified exactly
   against the image's entries 256 (`0xf80312f0`) and 257
-  (`0x00b32451`); copy 2 at +0x40000 is byte-identical; data size
-  `0x400FC`.
+  (`0x00b32451`); copy 2 at +0x40000 is byte-identical;
+  `$SDS` data size `0x41000`, initialized size `0x400FC`
+  (the earlier "data size `0x400FC`" was the initialized size).
 - Dedup by a linear `$SDS` scan comparing SD bytes (the v1
-  pattern); a hash collision falls back to the byte compare.
+  pattern); a hash collision falls back to the byte compare. A
+  dedup hit heals copy 2 (`ntfs_sds_ensure_copy2`) and re-inserts
+  the indexes, so a torn earlier attempt self-heals on retry.
 - New id: max existing `security_id` + 1, floor
-  `FIRST_SECURITY_ID` (`0x100`). Append at the end of copy 1 and
-  copy 2 (+0x40000), 16-byte aligned, data size `0x40000 + used1`,
-  gap zero-filled, first-entry-in-a-new-block stuffing per ntfs-3g
-  (avoids a sparse `$SDS`). Grow via `ntfs_attr_fallocate` +
-  `ntfs_inode_attr_pwrite` on the `$SDS` attribute inode.
-- `$SDH`/`$SII` inserts via `ntfs_index_ctx_get` + `ntfs_ie_add`
-  with the ntfs-3g entry images, verified against the image's
-  `$Secure` roots: `$SII` 40 bytes (`data_off` 20, key =
-  `security_id`), `$SDH` 48 bytes (`data_off` 24, key =
+  `FIRST_SECURITY_ID` (`0x100`), max `0xFFFFFFFF` → `-ENOSPC`.
+  Append at the end of copy 1 and copy 2 (+0x40000), 16-byte
+  aligned; an entry never straddles a 256 KiB block boundary
+  (pushed to the next even block); a fresh block is stuffed with
+  256 KiB of zeros so `$SDS` is not sparse. `$SDS` writes use
+  `ntfs_inode_attr_pwrite`, which grows the stream itself — no
+  separate fallocate.
+- `$SDH`/`$SII` inserts via `ntfs_index_ctx_get` +
+  `ntfs_ie_add` with the ntfs-3g entry images, verified against
+  the image's `$Secure` roots: `$SII` 40 bytes (`data_off` 20,
+  key = `security_id`), `$SDH` 48 bytes (`data_off` 24, key =
   hash+`security_id`, `fill3 0x00490049` in the tail padding);
   payload 20 bytes (hash, securid, dataoffsl, dataoffsh,
-  datasize); `$SDH` sorted by (hash, id), `$SII` by id; both roots
-  resident, root-only on a fresh volume.
-- Set the file's `$SI` `security_id` (v3 offset 52). The driver
-  creates v1.2 `$SI` (48 bytes, `core/vfs/namei.c`), so a
-  driver-created file must grow `$SI` 48→72 first, via
-  `ntfs_resident_attr_value_resize` (zero-filled v3 fields).
+  datasize); `$SDH` sorted by (hash, id), `$SII` by id; both
+  roots resident, root-only on a fresh volume. Order: `$SDS`
+  data first, then `$SII`, then `$SDH`; the file's `$SI`
+  security_id is written last (pointer-last discipline).
+- Three index-layer fixes this needed (all firsts for a
+  non-directory index insert — upstream never inserted into one,
+  so the latent gaps never fired there):
+  - The context must be built on the `$INDEX_ROOT` attribute
+    inode (`ntfs_attr_iget(..., AT_INDEX_ROOT, ...)`), not on
+    `$Secure`'s base inode: `ntfs_ir_truncate()` grows the root
+    via `ntfs_attr_truncate(idx_ni)`, which looks the attribute
+    up by (type, name, name_len), and the base inode is a file
+    inode (AT_DATA, unnamed) whose lookup misses. Directories
+    work because their base inode IS the index inode.
+  - `ntfs_index_ctx_get()` substituted the base inode for ANY
+    inode with `nr_extents == -1`, which attribute inodes also
+    carry; it now substitutes only when `NInoAttr` is clear.
+    `ntfs_ir_lookup()` resolves an attribute inode to its base
+    for the search context, so `actx->ntfs_ino` stays a base
+    inode and `mark_mft_record_dirty()` does not trip its
+    `WARN_ON(NInoAttr)`.
+  - `COLLATION_NTOFS_SECURITY_HASH` (0x12, the `$SDH` rule) was
+    rejected by `ntfs_is_collation_rule_supported()` and had no
+    comparator: added, as the `NTOFS_ULONGS` element-wise
+    comparison (the `$SDH` key is two le32s, hash then id).
+    `COLLATION_NTOFS_SID` (0x11, `$Quota` `$O`) is deliberately
+    still unsupported — no comparator exists for it.
+  - A present key is looked up first and the insert skipped:
+    `ntfs_ie_add()` reports a present key with `ntfs_error()`,
+    and the errors=remount-ro policy would take the volume
+    read-only for what is an expected retry, not corruption.
+- Read-path fix found by the same work: `$SDS` copy 2 is
+  byte-identical to copy 1, so its entries carry copy-1 offsets;
+  `ntfs_sds_scan_copy()` now validates `hdr.offset` against
+  `pos - base`, not `pos` (copy 2's first entry failed the old
+  check, so a missing id came back `-EINVAL` instead of
+  `-ENODATA`).
+- Serialization: a per-volume mutex `vol->secure_alloc_lock`
+  covers the whole scan→append→indexes sequence (two concurrent
+  chmods must not scan the same max id and append over each
+  other). The `$SI` update stays outside that lock (per-file;
+  the chmod path already holds the file's inode_lock). The
+  `$Secure` record's `mrec_lock` is held around the index
+  lookup/insert, as directory callers do.
+- Crash analysis: a crash mid-allocation can leave an orphaned
+  `$SDS` entry or a partial index pair (harmless — the next
+  chmod dedups the orphaned entry and retries the indexes); an
+  `$SI` pointing at a missing entry fails open in the read path;
+  `$LXMOD` already holds the new mode durably. `$SDS` writes use
+  pwrite sync=false (consistent with the EA write); durability
+  comes from commit D's journaling.
 - Fail-open: no `$Secure` / no `$SDS` / lookup failure /
-  malformed SD / `$SDS` full / index-block spill → chmod writes
-  `$LXMOD` only, SD untouched.
+  malformed SD / `$SDS` full / index failure → chmod writes
+  `$LXMOD` only, SD untouched. On any index failure the file's
+  `$SI` is NOT set, so the orphaned `$SDS` entry is reused by
+  the next chmod for the same mode.
 
 ### 3.3 Journal hook (planned)
 
