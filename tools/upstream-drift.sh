@@ -24,7 +24,7 @@
 # source of truth; override with UPSTREAM_DRIFT_PIN_TAG /
 # UPSTREAM_DRIFT_PIN_COMMIT for testing. UPSTREAM_DRIFT_REPO (default
 # torvalds/linux on github.com) and UPSTREAM_DRIFT_PRISTINE (default
-# upstream/linux-v7.1/fs/ntfs) are likewise overridable so the
+# upstream/linux-v7.3/fs/ntfs) are likewise overridable so the
 # self-test (tools/test-upstream-drift.sh) can run against a local
 # fixture repo with no network.
 #
@@ -34,7 +34,7 @@ set -uo pipefail
 . "$(dirname "$0")/env.sh"
 
 UPSTREAM_REPO="${UPSTREAM_DRIFT_REPO:-https://github.com/torvalds/linux.git}"
-PRISTINE_DIR="${UPSTREAM_DRIFT_PRISTINE:-$NTFS_ROOT/upstream/linux-v7.1/fs/ntfs}"
+PRISTINE_DIR="${UPSTREAM_DRIFT_PRISTINE:-$NTFS_ROOT/upstream/linux-v7.3/fs/ntfs}"
 PORT_DIR="$NTFS_ROOT/core/ntfs"
 SUBDIR="fs/ntfs"
 WORKDIR=""

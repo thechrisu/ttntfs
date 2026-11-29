@@ -66,7 +66,7 @@ distributed under GPL-2.0, which is what `LICENSE` states.
 
 ## Third-party components
 
-* `upstream/linux-v7.1/fs/ntfs` — Linux kernel, GPL-2.0. Pristine, never edited;
+* `upstream/linux-v7.3/fs/ntfs` — Linux kernel, GPL-2.0. Pristine, never edited;
   see `upstream/UPSTREAM.md`.
 * `tools/.local` and `tools/.local-plus` hold ntfs-3g/ntfsprogs and
   ntfsprogs-plus, built from source at their own versions and **not**

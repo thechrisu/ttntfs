@@ -1,21 +1,46 @@
 # Upstream triage: Linux v7.1 -> v7.3 (ntfs)
 
 Triage of every commit between the pinned v7.1 and v7.3 in
-`fs/ntfs3` (renamed to `fs/ntfs` mid-range), as recorded in GAPS.md
-§5.3. 124 commits in the drift diff, plus one more recovered from a
-merge aggregate (see the quota note below) — **125 items**.
+`fs/ntfs` (the "ntfsplus" driver; `fs/ntfs3` is the separate Paragon
+driver and is NOT covered here — see the scope note below), as
+recorded in GAPS.md §5.3. 124 commits in the drift diff, plus one
+more recovered from a merge aggregate (see the quota note below) —
+**125 items**.
 
-## Verdicts
+> Pin moved to v7.3 on 2026-11-29 (round 38): the pristine copy is now
+> `upstream/linux-v7.3/fs/ntfs/`, and the next drift run compares v7.3
+> against the latest stable tag. All 125 rows below were adjudicated
+> before the move; the `needs-work` 16 are design-first features queued
+> for later rounds, not untriaged drift.
 
-- **port** — the port's vendored code contains the same bug and the fix
-  applies. 61 items. These are the next rounds' work, in the priority
-  order of §"Porting order" below.
+## Verdicts (final — 0 remaining)
+
+- **ported** — the port's vendored code contained the same bug and the
+  fix applies. 60 items, all landed on main (38 by doc creation
+  2026-11-26, 22 more in 19 commits the same day). The "Porting order"
+  section below is the order they landed in. (The draft tally said 61
+  port / 13 already-covered; the table as created has 60 port-track /
+  14 already-covered — the table is authoritative.)
 - **already-covered** — the port already contains the fix's substance,
-  either via its own implementation or via an earlier gap fix. 13 items.
+  either via its own implementation or via an earlier gap fix. 14 items.
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
 - **needs-work** — a feature or a fix that needs a design first. 16 items.
+
+## Scope note: `fs/ntfs3` is a different driver
+
+The drift tool tracks `fs/ntfs` (ntfsplus) only. `fs/ntfs3` (Paragon)
+is a separate driver in the same tree with its own ~80-commit stream
+in v7.1..v7.3 — none of it is triaged here, and its fixes do not
+apply verbatim (different codebase). One is worth a cross-check in a
+later round: `5b76487f94da` ("validate $SDH entry size in
+ntfs_insert_security", 2026-09-21) is the same bug class as the fork's
+$SDH insert (round 37) — check whether the fork validates entry size
+there. The doc's original "`fs/ntfs3` (renamed to `fs/ntfs`
+mid-range)" phrasing was wrong and is corrected above: at v7.1 the
+path is already `fs/ntfs`, and `fs/ntfs3` is still a live parallel
+driver at v7.3.
 
 ## Method
 
@@ -33,7 +58,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 61 "port" items, highest first)
+## Porting order (the 60 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`

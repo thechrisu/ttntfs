@@ -7,7 +7,7 @@
 #
 # Checks:
 #   1. port-diff on the real trees reproduces the independently
-#      measured baseline (SUMMARY 18 1004 115 9 0).
+#      measured baseline (SUMMARY 27 2958 2039 12 2).
 #   2. upstream --tag <pin> on the fixture exits 0 (CLEAN).
 #   3. upstream --tag <newer> exits 1 (DRIFT), names the changed and
 #      added files, and lists the fixture commit.
@@ -47,7 +47,7 @@ expect_in() { # expect_in <name> <file> <pattern...>
 "$SCRIPT" port-diff > "$WORK/port-diff.txt" 2>&1
 rc=$?
 check "port-diff exit" 0 "$rc"
-expect_in "port-diff" "$WORK/port-diff.txt" "SUMMARY 18 1004 115 9 0" "reparse.c"
+expect_in "port-diff" "$WORK/port-diff.txt" "SUMMARY 27 2958 2039 12 2" "reparse.c"
 
 # --- fixture repo: v9.9 (pin) -> v9.10 (one file changed, one added,
 # one removed) ----------------------------------------------------

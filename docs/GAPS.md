@@ -1980,9 +1980,11 @@ path-filtered commit list) and `tools/test-upstream-drift.sh`
 (self-test, no network, fixture repo):
 - `port-diff`: core/ntfs vs the pinned pristine copy, no network,
   per-file +/-, upstream-only and port-only files. Also stage 7 of
-  `tools/pre-push.sh` (informational, <1s). Current numbers: 18 files
-  differ, +1004 −115; reparse.c (+370) and reparse.h (+42 on a 21-line
-  file) are the most diverged.
+  `tools/pre-push.sh` (informational, <1s). Current numbers (pin v7.3,
+  measured 2026-11-29): 27 files differ, +2958 −2039, 12 upstream-only
+  (incl. the v7.3 WOF `lib/` + `wof.c` + `ntfs_codec.h`), 2 port-only
+  (`security.c`/`security.h`, the round-34/37 ACL work); reparse.c
+  (+459 −456, 88%) and reparse.h (+65 −7, 288%) are the most diverged.
 - `upstream [--tag TAG] [--out FILE]`: verifies the vendored pristine
   copy still matches the pinned tag byte-for-byte (mismatch is an
   error, exit 2), diffs pinned fs/ntfs against the target tag, lists
@@ -3511,6 +3513,47 @@ Porting progress (one commit per item, in the order above):
   `ntfs_ir_make_space()` reporting a failed `ntfs_ir_reparent()` via
   `ntfs_error()` — on purpose, until upstream `0bb508fb` (PR #8)
   resizes first.
+
+- 2026-11-29: pin moved v7.1 -> v7.3 (round 38). The drift list was
+  re-derived independently first: `tools/upstream-drift.sh upstream`
+  (fresh run 29 Nov) gives the same 124 commits and 31 files changed
+  (+2944 −1411) as the 25 Nov report, and all 124 appear in
+  `docs/UPSTREAM-TRIAGE-7.3.md` plus the quota-aggregate row
+  `cbe287fd65f1` — 125 rows, all adjudicated (60 ported, 14
+  already-covered, 35 not-applicable, 16 needs-work, 0 remaining).
+  The 60 ported rows were verified really in the tree, not just in
+  the doc: all 29 regression tests the rows name exist in
+  `core/tests/`, and the highest-risk fixes were checked in code
+  (index_root OOB check in `ntfs_ir_to_ib`, reparse-index error
+  propagation, runlist `nr_clusters` bounds, `ntfs_rl_realloc_gfp`,
+  `ntfs_is_reserved_lxattr`, `ntfs_check_mref`, the `is_power_of_2`
+  boot-sector check, `quota.c` deleted). Note: the 33 Nov-25 port
+  SHAs appear in no main commit message — those ports landed without
+  citing the upstream SHA, a provenance gap in history only; the code
+  is verified. Correction: there is NO `ntfs_collate_ntofs_ulongs()`
+  fix in v7.1..v7.3 — `collate.c` is byte-identical between the tags
+  and zero commits touched it, so the 13:02 update's claim was wrong
+  and the round-37 $SDH comparator needs no change on this account.
+  Scope note: `fs/ntfs3` (Paragon) is a separate driver with its own
+  ~80-commit stream in the same window, NOT covered by this triage
+  or the drift tool; one of its fixes is the same bug class as the
+  fork's new $SDH code (`5b76487f94da`, validate $SDH entry size in
+  `ntfs_insert_security`) — check whether the fork validates entry
+  size there, queued as a follow-up. The move itself: pristine copy
+  refreshed to v7.3 (tag commit
+  `c03c1a14507dfaf8b856c2608f9ac216021fc222`, 57 files incl. new
+  `lib/` + `wof.c` + `ntfs_codec.h`, `quota.c`/`quota.h` gone);
+  `upstream/UPSTREAM.md`, the `tools/upstream-drift.sh` default,
+  `tools/README.md`, `docs/PORTING.md`, `COPYRIGHT` and the
+  `test_faults.c` comment path updated to v7.3. Verification:
+  `tools/upstream-drift.sh upstream` now exits 0 CLEAN (pin v7.3 vs
+  target v7.3, pristine copy matches byte-for-byte); `port-diff`
+  runs against the new pristine copy (new baseline `SUMMARY 27 2958
+  2039 12 2` — the self-test expectation and the §5.3 numbers above
+  were updated to match, and the self-test is 15/15 PASS again). The needs-work 16 (WOF 9,
+  runlist locking, $MFT repack, dynamic MFT tail, index root
+  relocation, native-symlink option, mrec_lock ABBA, resident iomap
+  reads) stay queued as design-first work for later rounds.
 
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/

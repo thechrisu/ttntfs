@@ -1838,7 +1838,7 @@ static void test_flush_fail(void)
 	 *
 	 * Where it used to be lost (finding 12, fixed 2026-09-14): core/vfs/
 	 * file.c and core/ntfs/super.c both called blkdev_issue_flush() with no
-	 * assignment, verbatim from upstream/linux-v7.1/fs/ntfs/. Here the call
+	 * assignment, verbatim from upstream/linux-v7.3/fs/ntfs/. Here the call
 	 * is ntfs_bdev_flush(), an F_FULLFSYNC whose errno has nowhere else to
 	 * go, so both call sites now keep the return.
 	 */

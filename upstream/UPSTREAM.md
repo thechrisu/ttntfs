@@ -4,7 +4,7 @@ Pristine copies. Never edit files here; the port lives in `core/`.
 
 | Path | Origin | Ref |
 |---|---|---|
-| `linux-v7.1/fs/ntfs/` | https://github.com/torvalds/linux `fs/ntfs` (the "ntfsplus" driver by Namjae Jeon, merged for 7.1) | tag `v7.1`, commit `8cd9520d35a6c38db6567e97dd93b1f11f185dc6` |
+| `linux-v7.3/fs/ntfs/` | https://github.com/torvalds/linux `fs/ntfs` (the "ntfsplus" driver by Namjae Jeon, merged for 7.1) | tag `v7.3`, commit `c03c1a14507dfaf8b856c2608f9ac216021fc222` |
 
 Refresh:
 

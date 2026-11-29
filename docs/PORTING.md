@@ -35,7 +35,7 @@ Nothing else was suitable:
   replay, and a design from 2006. (Still useful as ground truth for tests.)
 - Rust `ntfs` crate — read-only.
 
-Vendored pristine copy: `upstream/linux-v7.1/fs/ntfs/` (see `upstream/UPSTREAM.md`).
+Vendored pristine copy: `upstream/linux-v7.3/fs/ntfs/` (see `upstream/UPSTREAM.md`).
 
 ## 2. Dependency survey
 

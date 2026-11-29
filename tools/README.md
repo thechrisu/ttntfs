@@ -105,7 +105,7 @@ CI-stage-to-local-check mapping.
 
 Tier 0/1 files must stay diffable against upstream Linux `fs/ntfs`, so
 kernel fixes can be merged (design rule 1 in `docs/PORTING.md`). The pin
-(tag `v7.1`, commit in `upstream/UPSTREAM.md`) is the one source of truth.
+(tag `v7.3`, commit in `upstream/UPSTREAM.md`) is the one source of truth.
 
 ```sh
 tools/upstream-drift.sh port-diff                    # core/ntfs vs the pinned pristine copy; no network
