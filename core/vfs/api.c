@@ -365,6 +365,21 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	}
 	if (ia.ia_valid)
 		err = ntfs_vfs_setattr(vi, &ia, st);
+	/*
+	 * PORT (§2.2 ACL write path, docs/ACL-DESIGN.md §3.3): when
+	 * the setattr is journaled, allocate the rewritten SD inside
+	 * the transaction — snapshot $SDS, live-write the entry and
+	 * the indexes, flush the $SDS bytes, point the file's $SI at
+	 * the new id — and record it all in the carrier for the
+	 * finish to stage. Runs before the finish block takes
+	 * mrec_lock (the allocation takes it itself for the $SI
+	 * write). Fail-open: every allocation failure returns 0 with
+	 * nothing recorded, so the finish stages no $Secure records
+	 * and the SD is left stale, exactly the unjournaled outcome.
+	 */
+	if (st && (ia.ia_valid & ATTR_MODE) && !err)
+		ntfs_journal_setattr_sd_alloc(st, ni, ia.ia_mode & 0777,
+					      S_ISDIR(vi->i_mode));
 	if (st) {
 		/*
 		 * Stage the $SI/$EA/$FILE_NAME records from the live
@@ -395,17 +410,17 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 		mutex_unlock(&ni->mrec_lock);
 	}
 	/*
-	 * PORT (§2.2 ACL write path, docs/ACL-DESIGN.md §3.2): after the
-	 * journaled setattr has committed, allocate the rewritten SD in
-	 * $Secure and point the file's $SI at it, so Windows sees the
-	 * new DACL too. Runs after the transaction on purpose: the
-	 * allocation is unjournaled in commit C (the journal hook is
-	 * commit D), and it must not run inside the open transaction.
+	 * PORT (§2.2 ACL write path, docs/ACL-DESIGN.md §3.2): the
+	 * UNJOURNALED path only — when the setattr had no transaction
+	 * (st NULL), allocate the rewritten SD in $Secure after the
+	 * setattr, as commit C did. When st was set, the journaled
+	 * allocation above already ran (or failed open); running the
+	 * unjournaled one here too would only re-dedup to the same id.
 	 * Fail-open: the return is ignored — the $LXMOD write above
 	 * already records the mode, so any allocation failure leaves
 	 * the SD stale, never the mode wrong.
 	 */
-	if ((ia.ia_valid & ATTR_MODE) && !err)
+	if (!st && (ia.ia_valid & ATTR_MODE) && !err)
 		ntfs_sd_chmod_alloc(ni->vol, ni, ia.ia_mode & 0777,
 				    S_ISDIR(vi->i_mode));
 	inode_unlock(vi);

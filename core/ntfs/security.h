@@ -86,6 +86,58 @@ int ntfs_sd_rewrite_dacl(const void *sd, size_t len, bool is_dir,
 int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
 			unsigned int mode, bool is_dir);
 
+/* $Secure index names (globals in security.c): "$SDS", "$SDH", "$SII"
+ * as UTF-16LE, 4 code units each (the trailing NUL is not counted). */
+extern __le16 sds_name[], sdh_name[], sii_name[];
+
+/*
+ * ntfs_sd_chmod_prepare - first half of ntfs_sd_chmod_alloc: read the
+ * file's current security_id from its $SI, look its SD up in $SDS and
+ * rewrite it to @mode with ntfs_sd_rewrite_dacl().
+ *
+ * Returns 0 with *@old_id_out and a kvmalloc'd SD in *@new_sd_out
+ * (*@new_len_out bytes; the caller frees it with kvfree()), or a
+ * negative errno (fail-open for the caller: -ENODATA when the file has
+ * no $SI security_id, so no fresh SD is invented for it).
+ */
+int ntfs_sd_chmod_prepare(struct ntfs_volume *vol, struct ntfs_inode *ni,
+			  unsigned int mode, bool is_dir, u32 *old_id_out,
+			  u8 **new_sd_out, size_t *new_len_out);
+
+/*
+ * ntfs_sd_alloc_new - allocate (or dedup) @sd (@len bytes) in $Secure:
+ * dedup by byte compare, else append a new entry (both copies) and
+ * insert the $SII/$SDH entries. The new (or deduped) id is returned in
+ * *@id_out. The caller holds vol->secure_alloc_lock across the whole
+ * scan-alloc-write sequence.
+ *
+ * @flush_data flushes the written $SDS ranges to the device before
+ * returning (the journaled path's durability point: the entry bytes
+ * must be durable before the transaction commits, because no log
+ * record carries non-resident data). The unjournaled path passes
+ * false, keeping the sync=false convention. @sii_inserted_out and
+ * @sdh_inserted_out (both may be NULL) report whether each index
+ * entry was actually inserted (false when it was already present — a
+ * torn earlier attempt — so the journal stages only inserted entries;
+ * AddIndexEntryRoot inserts unconditionally and would duplicate one).
+ * @hash_out (may be NULL) returns the ntfs_security_hash of the SD,
+ * which the journal needs as the $SDH key.
+ */
+int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd, size_t len,
+		      bool flush_data, u32 *id_out, bool *sii_inserted_out,
+		      bool *sdh_inserted_out, u32 *hash_out);
+
+/*
+ * ntfs_si_security_id / ntfs_si_set_security_id - read/write the $SI
+ * security_id (v3 offset 52) of @ni's record, under its mrec_lock.
+ * The read fails -ENODATA when the $SI is absent, non-resident or
+ * shorter than the v3 security_id field (a driver-created file's
+ * v1.2 $SI). The write fails the same way and marks the record dirty
+ * on success.
+ */
+int ntfs_si_security_id(struct ntfs_inode *ni, u32 *id_out);
+int ntfs_si_set_security_id(struct ntfs_inode *ni, u32 id);
+
 /*
  * ntfs_sd_mode - the SD for a security_id, mapped to Unix mode bits.
  *

@@ -3353,6 +3353,586 @@ static void test_journaled_setattr_cut_points(void)
 	sweep_setattr_cut_points();
 }
 
+/* ---- §2.2 $Secure allocation ------------------------------------------ */
+
+/* The volume handle behind ntfscore.h's ntfs_volume_t
+ * (core/vfs/glue.h): its first two fields are sb and the core struct
+ * ntfs_volume *. Only the layout of those two fields is relied on.
+ * (The same shape as test_links.c / test_journal.c.) */
+struct ntfs_volume_handle_test {
+	struct super_block *sb;
+	struct ntfs_volume *vol;
+};
+
+/* §2.2 ACL test hook (security.c): the SD for a security_id, mapped
+ * to Unix mode bits. Declared here rather than including security.h:
+ * core/ntfs is NOT on this target's include path. Takes the core
+ * struct ntfs_volume *, NOT the ntfs_volume_t handle ntfs_mount()
+ * returns — callers must unwrap the handle first. */
+int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
+		 unsigned int *mode_out);
+
+/* The MFT number of a path, via ntfsinfo (mirrors test_links.c's
+ * sdmode_mftno). Used to patch the base file's $SI to 256. */
+static long sd_mftno(const char *path, const char *image)
+{
+	const char *info = getenv("NTFS_NTFSINFO");
+	char cmd[PATH_MAX * 2 + 256];
+	char line[64];
+	FILE *p;
+	long mftno = -1;
+
+	if (!info)
+		return -1;
+	snprintf(cmd, sizeof(cmd),
+		 "%s -F /%s %s 2>/dev/null | grep -m1 'Dumping Inode' | grep -oE '[0-9]+' | head -1",
+		 info, path, image);
+	p = popen(cmd, "r");
+	if (p && fgets(line, sizeof(line), p)) mftno = strtol(line, NULL, 10);
+	if (p) pclose(p);
+	return mftno;
+}
+
+/* The $Secure-allocation run: mount the base, chmod d/j.txt 0644 ->
+ * 0600 (mode only — the $LXMOD entry already exists, so the $EA
+ * value only changes in place and the transaction commits), sync,
+ * unmount. The write budget caps the run at @limit writes, so a cut
+ * point is a crash after exactly that many writes. */
+static long crash_run_sd_alloc_journaled(const char *path, long limit)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_attr sa;
+
+	dev = crash_bdev_open(path, LONG_MAX);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	write_count = 0;
+	write_limit = limit;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, "j.txt", &f) == 0) {
+				memset(&sa, 0, sizeof(sa));
+				sa.mode = 0100600;
+				ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return write_count;
+}
+
+/* The driver-side aftermath: mount READ-WRITE (so mode_of() does not
+ * strip the write bits — the $LXMOD mode discriminates old from new)
+ * and read the mode plus the $SDS modes for 256/258/259. Runs last
+ * per cut, after the second replay, so a mount that wrote anything
+ * cannot pollute the verdicts. */
+struct sd_aftermath {
+	bool mounts;
+	bool file_present;
+	uint32_t mode;
+	int rc_256, rc_258, rc_259;
+	unsigned int mode_256, mode_258, mode_259;
+};
+
+static struct sd_aftermath remount_sd(const char *path,
+				      const char *parent, const char *name)
+{
+	struct sd_aftermath a = { 0 };
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+
+	dev = ntfs_bdev_open_path(path, false);
+	if (!dev)
+		return a;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return a;
+	}
+	a.mounts = true;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		d = root;
+		if (parent && ntfs_lookup(root, parent, &d) != 0)
+			d = NULL;
+		if (d && ntfs_lookup(d, name, &f) == 0) {
+			struct ntfs_attr at;
+			struct ntfs_volume_handle_test *h =
+				(struct ntfs_volume_handle_test *)vol;
+
+			if (ntfs_getattr(f, &at) == 0) {
+				a.file_present = true;
+				a.mode = at.mode;
+			}
+			if (h->vol) {
+				a.rc_256 = ntfs_sd_mode(h->vol, 256, false,
+							&a.mode_256);
+				a.rc_258 = ntfs_sd_mode(h->vol, 258, false,
+							&a.mode_258);
+				a.rc_259 = ntfs_sd_mode(h->vol, 259, false,
+							&a.mode_259);
+			}
+			ntfs_inode_put(f);
+		}
+		if (d && d != root)
+			ntfs_inode_put(d);
+		if (root)
+			ntfs_inode_put(root);
+	}
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return a;
+}
+
+/* The raw-bytes aftermath: tools/mkfixtures/read_sdstate.py reads the
+ * file's $SI security_id, the $SDS entries for 256/258 (copy-1 offset
+ * and length) and the $SII/$SDH entry data offsets for 256/258, off
+ * the unmounted image. The indexes must point at the entry the scan
+ * finds — ntfsck does no security_id accounting, so only this
+ * agreement catches a dangling index entry. */
+struct sd_raw {
+	long si_id;
+	long sds_256_off, sds_256_len, sds_258_off, sds_258_len;
+	long sii_256_off, sii_258_off, sdh_256_off, sdh_258_off;
+};
+
+static int read_sdstate(const char *image, long mftno, struct sd_raw *out)
+{
+	const char *script = getenv("NTFS_READ_SDSTATE");
+	char cmd[PATH_MAX * 2 + 256];
+	char line[128];
+	FILE *p;
+
+	memset(out, 0, sizeof(*out));
+	out->si_id = -1;
+	out->sds_256_off = out->sds_258_off = -1;
+	out->sii_256_off = out->sii_258_off = -1;
+	out->sdh_256_off = out->sdh_258_off = -1;
+	if (!script || !*script)
+		return -1;
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 2>/dev/null",
+		 script, image, mftno);
+	p = popen(cmd, "r");
+	if (!p)
+		return -1;
+	while (fgets(line, sizeof(line), p)) {
+		char key[64];
+		long v;
+
+		if (sscanf(line, "%63[^=]=%ld", key, &v) != 2)
+			continue;
+		if (!strcmp(key, "si_id")) out->si_id = v;
+		else if (!strcmp(key, "sds_256_off")) out->sds_256_off = v;
+		else if (!strcmp(key, "sds_256_len")) out->sds_256_len = v;
+		else if (!strcmp(key, "sds_258_off")) out->sds_258_off = v;
+		else if (!strcmp(key, "sds_258_len")) out->sds_258_len = v;
+		else if (!strcmp(key, "sii_256_off")) out->sii_256_off = v;
+		else if (!strcmp(key, "sii_258_off")) out->sii_258_off = v;
+		else if (!strcmp(key, "sdh_256_off")) out->sdh_256_off = v;
+		else if (!strcmp(key, "sdh_258_off")) out->sdh_258_off = v;
+	}
+	return pclose(p) == 0 ? 0 : -1;
+}
+
+/* The $Secure-allocation sweep. Same shape as the setattr sweep, but
+ * the operation is a journaled chmod 0644 -> 0600 on a file patched
+ * to security_id 256: a cut before the commit must replay to the old
+ * side (mode 0644 via $LXMOD, $SI 256, SD 0440, no id 258 anywhere),
+ * a cut after it to the new side (mode 0600, $SI 258, SD 0600, the
+ * $SII/$SDH entries pointing at the $SDS entry the scan finds) —
+ * either way ntfsck-clean, and never a mix. A mix is the failure the
+ * durability work called out: $SI/$SII/$SDH redone while the $SDS
+ * bytes were still dirty would leave the new id live with a zeroed
+ * or stale entry, which ntfsck would not flag and only the raw
+ * $SDS/index agreement catches. */
+static void sweep_setattr_sd_alloc_cut_points(void)
+{
+	const char *py = getenv("NTFS_PATCH_SDMODE");
+	char base[1024], work[1024], probe[1024];
+	char cmd[PATH_MAX * 2 + 256];
+	const char *tag = "setattr-sd-alloc";
+	struct geometry g;
+	struct sd_aftermath old_a;
+	struct sd_raw old_r;
+	long total, cut, step, mftno;
+	int n_pre_bad = 0, n_post_bad = 0, n_old = 0, n_new = 0;
+	int rc;
+
+	scratch_path(base, sizeof(base), "sdsa-base");
+	scratch_path(work, sizeof(work), "sdsa-work");
+	scratch_path(probe, sizeof(probe), "sdsa-probe");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"NTFS_PATCH_SDMODE not set\n", tag);
+		return;
+	}
+	if (!getenv("NTFS_READ_SDSTATE")) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"NTFS_READ_SDSTATE not set\n", tag);
+		return;
+	}
+	if (make_base_with_sized_file_in_dir(base, 256 * 1024) != 0) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"ntfsck unavailable at '%s'\n", tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	/* Patch the base file's $SI to security_id 256, the way
+	 * Windows would on first touch. */
+	mftno = sd_mftno("d/j.txt", base);
+	if (mftno <= 0) {
+		FAILF("could not find the MFT number of d/j.txt\n");
+		unlink(base);
+		return;
+	}
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 256 >/dev/null 2>&1",
+		 py, base, mftno);
+	rc = system(cmd);
+	if (rc != 0) {
+		FAILF("patch_sdmode.py failed for d/j.txt (rc %d)\n", rc);
+		unlink(base);
+		return;
+	}
+	/* The uncrashed baseline must itself be clean, or every verdict
+	 * below is measuring the wrong thing. */
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"journaled base does not pass ntfsck; the cut-point "
+				"table below is not meaningful\n");
+	}
+	/* The old side, read off a probe copy so the base stays
+	 * untouched: mode 0644 ($LXMOD), $SI 256, SD 0440, no 258. */
+	if (copy_file(base, probe) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	old_a = remount_sd(probe, "d", "j.txt");
+	rc = read_sdstate(probe, mftno, &old_r);
+	unlink(probe);
+	if (!old_a.mounts || !old_a.file_present) {
+		FAILF("the base file is absent or the base does not mount\n");
+		unlink(base);
+		return;
+	}
+	if (old_a.mode != 0100644u || old_r.si_id != 256 ||
+	    old_a.rc_256 != 0 || old_a.mode_256 != 0440u ||
+	    old_a.rc_258 != -ENODATA || old_r.sds_258_off != -1 ||
+	    old_r.sii_258_off != -1 || old_r.sdh_258_off != -1 ||
+	    old_r.sds_256_off != 0 || old_r.sii_256_off != 0 ||
+	    old_r.sdh_256_off != 0 || rc != 0) {
+		FAILF("the base is not the all-old side (mode %o si %ld "
+		      "sd256 %d/%o sd258 %d sds258 %ld sii258 %ld sdh258 %ld "
+		      "sds256 %ld sii256 %ld sdh256 %ld read_rc %d)\n",
+		      old_a.mode, old_r.si_id, old_a.rc_256, old_a.mode_256,
+		      old_a.rc_258, old_r.sds_258_off, old_r.sii_258_off,
+		      old_r.sdh_258_off, old_r.sds_256_off,
+		      old_r.sii_256_off, old_r.sdh_256_off, rc);
+		unlink(base);
+		return;
+	}
+	if (copy_file(base, work) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	total = crash_run_sd_alloc_journaled(work, LONG_MAX);
+	if (getenv("NTFS_CRASH_KEEP_UNCRASHED")) {
+		char kept[1024];
+
+		snprintf(kept, sizeof(kept),
+			 "%s/ttntfs-crash-keep-%s-uncrashed.img", tmpdir, tag);
+		if (copy_file(work, kept) == 0)
+			fprintf(stderr, "  kept uncrashed image at %s\n", kept);
+	}
+	if (total <= 0) {
+		FAILF("journaled sd-alloc chmod made no writes\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+	/* The uncrashed run must itself land all-new, or the sweep
+	 * would be measuring a broken operation. */
+	{
+		struct sd_aftermath u_a = remount_sd(work, "d", "j.txt");
+		struct sd_raw u_r;
+
+		rc = read_sdstate(work, mftno, &u_r);
+		if (!u_a.mounts || u_a.mode != 0100600u ||
+		    u_r.si_id != 258 || u_a.rc_258 != 0 ||
+		    u_a.mode_258 != 0600u ||
+		    u_r.sds_258_off < 0 ||
+		    u_r.sii_258_off != u_r.sds_258_off ||
+		    u_r.sdh_258_off != u_r.sds_258_off || rc != 0) {
+			FAILF("the uncrashed run is not all-new (mode %o "
+			      "si %ld sd258 %d/%o sds258 %ld sii258 %ld "
+			      "sdh258 %ld read_rc %d)\n",
+			      u_a.mode, u_r.si_id, u_a.rc_258, u_a.mode_258,
+			      u_r.sds_258_off, u_r.sii_258_off,
+			      u_r.sdh_258_off, rc);
+			unlink(base);
+			unlink(work);
+			return;
+		}
+	}
+
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  mode/si/sd258\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+
+	/* Sample every write: the torn window is narrow, and a sparse
+	 * sweep can miss it entirely (the rename sweeps proved that). */
+	step = 1;
+	for (cut = 1; cut <= total; cut += step) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct sd_aftermath a;
+		struct sd_raw r;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		bool pre_bad, post_bad, is_old, is_new;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_sd_alloc_journaled(work, cut);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_CUT");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-cut-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept crashed image "
+							"at %s\n", kept);
+			}
+		}
+
+		/* The raw crash state, before replay touches it. */
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_REPLAYED");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-replayed-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept replayed image "
+							"at %s\n", kept);
+			}
+		}
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+			   (v_post != V_CLEAN) || (cov_post == 1);
+		if (post_bad)
+			n_post_bad++;
+
+		/* A second replay of the same image must be a no-op: the
+		 * first one marked the log clean. */
+		err_rep2 = replay_image(work, &an2);
+
+		/* The aftermath, driver-side and raw-side. The mode
+		 * comes from $LXMOD (read-write mount, so the write
+		 * bits survive); the SD side from $SI + $SDS + the
+		 * indexes. Old and new must agree across all of them.
+		 * Note the orphan: the $SDS entry bytes are flushed
+		 * BEFORE the commit (flush-before-commit), so a cut
+		 * after the flush but before the commit leaves the
+		 * entry durable yet unreferenced — $SI still 256, no
+		 * index entries. That is a valid old outcome, not a
+		 * torn one: nothing points at 258, and the next chmod
+		 * dedups the orphan. The bytes must still be the
+		 * correct new SD (0600) when present, never zeroed or
+		 * stale. */
+		a = remount_sd(work, "d", "j.txt");
+		rc = read_sdstate(work, mftno, &r);
+		{
+			bool sd258_orphan_ok =
+				(a.rc_258 == -ENODATA &&
+				 r.sds_258_off == -1) ||
+				(a.rc_258 == 0 && a.mode_258 == 0600u &&
+				 r.sds_258_off >= 0);
+			/* The mode is compared with the write bits masked
+			 * out. The probe mounts read-write to read the
+			 * $LXMOD mode, but a crashed-then-replayed volume
+			 * is still marked dirty — the crash run's clean
+			 * unmount, which clears VOLUME_IS_DIRTY, never
+			 * ran, and the replay does not clear the flag —
+			 * so the probe's mount legitimately falls back
+			 * to read-only (NTFS_RO_DIRTY) and mode_of()
+			 * strips the write bits. The strip only removes
+			 * write bits, which are set in both 0644 and
+			 * 0600, so the masked values (0444 old, 0400
+			 * new) still discriminate exactly, under either
+			 * mount. The exact $LXMOD value is pinned by
+			 * test_setattr_sd_alloc_journaled instead. */
+			unsigned int mode_nw = a.mode & 07777u & ~0222u;
+
+			is_old = a.file_present && mode_nw == 0444u &&
+				r.si_id == 256 &&
+				a.rc_256 == 0 && a.mode_256 == 0440u &&
+				a.rc_259 == -ENODATA &&
+				r.sii_258_off == -1 &&
+				r.sdh_258_off == -1 &&
+				r.sds_256_off == 0 && r.sii_256_off == 0 &&
+				r.sdh_256_off == 0 && rc == 0 &&
+				sd258_orphan_ok;
+			is_new = a.file_present && mode_nw == 0400u &&
+				r.si_id == 258 &&
+				a.rc_258 == 0 && a.mode_258 == 0600u &&
+				a.rc_256 == 0 && a.mode_256 == 0440u &&
+				a.rc_259 == -ENODATA &&
+				r.sds_258_off >= 0 &&
+				r.sii_258_off == r.sds_258_off &&
+				r.sdh_258_off == r.sds_258_off &&
+				r.sds_256_off == 0 && r.sii_256_off == 0 &&
+				r.sdh_256_off == 0 && rc == 0;
+		}
+		if (is_old)
+			n_old++;
+		else if (is_new)
+			n_new++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s %o/si%ld/sd%o\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a.mounts ? "yes" : "NO",
+		       a.mode, r.si_id, a.mode_258);
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+				tag, cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+				tag, cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+				tag, cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+				tag, cut, (unsigned long long)bad_ino,
+				(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!a.mounts || !a.file_present) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: the "
+					"volume no longer mounts or j.txt is "
+					"absent after replay\n",
+				tag, cut);
+		}
+		checks++;
+		if (a.file_present && !is_old && !is_new) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: j.txt "
+					"is %o/si%ld/sd256 %d/%o/sd258 %d/%o "
+					"after replay — neither all-old nor "
+					"all-new (sds258 %ld sii258 %ld "
+					"sdh258 %ld sds256 %ld read_rc %d); "
+					"the $SI/$LXMOD/$SDS/index sides "
+					"disagree\n",
+				tag, cut, a.mode, r.si_id,
+				a.rc_256, a.mode_256, a.rc_258, a.mode_258,
+				r.sds_258_off, r.sii_258_off,
+				r.sdh_258_off, r.sds_256_off, rc);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+				tag, cut, err_rep2, an2.records_redone,
+				an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+	printf("  %d cut points: %d inconsistent before replay, %d still bad "
+	       "after it; j.txt all-old %d times, all-new %d times\n",
+	       (int)((total + step - 1) / step), n_pre_bad, n_post_bad,
+	       n_old, n_new);
+
+	/*
+	 * The sweep has to bite before replay, or it proved nothing: if
+	 * every raw crash state was already clean, the write ordering alone
+	 * saved them all and the journal's undo/redo never ran. And after
+	 * replay nothing may remain bad — that is the per-cut verdict above,
+	 * counted here so the summary names it.
+	 */
+	checks++;
+	if (!n_pre_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: no cut point left the raw crash state "
+				"inconsistent before replay — the sweep did not "
+				"exercise the journal at all\n");
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d cut points are still bad after replay\n",
+			n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	printf("test_journaled_%s_cut_points\n", tag);
+}
+
+static void test_journaled_setattr_sd_alloc_cut_points(void)
+{
+	sweep_setattr_sd_alloc_cut_points();
+}
+
 /* ---- xattr ------------------------------------------------------------ */
 
 enum xattr_op {
@@ -6473,6 +7053,7 @@ int main(void)
 	test_journaled_truncate_shrink_cut_points();
 	test_journaled_truncate_extend_cut_points();
 	test_journaled_setattr_cut_points();
+	test_journaled_setattr_sd_alloc_cut_points();
 	test_journaled_xattr_create_small_cut_points();
 	test_journaled_xattr_create_big_cut_points();
 	test_journaled_xattr_replace_res_cut_points();

@@ -43,6 +43,7 @@
 #include "dir.h"
 #include "mft.h"
 #include "reparse.h"
+#include "security.h"
 #include "time.h"
 #include "journal.h"
 #include "../ntfs/runlist.h"
@@ -1992,6 +1993,25 @@ struct ntfs_journal_setattr {
 	/* The joined truncate's begin or stage failed: the resize is
 	 * unjournaled, so this transaction must not commit either. */
 	bool truncate_failed;
+	/* The $Secure half (commit D, §2.2 ACL write path): set by
+	 * ntfs_journal_setattr_sd_alloc when the chmod allocated a new
+	 * SD in $Secure, staged by the finish. The snapshot and the old
+	 * runlist describe $SDS as it stood before the allocation's
+	 * live writes; the finish compares them against the live
+	 * record and logs the net effect. */
+	bool sd_alloc_done;
+	u32 sd_old_id, sd_new_id, sd_hash;
+	bool sd_sii_inserted, sd_sdh_inserted;
+	struct mft_attr_snapshot sd_sds_snap;
+	struct runlist_element *sd_sds_old_rl;
+	size_t sd_sds_old_count;
+	/* $Secure's MFT record number, when the $Secure half staged
+	 * anything into it ($SDS sizes/pairs or an $SDH/$SII index
+	 * entry): the commit stamps its MR_LSN too, so the replay
+	 * skips the $Secure records — AddIndexEntryRoot is not
+	 * idempotent, the create class's reparse_mft_no pattern. 0
+	 * when the $Secure half staged nothing. */
+	u64 secure_mft_no;
 };
 
 int ntfs_journal_truncate_begin_in(struct ntfs_journal_setattr *st,
@@ -2607,6 +2627,10 @@ static void free_setattr_snapshot(struct ntfs_journal_setattr *st)
 		return;
 	kfree(st->ea_old);
 	st->ea_old = NULL;
+	free_snapshot(&st->sd_sds_snap);
+	kfree(st->sd_sds_old_rl);
+	st->sd_sds_old_rl = NULL;
+	st->sd_sds_old_count = 0;
 }
 
 /*
@@ -2666,6 +2690,16 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 	st->ea_old = NULL;
 	st->jt = NULL;
 	st->truncate_failed = false;
+	st->sd_alloc_done = false;
+	st->sd_old_id = 0;
+	st->sd_new_id = 0;
+	st->sd_hash = 0;
+	st->sd_sii_inserted = false;
+	st->sd_sdh_inserted = false;
+	st->sd_sds_snap.pairs = NULL;
+	st->sd_sds_old_rl = NULL;
+	st->sd_sds_old_count = 0;
+	st->secure_mft_no = 0;
 	/* The $SI snapshot is in-memory state: the mapped record
 	 * lags behind the log, and a mapped snapshot's undo would
 	 * restore the pre-previous state. */
@@ -2992,6 +3026,365 @@ static int stage_setattr_filename(struct ntfs_journal_setattr *st,
 	return err;
 }
 
+/*
+ * Find a $Secure index entry by key in @mrec's $INDEX_ROOT named @name:
+ * the key follows the 16-byte entry header. On success fills
+ * @attr_off_out (the $INDEX_ROOT's offset in the record), @entry_off_out
+ * (the entry's offset from the attribute record's start — the aoff the
+ * log records carry), @len_out and @entry_out (the entry itself, valid
+ * while @mrec stays mapped). Returns -ENOENT when the entry is not in
+ * the root (it lives in an $INDEX_ALLOCATION block, which this phase
+ * cannot describe) and -EINVAL on a corrupt index. The create_index
+ * pattern, with a key match instead of a file reference.
+ */
+static int find_secure_index_entry(const struct mft_record *mrec,
+				   const __le16 *name, u8 name_len,
+				   const void *key, u16 key_len,
+				   u16 *attr_off_out, u16 *entry_off_out,
+				   u32 *len_out,
+				   const struct index_entry **entry_out)
+{
+	const struct attr_record *a;
+	const struct index_root *ir;
+	const struct index_header *ih;
+	const u8 *value, *entries, *end;
+	const struct index_entry *e;
+	u16 attr_off = 0;
+
+	a = find_attr(mrec, AT_INDEX_ROOT, name, name_len, &attr_off);
+	if (!a || a->non_resident)
+		return -ENOENT;
+	value = (const u8 *)a +
+		le16_to_cpu(a->data.resident.value_offset);
+	ir = (const struct index_root *)value;
+	ih = &ir->index;
+	entries = (const u8 *)ih + le32_to_cpu(ih->entries_offset);
+	end = (const u8 *)ih + le32_to_cpu(ih->index_length);
+	if (entries < value ||
+	    end > value + le32_to_cpu(a->data.resident.value_length))
+		return -EINVAL;
+	for (e = (const struct index_entry *)entries;
+	     (const u8 *)e + 16 <= end;) {
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 16 || (const u8 *)e + elen > end)
+			return -EINVAL;
+		if (e->flags & INDEX_ENTRY_END)
+			break;
+		if (le16_to_cpu(e->key_length) == key_len &&
+		    elen >= 16 + key_len &&
+		    !memcmp((const u8 *)e + 16, key, key_len)) {
+			*attr_off_out = attr_off;
+			*entry_off_out = (u16)((const u8 *)e - (const u8 *)a);
+			*len_out = elen;
+			*entry_out = e;
+			return 0;
+		}
+		e = (const struct index_entry *)((const u8 *)e + elen);
+	}
+	/* Not in the root: the entry went to an $INDEX_ALLOCATION block,
+	 * which this phase cannot describe. */
+	return -ENOENT;
+}
+
+/*
+ * Stage one $Secure index entry's AddIndexEntryRoot record: find the
+ * entry by key in $Secure's $INDEX_ROOT (it was just inserted by the
+ * allocation's live writes) and log it. The entry bytes are copied
+ * out of the mapped record; the log carries them as the redo payload
+ * (the undo is a DeleteIndexEntryRoot of the same entry).
+ */
+static int stage_secure_index(struct ntfs_journal_setattr *st,
+			      const struct mft_record *sec_mrec,
+			      const __le16 *name,
+			      const void *key, u16 key_len,
+			      u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	u16 attr_off = 0, entry_off = 0;
+	u32 len = 0;
+	const struct index_entry *e = NULL;
+	u8 *copy;
+	int err;
+
+	err = find_secure_index_entry(sec_mrec, name, 4, key, key_len,
+				      &attr_off, &entry_off, &len, &e);
+	if (err)
+		return err;
+	copy = kmalloc(len, GFP_NOFS);
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, e, len);
+	err = ntfs_log_txn_add_index_root(st->t,
+					  st->vol->log_mft_data_attr,
+					  vcn, cluster_off, page_lcn,
+					  attr_off, entry_off,
+					  copy, len);
+	kfree(copy);
+	return err;
+}
+
+/*
+ * Stage the $SDS net effect: the mapping pairs, the sizes and the
+ * $Bitmap delta between the snapshot (taken before the allocation's
+ * live writes) and the live $Secure record now. The xattr ADS
+ * pattern for a named non-resident $DATA, without its $FILE_NAME
+ * part ($Secure's dup sizes do not change — $SDS is not $Secure's
+ * unnamed $DATA). In the common case the append fits inside the
+ * existing data_size and nothing stages.
+ */
+static int stage_secure_sds(struct ntfs_journal_setattr *st,
+			    const struct mft_record *sec_mrec,
+			    u64 vcn, u16 cluster_off, u64 page_lcn,
+			    bool *staged_out)
+{
+	struct ntfs_volume *vol = st->vol;
+	struct mft_attr_snapshot new_snap;
+	const struct attr_record *a;
+	u16 off = 0;
+	int err = 0;
+
+	*staged_out = false;
+	a = find_attr(sec_mrec, AT_DATA, sds_name, 4, &off);
+	if (!a || !a->non_resident)
+		return -ENOENT;
+	if (off != st->sd_sds_snap.attr_off)
+		return -ENOENT;
+	err = snapshot_mft_attr(sec_mrec, AT_DATA, sds_name, 4, &new_snap);
+	if (err)
+		return err;
+	/* A header change (flags, name or pairs offset moved) is not
+	 * describable here; abort to unjournaled rather than log a
+	 * half-described attribute — the xattr rule. */
+	if (new_snap.flags != st->sd_sds_snap.flags ||
+	    new_snap.name_off != st->sd_sds_snap.name_off ||
+	    new_snap.pairs_off != st->sd_sds_snap.pairs_off) {
+		err = -ENOENT;
+		goto out_free;
+	}
+	/* The mapping pairs first (redo order is extend the runs, then
+	 * the sizes that name them), then the sizes — the xattr order,
+	 * through the dedicated mapping-pairs op, not a raw
+	 * UpdateResidentValue on the pairs bytes. */
+	if (new_snap.pairs_len != st->sd_sds_snap.pairs_len ||
+	    memcmp(new_snap.pairs, st->sd_sds_snap.pairs,
+		   new_snap.pairs_len)) {
+		err = ntfs_log_txn_update_mapping_pairs(
+			st->t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			off, new_snap.pairs_off,
+			new_snap.flags, new_snap.name_off,
+			new_snap.pairs, new_snap.pairs_len,
+			st->sd_sds_snap.flags,
+			st->sd_sds_snap.name_off,
+			st->sd_sds_snap.pairs_off,
+			st->sd_sds_snap.pairs,
+			st->sd_sds_snap.pairs_len);
+		if (err)
+			goto out_free;
+		*staged_out = true;
+	}
+	if (new_snap.alloc != st->sd_sds_snap.alloc ||
+	    new_snap.valid != st->sd_sds_snap.valid ||
+	    new_snap.data != st->sd_sds_snap.data ||
+	    new_snap.total != st->sd_sds_snap.total) {
+		err = ntfs_log_txn_set_attr_sizes(
+			st->t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			off, new_snap.alloc, new_snap.valid,
+			new_snap.data, new_snap.total,
+			st->sd_sds_snap.alloc, st->sd_sds_snap.valid,
+			st->sd_sds_snap.data, st->sd_sds_snap.total);
+		if (err)
+			goto out_free;
+		*staged_out = true;
+	}
+	/* The $Bitmap delta last: the clusters the $SDS growth
+	 * allocated or freed, from the set difference of the run
+	 * lists (the truncate/xattr rule: lcn_ranges_sub returns
+	 * the range COUNT, never an error for a positive count). */
+	{
+		struct runlist_element *new_rl = NULL;
+		size_t new_count = 0, i;
+		struct lcn_range *freed = NULL, *allocd = NULL;
+
+		new_rl = ntfs_mapping_pairs_decompress(vol, a, NULL,
+						       &new_count);
+		if (IS_ERR(new_rl)) {
+			err = PTR_ERR(new_rl);
+			new_rl = NULL;
+			goto out_free;
+		}
+		freed = kmalloc_array(st->sd_sds_old_count + new_count,
+				      sizeof(*freed), GFP_NOFS);
+		allocd = kmalloc_array(st->sd_sds_old_count + new_count,
+				       sizeof(*allocd), GFP_NOFS);
+		if (!freed || !allocd) {
+			err = -ENOMEM;
+			goto out_rl;
+		}
+		{
+			int n_freed, n_allocd;
+
+			n_freed = lcn_ranges_sub(st->sd_sds_old_rl, new_rl,
+						 freed,
+						 st->sd_sds_old_count +
+							new_count);
+			n_allocd = lcn_ranges_sub(new_rl, st->sd_sds_old_rl,
+						  allocd,
+						  st->sd_sds_old_count +
+							new_count);
+			if (n_freed < 0 || n_allocd < 0) {
+				err = -ENOSPC;
+				goto out_rl;
+			}
+			for (i = 0; i < (size_t)n_freed && !err; i++)
+				err = stage_bitmap_range_txn(
+					vol, st->t, freed[i].lcn,
+					freed[i].len, false);
+			for (i = 0; i < (size_t)n_allocd && !err; i++)
+				err = stage_bitmap_range_txn(
+					vol, st->t, allocd[i].lcn,
+					allocd[i].len, true);
+			if (!err && (n_freed > 0 || n_allocd > 0))
+				*staged_out = true;
+		}
+out_rl:
+		kfree(freed);
+		kfree(allocd);
+		kvfree(new_rl);
+		if (err)
+			goto out_free;
+	}
+out_free:
+	free_snapshot(&new_snap);
+	return err;
+}
+
+/*
+ * Stage the $Secure half of a journaled chmod: the file's $SI
+ * security_id (a 4-byte UpdateResidentValue at value offset + 52,
+ * the create_si_flags pattern), the $SDS net effect, and one
+ * AddIndexEntryRoot per index entry the allocation actually
+ * inserted. Sets st->secure_mft_no when anything $Secure-side
+ * staged, so the commit stamps $Secure's record too. Returns
+ * -ENOENT when the $Secure half cannot be described (the $SI moved,
+ * the $SDS header moved, an entry went to an $INDEX_ALLOCATION
+ * block) — the caller then aborts the whole transaction and the
+ * chmod proceeds unjournaled, its live writes standing.
+ */
+static int stage_setattr_secure(struct ntfs_journal_setattr *st,
+				struct ntfs_inode *ni,
+				const struct mft_record *mrec,
+				u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	struct ntfs_volume *vol = st->vol;
+	struct ntfs_inode *sec_ni;
+	struct mft_record *sec_mrec;
+	const struct attr_record *si;
+	__le32 old_id, new_id;
+	u16 si_off = 0;
+	u64 sec_vcn, sec_page_lcn;
+	u16 sec_cluster_off;
+	bool staged_secure = false;
+	int err;
+
+	if (!st->sd_alloc_done)
+		return 0;
+	/* (1) The $SI security_id. The $SI must still sit where begin
+	 * found it and still be v3; anything else aborts. Stage only
+	 * on change — the caller only records a completed allocation,
+	 * and new != old there by construction, but check anyway. */
+	si = find_attr(mrec, AT_STANDARD_INFORMATION, NULL, 0, &si_off);
+	if (!si || si->non_resident || si_off != st->si_attr_off ||
+	    le16_to_cpu(si->data.resident.value_offset) !=
+		    st->si_value_off ||
+	    le32_to_cpu(si->data.resident.value_length) <
+		    offsetof(struct standard_information,
+			     ver.v3.security_id) + sizeof(__le32))
+		return -ENOENT;
+	if (st->sd_new_id == st->sd_old_id)
+		return 0;
+	old_id = cpu_to_le32(st->sd_old_id);
+	new_id = cpu_to_le32(st->sd_new_id);
+	err = ntfs_log_txn_update_resident(
+		st->t, vol->log_mft_data_attr,
+		vcn, cluster_off, page_lcn,
+		si_off,
+		le16_to_cpu(si->data.resident.value_offset) +
+			offsetof(struct standard_information,
+				 ver.v3.security_id),
+		&new_id, sizeof(new_id),
+		&old_id, sizeof(old_id));
+	if (err)
+		return err;
+	/* (2) + (3) live in $Secure's record: map it under its
+	 * mrec_lock, the create_reparse pattern (nested: the finish
+	 * holds the file's mrec_lock while this takes $Secure's). */
+	if (!vol->secure_ino)
+		return -ENOENT;
+	sec_ni = NTFS_I(vol->secure_ino);
+	mutex_lock_nested(&sec_ni->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	sec_mrec = map_mft_record(sec_ni);
+	if (IS_ERR(sec_mrec)) {
+		err = PTR_ERR(sec_mrec);
+		goto out_unlock;
+	}
+	err = mft_coords(vol, FILE_Secure, &sec_vcn, &sec_cluster_off,
+			 &sec_page_lcn);
+	if (err)
+		goto out_unmap;
+	err = stage_secure_sds(st, sec_mrec, sec_vcn, sec_cluster_off,
+			       sec_page_lcn, &staged_secure);
+	if (err)
+		goto out_unmap;
+	/* The two index inserts, $SDH FIRST: inserting into $SDH grows
+	 * its $INDEX_ROOT, which shifts the $SII attribute later in
+	 * $Secure's record ($SII moves 512 -> 560 on a fresh image).
+	 * The staged offsets are computed on the live record (after
+	 * both inserts), and the replay applies the records in log
+	 * order to the disk record — so the $SDH record must be applied
+	 * first, bringing the layout to the live state, before the
+	 * $SII record (whose record_off is the shifted 560) is
+	 * applied. Staged the other way round, the $SII record's
+	 * check_if_index_root reads entry bytes as an attribute header
+	 * and the analysis refuses the volume (-EINVAL, "AddIndexEntryRoot:
+	 * inconsistent") — found by the crash sweep, cuts 9-16. The
+	 * entry offsets WITHIN each attribute need no such care: an
+	 * insertion point is always an entry boundary in the disk
+	 * root, so check_if_root_index lands on it either way. */
+	if (st->sd_sdh_inserted) {
+		__le32 key[2];
+
+		key[0] = cpu_to_le32(st->sd_hash);
+		key[1] = cpu_to_le32(st->sd_new_id);
+		err = stage_secure_index(st, sec_mrec, sdh_name,
+					 key, sizeof(key),
+					 sec_vcn, sec_cluster_off,
+					 sec_page_lcn);
+		if (err)
+			goto out_unmap;
+		staged_secure = true;
+	}
+	if (st->sd_sii_inserted) {
+		__le32 key = cpu_to_le32(st->sd_new_id);
+
+		err = stage_secure_index(st, sec_mrec, sii_name,
+					 &key, sizeof(key),
+					 sec_vcn, sec_cluster_off,
+					 sec_page_lcn);
+		if (err)
+			goto out_unmap;
+		staged_secure = true;
+	}
+	if (staged_secure)
+		st->secure_mft_no = FILE_Secure;
+out_unmap:
+	unmap_mft_record(sec_ni);
+out_unlock:
+	mutex_unlock(&sec_ni->mrec_lock);
+	return err;
+}
+
 static int ntfs_journal_setattr_stage(struct ntfs_journal_setattr *st,
 				      struct ntfs_inode *ni,
 				      const struct mft_record *mrec)
@@ -3002,6 +3395,17 @@ static int ntfs_journal_setattr_stage(struct ntfs_journal_setattr *st,
 
 	err = mft_coords(st->vol, ni->mft_no, &vcn, &cluster_off,
 			 &page_lcn);
+	if (err)
+		return err;
+	/* The $Secure half first (the $SI security_id, the $SDS net
+	 * effect, the $SDH/$SII index entries), then $SI (times +
+	 * flags), then the $EA pair, then the parent's $FILE_NAME —
+	 * the $Secure records are independent of the file's own
+	 * records (different byte ranges, different MFT records), so
+	 * their order against them does not matter; first keeps the
+	 * log in the order the live writes happened. */
+	err = stage_setattr_secure(st, ni, mrec, vcn, cluster_off,
+				   page_lcn);
 	if (err)
 		return err;
 	/* $SI first (times + flags), then the $EA pair, then the
@@ -3043,6 +3447,29 @@ static int ntfs_journal_setattr_commit(struct ntfs_journal_setattr *st,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
+		/* The $Secure half staged records into $Secure's
+		 * record: stamp it too, or a post-commit flush +
+		 * crash would replay the AddIndexEntryRoot records
+		 * onto a record that already has them (they are not
+		 * idempotent) and duplicate the $SDH/$SII entries.
+		 * The $SDS pairs/sizes are absolute values and would
+		 * re-apply harmlessly, but the stamp covers them all.
+		 * A stamp failure marks the volume, as the file's
+		 * stamp failure does: the log is committed, but the
+		 * replay must not re-apply. */
+		if (!err && st->secure_mft_no) {
+			struct ntfs_inode *sec_ni =
+				NTFS_I(st->vol->secure_ino);
+
+			m = map_mft_record(sec_ni);
+			if (IS_ERR(m))
+				err = PTR_ERR(m);
+			else {
+				m->lsn = cpu_to_le64(last_lsn);
+				mark_mft_record_dirty(sec_ni);
+				unmap_mft_record(sec_ni);
+			}
+		}
 	}
 	atomic_dec(&st->vol->log_txn_open);
 	mutex_unlock(&st->vol->log_txn_lock);
@@ -3080,6 +3507,156 @@ int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 
 out_abort:
 	ntfs_journal_setattr_abort(st);
+	return 0;
+}
+
+/* Snapshot $SDS as it stands before the allocation's live writes:
+ * the $SDS attribute (sizes + pairs) from $Secure's mapped record,
+ * and the $SDS runlist from its attribute inode (the truncate
+ * snapshot's pattern — the runlist copy is what the $Bitmap delta
+ * at stage is computed against). The caller holds
+ * vol->secure_alloc_lock, so no other allocator can move $SDS under
+ * the snapshot. On failure the carrier holds nothing (the snapshot
+ * is freed) and the caller fails open. */
+static int sd_snapshot(struct ntfs_volume *vol,
+		       struct ntfs_journal_setattr *st)
+{
+	struct ntfs_inode *sec_ni;
+	struct mft_record *m;
+	struct inode *avi;
+	int err;
+
+	if (!vol->secure_ino)
+		return -ENODEV;
+	sec_ni = NTFS_I(vol->secure_ino);
+	m = map_mft_record(sec_ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = snapshot_mft_attr(m, AT_DATA, sds_name, 4, &st->sd_sds_snap);
+	unmap_mft_record(sec_ni);
+	if (err)
+		return err;
+	avi = ntfs_attr_iget(vol->secure_ino, AT_DATA, sds_name, 4);
+	if (IS_ERR(avi)) {
+		err = PTR_ERR(avi);
+		goto out_free_snap;
+	}
+	err = ntfs_attr_map_whole_runlist(NTFS_I(avi));
+	if (err)
+		goto out_iput;
+	{
+		struct runlist_element *rl;
+		size_t n = 0;
+
+		down_read(&NTFS_I(avi)->runlist.lock);
+		rl = NTFS_I(avi)->runlist.rl;
+		if (rl) {
+			while (rl[n].length)
+				n++;
+			n++; /* the length-0 terminator */
+			st->sd_sds_old_rl = kmalloc_array(n, sizeof(*rl),
+							  GFP_NOFS);
+			if (st->sd_sds_old_rl) {
+				memcpy(st->sd_sds_old_rl, rl,
+				       n * sizeof(*rl));
+				st->sd_sds_old_count = n;
+			}
+		}
+		up_read(&NTFS_I(avi)->runlist.lock);
+		if (!st->sd_sds_old_rl)
+			err = -ENOMEM;
+	}
+out_iput:
+	iput(avi);
+out_free_snap:
+	if (err)
+		free_snapshot(&st->sd_sds_snap);
+	return err;
+}
+
+/*
+ * ntfs_journal_setattr_sd_alloc - the $Secure half of a journaled
+ * chmod (docs/ACL-DESIGN.md §3.3): allocate the rewritten SD in
+ * $Secure and point the file's $SI at it, recording everything the
+ * finish needs to stage into the setattr transaction.
+ *
+ * Called from ntfs_setattr after ntfs_vfs_setattr returns and before
+ * the finish block takes the file's mrec_lock. The live writes are
+ * the same as the unjournaled ntfs_sd_chmod_alloc, plus the $SDS
+ * snapshot (before them) and the $SDS data flush (inside the
+ * allocation, before the index inserts): the entry bytes must be
+ * durable before the transaction commits, because no log record
+ * carries non-resident data.
+ *
+ * Every failure fails open and returns 0 with nothing recorded, so
+ * the finish stages no $Secure records and the chmod's SD is left
+ * stale — commit C's outcome. (A staging failure inside the finish
+ * aborts the whole transaction instead; this function never fails
+ * the setattr.) The live writes of a half-finished allocation stand
+ * (an orphaned $SDS entry, deduped on retry), never a half-staged
+ * transaction.
+ */
+int ntfs_journal_setattr_sd_alloc(struct ntfs_journal_setattr *st,
+				  struct ntfs_inode *ni,
+				  unsigned int mode, bool is_dir)
+{
+	struct ntfs_volume *vol = st->vol;
+	u32 old_id, new_id, hash;
+	bool sii_ins, sdh_ins;
+	u8 *new_sd = NULL;
+	size_t new_len = 0;
+	int err;
+
+	if (!st || !ni)
+		return -EINVAL;
+	err = ntfs_sd_chmod_prepare(vol, ni, mode, is_dir, &old_id,
+				    &new_sd, &new_len);
+	if (err)
+		return 0;
+	/* Serialize the whole snapshot-alloc-write sequence: two
+	 * concurrent chmods must not scan the same max id, and the
+	 * $SDS snapshot must not move between the snapshot and the
+	 * stage (the stage runs later, in the finish, but the live
+	 * writes are all inside this lock, so the snapshot still
+	 * describes them). The $SI update is per-file (the chmod path
+	 * already holds the file's inode_lock) and runs inside this
+	 * lock here — unlike commit C, where it ran after. Lock order:
+	 * secure_alloc_lock -> mrec_lock; nothing takes them in the
+	 * reverse order (the unjournaled path takes them
+	 * sequentially, never nested). */
+	mutex_lock(&vol->secure_alloc_lock);
+	err = sd_snapshot(vol, st);
+	if (err)
+		goto out_unlock;
+	err = ntfs_sd_alloc_new(vol, new_sd, new_len, true, &new_id,
+				&sii_ins, &sdh_ins, &hash);
+	if (err)
+		goto out_free_snap;
+	kvfree(new_sd);
+	new_sd = NULL;
+	if (new_id == old_id)
+		goto out_free_snap;
+	err = ntfs_si_set_security_id(ni, new_id);
+	if (err)
+		goto out_free_snap;
+	mark_inode_dirty(VFS_I(ni));
+	st->sd_old_id = old_id;
+	st->sd_new_id = new_id;
+	st->sd_hash = hash;
+	st->sd_sii_inserted = sii_ins;
+	st->sd_sdh_inserted = sdh_ins;
+	st->sd_alloc_done = true;
+	mutex_unlock(&vol->secure_alloc_lock);
+	return 0;
+
+out_free_snap:
+	free_snapshot(&st->sd_sds_snap);
+	kfree(st->sd_sds_old_rl);
+	st->sd_sds_old_rl = NULL;
+	st->sd_sds_old_count = 0;
+out_unlock:
+	mutex_unlock(&vol->secure_alloc_lock);
+	kvfree(new_sd);
 	return 0;
 }
 

@@ -229,7 +229,7 @@ if(NTFS_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
   add_test(NAME crash COMMAND test_crash)
   set_tests_properties(crash PROPERTIES
-    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_reparse.py")
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_reparse.py;NTFS_PATCH_SDMODE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_sdmode.py;NTFS_READ_SDSTATE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/read_sdstate.py")
 
   # Journal: the create path writes one transaction to $LogFile, and
   # replaying the dirty snapshot converges (Phase 2, docs/JOURNAL-DESIGN.md
@@ -243,7 +243,7 @@ if(NTFS_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
   add_test(NAME journal COMMAND test_journal)
   set_tests_properties(journal PROPERTIES
-    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_PATCH_SDMODE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_sdmode.py")
 
   # Large directories: the index B-tree. Nothing exercised a directory past a
   # handful of entries, so ntfs_ib_split(), ntfs_ir_reparent(),

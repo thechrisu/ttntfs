@@ -563,6 +563,20 @@ int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 				struct ntfs_inode *ni,
 				const struct mft_record *mrec);
 
+/* The $Secure half of a journaled chmod (Phase 3, §2.2 commit D):
+ * allocate the rewritten SD in $Secure and point the file's $SI at
+ * it, recording everything the finish needs to stage (old/new id
+ * and hash, which index entries were inserted, the $SDS snapshot
+ * and old runlist). Called from ntfs_setattr after ntfs_vfs_setattr
+ * returns and before the finish block takes the file's mrec_lock.
+ * Every failure fails open and returns 0 with nothing recorded, so
+ * the finish stages no $Secure records; a staging failure inside
+ * the finish aborts the whole transaction instead. Never fails the
+ * setattr. */
+int ntfs_journal_setattr_sd_alloc(struct ntfs_journal_setattr *st,
+				  struct ntfs_inode *ni,
+				  unsigned int mode, bool is_dir);
+
 /* ---- Xattr (Phase 3, sixth class) ---------------------------------------
  *
  * One transaction per ntfs_setxattr / ntfs_removexattr call (the ADS

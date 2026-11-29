@@ -1492,7 +1492,7 @@ no longer creates attribute inodes for metadata files in the first
 place ($Volume's empty $DATA, $MFT, $LogFile, $UpCase are all ruled out
 by the record-level size check).
 
-### 2.2 No ACL / security-descriptor mapping — open, read path live, DACL rewrite + `$Secure` allocation landed (2026-11-29, round 37)
+### 2.2 No ACL / security-descriptor mapping — open, read path live, write path v2 landed (2026-11-29, round 37)
 Permissions are effectively ignored (`noowners` semantics, SIDs
 preserved, nothing enforced). Paragon and Tuxera map NTFS ACLs to
 Unix permissions. Decide the mapping first; the v1 stance is recorded
@@ -1516,13 +1516,11 @@ fails the inode load. NULL DACL → `0777`; empty DACL deliberately
 falls back to today's behaviour (fail-open, recorded limitation —
 locking users out is the worse failure). Write path (chmod → DACL
 rewrite + `$Secure` allocation + `$SDH`/`$SII` updates): the DACL
-rewrite is landed (round 37, commit 3 below) and the `$Secure`
-allocation is landed (round 37, commit 4 below — unjournaled; the
-allocation runs after the journaled setattr commits); the journal
-hook is designed (`docs/ACL-DESIGN.md` §3.3) but NOT implemented —
-it needs new journal builders for the `$SI` `security_id` change
-and the `$SDS` / index updates, which belong to the journal line.
-Enabling `CONFIG_NTFS_FS_POSIX_ACL` is a separate WSL-interop
+rewrite is landed (round 37, commit 3 below), the `$Secure`
+allocation is landed (round 37, commit 4 below), and the journal
+hook is landed (round 37, commit 5 below) — one transaction per
+chmod, crash contract before commit → old mode everywhere, after
+commit → new mode everywhere. Enabling `CONFIG_NTFS_FS_POSIX_ACL` is a separate WSL-interop
 decision, not part of SD mapping (FSKit never calls
 `get_acl`/`set_acl`).
 
@@ -1616,8 +1614,76 @@ chmodded to 0600, `$LXMOD` stripped, remounted — reads 0600 from
 the new id 258; a second file sharing the original SD dedups to
 the same id, no 259; a file with no SD is the fail-open control;
 `ntfsck` clean) and by the doubled `test_sd.c` sweep (shared-SID
-shape × all 512 modes × file/dir). Still to land: the journal
-hook (commit D) — design in `docs/ACL-DESIGN.md` §3.3.
+shape × all 512 modes × file/dir).
+
+Wiring, commit 5 (2026-11-29, round 37): the journal hook landed
+(`core/vfs/journal.c`: `ntfs_journal_setattr_sd_alloc()`, called
+from `ntfs_setattr` after `ntfs_vfs_setattr` and before the finish
+block; `core/vfs/journal.h`; `core/vfs/api.c` wiring, with the
+commit-C unjournaled hook now gated on `!st`). One transaction per
+chmod: the allocation does the same live writes as commit 4, plus
+a `$SDS` snapshot taken before them and a `$SDS` data flush
+(`filemap_write_and_wait_range` over the written ranges — no log
+record carries non-resident data, and `LOP_UpdateNonresidentValue`
+has no writer API, so flush-before-commit is the durability point;
+same class as the compressed-write precedent, with the
+volatile-device-cache barrier caveat recorded in
+`docs/ACL-DESIGN.md` §3.3), and records the outcome in the carrier
+for the finish to stage: `$SI` 52..56 as a 4-byte
+`UpdateResidentValue`; `$SDS` pairs → `UpdateMappingPairs`,
+sizes → `SetNewAttributeSizes`, `$Bitmap` delta via
+`lcn_ranges_sub`; one `AddIndexEntryRoot` per index entry actually
+inserted (a present entry is looked up first, never re-staged);
+`MR_LSN` stamped into `$Secure`'s record too (`secure_mft_no`).
+Order matters: `$SDH` is staged before `$SII`, because the `$SDH`
+insert grows its root and shifts the `$SII` attribute — staged the
+other way round, the `$SII` record's live-computed offset does not
+match the disk record and the analysis refuses the volume
+(`-EINVAL`); found by the crash sweep, cuts 9-16, fixed by the
+swap.
+Staging runs in the finish, so a staging failure aborts the whole
+transaction and no `secure_failed` flag was needed; an allocation
+failure fails open with nothing recorded. Lock order is
+`inode_lock` → `log_txn_lock` → `secure_alloc_lock` → `mrec_lock`.
+Shared refactor: `ntfs_sd_chmod_prepare` + `ntfs_sd_alloc_new`
+(with `flush_data` and inserted/hash out-params) serve both the
+journaled and the unjournaled paths. Known limitation found while
+testing: the setattr EA stage aborts the whole transaction when the
+`$EA` value LENGTH changes, so a chmod on a file whose `$EA` pair
+is present-but-empty (e.g. after the `$LXMOD` strip) loses the
+journaling for that chmod — the mode stays correct via `$LXMOD`
+and the SD is still allocated live, only the commit is lost; the
+common cases (pair present, pair absent) commit. Also resolved:
+the commit-C `$SDS` data_size question — a fresh mkntfs `$SDS`
+has data_size 0x400FC, the fixture's is 0x41000, and the "driver
+reported 0x40178" was the initialized size after the append.
+Pinned by `test_setattr_sd_alloc_journaled` in
+`core/tests/test_journal.c` (walk: Open, `$SI`-52..56 redo 258 /
+undo 256, `$SDS` sizes 0x400FC → 0x40178, `$SDH`/`$SII`
+`AddIndexEntryRoot` with keys hash+258 and 258, `$EA`, Commit,
+Forget; replay 0 redone; `ntfs_sd_mode(258)` == 0600, 259 ==
+`-ENODATA`; second replay no-op — with a sacrificial utimens
+first, because the remount leaves the log writer uncheckpointed
+and the first commit retires its own records from the walk;
+test_journal 2614 checks, 0 failures) and by
+`sweep_setattr_sd_alloc_cut_points` in `core/tests/test_crash.c`
+(step 1, 36 cut points: 2 inconsistent before replay, 0 still bad
+after it; all-old 14 times, all-new 22 times; per cut after replay
+the outcome is all-old or all-new
+across mode, `$SI` id, `$SDS` mode and the raw `$SDS`/`$SII`/`$SDH`
+agreement read by `tools/mkfixtures/read_sdstate.py` — the only
+check that catches a dangling index entry, which ntfsck would not
+flag). Two findings from that sweep, both fixed in the test /
+staging, not the driver: an orphaned `$SDS` entry for 258 is a
+valid old outcome (flush-before-commit makes the bytes durable
+before the commit; unreferenced is harmless, deduped on retry),
+and the probe compares the mode with write bits masked out (a
+crashed-then-replayed volume stays dirty-flagged, so the probe's
+read-write mount falls back to read-only on the cuts where the
+unmount's flag-clear had not landed — see `docs/ACL-DESIGN.md`
+§3.3). The §2.2 write path v2 is landed; what remains of §2.2 is
+the read-path follow-ups in `docs/ACL-DESIGN.md` §5 (SD blobs in
+the fuzz corpus) and the `CONFIG_NTFS_FS_POSIX_ACL` decision.
 
 ### 2.3 No TRIM for SSDs — open, re-examine (2026-11-26)
 Was blocked: no FSKit path to issue discards. Reopened by the

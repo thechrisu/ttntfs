@@ -180,6 +180,17 @@ struct ntfs_volume;
 extern int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol,
 					     uint32_t n);
 
+/* §2.2 ACL test hooks (security.c / ea.c): the SD for a
+ * security_id, mapped to Unix mode bits, and the $LXMOD strip.
+ * Declared here rather than including security.h: core/ntfs is NOT
+ * on this target's include path (see the time.h note in
+ * test_links.c). ntfs_sd_mode takes the core struct ntfs_volume *,
+ * NOT the ntfs_volume_t handle ntfs_mount() returns — callers must
+ * unwrap the handle first
+ * (((struct ntfs_volume_handle_test *)vol)->vol). */
+int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
+		 unsigned int *mode_out);
+
 /* The volume handle behind ntfscore.h's ntfs_volume_t
  * (core/vfs/glue.h): its first two fields are sb and the core struct
  * ntfs_volume *. Only the layout of those two fields is relied on. */
@@ -216,6 +227,16 @@ static int failures, checks;
 		fprintf(stderr, "FAIL %s:%d: %s == %lld, want %lld\n",	\
 			__FILE__, __LINE__, #a,				\
 			(long long)(a), (long long)(b));		\
+	}								\
+} while (0)
+
+#define CHECK_MSG(cond, ...) do {					\
+	checks++;							\
+	if (!(cond)) {							\
+		failures++;						\
+		fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);	\
+		fprintf(stderr, __VA_ARGS__);				\
+		fprintf(stderr, "\n");					\
 	}								\
 } while (0)
 
@@ -409,6 +430,15 @@ struct rec_seen {
 	 * scans nothing. */
 	int ads_create_hits;
 	uint64_t ads_create_lsn;
+	/* AddIndexEntryRoot: the entry key bytes (the index_entry
+	 * header is 16 bytes, the key at +16), up to 8 bytes, for the
+	 * first two such records, plus the count. The $SII key is the
+	 * le32 security_id, the $SDH key the le32 hash + le32 id. */
+	int add_index_root_count;
+	uint8_t add_key[2][8];
+	uint16_t add_key_len[2];
+	uint64_t add_vcn[2];
+	uint64_t add_lsn[2];
 	/* UpdateResidentValue whose payload is an ADS value: the redo
 	 * and undo bytes, up to 64 each (a resident replace). The last
 	 * such record wins. The $SI 36-byte record, the 4-byte $SI
@@ -806,6 +836,29 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)pu[0x32] << 16) |
 			((uint32_t)pu[0x33] << 24);
 		s->fnupd_lsn = r->lsn;
+	}
+	/* AddIndexEntryRoot: the entry image is the redo payload (the
+	 * 16-byte index_entry header, then the key at +16; key_length
+	 * at +10). Capture the key bytes of the first two, and the
+	 * count — a chmod that stages both $SII and $SDH writes two. */
+	if (r->redo_op == LOP_AddIndexEntryRoot && r->redo &&
+	    r->redo_len >= 20) {
+		int k = s->add_index_root_count;
+		const uint8_t *p = r->redo;
+
+		if (k < 2) {
+			uint16_t kl = (uint16_t)p[10] |
+				((uint16_t)p[11] << 8);
+
+			if (kl > 8)
+				kl = 8;
+			if (16 + kl <= (size_t)r->redo_len)
+				memcpy(s->add_key[k], p + 16, kl);
+			s->add_key_len[k] = kl;
+			s->add_vcn[k] = r->target_vcn;
+			s->add_lsn[k] = r->lsn;
+		}
+		s->add_index_root_count++;
 	}
 	if (r->redo_op == LOP_SetNewAttributeSizes && r->redo && r->redo_len >= NAS_SIZE &&
 	    r->undo && r->undo_len >= NAS_SIZE) {
@@ -4056,6 +4109,319 @@ static void test_setattr_journaled(void)
 }
 
 /* ---- 16. SIZE + MODE in one call is one transaction --------------------- */
+
+/*
+ * The §2.2 write path's journal hook (docs/ACL-DESIGN.md §3.3). A
+ * file patched to security_id 256 (SD mode 0440) is chmodded 0644
+ * -> 0600: the driver must allocate the rewritten SD in $Secure
+ * (new id 258) INSIDE the setattr transaction — the $SI 52..56
+ * UpdateResidentValue plus the $SII/$SDH AddIndexEntryRoot records
+ * — and ntfs_sd_mode(258) must read 0600 afterwards. The file
+ * keeps its $LXMOD (0644) on purpose: stripping it would leave an
+ * empty $EA pair, and the chmod's $LXMOD write would then grow the
+ * $EA value — a length change the setattr EA stage cannot describe,
+ * so the whole transaction would abort (the documented -ENOENT
+ * fallback; the strip case is covered by test_sd_alloc). The walk
+ * pins the record sequence (found by scanning back from the last
+ * Commit: the create's records may or may not still be live,
+ * depending on checkpointing across the remount); the replay is a
+ * no-op (everything was flushed by the sync); a second replay is a
+ * no-op too. Without the hook the walk holds no $SI-52..56 record
+ * and no $Secure AddIndexEntryRoot records, and ntfs_sd_mode(258)
+ * fails — the allocation never happened.
+ */
+static void test_setattr_sd_alloc_journaled(void)
+{
+	const char *py = getenv("NTFS_PATCH_SDMODE");
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	char cmd[PATH_MAX * 2 + 256];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr at;
+	struct ntfs_attr sa;
+	struct ntfs_volume_handle_test *h;
+	uint64_t ino = 0;
+	unsigned int sd_mode = 0;
+	int err, rc, i, c;
+
+	printf("test_setattr_sd_alloc_journaled\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_setattr_sd_alloc_journaled: NTFS_PATCH_SDMODE not set\n");
+		return;
+	}
+	scratch_path(orig, sizeof(orig), "sdajorig");
+	scratch_path(snap, sizeof(snap), "sdajsnap");
+	scratch_path(snap1, sizeof(snap1), "sdajsnap1");
+	scratch_path(snap2, sizeof(snap2), "sdajsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_setattr_sd_alloc_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	/* NO $LXMOD strip here, deliberately: the strip leaves an
+	 * empty $EA pair, and the chmod's $LXMOD write then GROWS
+	 * the $EA value — which the setattr EA stage cannot describe
+	 * (length change aborts the whole transaction, -ENOENT).
+	 * The strip case is covered by test_sd_alloc (test_links),
+	 * where the abort is invisible and the live writes stand.
+	 * Here the file keeps its $LXMOD (0644), so the chmod only
+	 * rewrites the mode bytes in place (same $EA length) and the
+	 * transaction commits. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	dev = NULL;
+
+	/* Patch $SI to security_id 256, the way Windows would on
+	 * first touch. ino is the file's MFT number. */
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %llu 256 >/dev/null 2>&1",
+		 py, orig, (unsigned long long)ino);
+	rc = system(cmd);
+	CHECK_MSG(rc == 0, "patch_sdmode.py failed for j.txt (rc %d)", rc);
+	if (rc) { unlink(orig); return; }
+
+	/* Remount and verify the premise: the file still reads 0644
+	 * (its $LXMOD masks the SD), but the SD itself is 0440 —
+	 * checked directly, since $LXMOD wins in mode_of(). */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_volume_root(vol, &root);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	err = ntfs_lookup(root, "sub", &d);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	err = ntfs_lookup(d, "j.txt", &f);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	CHECK(ntfs_getattr(f, &at) == 0);
+	CHECK_MSG((at.mode & 07777) == 0644,
+		  "j.txt mode %o, expected 0644 ($LXMOD masks the SD)",
+		  at.mode & 07777);
+	h = (struct ntfs_volume_handle_test *)vol;
+	CHECK(h->vol != NULL);
+	if (h->vol) {
+		CHECK_EQ(ntfs_sd_mode(h->vol, 256, false, &sd_mode), 0);
+		CHECK_EQ(sd_mode, 0440u);
+	}
+
+	/* A sacrificial journaled setattr (utimens) first: the remount
+	 * leaves the log writer uncheckpointed, so the FIRST commit
+	 * checkpoints and retires its own records from the walk
+	 * (logfile_write.c: the commit checkpoints when
+	 * !checkpointed). The utimens takes that first commit; the
+	 * chmod below is the second commit, so its records stay in
+	 * the walk. It touches no mode and no SD. */
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME);
+	CHECK_EQ(err, 0);
+
+	/* chmod 0440 -> 0600: the journaled $Secure allocation. */
+	memset(&sa, 0, sizeof(sa));
+	sa.mode = 0100600;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	dev = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: find the chmod's transaction by scanning back
+	 * from the last Commit. Its shape is Open + $SI-52..56 +
+	 * $SDS SetNewAttributeSizes + $SDH AddIndexEntryRoot +
+	 * $SII AddIndexEntryRoot + $EA UpdateResidentValue + Commit
+	 * + Forget, then the sync's DeleteDirtyClusters records.
+	 * The $SDS sizes record is the copy-2 write landing past the
+	 * fresh image's data_size (0x400FC): the entry at 0x40100
+	 * grows it to 0x40178 (entry length 120).
+	 * There is deliberately NO $SI-36 and NO $FILE_NAME record:
+	 * a mode-only chmod changes no times, and the READONLY flag
+	 * does not move (0644 -> 0600 both leave it clear), so
+	 * stage_si_36 and stage_filename_dup skip the identical
+	 * values — the utimens' transaction shows the same skip for
+	 * $FILE_NAME. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	c = -1;
+	for (i = s.n - 1; i >= 0; i--) {
+		if (s.redo_op[i] == LOP_CommitTransaction) {
+			c = i;
+			break;
+		}
+	}
+	CHECK_MSG(c >= 6, "no chmod Commit in the walk (n=%d)", s.n);
+	if (c >= 6) {
+		CHECK_EQ(s.redo_op[c], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[c - 1], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[c - 2], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[c - 3], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[c - 4], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[c - 5], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[c - 6], LOP_OpenNonresidentAttribute);
+		/* target_attr is the open-attribute-table offset
+		 * (logfile_layout.h) — its absolute value varies with
+		 * the table's history, but every record in this
+		 * transaction targets the same open, $MFT:$DATA. */
+		for (i = c - 6; i <= c - 1; i++)
+			CHECK_EQ(s.target_attr[i], s.target_attr[c - 6]);
+		CHECK_EQ(s.redo_op[c + 1], LOP_ForgetTransaction);
+		/* The $SI 52..56 record: redo 258, undo 256 — the
+		 * only 4-byte UpdateResidentValue in this txn. */
+		CHECK_EQ(s.res_redo, 258u);
+		CHECK_EQ(s.res_undo, 256u);
+		CHECK_EQ(s.res_lsn, s.lsn[c - 5]);
+		/* The $EA record carries the new $LXMOD. */
+		CHECK_EQ(s.ea_lxmod_redo, 0100600u);
+		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
+		CHECK_EQ(s.ea_lsn, s.lsn[c - 1]);
+		/* Both index entries target $Secure's record, not
+		 * the file's: their vcn matches the $SDS sizes
+		 * record's and differs from the $SI record's. */
+		CHECK_EQ(s.add_index_root_count, 2);
+		CHECK(s.add_vcn[0] == s.add_vcn[1]);
+		CHECK(s.add_vcn[0] == s.target_vcn[c - 4]);
+		CHECK(s.add_vcn[0] != s.target_vcn[c - 5]);
+		CHECK_EQ(s.add_lsn[0], s.lsn[c - 3]);
+		CHECK_EQ(s.add_lsn[1], s.lsn[c - 2]);
+		/* $SDH first (key = le32 hash + le32 258), $SII second
+		 * (key = le32 258): the $SDH insert grows its root and
+		 * shifts the $SII attribute, so the $SDH record must be
+		 * applied first for the $SII record's live-computed
+		 * offset to match (docs/ACL-DESIGN.md §3.3). */
+		CHECK_EQ(s.add_key_len[0], 8u);
+		CHECK_EQ((uint32_t)s.add_key[0][4] |
+			 ((uint32_t)s.add_key[0][5] << 8) |
+			 ((uint32_t)s.add_key[0][6] << 16) |
+			 ((uint32_t)s.add_key[0][7] << 24), 258u);
+		CHECK_EQ(s.add_key_len[1], 4u);
+		CHECK_EQ((uint32_t)s.add_key[1][0] |
+			 ((uint32_t)s.add_key[1][1] << 8) |
+			 ((uint32_t)s.add_key[1][2] << 16) |
+			 ((uint32_t)s.add_key[1][3] << 24), 258u);
+		/* The $SDS sizes record: the only SetNewAttributeSizes
+		 * in the walk. A fresh mkntfs $SDS has data_size
+		 * 0x400FC (end of the last entry); the copy-2 write at
+		 * 0x40100 grows it to 0x40178 (entry length 120). */
+		CHECK_EQ(s.sizes_count, 1);
+		CHECK_EQ(s.sizes_lsn, s.lsn[c - 4]);
+		CHECK_EQ(s.sizes_redo_data, 0x40178u);
+		CHECK_EQ(s.sizes_undo_data, 0x400FCu);
+		/* No $SI-36 and no $FILE_NAME anywhere in the walk:
+		 * the only 36-byte record is the utimens', which
+		 * predates the chmod's Open, and no UpdateFileNameRoot
+		 * was captured at all. */
+		CHECK(s.si_lsn < s.lsn[c - 6]);
+		CHECK_EQ(s.fnupd_lsn, 0u);
+		/* The tail after the Forget is only the sync's
+		 * DeleteDirtyClusters records. */
+		for (i = c + 2; i < s.n; i++)
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+	}
+
+	/* Replay copy 1: nothing redoes — the sync flushed the $MFT
+	 * folios and the $SDS folios, so the flush notification
+	 * retired the chmod's dirty pages. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	/* Remount the replayed image: the mode comes back 0600 from
+	 * the new SD, ntfs_sd_mode(258) == 0600, and no id 259 was
+	 * minted. */
+	dev = ntfs_bdev_open_path(snap1, false);
+	CHECK(dev != NULL);
+	if (!dev) goto out_cleanup;
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); goto out_cleanup; }
+	err = ntfs_volume_root(vol, &root);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	err = ntfs_lookup(root, "sub", &d);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	err = ntfs_lookup(d, "j.txt", &f);
+	CHECK_EQ(err, 0);
+	if (err) goto out_unmount;
+	CHECK(ntfs_getattr(f, &at) == 0);
+	CHECK_MSG((at.mode & 07777) == 0600,
+		  "j.txt mode %o, expected 0600 (SD 258)", at.mode & 07777);
+	h = (struct ntfs_volume_handle_test *)vol;
+	CHECK(h->vol != NULL);
+	if (h->vol) {
+		CHECK_EQ(ntfs_sd_mode(h->vol, 258, false, &sd_mode), 0);
+		CHECK_EQ(sd_mode, 0600u);
+		CHECK_EQ(ntfs_sd_mode(h->vol, 259, false, &sd_mode),
+			 -ENODATA);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	dev = NULL;
+
+	/* A second replay of the same dirty snapshot redoes the same
+	 * zero records: replay is idempotent. ntfsck is clean. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+out_cleanup:
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out_unmount:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	goto out_cleanup;
+}
 
 static void test_setattr_size_joins(void)
 {
@@ -8046,6 +8412,7 @@ int main(void)
 	test_cwrite_append_journaled();
 	test_cwrite_convert_unjournaled();
 	test_setattr_journaled();
+	test_setattr_sd_alloc_journaled();
 	test_setattr_size_joins();
 	test_setattr_in_root_unjournaled();
 	test_xattr_create_journaled();

@@ -1,10 +1,10 @@
 # ACL / security-descriptor mapping — design (stream B, §2.2)
 
 Written 2026-11-27, stream B. Status: v1 (read path) live since
-round 34; §3.1 (DACL rewrite) landed round 37; §3.2 (`$Secure`
-allocation) and §3.3 (journal hook) designed, not yet implemented.
-This doc decides the mapping before any code lands, because the
-wrong mapping locks users out of their own files or silently
+round 34; §3.1 (DACL rewrite), §3.2 (`$Secure` allocation) and §3.3
+(journal hook) all landed round 37 — the §2.2 write path v2 is
+complete. This doc decides the mapping before any code lands, because
+the wrong mapping locks users out of their own files or silently
 grants access Windows denies.
 
 ## 0. The finding that decides everything: FSKit has no ACL surface
@@ -334,24 +334,173 @@ it.
   `$SI` is NOT set, so the orphaned `$SDS` entry is reused by
   the next chmod for the same mode.
 
-### 3.3 Journal hook (planned)
+### 3.3 Journal hook — `ntfs_journal_setattr_sd_alloc()` (landed round 37)
 
-One transaction per chmod, joining the setattr class: `$LXMOD`
-via the existing `stage_setattr_ea`; a NEW `UpdateResidentValue`
-for the `$SI` bytes 52..56 (`security_id` — the setattr class's
-36-byte snapshot does not reach it); the `$SI` v1→v3 growth via
-the `UpdateResidentValue` length-change path (proven by the xattr
-class for `$EA`). The `$SDS` append uses the extend-class staging
-(`UpdateMappingPairs` + `SetNewAttributeSizes` + `$Bitmap`
-records) on `$Secure`'s record. `$SDH`/`$SII` use
-`AddIndexEntryRoot` when the entry lands in the root; `-ENOENT`
-(block spill) aborts the `$Secure` half and the chmod proceeds
-`$LXMOD`-only (the established pattern, `core/vfs/journal.c`).
-Multi-record transaction (file + `$Secure`), same as the create
-class; `MR_LSN` stamping follows the create class. Crash
-contract: before commit → old mode everywhere; after commit →
-new mode everywhere (the `$LXMOD` write and the SD rewrite are
-ONE transaction). Second replay no-op.
+One transaction per chmod, joining the setattr class
+(`core/vfs/journal.c`, `core/vfs/api.c`):
+
+- `ntfs_setattr` calls `ntfs_journal_setattr_sd_alloc(st, ni, mode,
+  is_dir)` after `ntfs_vfs_setattr` returns and before the finish
+  block takes the file's `mrec_lock` — only when the setattr is
+  journaled (`st != NULL`), the mode changed and `vfs_setattr`
+  succeeded. When `st == NULL` the unjournaled
+  `ntfs_sd_chmod_alloc` runs after the finish block, exactly as in
+  commit C. The allocation does the same live writes as commit C
+  (rewrite, `$SDS` append, `$SII`/`$SDH` inserts, `$SI` write),
+  plus a `$SDS` snapshot taken BEFORE the live writes and a `$SDS`
+  data flush (below), and records everything the finish needs to
+  stage in the carrier (`sd_alloc_done`, `sd_old_id`, `sd_new_id`,
+  `sd_hash`, `sd_sii_inserted`, `sd_sdh_inserted`, `sd_sds_snap`,
+  `sd_sds_old_rl`/`sd_sds_old_count`, `secure_mft_no` — all
+  initialised at begin; kmalloc does not zero).
+- Staging runs in the finish, from the carrier — so no
+  `secure_failed` flag is needed: a staging failure aborts the
+  whole transaction like the truncate pattern, and the live writes
+  stand (an orphaned `$SDS` entry, deduped on retry), never a
+  half-staged transaction. A failure inside the allocation function
+  itself fails open and returns 0 with nothing recorded, so the
+  finish stages no `$Secure` records and the chmod's SD is left
+  stale — commit C's outcome.
+- `$SI` bytes 52..56 (`security_id` — the setattr class's 36-byte
+  snapshot does not reach it): a 4-byte `UpdateResidentValue` via
+  `ntfs_log_txn_update_resident`, the `create_si_flags` pattern
+  (`journal.c`), verified against `st->si_attr_off` /
+  `st->si_value_off` with value_length ≥ 56; staged only on change.
+  No `$SI` v1→v3 growth: a file with no `$SI` security_id mints
+  nothing (fail open, `$LXMOD` only) — the growth sketched in the
+  plan was dropped, the `$SI` record is only touched when it
+  already carries an id.
+- `$SDS` delta (only when the append moved it): the snapshot is
+  `$Secure`'s `$SDS` attribute (`snapshot_mft_attr` on `$Secure`'s
+  mapped record, the xattr ADS pattern) plus the `$SDS` runlist
+  copied from its attribute inode (the truncate pattern). At stage
+  the live attribute is compared against the snapshot: a header
+  change (flags, name or pairs offset) aborts with `-ENOENT` (the
+  xattr rule); pairs → `UpdateMappingPairs`, then sizes →
+  `SetNewAttributeSizes`, then the `$Bitmap` delta via
+  `lcn_ranges_sub` on the decompressed runlists +
+  `stage_bitmap_range_txn`. No `$FILE_NAME` part (`$Secure`'s dup
+  sizes do not change — `$SDS` is not `$Secure`'s unnamed `$DATA`).
+- `$SDH`/`$SII`: one `AddIndexEntryRoot` per entry ACTUALLY
+  inserted — `ntfs_sd_index_insert_one` reports inserted vs
+  already-present, because `AddIndexEntryRoot` inserts
+  unconditionally and staging a present entry would duplicate it
+  on replay. The entry is found by a linear walk of the
+  `$INDEX_ROOT` (`find_secure_index_entry`, key bytes at offset 16,
+  the `ntfs_journal_create_index` pattern). `-ENOENT` (block spill)
+  aborts the `$Secure` half and the whole transaction with it.
+  ORDER MATTERS: `$SDH` is staged before `$SII`. Inserting into
+  `$SDH` grows its `$INDEX_ROOT`, which shifts the `$SII` attribute
+  later in `$Secure`'s record (`$SII` moves 512 -> 560 on a fresh
+  image), and the staged offsets are computed on the live record
+  (after both inserts). The replay applies the records in log order
+  to the disk record, so the `$SDH` record must be applied first,
+  bringing the layout to the live state, before the `$SII` record
+  (whose `record_off` is the shifted 560). Staged the other way
+  round, the `$SII` record's `check_if_index_root` reads entry
+  bytes as an attribute header and the analysis refuses the volume
+  (`-EINVAL`, "AddIndexEntryRoot: inconsistent") — found by the
+  crash sweep, cuts 9-16. The entry offsets WITHIN each attribute
+  need no such care: an insertion point is always an entry boundary
+  in the disk root, so `check_if_root_index` lands on it either
+  way. General rule for any transaction that inserts into two
+  roots in one record: stage the earlier attribute's insert first.
+- Commit stamps `MR_LSN` into `$Secure`'s record too
+  (`secure_mft_no`, the create txn's `reparse_mft_no` pattern):
+  `AddIndexEntryRoot` is not idempotent, so the replay's per-record
+  skip check needs the stamp. `$SDS` pairs/sizes are absolute
+  values (idempotent) but the stamp covers them all.
+- `$SDS` entry-bytes durability (Option A, flush-before-commit): no
+  log record carries non-resident data — `LOP_UpdateNonresidentValue`
+  (0x08) does carry it on replay, but no writer API exists for it
+  and building one is out of scope for this commit. So
+  `ntfs_sd_alloc_new(..., flush_data=true)` calls
+  `filemap_write_and_wait_range` on the `$SDS` attribute inode's
+  mapping over the written ranges after the writes, before the
+  index inserts (only dirty folios are written, so the 256 KiB gap
+  costs nothing; a flush failure fails the allocation, fail-open).
+  Crash contract: commit ⇒ entry bytes durable ⇒ replayed state
+  genuinely all-new; cut before the flush ⇒ commit never happens ⇒
+  replay undoes to all-old. Cost: one synchronous writeback per
+  chmod; no log-format change. Caveat: relies on pwrite-level
+  ordering (the log `append()` is synchronous); on a real
+  volatile-cache disk a `ntfs_bdev_flush` barrier between the
+  `$SDS` writeback and the commit append would be needed for the
+  same guarantee — same class as the compressed-write precedent,
+  recorded as a known limitation.
+- Lock order: `inode_lock` (held by `api.c`) → `log_txn_lock`
+  (held by the setattr begin for the whole txn) →
+  `secure_alloc_lock` → `$Secure` `mrec_lock` / file `mrec_lock`.
+  The allocation takes `mrec_lock` while `log_txn_lock` is held —
+  consistent with the setattr order. `secure_alloc_lock` nests
+  inside `log_txn_lock`; nothing takes `log_txn_lock` while holding
+  `secure_alloc_lock`. The stage takes `$Secure`'s `mrec_lock`
+  nested (`NTFS_EXTEND_MUTEX_PARENT`, the create-reparse shape)
+  while the finish holds the file's.
+- Refactor shared by both paths: `ntfs_sd_chmod_prepare` (read id,
+  lookup old SD, rewrite — the first half of the old alloc) and
+  `ntfs_sd_alloc_new` (second half, now with `flush_data` and
+  `inserted`/`hash` out-params). The unjournaled path calls them
+  with `flush_data=false`.
+- Known limitation, found while testing: the setattr EA stage
+  aborts the whole transaction (`-ENOENT`) when the `$EA` value
+  LENGTH changes. A chmod on a file whose `$EA` pair is
+  present-but-empty (e.g. after the `$LXMOD` strip) grows the `$EA`
+  value, so that chmod's transaction aborts and the SD allocation
+  is unjournaled (commit-C outcome: the mode is still correct via
+  `$LXMOD`, the SD is still allocated live, only the journaling is
+  lost). The common cases commit: `$LXMOD` present (in-place
+  update, same length) or the `$EA` pair absent (`CreateAttribute`
+  ×2). The abort is the documented safe fallback, not a bug — but
+  it means the journal hook does not cover the empty-`$EA`-pair
+  case. (`test_sd_alloc` exercises that case through the
+  unjournaled path; the journal test keeps `$LXMOD` for this
+  reason.)
+- Also observed while testing: a mode-only chmod stages no
+  `$SI`-36 and no `$FILE_NAME` record — `stage_si_36` and
+  `stage_filename_dup` skip identical values, and a mode-only chmod
+  changes no times and the READONLY flag does not move.
+- `$SDS` size note (resolves the commit-C open question): a fresh
+  mkntfs `$SDS` has data_size 0x400FC (end of the last entry); the
+  fixture's is 0x41000. The "driver reported 0x40178" seen in commit
+  C was the INITIALIZED size after appending entry 258 (0x40100 +
+  120), not data_size.
+- Tests: `test_setattr_sd_alloc_journaled` (`core/tests/
+  test_journal.c`) pins the record sequence — Open, `$SI`-52..56,
+  `$SDS` `SetNewAttributeSizes` (0x400FC → 0x40178), `$SII` +
+  `$SDH` `AddIndexEntryRoot` (keys le32 258 and le32 hash + le32
+  258, both targeting `$Secure`'s record), `$EA`, Commit, Forget;
+  replay 0 redone; remount mode 0600 with `ntfs_sd_mode(258)` ==
+  0600 and 259 == `-ENODATA`; second replay no-op. The walk needs
+  a sacrificial utimens first: the remount leaves the log writer
+  uncheckpointed, so the first commit checkpoints and retires its
+  own records from the walk. `sweep_setattr_sd_alloc_cut_points`
+  (`core/tests/test_crash.c`, step 1) pins the crash contract per
+  cut: after replay the outcome is all-old (mode 0644, `$SI` 256,
+  SD 0440, no 258 anywhere) or all-new (mode 0600, `$SI` 258, SD
+  0600, `$SII`/`$SDH` data offsets equal to the `$SDS` entry offset
+  the scan finds), with `tools/mkfixtures/read_sdstate.py` reading
+  the raw bytes off the unmounted image — the only check that
+  catches a dangling index entry, which ntfsck would not flag.
+
+Crash contract: before commit → old mode everywhere; after commit →
+new mode everywhere (the `$LXMOD` write and the SD rewrite are ONE
+transaction, when the transaction commits — see the empty-`$EA`-pair
+limitation above). Second replay no-op.
+
+Probe note (test-only, not a driver bug): the crash sweep's probe
+mounts read-write to read the `$LXMOD` mode, but a crashed-then-
+replayed volume is still marked dirty — the crash run's clean
+unmount, which clears `VOLUME_IS_DIRTY`, never ran, and the replay
+does not clear the flag — so the probe's mount legitimately falls
+back to read-only (`NTFS_RO_DIRTY`) and `mode_of()` strips the
+write bits on the cuts where the unmount's flag-clear write had not
+yet landed. The sweep compares the mode with the write bits masked
+out (0444 old, 0400 new), which still discriminates exactly. Whether
+the replay (or the mount, after a successful replay) should clear
+`VOLUME_IS_DIRTY` is a pre-existing mount/recovery question, not a
+§2.2 one — a crashed volume staying read-only until chkdsk is the
+conservative behavior, and changing it belongs to the journal line.
 
 ACL-sets note: `CONFIG_NTFS_FS_POSIX_ACL` is not defined in this
 port, so `ntfs_set_acl_ex` is compiled out and there is no live

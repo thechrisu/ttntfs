@@ -1044,7 +1044,7 @@ static u32 ntfs_security_hash(const u8 *sd, size_t len)
  * is 0, or another negative errno on lookup failure. The caller holds
  * no locks; the record is mapped here under mrec_lock.
  */
-static int ntfs_si_security_id(struct ntfs_inode *ni, u32 *id_out)
+int ntfs_si_security_id(struct ntfs_inode *ni, u32 *id_out)
 {
 	struct mft_record *mrec;
 	struct ntfs_attr_search_ctx *ctx;
@@ -1095,7 +1095,7 @@ out_unlock:
  * (the caller mints nothing for such a file). Marks the record dirty
  * and the inode dirty; writeback carries it to disk.
  */
-static int ntfs_si_set_security_id(struct ntfs_inode *ni, u32 id)
+int ntfs_si_set_security_id(struct ntfs_inode *ni, u32 id)
 {
 	struct mft_record *mrec;
 	struct ntfs_attr_search_ctx *ctx;
@@ -1432,12 +1432,15 @@ static void ntfs_sd_build_sdh(u8 *buf, u32 hash, u32 id, u64 offs,
  * never did, so the latent mismatch never fired there.
  */
 static int ntfs_sd_index_insert_one(struct ntfs_volume *vol,
-				    __le16 *name, struct index_entry *ie)
+				    __le16 *name, struct index_entry *ie,
+				    bool *inserted_out)
 {
 	struct inode *ir_vi;
 	struct ntfs_index_context *icx;
 	int err;
 
+	if (inserted_out)
+		*inserted_out = false;
 	ir_vi = ntfs_attr_iget(vol->secure_ino, AT_INDEX_ROOT, name, 4);
 	if (IS_ERR(ir_vi))
 		return PTR_ERR(ir_vi);
@@ -1474,6 +1477,8 @@ static int ntfs_sd_index_insert_one(struct ntfs_volume *vol,
 	mutex_unlock(&NTFS_I(vol->secure_ino)->mrec_lock);
 	ntfs_index_ctx_put(icx);
 	iput(ir_vi);
+	if (!err && inserted_out)
+		*inserted_out = true;
 	return err;
 }
 
@@ -1483,10 +1488,18 @@ static int ntfs_sd_index_insert_one(struct ntfs_volume *vol,
  * The new (or deduped) id is returned in *@id_out. The caller holds
  * vol->secure_alloc_lock across the whole scan-alloc-write sequence;
  * see ntfs_sd_chmod_alloc() for why. Returns 0, or a negative errno
- * (fail-open for the caller).
+ * (fail-open for the caller). When @flush_data is true the written
+ * $SDS ranges are flushed to the device before the index inserts
+ * (the journaled path's durability point: the entry bytes must be
+ * durable before the transaction commits, because no log record
+ * carries non-resident data). @sii_inserted_out / @sdh_inserted_out
+ * (either may be NULL) report whether each index entry was actually
+ * inserted (false when it was already present).
  */
-static int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
-			     size_t len, u32 *id_out)
+int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
+		      size_t len, bool flush_data, u32 *id_out,
+		      bool *sii_inserted_out, bool *sdh_inserted_out,
+		      u32 *hash_out)
 {
 	struct inode *avi;
 	s64 data_size;
@@ -1496,6 +1509,10 @@ static int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
 	int err;
 	u8 sii[40], sdh[48];
 
+	if (sii_inserted_out)
+		*sii_inserted_out = false;
+	if (sdh_inserted_out)
+		*sdh_inserted_out = false;
 	if (!vol->secure_ino)
 		return -ENODEV;
 	avi = ntfs_attr_iget(vol->secure_ino, AT_DATA, sds_name, 4);
@@ -1507,6 +1524,8 @@ static int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
 	if (err)
 		goto out_iput;
 	hash = ntfs_security_hash(sd, len);
+	if (hash_out)
+		*hash_out = hash;
 	entry_len = sizeof(struct sds_entry) + len;
 	if (found_id) {
 		/* Dedup hit: the SD is already in $SDS. Heal copy 2
@@ -1550,14 +1569,34 @@ static int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
 		if (err)
 			goto out_iput;
 	}
+	/*
+	 * The journaled path's durability point: the entry bytes (both
+	 * copies, plus any stuffed block, all inside [offs, offs +
+	 * 0x40000 + entry_len)) must reach the device before the
+	 * transaction commits — the log carries the $SI id and the
+	 * index entries, but no record carries non-resident data.
+	 * filemap_write_and_wait_range only writes dirty folios, so
+	 * the 256 KiB gap between the copies costs nothing. A flush
+	 * failure fails the allocation (fail-open: the entry is
+	 * orphaned and deduped on retry).
+	 */
+	if (flush_data) {
+		err = filemap_write_and_wait_range(
+			avi->i_mapping, offs,
+			offs + NTFS_SDS_BLOCK + entry_len - 1);
+		if (err)
+			goto out_iput;
+	}
 	ntfs_sd_build_sii(sii, hash, new_id, (u64)offs, entry_len);
 	err = ntfs_sd_index_insert_one(vol, sii_name,
-				       (struct index_entry *)sii);
+				       (struct index_entry *)sii,
+				       sii_inserted_out);
 	if (err)
 		goto out_iput;
 	ntfs_sd_build_sdh(sdh, hash, new_id, (u64)offs, entry_len);
 	err = ntfs_sd_index_insert_one(vol, sdh_name,
-				       (struct index_entry *)sdh);
+				       (struct index_entry *)sdh,
+				       sdh_inserted_out);
 	if (err)
 		goto out_iput;
 	*id_out = new_id;
@@ -1567,15 +1606,16 @@ out_iput:
 	return err;
 }
 
-int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
-			unsigned int mode, bool is_dir)
+int ntfs_sd_chmod_prepare(struct ntfs_volume *vol, struct ntfs_inode *ni,
+			  unsigned int mode, bool is_dir, u32 *old_id_out,
+			  u8 **new_sd_out, size_t *new_len_out)
 {
-	u32 old_id, new_id;
+	u32 old_id;
 	u8 *old_sd, *new_sd;
 	size_t old_len, new_len;
 	int err;
 
-	if (!vol || !ni)
+	if (!vol || !ni || !old_id_out || !new_sd_out || !new_len_out)
 		return -EINVAL;
 	if (mode > 0777)
 		return -EINVAL;
@@ -1592,6 +1632,24 @@ int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
 	kvfree(old_sd);
 	if (err)
 		return err;
+	*old_id_out = old_id;
+	*new_sd_out = new_sd;
+	*new_len_out = new_len;
+	return 0;
+}
+
+int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
+			unsigned int mode, bool is_dir)
+{
+	u32 old_id, new_id;
+	u8 *new_sd;
+	size_t new_len;
+	int err;
+
+	err = ntfs_sd_chmod_prepare(vol, ni, mode, is_dir, &old_id,
+				    &new_sd, &new_len);
+	if (err)
+		return err;
 	/*
 	 * Serialize the whole scan-alloc-write sequence: two concurrent
 	 * chmods must not scan the same max id and append over each
@@ -1600,7 +1658,8 @@ int ntfs_sd_chmod_alloc(struct ntfs_volume *vol, struct ntfs_inode *ni,
 	 * this lock; only the shared $SDS/$SDH/$SII state is inside.
 	 */
 	mutex_lock(&vol->secure_alloc_lock);
-	err = ntfs_sd_alloc_new(vol, new_sd, new_len, &new_id);
+	err = ntfs_sd_alloc_new(vol, new_sd, new_len, false, &new_id,
+				NULL, NULL, NULL);
 	mutex_unlock(&vol->secure_alloc_lock);
 	if (err) {
 		kvfree(new_sd);
