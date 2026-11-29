@@ -3556,6 +3556,24 @@ Porting progress (one commit per item, in the order above):
   relocation, native-symlink option, mrec_lock ABBA, resident iomap
   reads) stay queued as design-first work for later rounds.
 
+- 2026-11-29: upstream `0e89ccc` landed (round 39, commit 1 of 3):
+  Mount Read-Write Anyway. `NTFS_MOUNT_CLEAR_DIRTY` (bit 11) clears
+  `VOLUME_IS_DIRTY` in memory before the read-only ladder, which now
+  checks the dirty flag last, so `NTFS_RO_DIRTY` means it is the only
+  reason; the flag is written to disk only once the volume is
+  read-write, and restored in memory when anything else keeps it
+  read-only. `0xc026` (chkdsk's flag, unfinished Windows work) still
+  blocks, and replay still runs first. Tests: `test_mount` 354/0
+  (was 266) — the four new clear-dirty tests, including the
+  mirror-mismatch refusal case, which the fork's load flags as
+  `NTFS_RO_ERRORS` (the round-38 test-time confirmation, resolved in
+  the good direction). App side: one-shot `pendingDirtyClear` request
+  behind the destructive confirmation, menu offered only for
+  `dirtyBlocked` volumes. Tally over 38 now: 17 landed + 1 landed
+  (partial), 6 already-covered, 5 needs-work, 7 not-applicable,
+  0 port, 2 with (both tied to `0e89ccc`, landing in this round's
+  commits 2–3).
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
