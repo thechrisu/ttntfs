@@ -1851,8 +1851,16 @@ static void ntfs_put_super(struct super_block *sb)
 	 * skipped and the next mount replays the log instead of trusting
 	 * it. The flag clear and its re-commits below are unjournaled,
 	 * exactly as before Phase 2, and land after the close.
+	 *
+	 * PORT (finding 33): close only on the no-errors path. On a volume
+	 * an error took read-only, the teardown has set shutdown and the
+	 * unmount must write nothing but $Volume's record; a clean close
+	 * writes $LogFile's restart pages. The abandon below then frees the
+	 * writer with no device write, so the log stays open and the next
+	 * mount replays it, instead of trusting a clean close over a volume
+	 * that is being left dirty.
 	 */
-	if (vol->log_handle) {
+	if (vol->log_handle && !NVolErrors(vol)) {
 		struct ntfs_log_handle *h = vol->log_handle;
 
 		vol->log_handle = NULL;
@@ -1998,9 +2006,20 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 	 * already guard the clear on NVolErrors, sync_fs must too,
 	 * or any sync() on a volume that recorded an error marks it
 	 * clean and it never runs recovery.
+	 *
+	 * PORT (finding 33, U23): with errors the flag is set, not merely
+	 * left alone: the sync that comes before put_super at unmount, or
+	 * any earlier one, must persist it, so Windows runs chkdsk. Mainline
+	 * no longer clears the flag in a sync at all, and persists it while
+	 * NVolErrors() is set; the port takes the second half, and clears it
+	 * as before without errors.
 	 */
-	if (!NVolErrors(vol) &&
-	    ntfs_clear_volume_flags(vol, VOLUME_IS_DIRTY)) {
+	if (NVolErrors(vol)) {
+		if (ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY)) {
+			ntfs_warning(sb, "Failed to set dirty bit in volume information flags.  Run chkdsk.");
+			err = -EIO;
+		}
+	} else if (ntfs_clear_volume_flags(vol, VOLUME_IS_DIRTY)) {
 		ntfs_warning(sb, "Failed to clear dirty bit in volume information flags.  Run chkdsk.");
 		err = -EIO;
 	}

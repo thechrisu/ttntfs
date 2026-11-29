@@ -1156,11 +1156,12 @@ on a fresh mount, so that record cannot be mapped. The update then fails inside
 `ntfsck -n` was clean after all three. It does not compare a compressed size
 with the run list (U22), so the cases that can break that check it themselves.
 The read-only volume did not keep the hole off the disk. `ntfs_unmount()`
-skips its own sync on a read-only volume, but `ntfs_glue_teardown()` then
-calls `sync_filesystem()`, and the platform's, unlike Linux's, does not return
-early for one: it writes every dirty inode, the file's record included, and
-`ntfs_sync_fs()` clears `VOLUME_IS_DIRTY`. That is an issue of its own, not
-fixed here (see below).
+skipped its own sync on a read-only volume, but `ntfs_glue_teardown()` then
+called `sync_filesystem()`, and the platform's, unlike Linux's, did not return
+early for one: it wrote every dirty inode, the file's record included, and
+`ntfs_sync_fs()` cleared `VOLUME_IS_DIRTY`. That was an issue of its own,
+fixed as finding 33: now nothing but `VOLUME_IS_DIRTY` reaches the disk at
+that unmount.
 
 The fix is `ntfs_write_cb_swap()`. The old block's runs are swapped for the new
 ones in memory (`ntfs_rl_punch_hole()`, then `ntfs_runlists_merge()`), and the
@@ -1172,8 +1173,8 @@ freed only once the new runs are recorded, and any failure before that gives
 the new clusters back. If writing the old pairs back fails too, the record may
 map either set of runs or part of one. Then neither set is freed, a leak
 rather than clusters that another file can take while a record maps them.
-`NVolSetErrors()` flags the volume too, but only in memory: the sync at
-unmount clears `VOLUME_IS_DIRTY` all the same (the third open item below). The
+`NVolSetErrors()` flags the volume too, and since finding 33 and U23 that
+reaches the disk as `VOLUME_IS_DIRTY`, so Windows runs chkdsk. The
 U7 punch goes through the same function, with no new runs. `attrib.c` is
 unchanged. `PORT:` comments.
 
@@ -1188,7 +1189,9 @@ above. The rewrite must fail with `-EIO`, and the device must have refused a
 read of `$MFT`, or the case tested nothing. Then, on the same mount and after a
 remount, the block must read back as it was, and the free count and the
 compressed size must not have moved. `ntfsck -n` must be clean. Without the
-fix they fail 12 checks; with it, none. They check that the run list and the
+fix they fail 12 checks on their own, and 7 with finding 33 in: its unmount
+no longer writes the hole after the error, so the five checks after a remount
+no longer see it, while the same-mount checks still do. With the fix, none. They check that the run list and the
 sizes are put back. Without the second write of the pairs, the zero-block and
 fragmented cases fail on their compressed size, the only part of the record the
 failed update had changed, and the split case passes: a raw block for a raw
@@ -1228,14 +1231,175 @@ Still open, not fixed:
   an uncompressed file does. When its mapping-pairs update fails, the run list
   keeps the hole, the old clusters stay allocated, and the sizes may already be
   rewritten. Mainline has the same function.
-* **A volume that an error took read-only is still synced at unmount.** The
-  sync writes every dirty inode and clears `VOLUME_IS_DIRTY`, so Windows is not
-  asked to run chkdsk. Skipping the sync is not enough: in the review, the
-  dirty inode was then written back after `ntfs_put_super()` had freed the
-  volume, and the process crashed. Found while measuring this case; it needs
-  its own entry. Finding 33 takes it.
+* **Fixed as finding 33: a volume that an error took read-only was still
+  synced at unmount.** The sync wrote every dirty inode and cleared
+  `VOLUME_IS_DIRTY`, so Windows was not asked to run chkdsk. Skipping the sync
+  alone was not enough: in the review, the dirty inode was then written back
+  after `ntfs_put_super()` had freed the volume, and the process crashed.
+  Found while measuring this case.
 * **No CI test reaches a failure inside the driver other than the update, nor
   an update that fails after it has written pairs.** The device wrapper can
   refuse reads and writes, but the bitmap and the run lists are in memory by
   the time they are used, and the only update failure it reaches comes before
   anything is written. Only the hooks reached the rest.
+
+## Finding 33 **FIXED**: unmounting a read-only volume wrote to it
+
+Found 2026-11-25 while measuring U22, and reproduced here. Present in 0.4.2.
+U23 is the upstream half.
+
+`ntfs_unmount()` skips its sync on a read-only volume, but
+`ntfs_glue_teardown()` then called the platform's `sync_filesystem()`, which,
+unlike Linux's, does not return early for a read-only super block. It wrote
+every dirty inode, and `ntfs_sync_fs()` cleared `VOLUME_IS_DIRTY`.
+
+* **A read-only mount of a volume marked dirty.** `VOLUME_IS_DIRTY` is still
+  set after a session on this Mac that was cut off mid-write, or one that hit
+  an error, and Windows sets it when it flags a disk for chkdsk. The mount
+  keeps such a volume read-only ("run chkdsk in Windows") when asked with
+  `NTFS_MOUNT_RDONLY_FALLBACK`, as the app always asks. Its unmount wrote
+  `$Volume`'s record and its `$MFTMirr` copy with the flag cleared, so Windows
+  would not run chkdsk. Measured on `empty.img` with the flag set: 2 device
+  writes at unmount, and the flags went from 0x0001 to 0x0000. The same with a
+  read-only mount by request, and when the flag made a read-write mount fail,
+  since the failed mount's teardown synced as well.
+* **A probe.** `ntfs_probe()` mounts read-only by request and unmounts, and the
+  extension's check runs it. So in 0.4.2, merely checking a volume marked
+  dirty cleared the mark.
+* **A read-write volume that an error took read-only.** Its unmount wrote
+  whatever was dirty in memory, including what the failed operation had left
+  half done, and cleared the flag. U22 measured the cost: a compressed block
+  that a failed rewrite had punched out reached the disk as a hole.
+
+The teardown also left the inodes nothing held to `sb_free()`, which evicted
+them after `put_super` had freed the volume. Evicting a clean inode does not use
+the volume, so this did no harm while the sync came first. Skipping the sync
+alone leaves dirty inodes to that eviction, which writes them through
+`ni->vol`, and the process crashed.
+
+The fix is in `core/vfs/super_glue.c`, with one change in
+`platform/src/inode.c`; U23's is in `core/ntfs/super.c`:
+
+* The teardown of a read-only volume skips the sync. After the sync of a
+  read-write volume it tests for read-only again, since an error in that sync
+  takes the volume read-only.
+* If the mount had ended read-write, so that an error took the volume
+  read-only, `ntfs_glue_stop_writes()` sets `VOLUME_IS_DIRTY` and writes
+  `$Volume`'s record alone, with its mirror copy, through
+  `__ntfs_write_inode()`. It writes the record even when it is not marked
+  dirty: the error may have been that record's own write failing part way,
+  which leaves the record torn on the disk.
+* `NVolSetShutdown()` then makes `__ntfs_write_inode()` and the `$MFT` and
+  page-cache writeback refuse, which is how `ntfs_put_super()`'s commits and
+  the evictions write.
+* The inodes nothing holds are evicted before `put_super`, as Linux's
+  `generic_shutdown_super()` does. The platform's `evict_inodes()` now skips
+  an inode still held without a warning, as Linux's does, since the volume
+  still holds its system inodes then; `sb_free()` reports any left at the end.
+* A read-write unmount is unchanged.
+
+Untouched: the read-write cycle and the journal. A read-write session sets
+`VOLUME_IS_DIRTY` on its first write and clears it when it syncs or unmounts
+cleanly, as upstream's `ntfs_put_super()` does and as 0.4.2 was checked to
+match on Windows. The journal is still marked clean on a read-write mount, and
+Replay and Close Journal are unchanged. Windows itself does not use this flag
+for an unsafe removal, a crash or Fast Startup: in every phase-4 capture of
+such a disk (`tools/phase4-capture/captures`, record 3), `$Volume`'s flags were
+0x0080 with the dirty bit clear, and Windows marked the disk dirty through the
+journal only. So the read-only mounts this fix concerns are of a disk whose
+session on this Mac was cut off mid-write, a session that hit an error, or a
+disk Windows itself flagged for chkdsk.
+
+The read-write unmount was measured against main, on `empty.img`, in three
+sessions: a file written and fsynced; a file written and left dirty for the
+unmount; and a directory made, a file written into it with an xattr, renamed
+out, and a second file written and deleted. Each unmount made the same device
+writes as main's, in offset, length and order (4, 23 and 25 writes). The
+images matched byte for byte except for timestamps, in records, in their
+index entries, and in the third session in 16 bytes of an index block's slack,
+where the deleted file's entry had been.
+
+After an error, the unmount adds nothing to the disk but the flag, and chkdsk
+is asked to check what is there. Changes not yet on the disk are lost, as in a
+crash, and what is there need not be consistent: see the first item under
+"Still open". The old unmount completed the picture by writing everything,
+whatever a failed operation had left half done included, and then marked the
+volume clean.
+
+What the user sees: after an error of ours, the next mount is read-only, and
+the app shows read-only reason 3, whose advice ("Run chkdsk /f in Windows, or
+eject it properly there") assumes that Windows set the flag.
+
+The tests are in `core/tests/test_mount.c`:
+
+* `test_ro_unmount_keeps_dirty`: `empty.img`, with `VOLUME_IS_DIRTY` set in both
+  copies of `$Volume`'s record, opened four ways: mounted with
+  `NTFS_MOUNT_RDONLY_FALLBACK`, mounted with `NTFS_MOUNT_RDONLY`, refused a
+  read-write mount, and probed with `ntfs_probe()`. None of them may make a
+  device write, the flag must still be set in both copies, and `ntfsck -n`
+  must be clean.
+* `test_error_ro_unmount`: a read-write mount, a file written and synced, then
+  more of it written and a second file created, with no sync. The device
+  refuses the next write into `$MFT`, during an fsync, which must fail and
+  leave the volume read-only for `NTFS_RO_ERRORS`. The image is copied when
+  the fsync has returned. The unmount must then write `$Volume`'s record and
+  its copy and nothing else: two device writes, no byte changed outside those
+  records, and the flag set in both. The second file's inode is dirty and
+  unreferenced at the unmount, so the eviction order is exercised: a teardown
+  that skips the sync but evicts after `put_super` crashes here, with a
+  segmentation fault, or an abort under UBSan. The test also runs with
+  `MallocScribble=1`, so that a quieter use of freed memory is likely to crash
+  too.
+* `test_errors_rw_unmount`, for U23: x.bin's bit is cleared in `$MFT`'s bitmap
+  on the image, so the next create is offered x.bin's record, finds it in use,
+  and takes another. The volume stays writable with `NVolErrors()` set. A sync
+  and the unmount must both leave the flag set, in both copies, and `ntfsck -n`
+  must be clean.
+* The whole of `test_mount` counts the warnings that an inode outlived its
+  unmount, and there must be none. Evicting before `put_super` without the
+  quieter `evict_inodes()` logged 231 of them.
+
+Without the fix they fail 16 checks: 14 in `test_mount` (12 in
+`test_ro_unmount_keeps_dirty`, 2 in `test_error_ro_unmount`) and 2 in
+`test_faults.c`. The U23 test (`test_errors_rw_unmount`) does not fail
+without the fix in the fork, and that is expected, not a gap in the
+test: the fork's first-write paths (`core/vfs/api.c`, `core/vfs/file.c`)
+persist `VOLUME_IS_DIRTY` to the disk before any sync runs, and the
+pre-existing clear-guard (`0e4c83990541`) already preserves it at the
+sync and the unmount, so the flag is set either way. The set-on-errors
+half closes the remaining hole — an error with no preceding write in
+the session, where the flag is clear in memory and on disk — which no
+test reaches: it would need read-fault injection, and the harness only
+refuses writes. `test_write_fail_midtransfer` in `test_faults.c` is
+reworked for the fix rather than passing as before: its torn transfer
+is `$Volume`'s own record, which the unmount now writes whole again,
+so the check pins dirty + whole + ntfsck-clean instead of
+torn-survives.
+
+A consequence for tests that inject an error and then remount: the volume now
+comes back marked dirty, and a read-write mount of it is refused unless
+`NTFS_MOUNT_RDONLY_FALLBACK` is set (see `docs/TESTING.md`).
+
+Not taken from mainline: its `ntfs_sync_fs()` no longer clears the flag on a
+healthy volume either. The flag then stays set on the disk from the first write
+until a clean unmount, so a crash or a removal without eject asks Windows for
+chkdsk. That is a change of policy, left for a decision of its own.
+
+Still open:
+
+* **Writes after an error, before the unmount.** Finding 35 is to stop them.
+  None of these paths tests the read-only state: the page-cache and `$MFT`
+  writeback test only `NVolShutdown()`, which the teardown sets, and
+  `write_mft_record()` tests neither. Measured on a volume an error had taken
+  read-only:
+  * The rest of the failing operation. In `test_error_ro_unmount` the device
+    refused a.bin's record, and the fsync made 8 more writes after it, root's
+    index among them. That index names b.bin, whose record never reached the
+    disk: `ntfsck -n` reports "Index entry is corrupted" and offers to remove
+    the entry.
+  * The page cache's background writer wrote another file's dirty page 3 s
+    after the error.
+  * The last put of a deleted file that was still open freed its record
+    through `write_mft_record()`. FSKit's reclaimItem makes that last put.
+  * From reading only: the inode cache's shrink past 4096 inodes writes dirty
+    records.
