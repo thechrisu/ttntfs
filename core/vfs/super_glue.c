@@ -111,7 +111,7 @@ void ntfs_set_logger(ntfs_log_fn fn, void *ctx)
 
 const char *ntfs_core_version(void)
 {
-	return "ntfsport-0.1 (linux-7.1 fs/ntfs)";
+	return "ntfsport-0.1 (linux-7.3 fs/ntfs)";
 }
 
 /* ---- mount options ---------------------------------------------------- */
