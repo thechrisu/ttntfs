@@ -264,8 +264,50 @@ fetched separately from torvalds/linux and triaged here.
     the guard test); `test_alloc` 135 checks, 0 failures. Tally
     now: 71 ported, 14 already-covered, 35 not-applicable, 5
     needs-work.
+17. **Round 51.** $MFT/$ATTRIBUTE LIST repack landed — the
+    `b1d732e62a5b` step. Design first (`docs/MFT-REPACK-DESIGN.md`):
+    new function, contiguous-reserve allocation, buffered $MFT-list
+    rewrite with rollback. Code: `ntfs_attrlist_repack()` (pread
+    into a buffer; single contiguous run via `ntfs_cluster_alloc`
+    with `is_extension=true`, `is_contig=true`; runlist swap under
+    the write lock; sync pwrite; rebuild mapping pairs; free old
+    runs on success, restore on failure);
+    `ntfs_attrlist_update_locked()` reworked (repack+retry on
+    -ENOSPC, reserve preallocating to NTFS_MAX_ATTR_LIST_SIZE
+    256 KiB); `i_size_write` moved to right after the truncate,
+    before the reserve. Journal prerequisite in the same round: all
+    seven journal-begin sites now `ntfs_warning()` not
+    `ntfs_error()` (once $MFT grows its first extent, $BITMAP moves
+    out of record 0 and the snapshot `find_attr()` fails -ENOENT).
+    Test: `test_attrlist_repack`, `test_attrlist_repack_write_fail`,
+    `test_mft_extent_stays_writable`; `test_alloc` 280 checks,
+    0 failures. Tally now: 72 ported, 14 already-covered, 35
+    not-applicable, 4 needs-work.
+18. **Round 52.** Dynamic MFT tail reservation landed — the
+    `6d8c197c9992` step. Design first
+    (`docs/MFT-TAIL-RESERVE-DESIGN.md`): first-normal-record floor
+    64 -> 24, record-400 give-up replaced by the per-allocation
+    `mft_data_vcn` ceiling, in-memory tail reserve (up to 4
+    records) created on bitmap-scan seeding and on tail init,
+    skipped by normal allocation, consumed by $MFT metadata
+    allocation, rewound on free/undo; bootstrap fallback 15/12/13/14
+    via `mft_reserved_is_free()`. Code: `mft_bitmap_alloc_free_rec()`
+    (renamed), `ntfs_mft_record_alloc()` gains `mft_data_vcn`,
+    `ntfs_mft_record_free()` keeps records 12-15 reserved when freed
+    as $MFT extents, two-record minimum in
+    `ntfs_mft_data_extend_allocation_nolock()`. Test:
+    `test_mft_tail_reserve`, `test_mft_reserve_consume`,
+    `test_mft_first_normal_record_24`,
+    `test_mft_extent_below_vcn`; `test_alloc` 464 checks,
+    0 failures. Test fallout of the new allocation shape: journal
+    sync counts move (create 19 -> 20 in 26 tests; symlink 3 -> 2;
+    `cwrite_convert` 20 -> 18); the links usa_ofs test is now
+    dynamic (triple search + fill-until-target); the faults reuse
+    image moves 4 MB -> 6 MB (Finding-28 probe needs the total off
+    a multiple of 8). Tally now: 73 ported, 14 already-covered, 35
+    not-applicable, 3 needs-work.
 
-## Needs-work (5)
+## Needs-work (3)
 
 Features and design-first items, in rough size order:
 
@@ -291,20 +333,15 @@ Features and design-first items, in rough size order:
   `docs/RUNLIST-LOCKING-DESIGN.md` §3: `locked_ni` never crosses
   the vfs/core boundary as a parameter — the vfs callers pass
   their own `ni`.)
-- **$MFT/$ATTRIBUTE LIST repack — `b1d732e62a5b`.** Design landed
-  in round 51 (`docs/MFT-REPACK-DESIGN.md`): new function,
-  contiguous-reserve allocation, and a buffered $MFT-list rewrite
-  with rollback. Design answers: the buffered pread/pwrite run
-  outside the runlist lock (only the pointer swap and the size
-  update take it); the contiguous-reserve interacts with
-  `ntfs_cluster_alloc`'s `is_contig` on the port's 7th argument
-  (kernel-v7.3-identical signature), `is_extension=true` for the
-  complete new runlist. The row stays needs-work until the code
-  commit lands.
-- **Dynamic MFT tail reservation — `6d8c197c9992`.** 334-line mft.c
-  refactor (RESERVED 64 / record-400 cap replaced by an in-memory
-  tail reserve). Land `631946431ddc` (MFT accounting) before or
-  with it — they touch the same allocator.
+- **$MFT/$ATTRIBUTE LIST repack — `b1d732e62a5b`.** LANDED in round 51
+  — see the master table row. (Was: design landed in round 51
+  (`docs/MFT-REPACK-DESIGN.md`): new function, contiguous-reserve
+  allocation, and a buffered $MFT-list rewrite with rollback.)
+- **Dynamic MFT tail reservation — `6d8c197c9992`.** LANDED in round 52
+  — see the master table row. (Was: 334-line mft.c refactor
+  (RESERVED 64 / record-400 cap replaced by an in-memory tail
+  reserve). Land `631946431ddc` (MFT accounting) before or with it
+  — they touch the same allocator.)
 - **Index root relocation — `9badcfb91bc3`.** Design question is
   whether the port wants index roots in extent records at all.
 - **Native-symlink mount option — `115446b06fb7`.** LANDED in round
@@ -411,7 +448,7 @@ Features and design-first items, in rough size order:
 | `650a2751c9ae` | ntfs: validate final EA attribute size | **ported** | Only new_ea_size is bounds-checked, after the old entry is already removed; no pre-removal check of ea_info_qsize - ea_size + new_ea_size. Ported 2026-11-26: ntfs_set_ea() in core/ntfs/ea.c now checks the final size before mutating (ea_info_qsize - ea_size + new_ea_size on replace, ea_info_qsize + new_ea_size on add, both -> -EFBIG via ntfs_attr_size_bounds_check against the $AttrDef $EA max 65536); the trailing check keeps only ea_packed > 0xffff. New regression test test_ea_final_size_validated (core/tests/test_links.c) drives $EA through the VFS xattr handler (ntfs_xattr_handlers[0]) because the public ntfs_setxattr() stores xattrs as ADS and never reaches ntfs_set_ea(); add case (7 x 8192 + an 8040, final stream 65572, packed 65525) and replace case (15 x 4096, replace one with 8192, final stream 65896, packed 65776). | core/ntfs/ea.c:250-262,301-309,336 |
 | `67aded1da114` | ntfs: fix race between fallocate and mmap reads | **ported** | Ported 2026-11-26: ntfs_vfs_fallocate() (core/vfs/file.c) now takes filemap_invalidate_lock unconditionally before the punch/allocate switch (the compressed/encrypted check returns -EOPNOTSUPP before the lock); the old map_locked flag is gone. NOTE: the lock is unobservable in this port -- no mmap fault path and no shared taker of invalidate_lock anywhere -- so no discriminating test is possible; applied for upstream fidelity, lock order i_rwsem -> invalidate_lock. Covered by the fallocate half of test_size_extension_zeroes() in core/tests/test_links.c (characterization only: it passed with the old code too). | core/vfs/file.c |
 | `6bd532e33875` | fs: port ->symlink() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->symlink() | VFS op only; port has no namei.c |
-| `6d8c197c9992` | ntfs: use dynamic MFT tail reservation | **needs-work** | 334-line mft.c refactor: replaces RESERVED 64 / record-400 cap with in-memory tail reserve, new mft_data_vcn allocator parameter and bootstrap-record reuse. Design in round 52 (`docs/MFT-TAIL-RESERVE-DESIGN.md`); `631946431ddc` (MFT accounting) already landed 2026-11-26, so no prerequisite remains. The row stays needs-work until the code commit lands. | core/ntfs/mft.c:960,1064 |
+| `6d8c197c9992` | ntfs: use dynamic MFT tail reservation | **ported** (round 52) | Ported per docs/MFT-TAIL-RESERVE-DESIGN.md: mft_bitmap_alloc_free_rec() (renamed) scans from record 24, clamps the pass at max_mft_no, skips the reserve for normal allocation and reports a free run after the result; ntfs_mft_record_alloc() gains mft_data_vcn (max_mft_no = new extent's lowest-VCN byte offset in records), consumes the reserve for $MFT metadata extents, seeds it from tail growth (ll = (bit + 2) << bits, published after the $DATA update) and falls back to bootstrap records 15/12/13/14 via mft_reserved_is_free(); ntfs_mft_record_free() keeps records 12-15 reserved when freed as $MFT extents and rewinds reserve_pos on freeing the record just before the reserve; two-record minimum in ntfs_mft_data_extend_allocation_nolock(); call sites pass -1 except __ntfs_attr_update_mapping_pairs() (stop_vcn for $MFT unnamed $DATA). Tests: test_mft_tail_reserve, test_mft_reserve_consume, test_mft_first_normal_record_24, test_mft_extent_below_vcn; test_alloc 464 checks, 0 failures. Test fallout: journal sync counts move (create 19 -> 20 in 26 tests; symlink 3 -> 2; cwrite_convert 20 -> 18, no SetSizes on the fixture); test_links usa_ofs test made dynamic (triple search + fill-until-target); test_faults reuse image 4 MB -> 6 MB (Finding-28 probe needs the total off a multiple of 8). | core/ntfs/mft.c; core/ntfs/mft.h; core/ntfs/volume.h; core/ntfs/attrib.c; core/vfs/namei.c; core/tests/test_alloc.c; core/tests/test_journal.c; core/tests/test_links.c; core/tests/test_faults.c |
 | `6e03fbd5f772` | ntfs: fix kmap_local_page() usage in compress | **not-applicable** | Linux highmem/kmap bug; port shims kmap_local_page to return folio data and kunmap_local to a no-op | platform/include/linux/highmem.h:11-14 |
 | `6faa235a649e` | ntfs: compute bi_sector in 512-byte units | **already-covered** | Port already fixed this at the source: NTFS_B_TO_SECTOR and ntfs_bytes_to_sector() both shift by SECTOR_SHIFT (512-byte units), with a PORT comment noting upstream was wrong; only the dead nr_blocks block in ntfs_read_inode_mount remains | core/ntfs/ntfs.h:91; core/ntfs/ntfs.h:176 |
 | `71feaa7686fb` | ntfs: apply Windows name checks only with windows_names | **ported** | Ported 2026-11-26: the two blocks in ntfs_check_bad_windows_name() (core/vfs/namei.c) swapped verbatim, so the NVolCheckWindowsNames early return now precedes ntfs_check_bad_char(). No new test: no discriminating test is possible through the public harness — the only caller is ntfs_vfs_validate_uname(), which already returns 0 when the flag is clear (core/vfs/namei.c:1091), so the upstream bug was already masked at every reachable path; the function takes the internal struct ntfs_volume *, which tests cannot construct (opaque handle). Verified empirically: test_names 471 checks, 0 failures both with and without the fix; the existing test_windows_illegal_allowed coverage (co:lon.txt created on an allowillegal mount) passes on old code too. | core/vfs/namei.c:65 |
@@ -452,7 +489,7 @@ Features and design-first items, in rough size order:
 | `ac727d86fb84` | ntfs: leave HasEA flag untouched on setxattr failure | **ported** | Ported 2026-11-26: the out: label in ntfs_set_ea() (core/ntfs/ea.c) now only updates HasEA on success (if (!err) guard). New test test_hasea_untouched_on_set_failure (core/tests/test_links.c): OOB-$EA fixture; a failed set leaves the flag alone, so the following get reports -EIO instead of -ENODATA. 797 checks, 0 failures with the fix, 1 failure without. | core/ntfs/ea.c:457-469 |
 | `acb1095fd2db` | ntfs: fix memmove overlap in ntfs_new_attr_flags | **ported** | Ported 2026-11-25 (same commit): name moved after mapping pairs when the record shrinks while payload offsets increase. No behavioural test - the trigger is mathematically unreachable via the flag toggle (record changes by exactly +8/-8 for an empty file); verified by the byte-identical diff to upstream v7.3. | core/ntfs/ea.c:644-775 (no memmove in ntfs_new_attr_flags) |
 | `ada728801999` | ntfs: return -ERANGE for undersized xattr buffer | **ported** | Ported 2026-11-26: two-line change in ntfs_getxattr() (system.dos_attrib / system.ntfs_attrib[_be] undersized buffers now -ERANGE, not -ENODATA). Regression test test_getxattr_erange (core/tests/test_links.c): 495 checks, 0 failures with the fix; 3 failures without it (all three undersized-buffer gets returning -ENODATA). | core/ntfs/ea.c:677,691 |
-| `b1d732e62a5b` | ntfs: repack $MFT/$ATTRIBUTE LIST | **needs-work** | Port still has the old truncate-to-0 fallback; repack needs a new function, contiguous-reserve allocation, and buffered $MFT-list rewrite with rollback | core/ntfs/attrlist.c:74-81; no ntfs_attrlist_repack / NTFS_MAX_ATTR_LIST_SIZE anywhere |
+| `b1d732e62a5b` | ntfs: repack $MFT/$ATTRIBUTE LIST | **ported** (round 51) | Ported per docs/MFT-REPACK-DESIGN.md: ntfs_attrlist_repack() (guard FILE_MFT + non-resident + min>=0; pread into a buffer; single contiguous run via ntfs_cluster_alloc with is_extension=true, is_contig=true; runlist swap under the write lock; sync pwrite; rebuild mapping pairs; free old runs on success, restore on failure); ntfs_attrlist_update_locked() reworked (repack+retry on -ENOSPC for a non-resident $MFT list, real error propagation, reserve preallocating to NTFS_MAX_ATTR_LIST_SIZE 256 KiB); i_size_write moved to right after the truncate, before the reserve; attrib.c pairs-branch error propagation; inode.c submit_bio_wait return checked in the sync pwrite. Journal prerequisite in the same round: all seven journal-begin sites now ntfs_warning() not ntfs_error() (once $MFT grows its first extent, $BITMAP moves out of record 0 and the snapshot find_attr() fails -ENOENT). Tests: test_attrlist_repack, test_attrlist_repack_write_fail, test_mft_extent_stays_writable; test_alloc 280 checks, 0 failures. | core/ntfs/attrlist.c; core/ntfs/attrib.c; core/vfs/inode.c; core/vfs/namei.c; core/vfs/api.c; core/tests/test_alloc.c |
 | `b2f1e6301efa` | Remove excl arg to ->create inode_operation | **not-applicable** | VFS ->create op signature change (excl arg removed); port has no namei.c | VFS op only |
 | `b54559689a00` | ntfs: fix initialized size and page state after compressed writes | **ported** | Ported 2026-11-26: the `!copied -> -EFAULT` guard with new `release_pages:` label, and the page-state loop now `if (!err) { clear_dirty; mark_uptodate; } else { clear_uptodate; }` instead of `if (i < ip)` unconditionally, in ntfs_compress_write() (core/ntfs/compress.c). The initialized-size hunk was deliberately NOT ported per-block: the port already publishes initialized_size once at the end of the function, only for a write that ran to completion (PORT comment at :1633) — a more conservative choice than upstream's per-block publication, kept on purpose. New discriminating test: a pre-unmount read-back assertion in test_compressed_block_survives_failed_rewrite() (core/tests/test_compress.c) — after the ENOSPC failed overwrite, the old block must read back from the cache state, not the new bytes. Negative control (page-state hunk only reverted): test_compress 493 checks / 1 failure, exactly the new assertion (first_diff at test_compress.c:1729); with the fix 493 / 0. Lesson from this item: manual test runs must execute from the repo root — from build/ the relative tool paths (tools/.local/sbin/mkntfs) break, make_image() SKIPs silently, and the test is vacuous (0 checks, 0 failures, nothing tested). | core/ntfs/compress.c:1602-1611 |
 | `b8d6c528e9d5` | ntfs: fix WARN_ON for resident attribute in ntfs_map_runlist_nolock() | **ported** | Ported 2026-11-26, verbatim: the WARN_ON(!ctx->attr->non_resident) in the ctx_needs_reset re-lookup of ntfs_map_runlist_nolock() (core/ntfs/attrib.c:177) is now `if (unlikely(!ctx->attr->non_resident)) { err = -EIO; goto err_out; }`, matching the sibling branch at :120 that already returns -EIO the same way. No new test, honestly (the earlier BLOCKED call is superseded by the coordinator rule: land with the reason stated): no failing-without-fix test is reachable through the public harness. The mount path (upstream's KASAN trigger via ntfs_empty_logfile) is unreachable: a resident $LogFile $DATA fails ntfs_check_logfile's minimum-size gate (40 KiB) before emptying, and the restart-page validation needs a full 4 KiB page that a ~950-byte resident value cannot hold. A white-box call needs struct ntfs_inode *, but the internal headers (inode.h/attrib.h) redefine public symbols (struct ntfs_attr, ntfs_setattr, ntfs_getattr) and cannot coexist with ntfscore.h in one TU; the public functions are declared only in ntfscore.h, so an internal-only test binary would need shadow declarations. The read path branches on NInoNonResident before any runlist mapping, so resident compressed files do not reach it either. The path needs an $ATTRIBUTE_LIST whose re-lookup lands on a resident extent — a candidate for an ASan fuzz seed in the §5.2 follow-up. In this port WARN_ON only logs and continues, so without the fix a crafted image would read garbage mapping pairs from the resident attr's union after the warning. | core/ntfs/attrib.c:177 |

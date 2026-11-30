@@ -4110,6 +4110,29 @@ Porting progress (one commit per item, in the order above):
   commit lands. Tally unchanged: 72 ported, 14
   already-covered, 35 not-applicable, 4 needs-work, 0 remaining.
 
+- 2026-11-30: Dynamic MFT tail reservation code landed (round 52,
+  upstream `6d8c197c9992`, commit `af00fc1d9436`): the port per the
+  design, plus VFS test hooks (`ntfs_mft_reserve_vfs()` scan+seed,
+  `_peek` pure read, `_extent_alloc/_free` round-trip) and the four
+  new `test_alloc` tests (tail reserve, reserve consume, first
+  normal record 24, extent below VCN); `test_alloc` 464 checks,
+  0 failures, with negative controls against the pre-patch tree
+  (first file takes record 64, hook tests fail `-ENOSYS`). Test
+  fallout of the new allocation shape: journal sync counts move
+  (create 19 -> 20 in 26 tests; symlink 3 -> 2; `cwrite_convert`
+  20 -> 18 with no `SetSizes` on the fixture — `test_journal`
+  2521 checks, 0 failures); the links usa_ofs test is now dynamic
+  (triple search + fill-until-target — `test_links` 628 checks,
+  0 failures); the faults reuse image moves 4 MB -> 6 MB
+  (Finding-28 probe needs the total off a multiple of 8; 5 MB does
+  not help because mkntfs doubles `$LogFile` — `test_faults` 420
+  checks, 0 failures). Pre-push 7/8 (1577 s): plain ctest 21/21
+  green; sole failure the known `platform_bdev` timing flake in
+  the UBSan run under host load ~13-15, pushed under the
+  load-flake exception. CI push run 46515397042 (see the round
+  entry in `REPORT.md`). Tally now: 73 ported, 14
+  already-covered, 35 not-applicable, 3 needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
