@@ -235,6 +235,26 @@ fetched separately from torvalds/linux and triaged here.
     next mount is refused; the pre-rework round-48 `wof.c` passes
     3/3 (serialized, but correct). Tally now: 70 ported, 14
     already-covered, 35 not-applicable, 6 needs-work.
+16. **Round 50 (design only).** Runlist-locking design —
+    `docs/RUNLIST-LOCKING-DESIGN.md`. Upstream `91709ba5d6d7`
+    (shrink takes the runlist lock; `_locked` plumbing with
+    `locked_ni` / `defer_attrlist`; map-cluster rollback — the
+    rollback itself was already backported in U20, this round only
+    renames its two calls to `_locked`). The design audits every
+    `ntfs_attr_update_mapping_pairs()` call site in the port for
+    whether `ni`'s runlist write lock is held, records the locking
+    model (R1–R6), the port sequence (§4, one code commit after
+    this design commit), the crash-safety story (§5 — no on-disk
+    protocol change, the `-ENOSPC` deferral is fail-closed), and
+    the test plan (§6: a deterministic
+    `test_attrlist_update_locked_guard` plus a structural
+    `test_shrink_expand_concurrent`). Decisions D1–D9, including
+    no repack (the `ntfs_attrlist_repack()` hunks do not port),
+    the port-only `punch_clusters()` site getting `_locked`, and
+    the errno-preserving shape in the `AT_ATTRIBUTE_LIST` branch.
+    The row stays needs-work until the code commit lands. Tally
+    unchanged: 70 ported, 14 already-covered, 35 not-applicable,
+    6 needs-work.
 
 ## Needs-work (6)
 

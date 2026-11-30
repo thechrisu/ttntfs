@@ -3979,6 +3979,30 @@ Porting progress (one commit per item, in the order above):
   Tally now: 70 ported, 14 already-covered, 35 not-applicable, 6
   needs-work, 0 remaining.
 
+- 2026-11-30: Runlist-locking design (round 50, design only,
+  upstream `91709ba5d6d7`): new `docs/RUNLIST-LOCKING-DESIGN.md`.
+  The design audits every `ntfs_attr_update_mapping_pairs()` call
+  site in the port for whether `ni`'s runlist write lock is held
+  (shrink at `attrib.c:4208` holds none — the bug; all other
+  sites hold it except expand's main body, which runs without it
+  unless its caller holds it, and the $MFT data-extend undo, which
+  upstream leaves plain), records the locking model (R1–R6:
+  `mrec_lock` → `runlist.lock`, `locked_ni` means "already held",
+  the attribute-list update is the only cross-inode lock step),
+  the port sequence (§4 — one code commit after this design
+  commit), the crash-safety story (§5 — no on-disk protocol
+  change, the `-ENOSPC` deferral is fail-closed), and the test
+  plan (§6: deterministic `test_attrlist_update_locked_guard` +
+  structural `test_shrink_expand_concurrent`). Decisions D1–D9:
+  no repack (the `ntfs_attrlist_repack()` hunks do not port,
+  `b1d732e62a5b` stays needs-work); the port-only
+  `punch_clusters()` site gets `_locked`; the map-cluster calls
+  become `_locked`, completing the U20 backport; the
+  errno-preserving shape in the `AT_ATTRIBUTE_LIST` branch. The
+  row stays needs-work until the code commit lands. Tally
+  unchanged: 70 ported, 14 already-covered, 35 not-applicable, 6
+  needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
