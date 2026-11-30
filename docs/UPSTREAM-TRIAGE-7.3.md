@@ -171,19 +171,38 @@ fetched separately from torvalds/linux and triaged here.
     signatures, called through the table; negative control: without the
     header the test does not compile. Tally now: 65 ported, 14
     already-covered, 35 not-applicable, 11 needs-work.
+11. **Round 45.** WOF codec ops landed — the `7ddb3fef3532` step
+    (design §4 step 3): the 4 ops tables
+    (`ntfs_lzx32k_codec_ops`, `ntfs_xpress{4k,8k,16k}_codec_ops`)
+    appended to `lib/lzx_decompress.c` / `lib/xpress_decompress.c`
+    plus the 4 externs in `ntfs_codec.h`, the fork's first users of
+    the codec interface. Adaptations: `CONFIG_NTFS_FS_WOF_COMPRESSION`
+    → `NTFS_WOF_COMPRESSION` (design D5); ops tables wrapped in
+    `#ifdef NTFS_WOF_COMPRESSION` per design §4 step 3 (upstream
+    leaves them unguarded — the fork globs `lib/*.c`
+    unconditionally). The `ntfs_lznt1_codec_ops` extern is not added
+    here: it arrives with the LZNT1 step (`c34e33a60fc7`). Test: new
+    `test_wof_codec_ops` group in `core/tests/test_wof.c` (51
+    checks) — id/name/shape of all 4 tables, `scratch_size`
+    chunk-size-independent and nonzero, decode through the tables of
+    the same hand-crafted streams `test_wof_lib` decodes directly,
+    truncated inputs rejected; negative control: the 4 symbols are
+    defined in the new objects and absent from the pre-commit blobs
+    on main. Tally now: 66 ported, 14 already-covered, 35
+    not-applicable, 10 needs-work.
 
-## Needs-work (11)
+## Needs-work (10)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 5 commits left of 9, one feature.**
+- **WOF (Windows Overlay Filter) — 4 commits left of 9, one feature.**
   `2bef615ebf28` (non-resident decompression), `a7b842f182d1`
   (resident), `41a52ba4a5fe` (chunk reads outside the lock),
-  `7ddb3fef3532` (LZX/XPRESS codec ops), `c34e33a60fc7` (LZNT1 codec
-  ops). The parse step (`760c9d271d40`) and config gate
+  `c34e33a60fc7` (LZNT1 codec ops). The parse step (`760c9d271d40`) and config gate
   (`d38ce59d16d5`) landed in round 42 (see the master table), the
-  `lib/` decompressors (`f39cd3f7fcaf`) in round 43, and the codec
-  interface (`f2240a2ff4db`) in round 44; WOF files are now detected
+  `lib/` decompressors (`f39cd3f7fcaf`) in round 43, the codec
+  interface (`f2240a2ff4db`) in round 44, and the codec ops
+  (`7ddb3fef3532`) in round 45; WOF files are now detected
   and refused `-EOPNOTSUPP` instead of reading as zeros, but the port
   still has no `wof.c`. This is the
   biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
@@ -322,7 +341,7 @@ Features and design-first items, in rough size order:
 | `77dc384207d5` | ntfs: avoid self-deadlock during inode eviction | **not-applicable** | Linux ntfs_writepages/iomap-writeback construct; port has no ntfs_writepages (per-folio writeback only) and ntfs_drop_big_inode() is a stub noting the kernel writeback race does not exist in the port | core/vfs/inode.c:380; core/ntfs/mft.c:2956 |
 | `7a7bf7551624` | ntfs: convert iomap ops to ->iomap_next() | **not-applicable** | iomap ops converted to ->iomap_next(); iomap.c only | Linux iomap only |
 | `7d0db72041b7` | fs: port ->mknod() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->mknod() | VFS op only; port has no namei.c |
-| `7ddb3fef3532` | ntfs: implement codec ops for LZX and XPRESS | **needs-work** | LZX/XPRESS codec-ops feature; no lib decompressors and no codec interface in the port | n/a (no core/ntfs/lib/, no ntfs_codec.h) |
+| `7ddb3fef3532` | ntfs: implement codec ops for LZX and XPRESS | **ported** | Ported 2026-11-30 (round 45, WOF design §4 step 3): the 4 ops tables + externs from the upstream patch. Adaptations: `CONFIG_NTFS_FS_WOF_COMPRESSION` → `NTFS_WOF_COMPRESSION` (design D5); ops tables wrapped in `#ifdef NTFS_WOF_COMPRESSION` per design §4 step 3 (upstream leaves them unguarded — the fork globs `lib/*.c` unconditionally, so an off-gate build would otherwise fail on the guarded enum). The `ntfs_lznt1_codec_ops` extern is NOT added here: it arrives with the LZNT1 step (`c34e33a60fc7`, step 4), which adds it to `ntfs_codec.h`. Test: new `test_wof_codec_ops` group in `core/tests/test_wof.c` (51 checks): id/name/shape of all 4 tables, `scratch_size` chunk-size-independent and nonzero, decode through the tables of the same hand-crafted streams `test_wof_lib` decodes directly (XPRESS all-A + BAAA, LZX uncompressed block), truncated inputs rejected; negative control: the 4 symbols are defined in the new objects and absent from the pre-commit blobs on main, so without the commit the test does not link. No users yet — `wof.c` chooses a table by reparse format (design §7 T2). | core/ntfs/lib/lzx_decompress.c, core/ntfs/lib/xpress_decompress.c, core/ntfs/ntfs_codec.h |
 | `7ed0028126b5` | ntfs: fix resident conversion in ntfs_new_attr_flags | **ported** | Ported 2026-11-25 (same commit): resident $DATA converted via ntfs_attr_make_non_resident before the flag is set; regression test test_attr_flags - the resident-conversion case fails without the fix (no compressed flag, lookup -95 after remount, ntfsck exit 4). | core/ntfs/ea.c:692 |
 | `81684340963d` | ntfs: validate usa_ofs before preserving the update sequence number | **ported** | Ported 2026-11-26: upstream hunk verbatim in ntfs_mft_record_alloc() (core/ntfs/mft.c) -- usa_ofs must be even and usa_ofs+2 <= mft_record_size, else usn=0. New test test_mft_alloc_usa_ofs_validated (core/tests/test_links.c): create A/C/D, delete C (a page-aligned record), patch its usa_ofs to 1024, remount, create B reusing it; the reused record's USN must be a fresh small value. Without the fix it reads back 0x4948 ("FI" from the next record + 2 fixup increments); with the fix, 3. test_links 471 checks, 0 failures. | core/ntfs/mft.c:2454 |
 | `81fe702ff176` | ntfs: avoid stale runlist element dereference in MFT writeback | **ported** | Ported 2026-11-26: ntfs_write_mft_block() (core/ntfs/mft.c) computes the remaining run length (rl_len) while the runlist lock is held and uses that scalar for the folio_sz decision after unlock. NOTE: unlike the fallocate twin, this race is theoretically reachable in the port (writeback is async while $MFT allocation extension runs on request threads), but no discriminating test is possible in the single-threaded UBSan harness; applied verbatim for upstream fidelity. The function is exercised by every test that creates files and syncs. | core/ntfs/mft.c:2818,2851-2864,2894 |

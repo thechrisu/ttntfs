@@ -3821,6 +3821,34 @@ Porting progress (one commit per item, in the order above):
   `kmalloc`. Tally unchanged: 65 ported, 14 already-covered, 35
   not-applicable, 11 needs-work (5 WOF rows left), 0 remaining.
 
+- 2026-11-30: WOF codec ops landed (round 45): the `7ddb3fef3532`
+  step (design §4 step 3). The 4 ops tables
+  (`ntfs_lzx32k_codec_ops`, `ntfs_xpress{4k,8k,16k}_codec_ops`)
+  appended to `core/ntfs/lib/lzx_decompress.c` /
+  `xpress_decompress.c` from the upstream patch, plus the 4 extern
+  declarations in `core/ntfs/ntfs_codec.h` — the fork's first users
+  of the codec interface. Adaptations: `CONFIG_NTFS_FS_WOF_COMPRESSION`
+  → `NTFS_WOF_COMPRESSION` (design D5); the ops tables are wrapped
+  in `#ifdef NTFS_WOF_COMPRESSION` per design §4 step 3 (upstream
+  leaves them unguarded — the fork globs `lib/*.c` unconditionally,
+  so an off-gate build would otherwise fail on the guarded enum
+  entries). The `ntfs_lznt1_codec_ops` extern is NOT added here: in
+  upstream history it predates this commit, but in the fork it
+  arrives with the LZNT1 step (`c34e33a60fc7`, step 4), which is the
+  commit that adds it to `ntfs_codec.h`. No behaviour change to any
+  existing code; no users yet — `wof.c` chooses a table by reparse
+  format (design §7 T2). Test: new `test_wof_codec_ops` group in
+  `core/tests/test_wof.c` (51 checks): id/name/shape of all 4 tables
+  (chunk-only — `decompress_pages`/`compress_subblock` NULL),
+  `scratch_size` chunk-size-independent and nonzero, decode through
+  the tables of the same hand-crafted streams `test_wof_lib` decodes
+  directly (XPRESS all-A + BAAA, LZX uncompressed block), truncated
+  inputs rejected; negative control: the 4 symbols are defined in the
+  new objects and absent from the pre-commit blobs on main, so
+  without the commit the test does not link. Tally now: 66 ported,
+  14 already-covered, 35 not-applicable, 10 needs-work (4 WOF rows
+  left), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

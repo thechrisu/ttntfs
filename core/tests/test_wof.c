@@ -269,16 +269,31 @@ static uint64_t data_size(ntfs_inode_t *ni)
  * compressed chunks is design §7 T2, which needs Windows-made blobs
  * or a Python encoder and lands with the wof.c step.
  */
+/* Hand-crafted valid streams, shared by test_wof_lib (direct lib/ calls)
+ * and test_wof_codec_ops (the same streams through the ops tables).
+ * See test_wof_lib's comment for how each stream is built. */
+static const unsigned char xpress_hdr[256] = {
+	[32] = 0x10, /* lens[65] ('A') = 1, high nibble */
+	[33] = 0x01, /* lens[66] ('B') = 1, low nibble */
+};
+static const unsigned char xpress_bits_ab[4] = {
+	0x00, 0x80, 0x00, 0x00, /* first bit 1 -> 'B', then 'A's */
+};
+/* LZX: one uncompressed 16-byte block. Header words: type 3 (011),
+ * size-flag 0, size 16. Word 0 = 0110 000000000001 = 0x6001,
+ * word 1 = 0x0000 (low 4 size bits + align padding). Stored LE. */
+static const unsigned char lzx_in[32] = {
+	0x01, 0x60, 0x00, 0x00,		/* header */
+	0x01, 0x00, 0x00, 0x00,		/* recent[0] */
+	0x01, 0x00, 0x00, 0x00,		/* recent[1] */
+	0x01, 0x00, 0x00, 0x00,		/* recent[2] */
+	'H', 'e', 'l', 'l', 'o', ',', ' ', 'W',
+	'O', 'F', ' ', 'l', 'i', 'b', '!', '\0',
+};
+
 static void test_wof_lib(void)
 {
 	/* XPRESS: 256-byte length header + 4 zero bitstream bytes. */
-	static const unsigned char xpress_hdr[256] = {
-		[32] = 0x10, /* lens[65] ('A') = 1, high nibble */
-		[33] = 0x01, /* lens[66] ('B') = 1, low nibble */
-	};
-	static const unsigned char xpress_bits_ab[4] = {
-		0x00, 0x80, 0x00, 0x00, /* first bit 1 -> 'B', then 'A's */
-	};
 	unsigned char in[256 + 4];
 	unsigned char out[16];
 	struct xpress_decompressor *xd;
@@ -311,17 +326,6 @@ static void test_wof_lib(void)
 	ld = lzx_allocate_decompressor();
 	CHECK_MSG(ld != NULL, "lzx_allocate_decompressor");
 	if (ld) {
-		/* Header words: type 3 (011), size-flag 0, size 16.
-		 * Word 0 = 0110 000000000001 = 0x6001, word 1 = 0x0000
-		 * (low 4 size bits + align padding). Stored LE. */
-		static const unsigned char lzx_in[32] = {
-			0x01, 0x60, 0x00, 0x00,		/* header */
-			0x01, 0x00, 0x00, 0x00,		/* recent[0] */
-			0x01, 0x00, 0x00, 0x00,		/* recent[1] */
-			0x01, 0x00, 0x00, 0x00,		/* recent[2] */
-			'H', 'e', 'l', 'l', 'o', ',', ' ', 'W',
-			'O', 'F', ' ', 'l', 'i', 'b', '!', '\0',
-		};
 		memset(out, 0, sizeof(out));
 		rc = lzx_decompress(ld, lzx_in, sizeof(lzx_in),
 				    out, sizeof(out));
@@ -415,6 +419,140 @@ static void test_wof_codec(void)
 		 0, "decompress_pages call");
 	CHECK_EQ(dummy_codec_ops.compress_subblock(NULL, NULL, 0, NULL),
 		 0, "compress_subblock call");
+}
+
+/*
+ * test_wof_codec_ops - the LZX/XPRESS codec ops tables (round 45,
+ * docs/WOF-DESIGN.md §4 step 3, upstream 7ddb3fef3532).
+ *
+ * The tables are the first users of the codec interface: each one
+ * names its codec, reports the scratch size its decompressor needs,
+ * and decodes a chunk through the table. The test feeds the same
+ * hand-crafted streams test_wof_lib decodes directly (file-scope
+ * xpress_hdr / xpress_bits_ab / lzx_in) through the ops tables
+ * instead and compares the output: a table wired to the wrong
+ * decompressor, or a scratch_size that under-reports, fails here.
+ * The tables carry no decompress_pages / compress_subblock
+ * (chunk-only, as upstream defines them), and scratch_size ignores
+ * the chunk size (the decompressor state is one fixed-size struct
+ * whatever the unit).
+ *
+ * Discriminating: without this commit the file does not link
+ * (undefined ntfs_xpress4k_codec_ops / ntfs_lzx32k_codec_ops).
+ * The full path (wof.c choosing a table by reparse format) is
+ * design §7 T2 and lands with the wof.c step.
+ */
+static void test_wof_codec_ops(void)
+{
+#ifdef NTFS_WOF_COMPRESSION
+	static const struct ntfs_codec_ops *const xpress_ops[] = {
+		&ntfs_xpress4k_codec_ops,
+		&ntfs_xpress8k_codec_ops,
+		&ntfs_xpress16k_codec_ops,
+	};
+	static const u32 xpress_units[] = { 4096, 8192, 16384 };
+	static const enum ntfs_codec_id xpress_ids[] = {
+		NTFS_CODEC_XPRESS4K, NTFS_CODEC_XPRESS8K, NTFS_CODEC_XPRESS16K,
+	};
+	static const char *const xpress_names[] = {
+		"xpress4k", "xpress8k", "xpress16k",
+	};
+	unsigned char in[256 + 4];
+	unsigned char out[16];
+	size_t i;
+	int rc;
+
+	/* --- table shape: id, name, chunk-only, scratch_size --- */
+	for (i = 0; i < sizeof(xpress_ops) / sizeof(xpress_ops[0]); i++) {
+		const struct ntfs_codec_ops *ops = xpress_ops[i];
+
+		CHECK_EQ(ops->id, xpress_ids[i], "xpress ops id");
+		CHECK_MSG(ops->name && !strcmp(ops->name, xpress_names[i]),
+			  "xpress ops name");
+		CHECK(ops->decompress_pages == NULL);
+		CHECK(ops->compress_subblock == NULL);
+		CHECK(ops->scratch_size != NULL);
+		CHECK(ops->decompress_chunk != NULL);
+		CHECK_MSG(ops->scratch_size(4096) == ops->scratch_size(16384),
+			  "xpress scratch_size chunk-size independent");
+		CHECK_MSG(ops->scratch_size(4096) > 0,
+			  "xpress scratch_size nonzero");
+	}
+	CHECK_EQ(ntfs_lzx32k_codec_ops.id, NTFS_CODEC_LZX32K, "lzx ops id");
+	CHECK_MSG(ntfs_lzx32k_codec_ops.name &&
+		  !strcmp(ntfs_lzx32k_codec_ops.name, "lzx32k"),
+		  "lzx ops name");
+	CHECK(ntfs_lzx32k_codec_ops.decompress_pages == NULL);
+	CHECK(ntfs_lzx32k_codec_ops.compress_subblock == NULL);
+	CHECK(ntfs_lzx32k_codec_ops.scratch_size != NULL);
+	CHECK(ntfs_lzx32k_codec_ops.decompress_chunk != NULL);
+	CHECK_MSG(ntfs_lzx32k_codec_ops.scratch_size(4096) ==
+		  ntfs_lzx32k_codec_ops.scratch_size(32768),
+		  "lzx scratch_size chunk-size independent");
+	CHECK_MSG(ntfs_lzx32k_codec_ops.scratch_size(4096) > 0,
+		  "lzx scratch_size nonzero");
+
+	/* --- decode through the tables --- */
+	memset(in, 0, sizeof(in));
+	memcpy(in, xpress_hdr, sizeof(xpress_hdr));
+	for (i = 0; i < sizeof(xpress_ops) / sizeof(xpress_ops[0]); i++) {
+		const struct ntfs_codec_ops *ops = xpress_ops[i];
+		void *scratch = malloc(ops->scratch_size(xpress_units[i]));
+
+		CHECK_MSG(scratch != NULL, "xpress ops scratch alloc");
+		if (!scratch)
+			continue;
+		memset(scratch, 0, ops->scratch_size(xpress_units[i]));
+		memset(out, 0, sizeof(out));
+		rc = ops->decompress_chunk(scratch, in, sizeof(in),
+					   out, sizeof(out), xpress_units[i]);
+		CHECK_EQ(rc, 0, "xpress ops all-A decode");
+		CHECK_MSG(!memcmp(out, "AAAAAAAAAAAAAAAA", 16),
+			  "xpress ops all-A output");
+		CHECK_EQ(ops->decompress_chunk(scratch, in, 100,
+					       out, sizeof(out), xpress_units[i]),
+			 -1, "xpress ops truncated input rejected");
+		free(scratch);
+	}
+	/* BAAA through the 4K table only: the three tables share the
+	 * wrapper, so one BAAA case pins the bitstream path. */
+	{
+		const struct ntfs_codec_ops *ops = &ntfs_xpress4k_codec_ops;
+		void *scratch = malloc(ops->scratch_size(4096));
+
+		CHECK_MSG(scratch != NULL, "xpress4k ops scratch alloc");
+		if (scratch) {
+			memcpy(in + 256, xpress_bits_ab, sizeof(xpress_bits_ab));
+			memset(scratch, 0, ops->scratch_size(4096));
+			memset(out, 0, sizeof(out));
+			rc = ops->decompress_chunk(scratch, in, sizeof(in),
+						   out, 4, 4096);
+			CHECK_EQ(rc, 0, "xpress ops BAAA decode");
+			CHECK_MSG(!memcmp(out, "BAAA", 4), "xpress ops BAAA output");
+			free(scratch);
+		}
+	}
+	/* LZX through its table. */
+	{
+		const struct ntfs_codec_ops *ops = &ntfs_lzx32k_codec_ops;
+		void *scratch = malloc(ops->scratch_size(32768));
+
+		CHECK_MSG(scratch != NULL, "lzx ops scratch alloc");
+		if (scratch) {
+			memset(scratch, 0, ops->scratch_size(32768));
+			memset(out, 0, sizeof(out));
+			rc = ops->decompress_chunk(scratch, lzx_in, sizeof(lzx_in),
+						   out, sizeof(out), 32768);
+			CHECK_EQ(rc, 0, "lzx ops uncompressed-block decode");
+			CHECK_MSG(!memcmp(out, "Hello, WOF lib!", 15),
+				  "lzx ops uncompressed-block output");
+			CHECK_EQ(ops->decompress_chunk(scratch, lzx_in, 20,
+						       out, sizeof(out), 32768),
+				 -1, "lzx ops truncated input rejected");
+			free(scratch);
+		}
+	}
+#endif /* NTFS_WOF_COMPRESSION */
 }
 
 static void test_wof_detection(void)
@@ -607,6 +745,7 @@ int main(void)
 	static const struct { void (*fn)(void); const char *name; } groups[] = {
 		{ test_wof_lib, "wof_lib" },
 		{ test_wof_codec, "wof_codec" },
+		{ test_wof_codec_ops, "wof_codec_ops" },
 		{ test_wof_detection, "wof_detection" },
 	};
 
