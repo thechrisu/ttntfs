@@ -34,6 +34,7 @@
 #include "ntfs_image.h"
 #include "../ntfs/ea.h"
 #include "../ntfs/lib/lib.h"
+#include "../ntfs/ntfs_codec.h"
 #include <linux/err.h>
 #include <linux/slab.h>
 #include <linux/fs.h>
@@ -333,6 +334,89 @@ static void test_wof_lib(void)
 	}
 }
 
+/*
+ * test_wof_codec - the transparent compression codec interface
+ * (round 44, docs/WOF-DESIGN.md §4 step 2, upstream f2240a2ff4db).
+ *
+ * ntfs_codec.h has no users yet: nothing in the driver calls through
+ * struct ntfs_codec_ops. The test is therefore compilation plus
+ * interface-level checks: the enum values (LZNT1 first, the WOF
+ * codecs after it when the gate is on) and a dummy ops table whose
+ * members are functions with exactly the signatures the header
+ * declares -- a signature drift in the header fails compilation
+ * here, and the table is called through, so the member types are
+ * exercised, not just named.
+ *
+ * Discriminating: without the header this file does not compile
+ * (unknown struct ntfs_codec_ops / NTFS_CODEC_LZNT1).
+ */
+static size_t dummy_scratch_size(u32 chunk_size)
+{
+	return chunk_size;
+}
+
+static int dummy_decompress_chunk(void *scratch, const void *src, size_t src_len,
+				  void *dst, size_t dst_len, u32 chunk_size)
+{
+	(void)scratch; (void)src; (void)src_len;
+	(void)dst; (void)dst_len; (void)chunk_size;
+	return 0;
+}
+
+static int dummy_decompress_pages(struct page *dest_pages[], int completed_pages[],
+				  int *dest_index, int *dest_ofs,
+				  int dest_max_index, int dest_max_ofs,
+				  int xpage, char *xpage_done,
+				  u8 *cb_start, u32 cb_size,
+				  loff_t i_size, s64 initialized_size)
+{
+	(void)dest_pages; (void)completed_pages;
+	(void)dest_index; (void)dest_ofs;
+	(void)dest_max_index; (void)dest_max_ofs;
+	(void)xpage; (void)xpage_done;
+	(void)cb_start; (void)cb_size;
+	(void)i_size; (void)initialized_size;
+	return 0;
+}
+
+static int dummy_compress_subblock(struct compress_context *pctx,
+				   const char *inbuf, int bufsize, char *outbuf)
+{
+	(void)pctx; (void)inbuf; (void)bufsize; (void)outbuf;
+	return 0;
+}
+
+static const struct ntfs_codec_ops dummy_codec_ops = {
+	.id = NTFS_CODEC_LZNT1,
+	.name = "dummy",
+	.scratch_size = dummy_scratch_size,
+	.decompress_chunk = dummy_decompress_chunk,
+	.decompress_pages = dummy_decompress_pages,
+	.compress_subblock = dummy_compress_subblock,
+};
+
+static void test_wof_codec(void)
+{
+	CHECK_EQ(NTFS_CODEC_LZNT1, 0, "NTFS_CODEC_LZNT1 == 0");
+#ifdef NTFS_WOF_COMPRESSION
+	CHECK_EQ(NTFS_CODEC_XPRESS4K, 1, "NTFS_CODEC_XPRESS4K == 1");
+	CHECK_EQ(NTFS_CODEC_XPRESS8K, 2, "NTFS_CODEC_XPRESS8K == 2");
+	CHECK_EQ(NTFS_CODEC_XPRESS16K, 3, "NTFS_CODEC_XPRESS16K == 3");
+	CHECK_EQ(NTFS_CODEC_LZX32K, 4, "NTFS_CODEC_LZX32K == 4");
+#endif
+	CHECK_EQ(dummy_codec_ops.id, NTFS_CODEC_LZNT1, "ops table id");
+	CHECK_MSG(dummy_codec_ops.name && !strcmp(dummy_codec_ops.name, "dummy"),
+		  "ops table name");
+	CHECK_EQ(dummy_codec_ops.scratch_size(4096), 4096, "scratch_size call");
+	CHECK_EQ(dummy_codec_ops.decompress_chunk(NULL, NULL, 0, NULL, 0, 4096),
+		 0, "decompress_chunk call");
+	CHECK_EQ(dummy_codec_ops.decompress_pages(NULL, NULL, NULL, NULL,
+						  0, 0, 0, NULL, NULL, 0, 0, 0),
+		 0, "decompress_pages call");
+	CHECK_EQ(dummy_codec_ops.compress_subblock(NULL, NULL, 0, NULL),
+		 0, "compress_subblock call");
+}
+
 static void test_wof_detection(void)
 {
 	static const struct {
@@ -522,6 +606,7 @@ int main(void)
 {
 	static const struct { void (*fn)(void); const char *name; } groups[] = {
 		{ test_wof_lib, "wof_lib" },
+		{ test_wof_codec, "wof_codec" },
 		{ test_wof_detection, "wof_detection" },
 	};
 

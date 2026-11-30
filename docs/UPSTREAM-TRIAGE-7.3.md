@@ -161,24 +161,34 @@ fetched separately from torvalds/linux and triaged here.
    real compressed-chunk coverage is design §7 T2 with the `wof.c`
    step. Tally now: 64 ported, 14 already-covered, 35
    not-applicable, 12 needs-work.
+10. **Round 44.** WOF codec interface landed — the `f2240a2ff4db` step
+    (design §4 step 2): `core/ntfs/ntfs_codec.h` from the upstream patch
+    (46 lines), the one adaptation design D5
+    (`CONFIG_NTFS_FS_WOF_COMPRESSION` → `NTFS_WOF_COMPRESSION`, so the
+    enum carries all five codecs in the fork build). No users yet. Test:
+    new `test_wof_codec` group in `core/tests/test_wof.c` (11 checks) —
+    enum values and a dummy ops table with exactly the declared
+    signatures, called through the table; negative control: without the
+    header the test does not compile. Tally now: 65 ported, 14
+    already-covered, 35 not-applicable, 11 needs-work.
 
-## Needs-work (12)
+## Needs-work (11)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 6 commits left of 9, one feature.**
+- **WOF (Windows Overlay Filter) — 5 commits left of 9, one feature.**
   `2bef615ebf28` (non-resident decompression), `a7b842f182d1`
   (resident), `41a52ba4a5fe` (chunk reads outside the lock),
-  `f2240a2ff4db` (codec interface), `7ddb3fef3532` (LZX/XPRESS codec
-  ops), `c34e33a60fc7` (LZNT1 codec ops). The parse step
-  (`760c9d271d40`) and config gate (`d38ce59d16d5`) landed in round 42
-  (see the master table) and the `lib/` decompressors
-  (`f39cd3f7fcaf`) in round 43; WOF files are now detected and refused
-  `-EOPNOTSUPP` instead of reading as zeros, but the port still has no
-  `wof.c` and no codec interface. This is the
+  `7ddb3fef3532` (LZX/XPRESS codec ops), `c34e33a60fc7` (LZNT1 codec
+  ops). The parse step (`760c9d271d40`) and config gate
+  (`d38ce59d16d5`) landed in round 42 (see the master table), the
+  `lib/` decompressors (`f39cd3f7fcaf`) in round 43, and the codec
+  interface (`f2240a2ff4db`) in round 44; WOF files are now detected
+  and refused `-EOPNOTSUPP` instead of reading as zeros, but the port
+  still has no `wof.c`. This is the
   biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
   (round 42) — port sequence §4, one commit per upstream commit; the
-  6 rows stay needs-work until their steps land.
+  5 rows stay needs-work until their steps land.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -366,7 +376,7 @@ Features and design-first items, in rough size order:
 | `eb67671cd814` | ntfs: write compressed data before replacing old clusters | **ported** | Old clusters are punched (1444) and the runlist merged before the new data is written (1483), so a failed write loses the old block. Ported 2026-11-25: allocate, write the new block, then punch + merge, with a shared free_rlc exit on failure; regression test test_compressed_block_survives_failed_rewrite (core/tests/test_compress.c) | core/ntfs/compress.c:1444,1483 |
 | `eb94f5a41a19` | ntfs: fix mrec_lock ABBA deadlock in rename | **needs-work** | Both sides of the ABBA exist in the port and need the upstream reordering designed in: rename takes old inode -> old dir -> target inode -> target dir, while fsync takes child -> parent | core/vfs/namei.c:1389; core/vfs/file.c:147 |
 | `eec908b5c0d3` | ntfs: mft: use kmemdup() instead of kmalloc() and memcpy() | **not-applicable** | Mechanical kmalloc+memcpy to kmemdup, no behaviour change (pair still present in port, harmless) | core/ntfs/mft.c:2541 |
-| `f2240a2ff4db` | ntfs: introduce transparent compression codec interface | **needs-work** | New ntfs_codec.h interface feature; file does not exist in the port | n/a (no ntfs_codec.h) |
+| `f2240a2ff4db` | ntfs: introduce transparent compression codec interface | **ported** | Ported 2026-11-30 (round 44, WOF design §4 step 2): `core/ntfs/ntfs_codec.h` from the upstream patch (46 lines) — the one adaptation is design D5, `CONFIG_NTFS_FS_WOF_COMPRESSION` → `NTFS_WOF_COMPRESSION` (the fork's build macro, default-on), so the enum carries all five codecs in the fork build. No users yet. Test: new `test_wof_codec` group in `core/tests/test_wof.c` (11 checks): enum values (LZNT1 0, XPRESS4K 1, XPRESS8K 2, XPRESS16K 3, LZX32K 4) and a dummy ops table whose members are functions with exactly the declared signatures, called through the table; negative control: without the header the test does not compile. | core/ntfs/ntfs_codec.h |
 | `f2b2aeeaadce` | ntfs: support large pages in compressed writes | **ported** | Ported 2026-11-26: pages_per_cb is now computed with DIV_ROUND_UP(offset_in_page + cb_size, PAGE_SIZE) (once from pos, recomputed per unit) instead of block_size >> PAGE_SHIFT; page_offset is threaded through ntfs_write_cb() and ntfs_copy_cb(); insz is block_size rather than pages_per_cb << PAGE_SHIFT; the full_cb condition is now upstream-verbatim (including !page_offset and !(cb_size & (PAGE_SIZE - 1))). The upstream else-branch memcpy/pages assignment and the bio sector math are already covered in better form by the item-12 port (ntfs_copy_cb + workspace; the port has no bio). Behaviour-neutral at PAGE_SIZE 4096 — every new computation reduces to the old value — so no new test can discriminate it here; the value is structural: the 4K assumption is gone from the compressed-write path, so a future move to host page sizes (macOS arm64 is 16K) cannot silently yield pages_per_cb = 0. Measured (same scratch benchmark, 16 MiB writes, 5 reps): compressible median 69 ms (69/85/69/65/65) vs 73 ms before, random median 341 ms (326/341/331/356/342) vs 358 ms before — both inside the box's ±15% load swing, i.e. no measurable change, which is the correct result for this port. | core/ntfs/compress.c:1320,1508; platform/include/ntfsport/config.h:17 |
 | `f39cd3f7fcaf` | ntfs: port lzx/xpress decompressors from ntfs-3g-system-compression | **ported** | Ported 2026-11-30 (round 43, WOF design §4 step 1): the 5 files verbatim from the f39cd3f7fcaf patch (decompress_common.{c,h}, lib.h, lzx_decompress.c, xpress_decompress.c) — not the pristine v7.3 versions, which already contain the step-3 ops tables + ntfs_codec.h include (7ddb3fef3532). Adaptations: kmalloc_obj -> kmalloc(sizeof(struct ...)) (no fork shim, per design); 3 new platform shims (linux/array_size.h -> kernel.h, linux/bits.h -> bitops.h, linux/unaligned.h -> asm/byteorder.h — the symbols already existed, only the include-path spellings were missing). Build: core/CMakeLists.txt globs ntfs/lib/*.c into ntfscore. Test: new test_wof_lib group in core/tests/test_wof.c (10 checks): hand-crafted XPRESS 2-symbol Huffman stream decodes to 'A's/'BAAA', hand-packed LZX uncompressed block decodes to 'Hello, WOF lib!', truncated inputs rejected; negative control: without lib/ the test does not compile (missing lib.h). No encoder exists, so no round-trip; real compressed-chunk coverage is design §7 T2 with the wof.c step. | core/ntfs/lib/ |
 | `f6ce4cbcc53c` | ntfs: Remove references to page->__folio_index | **not-applicable** | Linux folio-API rename with no behaviour change; port still uses __folio_index on its shimmed page/folio types | core/ntfs/compress.c:476 |

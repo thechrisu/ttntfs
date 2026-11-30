@@ -3771,6 +3771,20 @@ Porting progress (one commit per item, in the order above):
   already-covered, 35 not-applicable, 12 needs-work (6 WOF rows
   left), 0 remaining.
 
+- 2026-11-30: WOF codec interface landed (round 44, first commit):
+  the `f2240a2ff4db` step (design §4 step 2). `core/ntfs/ntfs_codec.h`
+  from the upstream patch (46 lines), the one adaptation design D5
+  (`CONFIG_NTFS_FS_WOF_COMPRESSION` → `NTFS_WOF_COMPRESSION`, the
+  fork's build macro, default-on — so the enum carries all five codecs
+  in the fork build). No users yet. Test: new `test_wof_codec` group
+  in `core/tests/test_wof.c` (11 checks): enum values (LZNT1 0,
+  XPRESS4K 1, XPRESS8K 2, XPRESS16K 3, LZX32K 4) and a dummy ops table
+  whose members are functions with exactly the declared signatures,
+  called through the table; negative control: without the header the
+  test does not compile (missing `ntfs_codec.h`). Tally now: 65
+  ported, 14 already-covered, 35 not-applicable, 11 needs-work (5
+  WOF rows left), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
