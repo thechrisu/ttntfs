@@ -88,7 +88,7 @@ stage_ctest() {
 	if [ "$(uname -s)" = Darwin ]; then
 		check_universal build/libntfscore.a || return 1
 	fi
-	ctest --test-dir build --output-on-failure
+	ctest --test-dir build -j2 --output-on-failure
 }
 
 # --- the same tests, instrumented ------------------------------------------
@@ -100,14 +100,17 @@ stage_ctest() {
 stage_ubsan() {
 	cmake -S . -B build-ubsan -DNTFS_UBSAN=ON -DNTFS_LOGFILE_UBSAN=ON >/dev/null || return 1
 	cmake --build build-ubsan -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" >/dev/null || return 1
-	ctest --test-dir build-ubsan --output-on-failure
+	ctest --test-dir build-ubsan -j2 --output-on-failure
 }
 
 # --- the same tests under AddressSanitizer ---------------------------------
 # Own build dir, like UBSan: the app must stay sanitizer-free. Runs on
 # Linux and on macOS 26, via `tools/ci.sh --asan`, from the dedicated
-# `asan` job in .github/workflows/ci.yml (macos-26) and from
-# tools/pre-push.sh stage 9. History: on macOS 26 ASan deadlocked inside
+# `asan` job in .github/workflows/ci.yml (macos-26). It was also
+# tools/pre-push.sh stage 9 until 2026-11-30, when the user deferred
+# it to CI as a pre-push speedup; `tools/ci.sh --asan` still runs it
+# locally on demand.
+# History: on macOS 26 ASan deadlocked inside
 # __asan::AsanInitInternal() before main() (confirmed 2026-09-14, every
 # test; one runaway burned a core for 23 h), so the stage was Linux-only
 # until 2026-11-26, when the user asked for macOS 26 to be fixed rather
@@ -149,7 +152,7 @@ stage_asan() {
 	cmake -S . -B build-asan -DNTFS_ASAN=ON -DNTFS_LOGFILE_ASAN=ON >/dev/null || return 1
 	cmake --build build-asan -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" >/dev/null || return 1
 	local out rc
-	out=$(ctest --test-dir build-asan --timeout 300 --output-on-failure 2>&1)
+	out=$(ctest --test-dir build-asan -j2 --timeout 300 --output-on-failure 2>&1)
 	rc=$?
 	printf '%s\n' "$out"
 	[ $rc -eq 0 ] || return 1

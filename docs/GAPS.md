@@ -3951,7 +3951,10 @@ does.
 ### 5.5 ASan ctest stage — done (2026-11-26); macOS 26 hang gone on current Xcode
 The ctest suite now runs under AddressSanitizer: `tools/ci.sh --asan`
 (stage_asan, own build-asan dir with -DNTFS_ASAN=ON -DNTFS_LOGFILE_ASAN=ON),
-pre-push stage 9, and a dedicated `asan` job in .github/workflows/ci.yml
+pre-push stage 9 until 2026-11-30, when the user deferred it to CI as a
+pre-push speedup (the CI `asan` job runs it on every push; run
+`tools/ci.sh --asan` locally to check it before pushing), and a dedicated
+`asan` job in .github/workflows/ci.yml
 on macos-26. History: on macOS 26 ASan deadlocked inside
 __asan::AsanInitInternal() before main() (confirmed 2026-09-14, every
 test; one runaway burned a core for 23 h), so the stage was Linux-only
@@ -4004,7 +4007,7 @@ plus the check CI cannot do for itself:
 | CI stage | Local fast equivalent | Notes |
 |---|---|---|
 | toolchain, ctest, UBSan | `tools/ci.sh --quick` | same script, skips fixtures |
-| ctest under ASan (macos-26 CI job) | `tools/ci.sh --asan`, pre-push stage 9 | 2026-09-14 macOS hang gone on current Xcode (see §5.5); the stage asserts the suite executed, so a run that executes nothing fails loudly |
+| ctest under ASan (macos-26 CI job) | `tools/ci.sh --asan` (run explicitly; deferred from pre-push 2026-11-30) | 2026-09-14 macOS hang gone on current Xcode (see §5.5); the stage asserts the suite executed, so a run that executes nothing fails loudly |
 | fixtures | run `tools/run-tests.sh all` explicitly before pushing core changes | slow; CI is the backstop |
 | Swift tests, app build | none — need xcodebuild / macOS SDK | CI owns these |
 | mount test | none — needs signing + real mount | manual, maintainer only |
