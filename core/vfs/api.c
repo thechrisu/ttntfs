@@ -318,7 +318,7 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	 */
 	err = ntfs_journal_setattr_begin(ni->vol, ni, &st);
 	if (err) {
-		ntfs_error(ni->vol->sb,
+		ntfs_warning(ni->vol->sb,
 			   "journal begin failed (%d); setting attributes unjournaled.\n",
 			   err);
 		err = 0;
@@ -1679,7 +1679,7 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 		 */
 		err = ntfs_journal_cwrite_begin(vol, ni, &cw);
 		if (err) {
-			ntfs_error(vol->sb,
+			ntfs_warning(vol->sb,
 				   "journal begin failed (%d); writing compressed file unjournaled.\n",
 				   err);
 			err = 0;
@@ -2157,7 +2157,7 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 */
 	err = ntfs_journal_xattr_begin(vol, ni, uname, ulen, &xt);
 	if (err) {
-		ntfs_error(vol->sb,
+		ntfs_warning(vol->sb,
 			   "journal begin failed (%d); setting xattr unjournaled.\n",
 			   err);
 		err = 0;
@@ -2293,7 +2293,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 	 */
 	err = ntfs_journal_xattr_begin(vol, ni, uname, ulen, &xt);
 	if (err) {
-		ntfs_error(vol->sb,
+		ntfs_warning(vol->sb,
 			   "journal begin failed (%d); removing xattr unjournaled.\n",
 			   err);
 		err = 0;

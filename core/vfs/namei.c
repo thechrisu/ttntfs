@@ -368,10 +368,23 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * unjournaled. Regular files, directories, symlinks and device
 	 * nodes begin (Phase 3 mkdir, symlink, reparse); anything else
 	 * never begins (jt stays NULL).
+	 *
+	 * PORT (round 51): this MUST stay ntfs_warning, not ntfs_error.
+	 * __ntfs_error() calls ntfs_handle_error(), which remounts the
+	 * volume read-only under the default errors=remount-ro — so
+	 * logging a begin failure as an error would turn a degraded
+	 * (unjournaled) create into a volume-wide outage. That is what
+	 * happened when $MFT grew its first extent: the journal
+	 * snapshot cannot find an attribute that moved out of record 0
+	 * (find_attr, journal.c), so every later create's begin fails
+	 * -ENOENT, and the first such failure remounted the volume.
+	 * The same warning-not-error rule applies to the other six
+	 * journal-begin sites (unlink, rename, setattr, compressed
+	 * write, set/remove xattr).
 	 */
 	err = ntfs_journal_create_begin(vol, mode, &jt);
 	if (err)
-		ntfs_error(sb,
+		ntfs_warning(sb,
 			   "journal begin failed (%d); creating unjournaled.\n",
 			   err);
 
@@ -1643,7 +1656,7 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	 */
 	err = ntfs_journal_unlink_begin(vol, &ut);
 	if (err)
-		ntfs_error(vol->sb,
+		ntfs_warning(vol->sb,
 			   "journal begin failed (%d); unlinking unjournaled.\n",
 			   err);
 
@@ -1794,7 +1807,7 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	 */
 	err = ntfs_journal_unlink_begin(vol, &ut);
 	if (err)
-		ntfs_error(vol->sb,
+		ntfs_warning(vol->sb,
 			   "journal begin failed (%d); renaming unjournaled.\n",
 			   err);
 

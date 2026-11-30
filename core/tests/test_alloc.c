@@ -1606,6 +1606,143 @@ out_free:
 	printf("test_shrink_expand_concurrent\n");
 }
 
+/*
+ * Round 51 prerequisite: journal-begin failures must warn, not error.
+ *
+ * Once $MFT grows its first extent, $BITMAP moves out of record 0, so
+ * the journal snapshot's find_attr() cannot find it there and every
+ * create's ntfs_journal_create_begin() fails -ENOENT. The seven
+ * journal-begin sites all say "warn and proceed unjournaled" in their
+ * comments, but they logged the failure with ntfs_error(), and
+ * __ntfs_error() remounts the volume read-only under the default
+ * errors=remount-ro -- turning a degraded (unjournaled) create into a
+ * volume-wide outage: the first create past the extent fails -EROFS
+ * and every later one does too. The fix logs those sites with
+ * ntfs_warning() instead, so the volume stays writable.
+ *
+ * This test grows $MFT past its first extent (the $ATTRIBUTE_LIST
+ * going non-resident is the marker: record 0 is full, so $BITMAP
+ * has left it), then creates 100 more files and requires all of
+ * them to succeed. Without the fix the first of those fails -EROFS.
+ */
+static void test_mft_extent_stays_writable(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int err, need = -22;
+	int i, nfiles = 0, extra = 0;
+	uint8_t *wbuf;
+	char name[32];
+
+	if (make_image("mftext", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* 3000 x 8 KiB data files, then delete every other one: the
+	 * holes fragment $MFT $DATA once the MFT zone is exhausted. */
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nfiles++;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	free(wbuf);
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, vol);
+	/* Grow $MFT with empty files until its $ATTRIBUTE_LIST is
+	 * non-resident (need == 1): past the first $MFT extent. */
+	while (nfiles < 8000) {
+		if ((err = mount_rw(&dev, &vol)) != 0) {
+			CHECK_MSG(false, "remount: %d", err);
+			goto out;
+		}
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		if (!root)
+			goto out_umount;
+		for (i = 0; i < 100 && nfiles < 8000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		umount_vol(dev, vol);
+		if ((err = mount_rw(&dev, &vol)) != 0) {
+			CHECK_MSG(false, "remount: %d", err);
+			goto out;
+		}
+		if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+			CHECK_MSG(false, "iget $MFT failed");
+			goto out_umount;
+		}
+		need = ntfs_attrlist_need_vfs((struct inode *)mft);
+		ntfs_inode_put(mft);
+		mft = NULL;
+		if (need == 1)
+			break;
+		umount_vol(dev, vol);
+	}
+	CHECK_MSG(need == 1, "list never became non-resident (need %d)", need);
+	if (need != 1)
+		goto out_umount;
+	/* The volume is still mounted from the need check; re-acquire
+	 * the root (it was put before that unmount). */
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	/* Past the extent: 100 more creates must all succeed. */
+	for (i = 0; i < 100; i++) {
+		snprintf(name, sizeof(name), "x%05d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_MSG(err == 0, "create past first $MFT extent failed: %d", err);
+		if (err != 0)
+			break;
+		ntfs_inode_put(f);
+		f = NULL;
+		extra++;
+	}
+	CHECK_MSG(extra == 100, "only %d/100 creates past the extent succeeded", extra);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("mftext");
+out:
+	drop_image();
+	printf("test_mft_extent_stays_writable\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -1616,6 +1753,7 @@ int main(void)
 	test_run_past_volume_end();
 	test_attrlist_update_locked_guard();
 	test_shrink_expand_concurrent();
+	test_mft_extent_stays_writable();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
