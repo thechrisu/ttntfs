@@ -3589,6 +3589,18 @@ Porting progress (one commit per item, in the order above):
   already-covered, 5 needs-work, 7 not-applicable, 0 port, 1 with
   (`8dc8f08`, landing in this round's commit 3).
 
+- 2026-11-30: upstream `8dc8f08` landed (round 39, commit 3 of 3):
+  the dirty-disk action's label now fits — "Mount Read-Write Anyway"
+  → "Mount R/W Anyway" in the menu button, the reason-3 text, and
+  the docs (PORTING, TESTING, UPSTREAM-BUGS), with the
+  MountStatusTests assertion following the reason text. One fork-only
+  follow-on in the same commit: the clear-dirty section comment in
+  `core/tests/test_mount.c` quoted the old button label, so it now
+  quotes the new one. No behaviour change; the Swift tests are CI's
+  job (no xcodebuild on Linux). Tally over 38 now: 19 landed + 1
+  landed (partial), 6 already-covered, 5 needs-work, 7
+  not-applicable, 0 port, 0 with, 0 queued. Round 39 closed.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

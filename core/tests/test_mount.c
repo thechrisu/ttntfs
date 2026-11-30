@@ -1787,7 +1787,7 @@ static void test_sd_lookup(void);
 /* ---- 7. clearing the dirty mark on the user's instruction ---------------- */
 
 /*
- * NTFS_MOUNT_CLEAR_DIRTY, which the app sets behind "Mount Read-Write Anyway…".
+ * NTFS_MOUNT_CLEAR_DIRTY, which the app sets behind "Mount R/W Anyway".
  * On a volume whose one reason to stay read-only is VOLUME_IS_DIRTY, the flag
  * is cleared in both copies of $Volume's record and the volume mounts
  * read-write; the next mount needs no instruction. With any other reason to
