@@ -3914,6 +3914,31 @@ Porting progress (one commit per item, in the order above):
   WOF rows left: resident `a7b842f182d1`, lock rework
   `41a52ba4a5fe`), 0 remaining.
 
+- 2026-11-30: WOF resident decompression landed (round 48,
+  design §4 step 7, upstream `a7b842f182d1`): the three sites in
+  `core/ntfs/wof.c` — resident branches in
+  `parse_wof_chunk_table()` and `ntfs_read_wof_chunk()` (lookup
+  under `mrec_lock`, idiom shared with `ntfs_read_folio_resident`),
+  `decomp_size` replacing the `U32_MAX` bound, caller refusal
+  removed. Test: new `test_wof_resident` group in
+  `core/tests/test_wof.c` (stored 100-byte, XPRESS/LZX 512-byte
+  single-chunk files read back exactly; oversized resident chunk
+  reads `-EINVAL`), fixture built by
+  `tools/mkfixtures/patch_wof.py` `add_wof_stream_resident`
+  (stream bytes from a side file, resident value offset 8-aligned
+  at 0x40 — ntfsck rejects 0x3A); `test_wof` 8645 checks, 0
+  failures, discrimination verified (13 failures with the round-47
+  `wof.c`). Two fixture bugs found by the test, both fixed in the
+  round: the resident value offset must be 8-aligned, and the
+  real codecs need a 512-byte file (XPRESS 256-byte Huffman table /
+  LZX ~126-byte header make a 100-byte file's chunk bigger than the
+  file, which the new bound rejects). No multi-chunk resident case:
+  the smallest 2-chunk XPRESS stream is ~1029 bytes and cannot fit
+  a 1024-byte MFT record, so the resident table-read path is covered
+  by inspection (design §7 T6). Tally now: 69 ported, 14
+  already-covered, 35 not-applicable, 7 needs-work (1 WOF row left:
+  lock rework `41a52ba4a5fe`), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

@@ -182,6 +182,7 @@ The steps below are the port order; each step names its fork files.
    `ntfs_attr_get_search_ctx` / `ntfs_attr_lookup`, used by
    `ntfs_read_folio_resident` in `core/vfs/aops.c`). `decomp_size`
    replaces the `U32_MAX` bound; zero-size chunk → `-EINVAL`.
+   Landed in round 48 (see §7 T6 for the test and its limits).
 8. **`41a52ba4a5fe` — lock rework.** Per-call input buffer, workspace
    lock only around decompression. Ported as its own commit after step
    6, not folded into it (D6).
@@ -435,7 +436,26 @@ lesson: macOS CI runs ctest before building fixtures).
   unchanged afterwards.
 - **T6 resident WOF.** Small file with a resident `WofCompressedData`
   stream reads correctly; resident chunk-table reads do not take the
-  runlist lock path.
+  runlist lock path. Landed in round 48 as `test_wof_resident`
+  (`core/tests/test_wof.c`, `test_wof` 8645/0): stored 100-byte,
+  XPRESS 512-byte and LZX 512-byte single-chunk files read back
+  exactly (whole + mid-chunk partial), a resident stream whose single
+  chunk is bigger than the file reads `-EINVAL`, writes stay refused,
+  and ntfsck passes the fixture. The patcher gained
+  `add_wof_stream_resident` (`tools/mkfixtures/patch_wof.py`): the
+  stream bytes come from a side file, never from a cluster, and the
+  resident value offset is 8-aligned (0x40, not 0x3A — ntfsck
+  rejects a misaligned value offset). Two limits, both honest:
+  the real codecs need a 512-byte file, because the XPRESS chunk
+  carries a 256-byte Huffman table and the LZX verbatim block a
+  ~126-byte header, so for a 100-byte file the chunk is bigger than
+  the file and the new `decomp_size` bound (correctly) rejects it;
+  and no multi-chunk resident case exists, because the smallest
+  2-chunk XPRESS stream is ~1029 bytes and cannot fit the free
+  space of a 1024-byte MFT record — the resident chunk-table read
+  path is therefore covered by inspection, not by a test (its
+  `ntfs_attr_lookup` idiom under `mrec_lock` is shared with
+  `ntfs_read_folio_resident`).
 - **T7 spanning.** A file with 8 KiB / 16 KiB / 32 KiB units on 4 KiB
   pages (chunks spanning 2/4/8 folios), plus a short tail chunk, reads
   correctly — this is the test that pins the fallback path.

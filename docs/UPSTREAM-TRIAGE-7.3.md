@@ -28,9 +28,9 @@ more recovered from a merge aggregate (see the quota note below) —
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 8 items
+- **needs-work** — a feature or a fix that needs a design first. 7 items
   (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
-  steps in rounds 42–47).
+  steps in rounds 42–48).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -69,7 +69,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 68 ported items, in the order they landed, highest first)
+## Porting order (the 69 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -207,24 +207,35 @@ fetched separately from torvalds/linux and triaged here.
     fixture built by `patch_wof.py` `add_wof_stream`; `test_wof`
     4492/0. Tally now: 68 ported, 14 already-covered, 35
     not-applicable, 8 needs-work.
+14. **Round 48.** WOF resident decompression landed — the
+    `a7b842f182d1` step (design §4 step 7): the three upstream sites
+    in `core/ntfs/wof.c` (resident branches in
+    `parse_wof_chunk_table()` and `ntfs_read_wof_chunk()`, `decomp_size`
+    bound, caller refusal removed). Test: new `test_wof_resident`
+    group — stored 100-byte, XPRESS/LZX 512-byte single-chunk files
+    read back exactly, oversized resident chunk reads `-EINVAL`,
+    fixture built by `patch_wof.py` `add_wof_stream_resident`
+    (8-aligned value offset); `test_wof` 8645/0, discrimination
+    verified (13 failures with the round-47 `wof.c`). Tally now: 69
+    ported, 14 already-covered, 35 not-applicable, 7 needs-work.
 
-## Needs-work (8)
+## Needs-work (7)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 2 commits left of 9, one feature.**
-  `a7b842f182d1` (resident), `41a52ba4a5fe` (chunk reads outside
-  the lock). The parse step (`760c9d271d40`) and config gate
-  (`d38ce59d16d5`) landed in round 42 (see the master table), the
-  `lib/` decompressors (`f39cd3f7fcaf`) in round 43, the codec
-  interface (`f2240a2ff4db`) in round 44, the codec ops
-  (`7ddb3fef3532`) in round 45, the LZNT1 codec ops
-  (`c34e33a60fc7`) in round 46, and the non-resident decompression
-  (`2bef615ebf28`, new `wof.c`) in round 47; WOF files are now
-  detected and decoded, not refused. This is the
+- **WOF (Windows Overlay Filter) — 1 commit left of 9, one feature.**
+  `41a52ba4a5fe` (chunk reads outside the lock). The parse step
+  (`760c9d271d40`) and config gate (`d38ce59d16d5`) landed in round
+  42 (see the master table), the `lib/` decompressors
+  (`f39cd3f7fcaf`) in round 43, the codec interface
+  (`f2240a2ff4db`) in round 44, the codec ops (`7ddb3fef3532`) in
+  round 45, the LZNT1 codec ops (`c34e33a60fc7`) in round 46, the
+  non-resident decompression (`2bef615ebf28`, new `wof.c`) in round
+  47, and the resident decompression (`a7b842f182d1`) in round 48;
+  WOF files are now detected and decoded, not refused. This is the
   biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
   (round 42) — port sequence §4, one commit per upstream commit; the
-  2 rows stay needs-work until their steps land.
+  1 row stays needs-work until its step lands.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -380,7 +391,7 @@ Features and design-first items, in rough size order:
 | `a380b9693c7a` | ntfs: drop redundant S_IFDIR from mkdir | **not-applicable** | VFS mkdir cleanup (redundant S_IFDIR); namei.c only | VFS op only |
 | `a3976da121ae` | ntfs: Remove use of __folio_index in handle_bounds_compressed_page() | **not-applicable** | Linux folio-API rename with no behaviour change; port still uses __folio_index there | core/ntfs/compress.c:129 |
 | `a79899ca38af` | ntfs: fix undefined behavior in mft/index record size calculation | **already-covered** | Literal 1 << remains, but the §5.2 bound caps the shift at 16 (1<<9-1<<16), so the sign-bit UB the fix targets is unreachable | core/ntfs/super.c:699,705,755,761 |
-| `a7b842f182d1` | ntfs: support resident WOF decompression | **needs-work** | Resident-WOF extension of the absent WOF feature; wof.c does not exist in the port | n/a (no core/ntfs/wof.c) |
+| `a7b842f182d1` | ntfs: support resident WOF decompression | **ported** | Ported in round 48 (design §4 step 7): the three upstream sites in `core/ntfs/wof.c` — `parse_wof_chunk_table()` gains the `decomp_size` param and the resident branch (lookup under `mrec_lock`, `ntfs_attr_lookup` idiom shared with `ntfs_read_folio_resident`), `ntfs_read_wof_chunk()` gains the same branch, and the caller drops the resident refusal and computes `decomp_size` before the table parse. Fork-local retentions: the `table_buf_size` sector-count check round 47 added, and the `(char *)` cast on the chunk pointer. Test: new `test_wof_resident` group (`core/tests/test_wof.c`) + `add_wof_stream_resident` in `tools/mkfixtures/patch_wof.py` (stream bytes from a side file, resident value offset 8-aligned at 0x40); `test_wof` 8645/0. Discrimination verified: with the round-47 `wof.c` restored the resident reads return `-EOPNOTSUPP` (13 failures). Limits (design §7 T6): real-codec cases are 512-byte files (the XPRESS 256-byte Huffman table / LZX ~126-byte header make a 100-byte file's chunk bigger than the file, which the new bound rejects); no multi-chunk resident case — the smallest 2-chunk XPRESS stream is ~1029 bytes and cannot fit a 1024-byte MFT record, so the resident table-read path is covered by inspection. | core/ntfs/wof.c |
 | `a83e82b0ec3a` | ntfs: validate non-resident attribute offsets | **ported** | Same inline validator checks only mapping_pairs_offset bounds; no name_offset/name_end checks, no compressed_size room check. Ported 2026-11-26 (with ffc755828de1, one commit): inline validator in ntfs_attr_find() gains the name checks (name_offset >= min_len, name_end <= attr_len and <= mp_offset) and the 8-byte compressed_size room check for non-sparse/non-compressed attrs; new regression test test_nonres_attr_validation (core/tests/test_links.c) + fixture patcher tools/mkfixtures/patch_nonres_attr.py (room64 / sparse64 / mpinside). | core/ntfs/attrib.c:771-780 |
 | `a8a4681f2bfc` | ntfs: submit one bio per compressed write unit | **not-applicable** | Linux bio-submission rework; port has no bio and already does a single direct write per unit | core/ntfs/compress.c:1483 |
 | `ab5ed08f2d83` | Merge tag 'vfs-7.3-rc1.lookup' of git://git.kernel.org/pub/scm/linux/kernel/git/vfs/vfs | **not-applicable** | Merge commit (vfs-7.3-rc1.lookup); contents are the individual commits in this table | container |

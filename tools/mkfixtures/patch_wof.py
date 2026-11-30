@@ -37,6 +37,23 @@ core/ntfs/inode.h, and tests cannot include that header (its struct
 ntfs_attr / ntfs_getattr collide with the public ones in ntfscore.h),
 so the patcher owns this half of the fixture.
 
+With PROVIDER = resident it creates the same stream as a RESIDENT
+named $DATA attribute instead (the resident step, round 48): the
+stream bytes come from STREAMFILE (a sixth argument), NOT from the
+unnamed $DATA, so the test must NOT write them into the file -- it
+only creates the file, makes it sparse and truncates it to LOGICAL
+(a hole). add_wof_stream_resident() inserts the resident attribute
+(value = the stream bytes) in attribute order and leaves the
+unnamed $DATA alone: it is already the sparse hole the reparse
+point needs. No cluster is allocated or freed and $Bitmap is
+untouched, because the stream never lived in a cluster. A resident
+stream must fit the record's free space: a 2-chunk file cannot
+(the smallest 2-chunk XPRESS stream is ~1029 bytes), so resident
+fixtures are single-chunk only; the resident chunk-table read path
+is therefore untestable here and is covered by inspection (the
+lookup idiom is shared with ntfs_read_folio_resident in
+core/vfs/aops.c).
+
 core/tests/test_wof.c drives it (test_wof_detection, test_wof_decompress).
 
 Emulates what Windows leaves on disk after `compact /c /exe:XPRESS4K`
@@ -55,6 +72,11 @@ usage: patch_wof.py IMG MFTNO FORMAT [PROVIDER] [LOGICAL]
              the WofCompressedData stream (see add_wof_stream): the
              unnamed $DATA must currently hold the stream bytes, so
              its data_size is the stream length.
+usage (resident): patch_wof.py IMG MFTNO FORMAT resident LOGICAL STREAMFILE
+  The WofCompressedData stream is a RESIDENT named $DATA whose value
+  is the bytes of STREAMFILE; the unnamed $DATA must already be a
+  sparse hole of LOGICAL bytes (the test only creates, sparsifies
+  and truncates the file, it never writes the stream bytes).
 """
 import struct, sys
 
@@ -283,6 +305,64 @@ def add_wof_stream(vol, mftno, logical):
     return data_size
 
 
+def add_wof_stream_resident(vol, mftno, logical, stream):
+    """Insert the WofCompressedData stream as a RESIDENT named $DATA
+    attribute whose value is @stream, and leave the unnamed $DATA
+    alone: the test created the file, made it sparse and truncated
+    it to @logical, so the unnamed $DATA is already the sparse hole
+    the reparse point needs (data_size = logical, one hole entry,
+    compressed_size 0). No cluster is allocated or freed and $Bitmap
+    is untouched: the stream never lived in a cluster. The attribute
+    is inserted in attribute order (after the unnamed $DATA, before
+    $REPARSE_POINT). Returns the stream length."""
+    rec, off = vol.read_mft_raw(mftno)
+    assert rec[:4] == b'FILE'
+    fixup_undo(rec)
+    used, alloc = u32(rec, 0x18), u32(rec, 0x1C)
+    inst = u16(rec, 0x28)
+    data_off = None
+    for o, t, l in vol.attrs(rec):
+        if t == AT_DATA and rec[o + 9] == 0:  # unnamed $DATA
+            data_off = o
+            break
+    assert data_off is not None, "no unnamed $DATA"
+    assert rec[data_off + 8] == 1, "$DATA must be non-resident"
+    assert u64(rec, data_off + 0x30) == logical, \
+        "unnamed $DATA data_size %d != logical %d" % (
+            u64(rec, data_off + 0x30), logical)
+    # Build the resident named $DATA attribute: 0x18-byte header,
+    # the 17-unit name, then the stream bytes as the value. The
+    # value offset MUST be 8-byte aligned (ntfsck: "Value offset
+    # badly aligned in attribute"): the name ends at 0x3A, so the
+    # value starts at 0x40 with 6 bytes of padding.
+    value_ofs = (0x18 + len(WOF_STREAM_NAME) + 7) & ~7
+    alen = (value_ofs + len(stream) + 7) & ~7
+    hdr = struct.pack('<IIBBHHHIHBB', AT_DATA, alen, 0, 17, 0x18, 0,
+                      inst, len(stream), value_ofs, 0, 0)
+    attr = hdr + WOF_STREAM_NAME
+    attr += b'\0' * (value_ofs - len(attr))
+    attr += stream
+    attr += b'\0' * (alen - len(attr))
+    assert len(attr) == alen
+    insert_at = None
+    for o, t, l in vol.attrs(rec):
+        if t > AT_DATA:
+            insert_at = o
+            break
+    assert insert_at is not None
+    assert used + alen <= alloc, \
+        "record full (used %d + resident stream %d > alloc %d)" % (
+            used, alen, alloc)
+    tail = rec[insert_at:used]
+    rec[insert_at:insert_at + alen] = attr
+    rec[insert_at + alen:insert_at + alen + len(tail)] = tail
+    struct.pack_into('<I', rec, 0x18, used + alen)
+    struct.pack_into('<H', rec, 0x28, inst + 1)
+    fixup_apply(rec)
+    vol.f.seek(off); vol.f.write(rec)
+    return len(stream)
+
+
 def patch_record(vol, mftno, tag, value, logical=None):
     rec, off = vol.read_mft_raw(mftno)
     assert rec[:4] == b'FILE'
@@ -406,21 +486,32 @@ def main():
     provider = sys.argv[4] if len(sys.argv) > 4 else 'file'
     logical = int(sys.argv[5]) if len(sys.argv) > 5 else None
     assert fmt in FORMATS, "unknown format %r" % fmt
-    assert provider in PROVIDERS, "unknown provider %r" % provider
     vol = Vol(img)
-    tag, value = build_payload(fmt, provider)
+    tag, value = build_payload(fmt, provider if provider != 'resident'
+                               else 'file')
     stream_len = None
-    if logical is not None:
-        stream_len = add_wof_stream(vol, mftno, logical)
+    resident = provider == 'resident'
+    if resident:
+        assert len(sys.argv) > 6, "resident mode needs STREAMFILE"
+        assert logical is not None
+        with open(sys.argv[6], 'rb') as fh:
+            stream = fh.read()
+        stream_len = add_wof_stream_resident(vol, mftno, logical, stream)
+    else:
+        assert provider in PROVIDERS, "unknown provider %r" % provider
+        if logical is not None:
+            stream_len = add_wof_stream(vol, mftno, logical)
     fn_name, parent = patch_record(vol, mftno, tag, value, logical)
     where = patch_index_entry(vol, parent, fn_name, mftno, tag,
                               logical=logical)
     vol.f.flush()
     print("patched mft %d: tag 0x%08X format=%s provider=%s (%d bytes); index entry: %s"
-          % (mftno, tag, fmt, provider, len(value), where))
+          % (mftno, tag, fmt, 'resident' if resident else provider,
+             len(value), where))
     if stream_len is not None:
-        print("  WofCompressedData stream: %d bytes, logical size %d"
-              % (stream_len, logical))
+        print("  WofCompressedData stream: %d bytes %s, logical size %d"
+              % (stream_len, 'resident' if resident else 'non-resident',
+                 logical))
 
 
 if __name__ == '__main__':

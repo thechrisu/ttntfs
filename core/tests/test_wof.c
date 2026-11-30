@@ -1187,6 +1187,229 @@ static void test_wof_decompress(void)
 	unlink(scratch);
 }
 
+/*
+ * test_wof_resident (T6, round 48): the same decompression through a
+ * RESIDENT WofCompressedData stream (upstream a7b842f182d1). The
+ * stream bytes never touch a cluster: phase 1 only creates the file,
+ * makes it sparse and truncates it to the logical size (a hole), and
+ * writes the stream bytes to a side file the patcher inserts as the
+ * resident attribute value. Without the port every read here returns
+ * -EOPNOTSUPP (the caller refused resident streams outright), so
+ * these cases discriminate the port: stored, real XPRESS and real
+ * LZX single-chunk files must read back exactly, and a resident
+ * stream whose single chunk is bigger than the file must fail
+ * -EINVAL (the new decomp_size bound, checked inside
+ * parse_wof_chunk_table), not -EOPNOTSUPP.
+ *
+ * No multi-chunk resident case: the smallest 2-chunk XPRESS stream
+ * is ~1029 bytes (4 table + 768 chunk0 + 257 tail) and cannot fit
+ * the free space of a 1024-byte MFT record, so the resident
+ * chunk-table read path is unreachable in this environment. It is
+ * covered by inspection: the resident branch of
+ * parse_wof_chunk_table shares the ntfs_attr_lookup idiom (under
+ * mrec_lock) with ntfs_read_folio_resident in core/vfs/aops.c, and
+ * the single-chunk resident reads below already exercise the
+ * resident branch of ntfs_read_wof_chunk.
+ */
+static void test_wof_resident(void)
+{
+	static const struct {
+		const char *name, *fmt;
+		u32 logical, unit;
+		enum wof_chunk_kind kind;
+	} good[] = {
+		/* T6 resident: one chunk per codec, stored then real.
+		 * The real codecs need a 512-byte file: the XPRESS
+		 * chunk carries a 256-byte Huffman table and the LZX
+		 * verbatim block a ~126-byte header, so for a 100-byte
+		 * file the chunk is bigger than the file and the new
+		 * decomp_size bound (correctly) rejects it -- a 512-byte
+		 * file has room for the table/header under the bound. */
+		{ "wofrx4.bin", "xpress4k", 100, 4096, WOF_STORED },
+		{ "wofrx4r.bin", "xpress4k", 512, 4096, WOF_XPRESS },
+		{ "wofrlzxr.bin", "lzx", 512, 32768, WOF_LZX },
+	};
+	/* T6 resident corrupt: single chunk (200 stored bytes) bigger
+	 * than the file (100) -- read must fail -EINVAL. */
+	static const struct {
+		const char *name, *fmt;
+		u32 logical, unit, stream_len;
+	} bad = { "wofrbad.bin", "xpress4k", 100, 4096, 200 };
+	const size_t ngood = ARRAY_SIZE(good);
+	const char *py = getenv("NTFS_PATCH_WOF");
+	ntfs_inode_t *root = NULL, *f = NULL;
+	u64 mftno[4] = { 0 };
+	char sfile[4][PATH_MAX];
+	u8 *buf;
+	char cmd[PATH_MAX * 2 + 256];
+	size_t i;
+	int rc;
+
+	printf("test_wof_resident\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_wof_resident: NTFS_PATCH_WOF not set\n");
+		return;
+	}
+	if (make_image("wofr", 16) != 0)
+		return;
+	buf = malloc(128 * 1024);
+	CHECK(buf != NULL);
+	if (!buf) { unlink(scratch); return; }
+
+	/* Phase 1: create the files mounted. The driver only creates
+	 * each file, makes it sparse and truncates it to the logical
+	 * size (a hole); the stream bytes go to a side file, never
+	 * into the unnamed $DATA, so no cluster is allocated for
+	 * them and the patcher can insert them as a resident value. */
+	if (mount_scratch()) { failures++; checks++; free(buf); unlink(scratch); return; }
+	CHECK_EQ(ntfs_volume_root(g_vol, &root), 0, "root");
+	if (!root) { umount_scratch(); free(buf); unlink(scratch); return; }
+	for (i = 0; i < ngood; i++) {
+		size_t slen = 0;
+		FILE *sf;
+
+		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
+					  good[i].kind, wof_stream_buf,
+					  sizeof(wof_stream_buf), &slen,
+					  wof_plain_buf, sizeof(wof_plain_buf)),
+			 0, "build resident stream");
+		CHECK_EQ(ntfs_create(root, good[i].name, 0100644, &f), 0, "create");
+		if (!f)
+			continue;
+		CHECK_EQ(set_data_flags(f, FATTR_SPARSE), 0, "make sparse");
+		CHECK_EQ(ntfs_truncate(f, good[i].logical), 0, "extend with a hole");
+		mftno[i] = ntfs_inode_number(f);
+		ntfs_inode_put(f); f = NULL;
+		snprintf(sfile[i], sizeof(sfile[i]), "%s.stream%zu", scratch, i);
+		sf = fopen(sfile[i], "wb");
+		CHECK_MSG(sf != NULL, "open stream file %s", sfile[i]);
+		if (sf) {
+			CHECK_EQ(fwrite(wof_stream_buf, 1, slen, sf),
+				 slen, "write stream file");
+			fclose(sf);
+		}
+	}
+	{
+		FILE *sf;
+
+		memset(wof_stream_buf, 'A', bad.stream_len);
+		CHECK_EQ(ntfs_create(root, bad.name, 0100644, &f), 0, "create bad");
+		if (f) {
+			CHECK_EQ(set_data_flags(f, FATTR_SPARSE), 0, "make sparse");
+			CHECK_EQ(ntfs_truncate(f, bad.logical), 0, "extend with a hole");
+			mftno[ngood] = ntfs_inode_number(f);
+			ntfs_inode_put(f); f = NULL;
+		}
+		snprintf(sfile[ngood], sizeof(sfile[ngood]), "%s.stream%zu",
+			 scratch, ngood);
+		sf = fopen(sfile[ngood], "wb");
+		CHECK_MSG(sf != NULL, "open stream file %s", sfile[ngood]);
+		if (sf) {
+			CHECK_EQ(fwrite(wof_stream_buf, 1, bad.stream_len, sf),
+				 bad.stream_len, "write stream file");
+			fclose(sf);
+		}
+	}
+	/* Plain control: a normal file, written through the driver. */
+	CHECK_EQ(ntfs_create(root, "plain.bin", 0100644, &f), 0, "create plain");
+	if (f) {
+		for (i = 0; i < 4096; i++)
+			wof_plain_buf[i] = (u8)(i * 7 + 3);
+		CHECK_EQ(ntfs_write(f, wof_plain_buf, 4096, 0), 4096, "seed plain");
+		ntfs_inode_put(f); f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(g_vol), 0, "volume sync");
+	ntfs_inode_put(root);
+	umount_scratch();
+
+	/* Phase 2: patch the reparse points and the resident streams
+	 * on. The patcher reads the stream bytes from the side file. */
+	for (i = 0; i < ngood; i++) {
+		if (!mftno[i]) {
+			CHECK_MSG(0, "no MFT number for %s (create failed?)",
+				  good[i].name);
+			continue;
+		}
+		snprintf(cmd, sizeof(cmd),
+			 "python3 %s %s %llu %s resident %llu %s >/dev/null 2>&1",
+			 py, scratch, (unsigned long long)mftno[i],
+			 good[i].fmt, (unsigned long long)good[i].logical,
+			 sfile[i]);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_wof.py failed for %s (rc %d)", good[i].name, rc);
+		unlink(sfile[i]);
+	}
+	if (!mftno[ngood]) {
+		CHECK_MSG(0, "no MFT number for %s (create failed?)", bad.name);
+	} else {
+		snprintf(cmd, sizeof(cmd),
+			 "python3 %s %s %llu %s resident %llu %s >/dev/null 2>&1",
+			 py, scratch, (unsigned long long)mftno[ngood],
+			 bad.fmt, (unsigned long long)bad.logical,
+			 sfile[ngood]);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_wof.py failed for %s (rc %d)", bad.name, rc);
+		unlink(sfile[ngood]);
+	}
+	fsck("wof resident patch");
+
+	/* Phase 3: remount and verify reads. */
+	if (mount_scratch()) {
+		fprintf(stderr, "FAIL test_wof_resident: remount failed\n");
+		failures++; checks++; free(buf); unlink(scratch); return;
+	}
+	for (i = 0; i < ngood; i++) {
+		size_t slen = 0;
+		ssize_t n;
+
+		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
+					  good[i].kind, wof_stream_buf,
+					  sizeof(wof_stream_buf), &slen,
+					  wof_plain_buf, sizeof(wof_plain_buf)),
+			 0, "rebuild plain");
+		f = open_root_file(good[i].name);
+		CHECK_MSG(f != NULL, "lookup(%s)", good[i].name);
+		if (!f)
+			continue;
+		n = ntfs_read(f, buf, good[i].logical, 0);
+		CHECK_EQ(n, (ssize_t)good[i].logical, "read whole");
+		CHECK_MSG(memcmp(buf, wof_plain_buf, good[i].logical) == 0,
+			  "read matches plaintext");
+		/* A mid-chunk partial read must match the same slice. */
+		n = ntfs_read(f, buf, 60, 40);
+		CHECK_EQ(n, 60, "read span");
+		CHECK_MSG(memcmp(buf, wof_plain_buf + 40, 60) == 0,
+			  "span matches plaintext");
+		/* The file stays read-only now that it decompresses. */
+		if (i == 0) {
+			n = ntfs_write(f, buf, 4, 0);
+			CHECK_EQ(n, (ssize_t)-EOPNOTSUPP, "write refused");
+		}
+		ntfs_inode_put(f); f = NULL;
+	}
+	f = open_root_file(bad.name);
+	CHECK_MSG(f != NULL, "lookup(%s)", bad.name);
+	if (f) {
+		ssize_t n = ntfs_read(f, buf, bad.logical, 0);
+
+		CHECK_EQ(n, (ssize_t)-EINVAL, "oversized chunk read");
+		ntfs_inode_put(f); f = NULL;
+	}
+	/* The volume is still mounted and healthy after the -EINVAL. */
+	f = open_root_file("plain.bin");
+	CHECK_MSG(f != NULL, "lookup(plain.bin)");
+	if (f) {
+		CHECK_EQ(ntfs_read(f, buf, 4096, 0), 4096, "plain file reads");
+		for (i = 0; i < 4096; i++)
+			CHECK_EQ(buf[i], (u8)(i * 7 + 3), "plain bytes");
+		ntfs_inode_put(f); f = NULL;
+	}
+	umount_scratch();
+	fsck("wof resident");
+	free(buf);
+	unlink(scratch);
+}
+
 static void test_wof_detection(void)
 {
 	static const struct {
@@ -1391,6 +1614,7 @@ int main(void)
 		{ test_wof_codec_ops_lznt1, "wof_codec_ops_lznt1" },
 		{ test_wof_detection, "wof_detection" },
 		{ test_wof_decompress, "wof_decompress" },
+		{ test_wof_resident, "wof_resident" },
 	};
 
 	/* Per-group counts, so a group that silently stopped checking anything
