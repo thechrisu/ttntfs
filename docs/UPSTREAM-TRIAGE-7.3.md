@@ -291,12 +291,16 @@ Features and design-first items, in rough size order:
   `docs/RUNLIST-LOCKING-DESIGN.md` §3: `locked_ni` never crosses
   the vfs/core boundary as a parameter — the vfs callers pass
   their own `ni`.)
-- **$MFT/$ATTRIBUTE LIST repack — `b1d732e62a5b`.** Needs a new
-  function, contiguous-reserve allocation, and a buffered $MFT-list
-  rewrite with rollback; design question is whether the repack's
-  buffered pread/pwrite can run while holding the runlist lock and
-  how the contiguous-reserve interacts with `ntfs_cluster_alloc`'s
-  existing `is_contig` parameter.
+- **$MFT/$ATTRIBUTE LIST repack — `b1d732e62a5b`.** Design landed
+  in round 51 (`docs/MFT-REPACK-DESIGN.md`): new function,
+  contiguous-reserve allocation, and a buffered $MFT-list rewrite
+  with rollback. Design answers: the buffered pread/pwrite run
+  outside the runlist lock (only the pointer swap and the size
+  update take it); the contiguous-reserve interacts with
+  `ntfs_cluster_alloc`'s `is_contig` on the port's 7th argument
+  (kernel-v7.3-identical signature), `is_extension=true` for the
+  complete new runlist. The row stays needs-work until the code
+  commit lands.
 - **Dynamic MFT tail reservation — `6d8c197c9992`.** 334-line mft.c
   refactor (RESERVED 64 / record-400 cap replaced by an in-memory
   tail reserve). Land `631946431ddc` (MFT accounting) before or

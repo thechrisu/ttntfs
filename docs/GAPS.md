@@ -4036,6 +4036,42 @@ Porting progress (one commit per item, in the order above):
   Tally now: 71 ported, 14 already-covered, 35 not-applicable,
   5 needs-work, 0 remaining.
 
+- 2026-11-30: $MFT/$ATTRIBUTE LIST repack design landed (round 51,
+  upstream `b1d732e62a5b`): new `docs/MFT-REPACK-DESIGN.md`
+  following the round-50 pattern. Design answers the triage
+  questions: the buffered pread/pwrite run outside the runlist
+  lock (only the pointer swap and the size update take it, both
+  leaf operations — no new lock ordering); the repack cannot
+  self-deadlock because the round-50 guards (`attr_ni ==
+  locked_ni` → `-ENOSPC` in `attrlist_update_locked`, `locked_ni
+  == ni` → `-ENOSPC` in the pairs branch) have already excluded
+  the held-lock case by the time it runs, so it takes `attr_ni`'s
+  lock itself with no `locked_ni` parameter; the contiguous
+  reserve interacts with `ntfs_cluster_alloc`'s `is_contig` on
+  the port's 7th argument (kernel-v7.3-identical signature),
+  with `is_extension=true` for the complete new runlist
+  (`LCN_ENOENT` terminator). Port sequence §4: `attrlist.c`
+  (new `ntfs_attrlist_repack()`, repack + retry replacing the
+  truncate-to-0 fallback, real error propagation, 256 KiB
+  reserve), `attrib.c` (pairs-branch error propagation keeping
+  the round-50 guard — the PORT errno-preserving shape is
+  superseded by upstream and removed; expand contiguity +
+  prealloc terms), `core/vfs/inode.c` (check `submit_bio_wait` in
+  the sync pwrite). Crash-safety §5: populate-then-publish with
+  a restore path; every crash window leaves the old mapping (valid)
+  or the new mapping (valid), with at most leaked clusters; the
+  window removed is the old fallback persisting an empty list.
+  Test plan §6: `test_attrlist_repack` (surgical 2-run fixture +
+  full record, trigger by growing `$MFT`) with a measured negative
+  control (old code must fail `-EIO` and fail `ntfsck`), plus
+  `test_attrlist_repack_write_fail` (faulty pwrite: bio error +
+  restore path). Decisions D1–D8, including D2 (ports without the
+  tail reservation `6d8c197c9992` — symbol audit, ordering
+  independent) and D8 (bio hunk tested through the repack
+  write-fail test). The row stays needs-work until the code
+  commit lands. Tally unchanged: 71 ported, 14
+  already-covered, 35 not-applicable, 5 needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
