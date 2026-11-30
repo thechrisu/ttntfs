@@ -33,6 +33,7 @@
 #include "ntfsport/bdev.h"
 #include "ntfs_image.h"
 #include "../ntfs/ea.h"
+#include "../ntfs/lib/lib.h"
 #include <linux/err.h>
 #include <linux/slab.h>
 #include <linux/fs.h>
@@ -241,6 +242,97 @@ static uint64_t data_size(ntfs_inode_t *ni)
 
 #define WOF_SIZE 8192
 
+/*
+ * test_wof_lib - the WOF lib/ decompressors decode hand-crafted valid
+ * streams (round 43, docs/WOF-DESIGN.md §4 step 1).
+ *
+ * No encoder exists in the fork, so there is no compress -> decompress
+ * round-trip to test. Instead each decompressor is fed a stream built
+ * by hand from its own format, as the decompressor's source reads it:
+ *
+ * XPRESS: a Huffman code with exactly two 1-bit symbols, 'A' (0x41,
+ * code 0) and 'B' (0x42, code 1) -- the 256-byte length header holds
+ * those two lengths and zeroes elsewhere. All-zero bits decode 'A'
+ * repeatedly; a leading 1 bit decodes 'B' first. This exercises the
+ * real Huffman table build and symbol decode, not just the entry
+ * point.
+ *
+ * LZX: one uncompressed block (type 3). The 4-bit header (type +
+ * size flag) and the 16-bit block size are packed MSB-first into
+ * 16-bit little-endian units, the way the bitstream reader consumes
+ * them; then three nonzero recent offsets and the raw payload. The
+ * payload holds no 0xE8 byte, so the E8 postprocess is a no-op.
+ *
+ * Discriminating: without the lib/ commit this file does not link
+ * (undefined xpress_/lzx_ symbols). Full codec coverage with real
+ * compressed chunks is design §7 T2, which needs Windows-made blobs
+ * or a Python encoder and lands with the wof.c step.
+ */
+static void test_wof_lib(void)
+{
+	/* XPRESS: 256-byte length header + 4 zero bitstream bytes. */
+	static const unsigned char xpress_hdr[256] = {
+		[32] = 0x10, /* lens[65] ('A') = 1, high nibble */
+		[33] = 0x01, /* lens[66] ('B') = 1, low nibble */
+	};
+	static const unsigned char xpress_bits_ab[4] = {
+		0x00, 0x80, 0x00, 0x00, /* first bit 1 -> 'B', then 'A's */
+	};
+	unsigned char in[256 + 4];
+	unsigned char out[16];
+	struct xpress_decompressor *xd;
+	struct lzx_decompressor *ld;
+	int rc;
+
+	/* --- XPRESS --- */
+	xd = xpress_allocate_decompressor();
+	CHECK_MSG(xd != NULL, "xpress_allocate_decompressor");
+	if (xd) {
+		memset(in, 0, sizeof(in));
+		memcpy(in, xpress_hdr, sizeof(xpress_hdr));
+		memset(out, 0, sizeof(out));
+		rc = xpress_decompress(xd, in, sizeof(in), out, sizeof(out));
+		CHECK_EQ(rc, 0, "xpress all-A decode");
+		CHECK_MSG(!memcmp(out, "AAAAAAAAAAAAAAAA", 16),
+			  "xpress all-A output");
+		CHECK_EQ(xpress_decompress(xd, in, 100, out, sizeof(out)),
+			 -1, "xpress truncated input rejected");
+
+		memcpy(in + 256, xpress_bits_ab, sizeof(xpress_bits_ab));
+		memset(out, 0, sizeof(out));
+		rc = xpress_decompress(xd, in, sizeof(in), out, 4);
+		CHECK_EQ(rc, 0, "xpress BAAA decode");
+		CHECK_MSG(!memcmp(out, "BAAA", 4), "xpress BAAA output");
+		xpress_free_decompressor(xd);
+	}
+
+	/* --- LZX: one uncompressed 16-byte block --- */
+	ld = lzx_allocate_decompressor();
+	CHECK_MSG(ld != NULL, "lzx_allocate_decompressor");
+	if (ld) {
+		/* Header words: type 3 (011), size-flag 0, size 16.
+		 * Word 0 = 0110 000000000001 = 0x6001, word 1 = 0x0000
+		 * (low 4 size bits + align padding). Stored LE. */
+		static const unsigned char lzx_in[32] = {
+			0x01, 0x60, 0x00, 0x00,		/* header */
+			0x01, 0x00, 0x00, 0x00,		/* recent[0] */
+			0x01, 0x00, 0x00, 0x00,		/* recent[1] */
+			0x01, 0x00, 0x00, 0x00,		/* recent[2] */
+			'H', 'e', 'l', 'l', 'o', ',', ' ', 'W',
+			'O', 'F', ' ', 'l', 'i', 'b', '!', '\0',
+		};
+		memset(out, 0, sizeof(out));
+		rc = lzx_decompress(ld, lzx_in, sizeof(lzx_in),
+				    out, sizeof(out));
+		CHECK_EQ(rc, 0, "lzx uncompressed-block decode");
+		CHECK_MSG(!memcmp(out, "Hello, WOF lib!", 15),
+			  "lzx uncompressed-block output");
+		CHECK_EQ(lzx_decompress(ld, lzx_in, 20, out, sizeof(out)),
+			 -1, "lzx truncated input rejected");
+		lzx_free_decompressor(ld);
+	}
+}
+
 static void test_wof_detection(void)
 {
 	static const struct {
@@ -429,6 +521,7 @@ static void test_wof_detection(void)
 int main(void)
 {
 	static const struct { void (*fn)(void); const char *name; } groups[] = {
+		{ test_wof_lib, "wof_lib" },
 		{ test_wof_detection, "wof_detection" },
 	};
 

@@ -5,10 +5,11 @@
 # core/ntfs is a quote-only include directory (-iquote): the driver's own
 # time.h must not shadow the system <time.h>.
 file(GLOB NTFS_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ntfs/*.c)
+file(GLOB NTFS_LIB_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ntfs/lib/*.c)
 file(GLOB NTFS_VFS_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vfs/*.c)
 file(GLOB NTFS_LOGFILE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/logfile/*.c)
 
-add_library(ntfscore STATIC ${NTFS_CORE_SOURCES} ${NTFS_VFS_SOURCES} ${NTFS_LOGFILE_SOURCES})
+add_library(ntfscore STATIC ${NTFS_CORE_SOURCES} ${NTFS_LIB_SOURCES} ${NTFS_VFS_SOURCES} ${NTFS_LOGFILE_SOURCES})
 target_include_directories(ntfscore PUBLIC
   ${CMAKE_SOURCE_DIR}/platform/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include)

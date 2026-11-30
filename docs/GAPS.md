@@ -3730,6 +3730,47 @@ Porting progress (one commit per item, in the order above):
   Tally now: 63 ported, 14 already-covered, 35 not-applicable, 13
   needs-work (7 WOF rows left), 0 remaining.
 
+- 2026-11-30: WOF `lib/` landed (round 43, first commit): the
+  `f39cd3f7fcaf` step (design §4 step 1). `core/ntfs/lib/` with the
+  5 files verbatim from the upstream patch
+  (`decompress_common.{c,h}`, `lib.h`, `lzx_decompress.c`,
+  `xpress_decompress.c`) — not the pristine v7.3 versions, which
+  already contain the step-3 ops tables + `ntfs_codec.h` include
+  (`7ddb3fef3532`): the `f39cd3f7fcaf` files are 610/120 lines for
+  the two `.c` files, v7.3 is 631/154 with the ops tables added.
+  Adaptations, per design: `kmalloc_obj` →
+  `kmalloc(sizeof(struct ...))` (no fork shim); 3 new platform
+  shims, all include-path spellings only — the symbols already
+  existed (`linux/array_size.h` → `kernel.h`,
+  `linux/bits.h` → `bitops.h`, `linux/unaligned.h` →
+  `asm/byteorder.h`); `forceinline`/`STATIC_ASSERT` are defined
+  in `decompress_common.h` itself, no shim needed. Build:
+  `core/CMakeLists.txt` globs `ntfs/lib/*.c` into `ntfscore`
+  (the `ntfs/*.c` glob is non-recursive, so the separate glob is
+  required). Test: new `test_wof_lib` group in
+  `core/tests/test_wof.c` (10 checks, suite now 88: XPRESS
+  2-symbol Huffman stream decodes to `A`s and `BAAA`, hand-packed
+  LZX uncompressed block decodes to `Hello, WOF lib!`, truncated
+  inputs rejected for both). No encoder exists in the fork, so no
+  compress → decompress round-trip; the hand-crafted streams are
+  the honest coverage for this step, and real compressed-chunk
+  coverage is design §7 T2 with the `wof.c` step. Negative
+  control: with `lib/` moved aside the test does not compile
+  (missing `lib.h`) — it cannot pass on the unpatched tree.
+  Follow-up found by this step (not fixed here — out of scope for
+  a port commit): `platform_malloc`'s slack zeroing
+  (`platform/src/mem.c:55`, `memset(p + size, 0, usable - size)`)
+  aborts under `_FORTIFY_SOURCE` (Ubuntu gcc's default at `-O1+`,
+  including `-DCMAKE_BUILD_TYPE=RelWithDebInfo`): fortify believes
+  the object is only `size` bytes, so the slack write is out of
+  bounds. Reproduced standalone (fresh `test_compress` rebuilt
+  the same way aborts on its first `kmalloc`); the project's own
+  gates are unaffected — `ci.sh`/pre-push configure with no build
+  type (`-O0`, no fortify) — but any `-O1+` gcc build of the fork
+  is broken the same way. Tally now: 64 ported, 14
+  already-covered, 35 not-applicable, 12 needs-work (6 WOF rows
+  left), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
