@@ -43,6 +43,8 @@ struct ntfs_codec_ops {
 				 const char *inbuf, int bufsize, char *outbuf);
 };
 
+extern const struct ntfs_codec_ops ntfs_lznt1_codec_ops;
+
 #ifdef NTFS_WOF_COMPRESSION
 extern const struct ntfs_codec_ops ntfs_xpress4k_codec_ops;
 extern const struct ntfs_codec_ops ntfs_xpress8k_codec_ops;

@@ -555,6 +555,44 @@ static void test_wof_codec_ops(void)
 #endif /* NTFS_WOF_COMPRESSION */
 }
 
+/*
+ * test_wof_codec_ops_lznt1 - the LZNT1 codec ops table (round 46,
+ * docs/WOF-DESIGN.md §4 step 4, upstream c34e33a60fc7).
+ *
+ * Unlike the LZX/XPRESS tables (chunk-only, design §4 step 3), the
+ * LZNT1 table binds the live compression code: decompress_pages is
+ * ntfs_decompress() and compress_subblock is ntfs_compress_block(),
+ * both static in core/ntfs/compress.c. The table carries no
+ * decompress_chunk / scratch_size (no chunk API for LZNT1), and
+ * unlike the other tables it is not guarded by
+ * NTFS_WOF_COMPRESSION: LZNT1 is the live codec, always built.
+ *
+ * A direct decode through the table is not reachable from this TU:
+ * decompress_pages needs real struct page objects plus the global
+ * ntfs_cb_lock (and uncompressed sub-blocks must be a full
+ * NTFS_SB_SIZE), and compress_subblock needs a struct
+ * compress_context, which is file-local to compress.c. The
+ * functional check is therefore the test_compress suite, unchanged:
+ * both call sites (ntfs_read_compressed_block, ntfs_write_cb) now go
+ * through the table, so a table wired to the wrong functions breaks
+ * compressed reads and writes there. This group pins the table shape
+ * and the link dependency.
+ *
+ * Discriminating: without this commit the file does not link
+ * (undefined ntfs_lznt1_codec_ops).
+ */
+static void test_wof_codec_ops_lznt1(void)
+{
+	CHECK_EQ(ntfs_lznt1_codec_ops.id, NTFS_CODEC_LZNT1, "lznt1 ops id");
+	CHECK_MSG(ntfs_lznt1_codec_ops.name &&
+		  !strcmp(ntfs_lznt1_codec_ops.name, "lznt1"),
+		  "lznt1 ops name");
+	CHECK(ntfs_lznt1_codec_ops.decompress_pages != NULL);
+	CHECK(ntfs_lznt1_codec_ops.compress_subblock != NULL);
+	CHECK(ntfs_lznt1_codec_ops.decompress_chunk == NULL);
+	CHECK(ntfs_lznt1_codec_ops.scratch_size == NULL);
+}
+
 static void test_wof_detection(void)
 {
 	static const struct {
@@ -746,6 +784,7 @@ int main(void)
 		{ test_wof_lib, "wof_lib" },
 		{ test_wof_codec, "wof_codec" },
 		{ test_wof_codec_ops, "wof_codec_ops" },
+		{ test_wof_codec_ops_lznt1, "wof_codec_ops_lznt1" },
 		{ test_wof_detection, "wof_detection" },
 	};
 

@@ -195,19 +195,20 @@ fetched separately from torvalds/linux and triaged here.
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 4 commits left of 9, one feature.**
+- **WOF (Windows Overlay Filter) — 3 commits left of 9, one feature.**
   `2bef615ebf28` (non-resident decompression), `a7b842f182d1`
-  (resident), `41a52ba4a5fe` (chunk reads outside the lock),
-  `c34e33a60fc7` (LZNT1 codec ops). The parse step (`760c9d271d40`) and config gate
+  (resident), `41a52ba4a5fe` (chunk reads outside the lock).
+  The parse step (`760c9d271d40`) and config gate
   (`d38ce59d16d5`) landed in round 42 (see the master table), the
   `lib/` decompressors (`f39cd3f7fcaf`) in round 43, the codec
-  interface (`f2240a2ff4db`) in round 44, and the codec ops
-  (`7ddb3fef3532`) in round 45; WOF files are now detected
+  interface (`f2240a2ff4db`) in round 44, the codec ops
+  (`7ddb3fef3532`) in round 45, and the LZNT1 codec ops
+  (`c34e33a60fc7`) in round 46; WOF files are now detected
   and refused `-EOPNOTSUPP` instead of reading as zeros, but the port
   still has no `wof.c`. This is the
   biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
   (round 42) — port sequence §4, one commit per upstream commit; the
-  5 rows stay needs-work until their steps land.
+  3 rows stay needs-work until their steps land.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -378,7 +379,7 @@ Features and design-first items, in rough size order:
 | `be9e89ccb8e5` | ntfs: only count successfully cleared runs when freeing clusters | **ported** | Ported 2026-11-26: ntfs_cluster_free_from_rl_nolock() now only adds a run's length to nr_freed when ntfs_bitmap_clear_run() succeeded (likely(!err)); error bookkeeping is else-if (!ret || ret == -ENOMEM). The old if/else inflated vol->free_clusters on a second run failing with the same errno as an earlier one, or any failure after a non-ENOMEM error was recorded. No discriminating test through the public harness: a failing bitmap clear needs a $Bitmap read failure, which a crafted runlist cannot produce -- the mapping-pairs decoder validates every run's LCN against nr_clusters at map time (core/ntfs/runlist.c:912,939), so an out-of-volume run never reaches the free code, and __ntfs_bitmap_set_bits_in_run() has no range check of its own (it succeeds by dirtying a past-EOF folio). Same "no new test, port note explains why" precedent as 4e646ecd4475 / 88496c4ac5a6. | core/ntfs/lcnalloc.c:55-58 |
 | `bfda5a01aa99` | Merge tag 'ntfs-for-7.3-rc4' of git://git.kernel.org/pub/scm/linux/kernel/git/linkinjeon/ntfs | **not-applicable** | Merge commit (ntfs-for-7.3-rc4); contents are the individual commits in this table | container |
 | `c3150ded7bc0` | fs: port ->getattr() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->getattr() | core/ntfs/inode.h |
-| `c34e33a60fc7` | ntfs: define LZNT1 codec ops under transparent codec interface | **needs-work** | Codec-interface refactor; port still calls ntfs_decompress/ntfs_compress_block directly with no ops table | core/ntfs/compress.c:791,1381 |
+| `c34e33a60fc7` | ntfs: define LZNT1 codec ops under transparent codec interface | **ported** | Ported 2026-11-30 (round 46, WOF design §4 step 4): `ntfs_lznt1_codec_ops` appended to `core/ntfs/compress.c` (id NTFS_CODEC_LZNT1, name "lznt1", decompress_pages = ntfs_decompress, compress_subblock = ntfs_compress_block) + extern in `core/ntfs/ntfs_codec.h` (unguarded — LZNT1 is the live codec, unlike the WOF-gated XPRESS/LZX externs); the 2 call sites switch to the table (`ntfs_read_compressed_block` :791, `ntfs_write_cb` :1581). No behaviour change: the table binds the same two static functions the call sites used directly. Test: new `test_wof_codec_ops_lznt1` group in `core/tests/test_wof.c` (6 checks): id/name/shape (decompress_pages + compress_subblock set, decompress_chunk + scratch_size NULL); a direct decode through the table is not reachable from the test TU (decompress_pages needs real struct pages + the global ntfs_cb_lock, and uncompressed sub-blocks must be a full NTFS_SB_SIZE; compress_subblock needs struct compress_context, file-local to compress.c), so the functional check is the test_compress suite unchanged (775 checks, 0 failures, same as baseline) — both call sites now go through the table. Negative control: the symbol is absent from all three pre-commit blobs on main (0 refs), so without the commit the test does not link. | core/ntfs/compress.c:791,1581; core/ntfs/ntfs_codec.h |
 | `c8504fc1245f` | ntfs: bound $AttrDef table walk to the loaded table size | **ported** | Walk bounds only the entry start, not the whole 160-byte entry; loader also accepts any i_size > 0 instead of requiring >= one entry. Ported 2026-11-26: loop guard now requires the whole entry to lie within attrdef_size (<= attrdef_size - sizeof(*ad)), and load_and_init_attrdef() rejects i_size < sizeof(struct attr_def); new regression test test_attrdef_too_small_refused (core/tests/test_mount.c) + fixture patcher tools/mkfixtures/patch_attrdef_size.py (shrinks record 4 $DATA to 120 bytes). | core/ntfs/attrib.c:1599-1600; core/ntfs/super.c:1340 |
 | `cc9d09fef784` | ntfs: reject invalid MFT LCNs from boot sector | **ported** | Ported 2026-11-26 (with 323751a604e7): s64 ll -> u64 ll in parse_ntfs_boot_sector(), (u64) cast dropped on the nr_clusters check, (u64) cast added on the vol->nr_clusters comparisons, %lli -> %llu (core/ntfs/super.c). Two new cases in test_boot_sector_geometry_refusals (core/tests/test_mount.c): mft_lcn and mftmirr_lcn with the high bit set (top byte 0x80) — both mount without the fix (the u64 shift in NTFS_CLU_TO_B wraps the high bit away) and are refused with it. | core/ntfs/super.c:616,789-799 |
 | `cf06dcd57284` | ntfs: fix kmap_local leak in write_mft_record_nolock() error paths | **ported** | Ported 2026-11-26: upstream's two changes verbatim in write_mft_record_nolock() (core/ntfs/mft.c) — pre_write_mst_fixup failure now goes to new label unmap_err_out instead of err_out, and unmap_err_out runs kunmap_local(kaddr) before err_out, covering both that path and the put_bio_out path (bio_add_folio failure). No new test, honestly: in this port kunmap_local is a no-op shim (platform/include/linux/highmem.h:14) and kmap_local_folio just returns a pointer, so the leak has no observable effect here; the fix is upstream fidelity in case the shim ever becomes real. | core/ntfs/mft.c:561,599,614 |

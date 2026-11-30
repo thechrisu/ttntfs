@@ -3849,6 +3849,41 @@ Porting progress (one commit per item, in the order above):
   14 already-covered, 35 not-applicable, 10 needs-work (4 WOF rows
   left), 0 remaining.
 
+- 2026-11-30: WOF LZNT1 codec ops landed (round 46, design §4 step
+  4): `ntfs_lznt1_codec_ops` (`core/ntfs/compress.c`, id
+  NTFS_CODEC_LZNT1, name "lznt1") binding the fork's existing static
+  `ntfs_decompress()` / `ntfs_compress_block()` behind the ops table,
+  plus the extern in `core/ntfs/ntfs_codec.h` (unguarded — LZNT1 is
+  the live codec, unlike the WOF-gated XPRESS/LZX externs), and the 2
+  call sites switched to the table (`ntfs_read_compressed_block`
+  :791, `ntfs_write_cb` :1581). This is the only WOF step that
+  touches live compression code, and it changes no behaviour: the
+  table binds the same two static functions the call sites used
+  directly, and the upstream patch applies verbatim in shape (include
+  position, both call sites, ops table — verified against the
+  pristine v7.3 copy). Test: new `test_wof_codec_ops_lznt1` group in
+  `core/tests/test_wof.c` (6 checks): id/name/shape
+  (`decompress_pages` + `compress_subblock` set, `decompress_chunk` +
+  `scratch_size` NULL); a direct decode through the table is not
+  reachable from the test TU (`decompress_pages` needs real struct
+  pages + the global `ntfs_cb_lock`, and uncompressed sub-blocks must
+  be a full NTFS_SB_SIZE; `compress_subblock` needs struct
+  `compress_context`, file-local to `compress.c`), so the functional
+  check is the `test_compress` suite unchanged — 775 checks, 0
+  failures, identical to the pre-change baseline run on the same
+  binary shape; `test_wof` 78 checks, 0 failures (was 72).
+  Negative control: the symbol is absent from all three pre-commit
+  blobs on main (0 refs in `compress.c`, `ntfs_codec.h`,
+  `test_wof.c`), so without the commit the test does not link.
+  Process: a VM restart had wiped the ephemeral clang install and the
+  `apt-get update` to restore it stalled on the archive mirror, so
+  the local build ran on the configured compiler (gcc-13 via
+  `/usr/bin/cc`) and the darwin stage ran on the LLVM chat's built
+  clang 21.1.8 (`CLANG=~/workspace/llvm-xtensa/build/bin/clang`) —
+  same check, same target. Tally now: 67 ported, 14
+  already-covered, 35 not-applicable, 9 needs-work (3 WOF rows
+  left), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
