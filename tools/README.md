@@ -368,13 +368,13 @@ Apple Silicon, without a GUI:
    path, read-only by default; add a writable mount for `tools/images` in
    `~/.lima/ntfs/lima.yaml` (`mounts: - location: ~/Documents/NTFS/tools/images
    writable: true`) if the write tests are to run in the guest.
-2. **Kernel**: distribution kernels lag; build 7.1 in the guest:
+2. **Kernel**: distribution kernels lag; build 7.3 in the guest:
    `sudo apt install build-essential flex bison libssl-dev libelf-dev bc
-   dwarves`, fetch `linux-7.1.tar.xz` from kernel.org, `make defconfig`,
+   dwarves`, fetch `linux-7.3.tar.xz` from kernel.org, `make defconfig`,
    enable `CONFIG_NTFS_FS=y` and its write option in `menuconfig` (Filesystems
    → DOS/FAT/EXFAT/NT Filesystems → NTFS), `make -j8` (~15 min on an
    8-core M-series), `sudo make modules_install install`, reboot the VM
-   (`limactl restart ntfs`) and confirm `uname -r` says 7.1. Alternatively
+   (`limactl restart ntfs`) and confirm `uname -r` says 7.3. Alternatively
    `virtme-ng` (`pipx install virtme-ng; vng --build; vng --run`) boots the
    freshly built kernel with the guest's own root filesystem in QEMU
    without installing it — slower (nested virtualization is only available
