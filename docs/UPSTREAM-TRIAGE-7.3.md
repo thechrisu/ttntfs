@@ -12,14 +12,14 @@ more recovered from a merge aggregate (see the quota note below) —
 > against the latest stable tag. All 125 rows below were adjudicated
 > before the move; the `needs-work` items are design-first features queued
 > for later rounds, not untriaged drift. Round 41 landed the first of
-> them (`115446b06fb7`); 8 remain after round 47.
+> them (`115446b06fb7`); 6 remain after round 49.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 68 items, all landed on main (38 by doc creation
+  fix applies. 70 items, all landed on main (38 by doc creation
   2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
-  in round 41, the WOF steps in rounds 42–47). The "Porting order" section below is the order they
+  in round 41, the WOF steps in rounds 42–49). The "Porting order" section below is the order they
   landed in. (The draft tally said 61 port / 13 already-covered; the
   table as created has 60 port-track / 14 already-covered — the table
   is authoritative.)
@@ -28,9 +28,9 @@ more recovered from a merge aggregate (see the quota note below) —
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 7 items
+- **needs-work** — a feature or a fix that needs a design first. 6 items
   (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
-  steps in rounds 42–48).
+  steps in rounds 42–49).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -69,7 +69,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 69 ported items, in the order they landed, highest first)
+## Porting order (the 70 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -218,13 +218,31 @@ fetched separately from torvalds/linux and triaged here.
     (8-aligned value offset); `test_wof` 8645/0, discrimination
     verified (13 failures with the round-47 `wof.c`). Tally now: 69
     ported, 14 already-covered, 35 not-applicable, 7 needs-work.
+15. **Round 49.** WOF lock rework landed — the `41a52ba4a5fe` step
+    (design §4 step 8, the last WOF step): the workspace no longer
+    carries `input`/`input_size`; `ntfs_read_wof_compressed_block()`
+    allocates a per-call input buffer via `kvmalloc`, parses the
+    chunk table and reads each chunk outside the workspace mutex,
+    and decompresses via the new `ntfs_wof_decompress_chunk()`
+    helper (fallback decode only, design D4 — no `try_direct`),
+    which takes the lock. Test: new `test_wof_concurrent` group
+    (42 checks) — two threads read two 1 MiB XPRESS4K files
+    (all-'A' vs all-'B' plaintext) on one volume in 3 fresh-mount
+    rounds, so every read decompresses cold; `test_wof` 8687/0.
+    Discrimination verified: the hybrid control (lock-per-chunk
+    with the shared `ws->input` restored) fails 3/3 with data
+    mismatches, and the race also leaves the volume dirty so the
+    next mount is refused; the pre-rework round-48 `wof.c` passes
+    3/3 (serialized, but correct). Tally now: 70 ported, 14
+    already-covered, 35 not-applicable, 6 needs-work.
 
-## Needs-work (7)
+## Needs-work (6)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 1 commit left of 9, one feature.**
-  `41a52ba4a5fe` (chunk reads outside the lock). The parse step
+- **WOF (Windows Overlay Filter) — complete, all 9 commits landed.**
+  `41a52ba4a5fe` (chunk reads outside the lock) LANDED in round 49
+  — see the master table row. (Was: the parse step
   (`760c9d271d40`) and config gate (`d38ce59d16d5`) landed in round
   42 (see the master table), the `lib/` decompressors
   (`f39cd3f7fcaf`) in round 43, the codec interface
@@ -232,10 +250,9 @@ Features and design-first items, in rough size order:
   round 45, the LZNT1 codec ops (`c34e33a60fc7`) in round 46, the
   non-resident decompression (`2bef615ebf28`, new `wof.c`) in round
   47, and the resident decompression (`a7b842f182d1`) in round 48;
-  WOF files are now detected and decoded, not refused. This is the
-  biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
-  (round 42) — port sequence §4, one commit per upstream commit; the
-  1 row stays needs-work until its step lands.
+  WOF files are now detected and decoded, not refused. Design:
+  `docs/WOF-DESIGN.md` (round 42) — port sequence §4, one commit
+  per upstream commit; no WOF row remains needs-work.)
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -335,7 +352,7 @@ Features and design-first items, in rough size order:
 | `3a2c4d55e32a` | treewide: refresh kmalloc_obj() conversions | **not-applicable** | Mechanical treewide rename, no behaviour change; port has no kmalloc_obj | n/a |
 | `3d3de2aee17d` | ntfs: return DT_UNKNOWN on inode lookup failure in readdir | **ported** | Ported 2026-11-26: `return DT_UNKNOWN;` in ntfs_reparse_tag_dt_types() on ntfs_iget() failure (core/ntfs/reparse.c:304-309), one line verbatim upstream. New test test_reparse_dt_unknown_on_lookup_failure (core/tests/test_links.c): bogus mref returns DT_UNKNOWN, real symlink still DT_LNK; 504 checks, 0 failures with the fix, 1 failure without (returns 4294967294). | core/ntfs/reparse.c:304-309 |
 | `3e497af63725` | ntfs: propagate compression context allocation errors | **ported** | Ported 2026-11-26, verbatim: ntfs_compress_block() return type unsigned int -> int (doc: "A negative error code if an error has been met"), caller ntfs_write_cb() declares `int sz;` and returns `err = sz; goto out;` when sz < 0. No new test, honestly: the error path needs kvzalloc() to fail inside ntfs_compress_block(), and the harness has no allocation-failure injection (test_faults.c injects device I/O faults only); the function is static with a single caller, so nothing reachable can force the path. | core/ntfs/compress.c:1097,1115-1116 |
-| `41a52ba4a5fe` | ntfs: read WOF chunks outside the decompression lock | **needs-work** | WOF-only locking rework; wof.c does not exist in the port | n/a (no core/ntfs/wof.c) |
+| `41a52ba4a5fe` | ntfs: read WOF chunks outside the decompression lock | **ported** (round 49) | Ported per design §4 step 8 (the last WOF step): `struct ntfs_wof_workspace` no longer carries `input`/`input_size`; new `ntfs_wof_input_size()` helper (verbatim comment); `ntfs_wof_workspace_prepare()` tests `ws->output` and no longer allocates input; `ntfs_wof_free_workspaces()` no longer frees input; new `ntfs_wof_decompress_chunk()` helper (fork version — no `ntfs_wof_try_direct`, which does not exist in the fork per D4; fallback decode + folio copy only, lock taken only here); `ntfs_read_wof_compressed_block()` allocates a per-call `input` via `kvmalloc` before the loop, does table parse + chunk read outside the lock, decompresses via the helper, frees on new `out_free_input:` label. Lock-ordering re-check (design §6): chunk reads (taking `runlist->lock`, and `base_ni->mrec_lock` for resident streams) now happen outside the workspace mutex; the driver's existing order (`mrec_lock` → `runlist->lock`) is preserved; no folio lock is taken under the workspace mutex in phase 1. Test: new `test_wof_concurrent` group (42 checks) — two threads read two 1 MiB XPRESS4K files (all-'A' vs all-'B' plaintext) on one volume in 3 fresh-mount rounds, so every read decompresses cold; `test_wof` 8687/0. Discrimination verified: the hybrid control (lock-per-chunk with the shared `ws->input` restored) fails 3/3 with data mismatches, and the race also leaves the volume dirty so the next mount is refused; the pre-rework round-48 `wof.c` passes 3/3 (serialized, but correct). | core/ntfs/wof.c; core/tests/test_wof.c |
 | `41e1cf4ec10d` | ntfs: rewrite EA stream before updating metadata | **ported** | Ported 2026-11-26: ntfs_set_ea() (core/ntfs/ea.c) builds the whole $EA stream in memory and rewrites it from offset zero; removal writes compacted $EA before $EA_INFORMATION with restore on failure; last-entry removal tears the pair down (that block was missing from the port entirely) with restore on $EA_INFORMATION-removal failure. PORT: snapshot uses kvzalloc + memcpy (no kvmemdup in the port). New tests test_ea_stream_rewrite + test_ea_pair_teardown (core/tests/test_links.c) + ntfs_ea_pair_exists_vfs() hook: 571 checks, 0 failures with the fix, 1 failure without (pair left behind). | core/ntfs/ea.c:191-450 |
 | `4d730a4dd78c` | ntfs: respect per-file chmod mode over mount masks | **ported** | Ported 2026-11-26 (upstream's five hunks plus the port-necessary mode_of() half): ntfs_ea_get_wsl_inode() takes a bool *has_lxmod out-param and loads $LXUID/$LXGID best-effort (a missing optional EA no longer returns -EIO before $LXMOD is read); ntfs_read_locked_inode() applies dmask/fmask only when !has_lxmod (all three sites incl. the port's symlink branch); ntfs_setattr() no longer remasks in memory after persisting and propagates ntfs_ea_set_wsl_inode() errors; __ntfs_create() no longer masks at create. PORT-EXTRA: the mode users see comes from mode_of() in core/vfs/api.c, which computed perm from the masks unconditionally -- it now returns vi->i_mode & 07777 when the inode carries $LXMOD. That needs the flag to survive on the inode, so NI_HasLXMOD was added (core/ntfs/inode.h): set at load from has_lxmod, set in ntfs_ea_set_wsl_inode() on a successful $LXMOD store (covers create/setattr/xattr-set), cleared in ntfs_set_ea() when $LXMOD is removed and in ntfs_migrate_symlink_ea() (EA stripped entirely). Symlinks keep the unconditional 0777 in mode_of(). Discriminating test: test_permissions() in core/tests/test_links.c -- the old contract (create 0600 -> 0755, chmod 0644 -> 0755, chmod 0400 -> 0555, remount under new masks changes modes) is replaced by the new one (0600/0700/0400/0644 preserved, remount under fmask 077/dmask 027 leaves them unchanged, root without $LXMOD still follows the mask at 0750). Verified: 6 failures with the fix against the old expectations, 0 failures with the new ones; the new expectations fail on the old code at the same six points (measured). | core/ntfs/ea.c:400; core/vfs/file.c:328-330, core/vfs/inode.c:878 |
 | `4dc8f4ee2d46` | ntfs: handle signal interruption in fallocate | **ported** | Ported verbatim 2026-11-26: both signal_pending() checks in ntfs_attr_fallocate() (core/ntfs/attrib.c) now goto a new signal_out: label that sets err = -EINTR only when no other error is pending. NOTE: signal_pending() is #defined 0 in this port (platform/include/linux/kernel.h:110 -- no task/signal model), so neither check can fire and no discriminating test is possible; the change is provably behavior-preserving here, applied for upstream fidelity. Affected loops exercised by existing fallocate coverage (test_compress.c 1MB keep_size fallocate). | core/ntfs/attrib.c:5635,5656,5683-5692 |

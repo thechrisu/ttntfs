@@ -35,6 +35,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <pthread.h>
 
 #include "ntfscore.h"
 #include "ntfsport/bdev.h"
@@ -673,7 +674,9 @@ static void test_wof_codec_ops_lznt1(void)
 
 /* Chunk builders work in these scratch buffers (largest case: a
  * 64 KiB stored file, stream 64 KiB + table). */
-static u8 wof_stream_buf[128 * 1024];
+/* 256 KiB: the concurrent group's 1 MiB xpress4k stream needs
+ * ~198 KiB (256 chunks x 768 bytes + 1 KiB table). */
+static u8 wof_stream_buf[256 * 1024];
 static u8 wof_plain_buf[128 * 1024];
 
 /*
@@ -816,12 +819,14 @@ enum wof_chunk_kind { WOF_STORED, WOF_XPRESS, WOF_LZX };
  * @logical bytes with @unit-byte compression units: the chunk table
  * followed by the chunk payloads. @plain receives the logical
  * plaintext (what a correct read must return). Chunk i is a run of
- * ('A' + (i & 1)) for the real codecs, or a byte pattern for stored
- * chunks. Returns 0 or -ENOMEM (buffer too small).
+ * @fill0 (even i) or @fill1 (odd i) for the real codecs, or a byte
+ * pattern for stored chunks. The builders carry a 2-symbol table,
+ * so both fills must be 'A' or 'B'. Returns 0 or -ENOMEM (buffer
+ * too small).
  */
 static int wof_build_stream(u32 logical, u32 unit, enum wof_chunk_kind kind,
-			    u8 *stream, size_t stream_cap, size_t *stream_len,
-			    u8 *plain, size_t plain_cap)
+			    int fill0, int fill1, u8 *stream, size_t stream_cap,
+			    size_t *stream_len, u8 *plain, size_t plain_cap)
 {
 	u32 nchunks = (logical + unit - 1) / unit;
 	u32 table_size = (nchunks - 1) * 4;
@@ -834,7 +839,7 @@ static int wof_build_stream(u32 logical, u32 unit, enum wof_chunk_kind kind,
 		u32 clen = logical - i * unit;
 		size_t chunk_start = off - table_size;
 		size_t pay_len = 0;
-		int fill = (i & 1) ? 'B' : 'A';
+		int fill = (i & 1) ? fill1 : fill0;
 
 		if (clen > unit)
 			clen = unit;
@@ -1028,7 +1033,7 @@ static void test_wof_decompress(void)
 		size_t slen = 0;
 
 		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
-					  good[i].kind, wof_stream_buf,
+					  good[i].kind, 'A', 'B', wof_stream_buf,
 					  sizeof(wof_stream_buf), &slen,
 					  wof_plain_buf, sizeof(wof_plain_buf)),
 			 0, "build good stream");
@@ -1131,7 +1136,7 @@ static void test_wof_decompress(void)
 			      good[i].unit;
 
 		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
-					  good[i].kind, wof_stream_buf,
+					  good[i].kind, 'A', 'B', wof_stream_buf,
 					  sizeof(wof_stream_buf), &slen,
 					  wof_plain_buf, sizeof(wof_plain_buf)),
 			 0, "rebuild plain");
@@ -1269,7 +1274,7 @@ static void test_wof_resident(void)
 		FILE *sf;
 
 		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
-					  good[i].kind, wof_stream_buf,
+					  good[i].kind, 'A', 'B', wof_stream_buf,
 					  sizeof(wof_stream_buf), &slen,
 					  wof_plain_buf, sizeof(wof_plain_buf)),
 			 0, "build resident stream");
@@ -1363,7 +1368,7 @@ static void test_wof_resident(void)
 		ssize_t n;
 
 		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
-					  good[i].kind, wof_stream_buf,
+					  good[i].kind, 'A', 'B', wof_stream_buf,
 					  sizeof(wof_stream_buf), &slen,
 					  wof_plain_buf, sizeof(wof_plain_buf)),
 			 0, "rebuild plain");
@@ -1407,6 +1412,214 @@ static void test_wof_resident(void)
 	umount_scratch();
 	fsck("wof resident");
 	free(buf);
+	unlink(scratch);
+}
+
+/*
+ * test_wof_concurrent (T9, round 49): the lock rework (upstream
+ * 41a52ba4a5fe). Two threads read two different XPRESS4K files on
+ * the same volume at the same time, so both contend on the one
+ * xpress4k workspace. Before the rework the workspace lock was held
+ * across the whole chunk loop, so the reads serialized on the disk
+ * waits; after it the chunk reads run outside the lock (per-call
+ * input buffer) and only decompression takes the lock.
+ *
+ * This is a structural test, not a timing one (design §7 T9: do not
+ * ship a flaky timing test): it pins the invariant the rework
+ * establishes, that two readers' chunk reads cannot alias each
+ * other's input buffer. The two files carry constant, different
+ * plaintext (all 'A' runs vs all 'B' runs), so a shared buffer
+ * would decode the wrong bytes and the memcmp fails on every hit.
+ * It passes on the pre-rework code too (serialized, but correct) --
+ * the discrimination is the hybrid negative control: lock-per-chunk
+ * with the shared ws->input restored fails it with data mismatches
+ * (see the commit message). The CHECKs inside the threads are
+ * per-thread counters, not the shared CHECK macro -- the globals
+ * are not thread-safe.
+ *
+ * Page-cache trap (found by the first version of this test): a
+ * whole-file read populates the folios, so a second read of the
+ * same file never reaches wof.c and cannot race. The threaded
+ * rounds therefore run on a fresh mount each time, and each thread
+ * reads its file exactly once per round.
+ */
+struct wof_reader_arg {
+	ntfs_inode_t *f;
+	u8 *buf;
+	const u8 *plain;
+	u32 len;
+	int iters;
+	int failures;
+};
+
+static void *wof_reader_thread(void *arg)
+{
+	struct wof_reader_arg *a = arg;
+	int i;
+
+	for (i = 0; i < a->iters; i++) {
+		ssize_t n = ntfs_read(a->f, a->buf, a->len, 0);
+
+		if (n != (ssize_t)a->len) {
+			a->failures++;
+			continue;
+		}
+		if (memcmp(a->buf, a->plain, a->len) != 0)
+			a->failures++;
+	}
+	return NULL;
+}
+
+static void test_wof_concurrent(void)
+{
+	static const struct {
+		const char *name;
+		int fill0, fill1;
+	} files[] = {
+		{ "wofconcA.bin", 'A', 'A' },
+		{ "wofconcB.bin", 'B', 'B' },
+	};
+	const u32 logical = 1024 * 1024, unit = 4096;
+	const int iters = 1, rounds = 3;
+	const char *py = getenv("NTFS_PATCH_WOF");
+	ntfs_inode_t *root = NULL, *f[2] = { NULL, NULL };
+	u64 mftno[2] = { 0 };
+	u8 *plain[2] = { NULL, NULL };
+	u8 *rbuf[2] = { NULL, NULL };
+	struct wof_reader_arg args[2];
+	pthread_t th[2] = { 0, 0 };
+	char cmd[PATH_MAX * 2 + 256];
+	size_t i;
+	int rc;
+
+	printf("test_wof_concurrent\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_wof_concurrent: NTFS_PATCH_WOF not set\n");
+		return;
+	}
+	if (make_image("wofc", 16) != 0)
+		return;
+	plain[0] = malloc(logical);
+	plain[1] = malloc(logical);
+	rbuf[0] = malloc(logical);
+	rbuf[1] = malloc(logical);
+	CHECK(plain[0] && plain[1] && rbuf[0] && rbuf[1]);
+	if (!plain[0] || !plain[1] || !rbuf[0] || !rbuf[1])
+		goto out_free;
+
+	/* Phase 1: build both fixtures mounted. */
+	if (mount_scratch()) { failures++; checks++; goto out_free; }
+	CHECK_EQ(ntfs_volume_root(g_vol, &root), 0, "root");
+	if (!root) { umount_scratch(); goto out_free; }
+	for (i = 0; i < 2; i++) {
+		size_t slen = 0;
+
+		CHECK_EQ(wof_build_stream(logical, unit, WOF_XPRESS,
+					  files[i].fill0, files[i].fill1,
+					  wof_stream_buf,
+					  sizeof(wof_stream_buf), &slen,
+					  plain[i], logical),
+			 0, "build concurrent stream");
+		CHECK_EQ(ntfs_create(root, files[i].name, 0100644, &f[i]),
+			 0, "create");
+		if (!f[i])
+			continue;
+		CHECK_EQ(set_data_flags(f[i], FATTR_SPARSE), 0, "make sparse");
+		CHECK_EQ(ntfs_truncate(f[i], slen), 0, "extend with a hole");
+		CHECK_EQ(ntfs_write(f[i], wof_stream_buf, slen, 0),
+			 (ssize_t)slen, "write stream");
+		mftno[i] = ntfs_inode_number(f[i]);
+		ntfs_inode_put(f[i]); f[i] = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(g_vol), 0, "volume sync");
+	ntfs_inode_put(root);
+	umount_scratch();
+
+	/* Phase 2: patch both reparse points on. */
+	for (i = 0; i < 2; i++) {
+		if (!mftno[i]) {
+			CHECK_MSG(0, "no MFT number for %s (create failed?)",
+				  files[i].name);
+			continue;
+		}
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %llu %s %s %llu >/dev/null 2>&1",
+			 py, scratch, (unsigned long long)mftno[i],
+			 "xpress4k", "file", (unsigned long long)logical);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_wof.py failed for %s (rc %d)",
+			  files[i].name, rc);
+	}
+	fsck("wof concurrent patch");
+
+	/* Phase 3: remount, sanity-read single-threaded (this also
+	 * proves the fixture is good before any threading), then drop
+	 * the cache with an unmount so the threaded rounds really
+	 * decompress. */
+	if (mount_scratch()) {
+		fprintf(stderr, "FAIL test_wof_concurrent: remount failed\n");
+		failures++; checks++; goto out_free;
+	}
+	CHECK_MSG(memcmp(plain[0], plain[1], logical) != 0,
+		  "concurrent fixtures differ");
+	for (i = 0; i < 2; i++) {
+		ssize_t n;
+
+		f[i] = open_root_file(files[i].name);
+		CHECK_MSG(f[i] != NULL, "lookup(%s)", files[i].name);
+		if (!f[i])
+			continue;
+		n = ntfs_read(f[i], rbuf[i], logical, 0);
+		CHECK_EQ(n, (ssize_t)logical, "sanity read whole");
+		CHECK_MSG(memcmp(rbuf[i], plain[i], logical) == 0,
+			  "sanity read matches plaintext");
+		ntfs_inode_put(f[i]); f[i] = NULL;
+	}
+	umount_scratch();
+
+	/* Phase 4: threaded rounds, one fresh mount each (cold page
+	 * cache, so every read decompresses). Each thread reads its
+	 * own file once per round. */
+	for (int round = 0; round < rounds; round++) {
+		if (mount_scratch()) {
+			fprintf(stderr, "FAIL test_wof_concurrent: round %d remount failed\n", round);
+			failures++; checks++; goto out_free;
+		}
+		for (i = 0; i < 2; i++) {
+			f[i] = open_root_file(files[i].name);
+			CHECK_MSG(f[i] != NULL, "round %d lookup(%s)", round, files[i].name);
+			th[i] = 0;
+			if (!f[i])
+				continue;
+			args[i].f = f[i];
+			args[i].buf = rbuf[i];
+			args[i].plain = plain[i];
+			args[i].len = logical;
+			args[i].iters = iters;
+			args[i].failures = 0;
+			rc = pthread_create(&th[i], NULL, wof_reader_thread, &args[i]);
+			CHECK_EQ(rc, 0, "pthread_create");
+			if (rc)
+				args[i].failures++;
+		}
+		for (i = 0; i < 2; i++) {
+			if (th[i])
+				pthread_join(th[i], NULL);
+			CHECK_EQ(args[i].failures, 0, "concurrent reader mismatches");
+		}
+		for (i = 0; i < 2; i++) {
+			if (f[i]) {
+				ntfs_inode_put(f[i]);
+				f[i] = NULL;
+			}
+		}
+		umount_scratch();
+	}
+	fsck("wof concurrent");
+out_free:
+	free(plain[0]);
+	free(plain[1]);
+	free(rbuf[0]);
+	free(rbuf[1]);
 	unlink(scratch);
 }
 
@@ -1615,6 +1828,7 @@ int main(void)
 		{ test_wof_detection, "wof_detection" },
 		{ test_wof_decompress, "wof_decompress" },
 		{ test_wof_resident, "wof_resident" },
+		{ test_wof_concurrent, "wof_concurrent" },
 	};
 
 	/* Per-group counts, so a group that silently stopped checking anything

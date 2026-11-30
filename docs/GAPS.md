@@ -3939,6 +3939,46 @@ Porting progress (one commit per item, in the order above):
   already-covered, 35 not-applicable, 7 needs-work (1 WOF row left:
   lock rework `41a52ba4a5fe`), 0 remaining.
 
+- 2026-11-30: WOF lock rework landed (round 49, design §4 step 8,
+  upstream `41a52ba4a5fe` — the last WOF step): the workspace no
+  longer carries `input`/`input_size`; `ntfs_read_wof_compressed_block()`
+  in `core/ntfs/wof.c` allocates a per-call input buffer via
+  `kvmalloc`, parses the chunk table and reads each chunk outside
+  the workspace mutex, and decompresses via the new
+  `ntfs_wof_decompress_chunk()` helper (fallback decode only,
+  design D4 — no `try_direct`), which takes the lock; new
+  `ntfs_wof_input_size()` helper (verbatim comment),
+  `ntfs_wof_workspace_prepare()` tests `ws->output` and no longer
+  allocates input, `ntfs_wof_free_workspaces()` no longer frees
+  input, new `out_free_input:` label. Lock-ordering re-check
+  (design §6): chunk reads (taking `runlist->lock`, and
+  `base_ni->mrec_lock` for resident streams) now happen outside
+  the workspace mutex; the driver's existing order (`mrec_lock`
+  → `runlist->lock`) is preserved; no folio lock is taken under
+  the workspace mutex in phase 1. Test: new `test_wof_concurrent`
+  group in `core/tests/test_wof.c` (42 checks) — two pthreads read
+  two 1 MiB XPRESS4K files (all-'A' vs all-'B' plaintext, so any
+  aliasing is detectable) on one 16 MB image in 3 fresh-mount
+  rounds, so every read decompresses cold; `test_wof` 8687 checks,
+  0 failures. Two test-design bugs found by the controls, both
+  fixed in the round: the first version read each file 25 times
+  per thread, but after the single-threaded sanity read the
+  folios were cached, so the threaded reads never reached `wof.c`
+  (fixed by a fresh mount per round); and the hybrid control's
+  shared buffer was first allocated at the first caller's size
+  (4608 bytes for xpress4k), which overflowed on the first lzx32k
+  chunk read (33280 bytes) — the control now allocates once at
+  the largest workspace size. Discrimination verified: the hybrid
+  control (lock-per-chunk with the shared `ws->input` restored)
+  fails 3/3 with data mismatches, and the race also corrupts the
+  chunk-table parse, so the volume is left dirty and the next
+  mount is refused; the pre-rework round-48 `wof.c` passes 3/3
+  (serialized, but correct). The test is structural, not a timing
+  test (design §7 T9): it passes on pre-rework code too. WOF is
+  now complete: all 9 upstream commits landed in rounds 42–49.
+  Tally now: 70 ported, 14 already-covered, 35 not-applicable, 6
+  needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

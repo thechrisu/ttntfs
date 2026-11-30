@@ -185,7 +185,16 @@ The steps below are the port order; each step names its fork files.
    Landed in round 48 (see §7 T6 for the test and its limits).
 8. **`41a52ba4a5fe` — lock rework.** Per-call input buffer, workspace
    lock only around decompression. Ported as its own commit after step
-   6, not folded into it (D6).
+   6, not folded into it (D6). Landed in round 49: `input`/`input_size`
+   removed from `struct ntfs_wof_workspace`; new
+   `ntfs_wof_input_size()` helper and `ntfs_wof_decompress_chunk()`
+   helper (fallback decode only — no `try_direct` per D4);
+   `ntfs_read_wof_compressed_block()` allocates the input per call
+   via `kvmalloc`, parses the table and reads chunks outside the
+   mutex, decompresses under it. Lock-ordering re-check (§6) done
+   in the round: the driver's `mrec_lock` → `runlist->lock` order
+   is preserved and no folio lock is taken under the workspace
+   mutex in phase 1. See §7 T9 for the test and its controls.
 
 **D2 — The `lib/` files are ported verbatim** (modulo the §5 shim
 notes). They are Eric Biggers' code with a long external test history;
@@ -468,7 +477,23 @@ lesson: macOS CI runs ctest before building fixtures).
   I/O before, by decompression after), or, if timing proves flaky
   under load, a structural test (reads complete while another reader
   is blocked in I/O). Do not ship a flaky timing test; prefer the
-  structural one.
+  structural one. Decided in round 49: structural test
+  `test_wof_concurrent` (`core/tests/test_wof.c`, 42 checks) — two
+  pthreads read two 1 MiB XPRESS4K files (all-'A' vs all-'B'
+  plaintext, so any input-buffer aliasing is detectable) on one
+  volume in 3 fresh-mount rounds, so every read decompresses cold;
+  per-thread failure counters (the shared `CHECK` globals are not
+  thread-safe). The test passes on pre-rework code too (serialized,
+  but correct); discrimination is the hybrid negative control
+  (lock-per-chunk with the shared `ws->input` restored), which
+  fails 3/3 with data mismatches — and the race also corrupts the
+  chunk-table parse, leaving the volume dirty so the next mount is
+  refused. Two test-design traps found in the round: a repeated
+  whole-file read hits the page cache and never reaches `wof.c`
+  (hence the fresh mount per round), and the control's shared
+  buffer must be sized for the largest workspace (lzx32k, 33280
+  bytes), not the first caller's. `test_wof` 8687 checks, 0
+  failures.
 - **Page-size matrix.** T1, T2, T7 run under both `NTFS_PAGE_SHIFT`
   12 and 14. A folio holding four 4 KiB chunks must not confuse the
   chunk loop.
