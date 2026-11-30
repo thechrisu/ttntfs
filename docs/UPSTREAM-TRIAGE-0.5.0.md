@@ -11,11 +11,11 @@ move: the pin stays at Linux v7.1 until this triage's "port" items land.
   12 items as triaged; all 12 landed in rounds 35–36, 0 remain.
   These were the next rounds' work, in the priority order of
   §"Porting order" below.
-- **landed** — ported onto main, CI green. 17 items + 1 landed (partial)
-  (`552f962`, round 36; `0e89ccc`, round 39).
+- **landed** — ported onto main, CI green. 18 items + 1 landed (partial)
+  (`552f962`, round 36; `0e89ccc`, `2f9e578`, round 39).
 - **with** — a test/docs companion that rides with its fix commit; ported
-  as part of that item, not separately. 10 items as triaged; 2 remain
-  (`2f9e578`, `8dc8f08`, both companions of `0e89ccc`, queued with it
+  as part of that item, not separately. 10 items as triaged; 1 remains
+  (`8dc8f08`, companion of `0e89ccc`, queued with it
   for round 39).
   The other 8 were adjudicated: 3 landed with their fixes (`9ef95bf`,
   `84a62a6`, `845c8e0`), 2 landed in round 36 (`552f962` partial,
@@ -106,7 +106,7 @@ harness. Upstream's test files are otherwise the same harness shapes
 | `0e89ccc` | core+app: Mount Read-Write Anyway for a disk marked dirty | **landed** | New mount flag: clear `VOLUME_IS_DIRTY` and mount read-write when that flag is the one thing keeping the volume read-only, on an explicit user override. This is a safety-policy change, not a bug fix: writing before chkdsk can make existing damage worse, and clearing the flag stops Windows checking the volume. Decided by the user 29 Nov 2026 (21:51 GMT): port it. Design recorded in `docs/CLEAR-DIRTY-DESIGN.md` (replay before clearing, the dirty flag checked last, cleared in memory only and written only once read-write; every upstream premise verified against the fork's code at `aaf78148`). Landed in round 39 as the first of three commits (`2f9e578`, then `8dc8f08`, follow in the same round). Swift UI + `core/vfs/super_glue.c` + `core/include/ntfscore.h`. |
 | `84a62a6` | docs: record what stays open after findings 33 and 34 | **landed** | Docs companion of findings 33 + 34. Landed on branch `upstream-0.5.0-prep` (stream F) with finding 34: the "writes after an error" item now records the user's 2026-11-26 decision to leave it as in 0.4.2 on purpose (with the `test_write_fail_midtransfer` evidence), the inode-cache shrink bullet names `NTFS_INODE_CACHE_MAX`, and three still-open items are added — the shrink deadlock (measured on main, deferred after 0.5.0 per the user's 2026-11-26 decision) and, under finding 34, the un-withdrawn discard request and the menu offering the discard where it cannot succeed. |
 | `845c8e0` | docs: what finding 33 changed for the notes about U22 | **landed** | Docs companion of finding 33 + U22. Landed on branch `upstream-0.5.0-prep` (stream F) with finding 33: the `ntfs_write_cb_swap()` comment, the Finding 32 section (12 checks on its own, 7 with finding 33 in), and the still-open unmount-sync item, now fixed as finding 33. The fork's BUGS table covers U1–U9 only, so no U22 row to update; the fork's TESTING.md never had the superseded unmount-writes trap paragraph, so nothing to remove there. The U22 tests' remount itself is fixed in `core/tests/test_compress.c` (`mount_scratch_ro()`), which has no upstream counterpart. |
-| `2f9e578` | test: skip the override's cases when there is no fixture | **with `0e89ccc`** | Test companion of the RW-anyway override. |
+| `2f9e578` | test: skip the override's cases when there is no fixture | **landed** | Test companion of the RW-anyway override. Landed in round 39 as the second of three commits: `have_fixture("empty.img")` guards the three fixture-preparing tests, so they skip (like every other fixture test) when CI runs ctest before building the fixtures, instead of failing with `!"prepare the fixture"`. Commit 1's CI run failed on exactly this: 8 failures, all in `test_mount`. |
 | `28ce712` | app: one quiet request for a GitHub star, and a link in Settings | **not-applicable** | Upstream app marketing; no driver effect. |
 | `152f2cf` | site, README: a Star on GitHub button, and one line asking for a star | **not-applicable** | Upstream site marketing; no driver effect. |
 | `c067d86` | repo: a social preview card, drawn from the app icon | **not-applicable** | Upstream repo marketing; no driver effect. |
@@ -130,10 +130,10 @@ dropped. When the 12 land, the fork has absorbed the whole 0.5.0
 delta and the merge is done.
 Status 2026-11-29 (round 39): the 12 have landed (rounds 35–36);
 `0e89ccc` landed in round 39 (commit 1 of 3), its design is recorded
-in `docs/CLEAR-DIRTY-DESIGN.md`, and its two companions follow in the
-same round's commits 2–3.
-Tally over 38: 17 landed + 1 landed (partial), 6 already-covered,
-5 needs-work, 7 not-applicable, 0 port, 2 with, 0 queued.
+in `docs/CLEAR-DIRTY-DESIGN.md`, and `2f9e578` landed as commit 2 of 3;
+`8dc8f08` follows as commit 3.
+Tally over 38: 18 landed + 1 landed (partial), 6 already-covered,
+5 needs-work, 7 not-applicable, 0 port, 1 with, 0 queued.
 Note: this does not move the Linux pin in `upstream/UPSTREAM.md` —
 the pin tracks torvalds/linux `fs/ntfs`, and this delta is the
 maintainer's own findings on top of v0.4.2, not Linux drift. The pin

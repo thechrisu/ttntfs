@@ -3574,6 +3574,21 @@ Porting progress (one commit per item, in the order above):
   0 port, 2 with (both tied to `0e89ccc`, landing in this round's
   commits 2–3).
 
+- 2026-11-29: upstream `2f9e578` landed (round 39, commit 2 of 3): the
+  clear-dirty tests skip when there is no fixture. Commit 1's CI run
+  (46323904573) failed on exactly this gap: macOS CI runs ctest before
+  it builds the fixtures, so the three fixture-preparing tests failed
+  with `!"prepare the fixture"` — 8 failures, all in `test_mount`
+  (6 refusal cases, switch-refused, write-fails) — while every other
+  fixture test skipped. `have_fixture("empty.img")` now guards those
+  three sites; a fixture that exists but cannot be prepared is still
+  a failure. Tests: `test_mount` 354/0 with fixtures (unchanged);
+  with `NTFS_IMAGES` pointed at an empty directory the three tests
+  skip (9 SKIP lines) and the suite reports 1 check, 0 failures.
+  Tally over 38 now: 18 landed + 1 landed (partial), 6
+  already-covered, 5 needs-work, 7 not-applicable, 0 port, 1 with
+  (`8dc8f08`, landing in this round's commit 3).
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
