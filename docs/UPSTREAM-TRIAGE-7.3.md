@@ -33,14 +33,21 @@ more recovered from a merge aggregate (see the quota note below) —
 The drift tool tracks `fs/ntfs` (ntfsplus) only. `fs/ntfs3` (Paragon)
 is a separate driver in the same tree with its own ~80-commit stream
 in v7.1..v7.3 — none of it is triaged here, and its fixes do not
-apply verbatim (different codebase). One is worth a cross-check in a
-later round: `5b76487f94da` ("validate $SDH entry size in
+apply verbatim (different codebase). One was cross-checked in round
+40 and landed: `5b76487f94da` ("validate $SDH entry size in
 ntfs_insert_security", 2026-09-21) is the same bug class as the fork's
-$SDH insert (round 37) — check whether the fork validates entry size
-there. The doc's original "`fs/ntfs3` (renamed to `fs/ntfs`
-mid-range)" phrasing was wrong and is corrected above: at v7.1 the
-path is already `fs/ntfs`, and `fs/ntfs3` is still a live parallel
-driver at v7.3.
+$SDH insert (round 37) — and the fork WAS vulnerable, at a different
+site: its $SDH insert walks entries in `ntfs_ie_lookup()` and hands
+each entry's key to `ntfs_collate()`, which reads the whole key (8
+bytes for $SDH) past a crafted entry shorter than its key. Fixed in
+`core/ntfs/index.c` (`key_length + offsetof(struct index_entry, key)
+> length` → `ntfs_error` + `-ERANGE`), with ported-fix test
+`test_sdh_short_entry` (`test_links` 931 checks, 0 failures; 4
+failures without the fix). See GAPS.md §5.3 (round 40) for the
+fail-open / remount-ro interaction the fix exposed. The doc's
+original "`fs/ntfs3` (renamed to `fs/ntfs` mid-range)" phrasing was
+wrong and is corrected above: at v7.1 the path is already `fs/ntfs`,
+and `fs/ntfs3` is still a live parallel driver at v7.3.
 
 ## Method
 

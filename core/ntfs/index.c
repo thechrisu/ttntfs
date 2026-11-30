@@ -621,6 +621,29 @@ static int ntfs_ie_lookup(const void *key, const u32 key_len,
 			break;
 
 		/*
+		 * The collation reads the entry's whole key (8 bytes for
+		 * $SDH, 4 for $SII, key_length for $I30). A crafted entry
+		 * shorter than its own key would make that read run past
+		 * the entry -- and, at the tail of a full index block,
+		 * past the block (upstream 5b76487f94da fixes the same
+		 * class in ntfs3's ntfs_insert_security, which reads
+		 * e->sec_hdr.size past a short $SDH entry; here the key
+		 * itself is the over-read). Refuse the entry, the way the
+		 * bounds checks above refuse entries that do not fit in
+		 * the block: this is the key check
+		 * ntfs_index_entry_inconsistent() already applies,
+		 * enforced on the walk itself.
+		 */
+		if (le16_to_cpu(ie->key_length) +
+				offsetof(struct index_entry, key) >
+				le16_to_cpu(ie->length)) {
+			ntfs_error(icx->idx_ni->vol->sb,
+					"Index entry key overflows entry in inode %llu.\n",
+					(unsigned long long)icx->idx_ni->mft_no);
+			return -ERANGE;
+		}
+
+		/*
 		 * Not a perfect match, need to do full blown collation so we
 		 * know which way in the B+tree we have to go.
 		 */

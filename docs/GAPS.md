@@ -3601,6 +3601,38 @@ Porting progress (one commit per item, in the order above):
   landed (partial), 6 already-covered, 5 needs-work, 7
   not-applicable, 0 port, 0 with, 0 queued. Round 39 closed.
 
+- 2026-11-30: `5b76487f94da` cross-check landed (round 40): the fork
+  WAS vulnerable to the same bug class, at a different site. Upstream
+  ntfs3 reads `e->sec_hdr.size` past a short $SDH entry in
+  `ntfs_insert_security`; the fork has no `ntfs_insert_security` —
+  its $SDH insert is `ntfs_sd_index_insert_one()` →
+  `ntfs_index_lookup()` → `ntfs_ie_lookup()` (`core/ntfs/index.c`),
+  which hands each entry's key to `ntfs_collate()` (8 bytes for
+  $SDH, 4 for $SII). The walk's bounds check only guaranteed the
+  16-byte `index_entry_header`, so a crafted entry with length 16
+  and key_length 8 made the key read run past the entry (and at the
+  tail of a full index block, past the block). The fix, in
+  `ntfs_ie_lookup` after the END break and before `ntfs_collate`:
+  `key_length + offsetof(struct index_entry, key) > length` →
+  `ntfs_error` + `-ERANGE`, the same response as the adjacent bounds
+  checks, covering all collation rules (not just $SDH).
+  `ntfs_index_entry_inconsistent()` already had this check but is
+  only called from `dir.c` ($I30), never on the lookup path. The
+  $SDS scan already validates entry sizes (not vulnerable). Test
+  `test_sdh_short_entry` (`core/tests/test_links.c`, patcher
+  `tools/mkfixtures/patch_short_sdh.py`): without the fix 4 failures
+  (mode 0600, remount succeeds, si_id 258, $SDH entry landed); with
+  it `test_links` is 931 checks, 0 failures. The fix exposed the
+  journal fail-open interaction, now asserted as designed behaviour:
+  the `ntfs_error` remounts the volume read-only
+  (errors=remount-ro, same as the adjacent check), so the chmod
+  fail-opens (rc 0) but the post-chmod mode reads 0400 — `mode_of()`
+  strips the write bits on a read-only volume, while the on-disk
+  $LXMOD is 0600 — and the read-write remount is refused `-EROFS`
+  (volume dirty, needs chkdsk); the $SII insert is lost on disk
+  (the $Secure record never flushed after the remount-ro), leaving
+  the $SDS entry for 258 orphaned, which dedup heals on retry.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

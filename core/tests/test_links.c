@@ -1302,6 +1302,195 @@ static void test_sd_alloc(void)
 	unlink(scratch);
 }
 
+/* Raw $Secure state off the unmounted image (tools/mkfixtures/
+ * read_sdstate.py), same shape as test_crash.c's helper: the $SDS
+ * entry and $SII/$SDH entry data offsets for id 258, -1 where absent. */
+struct sd_raw_258 {
+	long si_id;
+	long sds_258_off, sii_258_off, sdh_258_off;
+};
+
+static int read_sdstate_258(const char *image, long mftno,
+			    struct sd_raw_258 *out)
+{
+	const char *script = getenv("NTFS_READ_SDSTATE");
+	char cmd[PATH_MAX * 2 + 256];
+	char line[128];
+	FILE *p;
+
+	memset(out, 0, sizeof(*out));
+	out->si_id = -1;
+	out->sds_258_off = out->sii_258_off = out->sdh_258_off = -1;
+	if (!script || !*script)
+		return -1;
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 2>/dev/null",
+		 script, image, mftno);
+	p = popen(cmd, "r");
+	if (!p)
+		return -1;
+	while (fgets(line, sizeof(line), p)) {
+		char key[64];
+		long v;
+
+		if (sscanf(line, "%63[^=]=%ld", key, &v) != 2)
+			continue;
+		if (!strcmp(key, "si_id")) out->si_id = v;
+		else if (!strcmp(key, "sds_258_off")) out->sds_258_off = v;
+		else if (!strcmp(key, "sii_258_off")) out->sii_258_off = v;
+		else if (!strcmp(key, "sdh_258_off")) out->sdh_258_off = v;
+	}
+	return pclose(p) == 0 ? 0 : -1;
+}
+
+/*
+ * Upstream 5b76487f94da (fs/ntfs3): ntfs_insert_security() walks the
+ * $Secure::$SDH index and reads e->sec_hdr.size for every entry, but
+ * indx_find() only guarantees the NTFS_DE envelope -- a crafted $SDH
+ * entry shorter than a full entry at the tail of an index buffer
+ * makes the read run past the allocation (KASAN slab-out-of-bounds,
+ * triggerable by unprivileged setxattr on a crafted image). The fork
+ * has no ntfs_insert_security: its $SDH insert walks the index with
+ * ntfs_ie_lookup(), which hands each entry's key to ntfs_collate()
+ * -- 8 bytes for $SDH -- without checking the key fits inside the
+ * entry. A crafted entry with length 16 and key_length 8 makes that
+ * read run past the entry (and, at the tail of a full index block,
+ * past the block). The fix validates the key fits in the entry
+ * before collating, the same check ntfs_index_entry_inconsistent()
+ * already applies to the key, enforced on the walk itself.
+ *
+ * Fixture patcher tools/mkfixtures/patch_short_sdh.py rewrites the
+ * $SDH root to [short entry (length 16, key_length 8)][entry whose
+ * data union is all 0xFF][END]: without the fix the lookup collates
+ * the search key against 0xFFFFFFFF... and returns -ENOENT, so the
+ * chmod succeeds, mints id 258 and lands its $SDH entry; with the
+ * fix the lookup refuses the short entry with -ERANGE and the
+ * allocation fails open -- the $SDS/$SII entries for 258 are written
+ * (proving the alloc ran) but no $SDH entry, and the file keeps its
+ * old SD, so after stripping $LXMOD it still reads 0440. The chmod
+ * itself returns 0 either way (fail-open: the $LXMOD write above
+ * already records the mode), so the assertions are the remounted
+ * mode and the raw $SDH state, not the return value. No fsck_clean:
+ * the image is deliberately corrupt. No forked child: the no-fix
+ * behaviour is a clean wrong result, not a crash.
+ */
+static void test_sdh_short_entry(void)
+{
+	const char *py = getenv("NTFS_PATCH_SHORT_SDH");
+	const char *pysd = getenv("NTFS_PATCH_SDMODE");
+	struct vol v;
+	ntfs_inode_t *f = NULL, *l = NULL;
+	struct ntfs_attr at, set;
+	struct sd_raw_258 raw;
+	char cmd[PATH_MAX * 2 + 256];
+	long mftno;
+	int rc;
+
+	printf("test_sdh_short_entry\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_sdh_short_entry: NTFS_PATCH_SHORT_SDH not set\n");
+		return;
+	}
+	if (!pysd || !*pysd || access(pysd, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_sdh_short_entry: NTFS_PATCH_SDMODE not set\n");
+		return;
+	}
+	if (copy_fixture("basic-4k.img") != 0) {
+		fprintf(stderr, "SKIP test_sdh_short_entry: no fixture\n");
+		return;
+	}
+
+	/* Phase 1: create a file with the driver, strip $LXMOD. */
+	if (vol_up(&v, 022, 022, 501, 20)) { unlink(scratch); return; }
+	CHECK(ntfs_create(v.root, "sfile.txt", 0100644, &f) == 0);
+	if (f) {
+		CHECK(ntfs_ea_remove_lxmod_vfs((struct inode *)f) == 0);
+		ntfs_inode_put(f); f = NULL;
+	}
+	vol_down(&v);
+
+	/* Phase 2: give sfile security_id 256, then shorten the $SDH root. */
+	mftno = sdmode_mftno("sfile.txt");
+	CHECK_MSG(mftno > 0, "could not find the MFT number of sfile.txt");
+	if (mftno > 0) {
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 256 >/dev/null 2>&1",
+			 pysd, scratch, mftno);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_sdmode.py failed for sfile.txt (rc %d)", rc);
+	}
+	snprintf(cmd, sizeof(cmd), "python3 %s %s >/dev/null 2>&1", py, scratch);
+	rc = system(cmd);
+	CHECK_MSG(rc == 0, "patch_short_sdh.py failed (rc %d)", rc);
+
+	/* Phase 3: remount; sfile reads 0440 from SD 256. Chmod to 0600:
+	 * returns 0 either way (fail-open), and the $LXMOD write lands
+	 * 0600 live -- but the refused $SDH insert is a corrupt-index
+	 * error (ntfs_error, same as the adjacent out-of-bounds check),
+	 * so the volume remounts read-only (errors=remount-ro) and
+	 * mode_of() strips the write bits from the read-back: 0400,
+	 * not 0600. The on-disk $LXMOD is 0600; the 0400 is the
+	 * read-only-mount view of it. */
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "FAIL test_sdh_short_entry: remount failed\n");
+		failures++; checks++; unlink(scratch); return;
+	}
+	CHECK(ntfs_lookup(v.root, "sfile.txt", &l) == 0);
+	if (l) {
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0440,
+			  "sfile mode %o, expected 0440 (SD 256)", at.mode & 07777);
+		memset(&set, 0, sizeof(set));
+		set.mode = 0100600;
+		rc = ntfs_setattr(l, &set, NTFS_SETATTR_MODE);
+		CHECK_MSG(rc == 0,
+			  "chmod on short $SDH entry: rc %d, expected 0 (fail-open)", rc);
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG((at.mode & 07777) == 0400,
+			  "sfile after chmod mode %o, expected 0400 ($LXMOD 0600 with write bits stripped on the read-only volume)",
+			  at.mode & 07777);
+		ntfs_inode_put(l); l = NULL;
+	}
+	vol_down(&v);
+
+	/* Phase 4: the volume was remounted read-only on the corrupt
+	 * $SDH entry and left dirty, so a read-write remount is refused
+	 * with -EROFS (needs chkdsk) -- the volume is protected, not
+	 * silently usable. That is the expected outcome with the fix;
+	 * without it the remount succeeds and the file reads 0600. */
+	rc = vol_up(&v, 022, 022, 501, 20);
+	CHECK_MSG(rc == -EROFS,
+		  "remount rc %d, expected -EROFS (volume dirty after remount-ro)",
+		  rc);
+
+	/* Phase 5: raw bytes. The alloc ran and minted id 258 ($SDS and
+	 * $SII entries exist either way); the $SDH entry for 258 must be
+	 * absent -- the insert was refused. Without the fix it is present.
+	 * Reuse the MFT number from Phase 2: the volume is dirty now,
+	 * so ntfsinfo will not open it to look the number up again. */
+	CHECK_MSG(mftno > 0, "could not find the MFT number of sfile.txt");
+	if (mftno > 0) {
+		rc = read_sdstate_258(scratch, mftno, &raw);
+		CHECK_MSG(rc == 0, "read_sdstate.py failed (rc %d)", rc);
+		if (rc == 0) {
+			CHECK_MSG(raw.si_id == 256,
+				  "si_id %ld, expected 256 (old SD kept)", raw.si_id);
+			CHECK_MSG(raw.sds_258_off != -1,
+				  "sds_258_off -1: the alloc never minted 258");
+			/* $SII is deliberately NOT asserted: the insert ran
+			 * in memory, but the corrupt-$SDH error remounted
+			 * the volume read-only before the $Secure record
+			 * flushed, so the $SII entry is lost on disk and
+			 * the $SDS entry is orphaned -- a torn attempt,
+			 * which dedup heals on retry (re-inserts the
+			 * indexes). Only $SDH's absence is the fix's
+			 * guarantee. */
+			CHECK_MSG(raw.sdh_258_off == -1,
+				  "sdh_258_off %ld: $SDH entry landed for 258",
+				  raw.sdh_258_off);
+		}
+	}
+	unlink(scratch);
+}
+
 static void test_interix_symlinks(void)
 {
 	static const uint16_t uni_units[] =
@@ -4911,6 +5100,7 @@ int main(void)
 	test_windows_dir_links();
 	test_sdmode_wiring();
 	test_sd_alloc();
+	test_sdh_short_entry();
 	test_interix_symlinks();
 	test_symlink_ea_migration();
 	test_symlink_to_directory_is_a_directory_record();
