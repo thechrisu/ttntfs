@@ -26,6 +26,31 @@ struct wsl_link_reparse_data {
 	char	link[];
 };
 
+/*
+ * WOF (Windows Overlay Filter) reparse data, on disk as the 16-byte
+ * payload of a REPARSE_TAG_WOF (0x80000017) reparse point. Upstream
+ * fs/ntfs/wof.h, ported in the WOF design (docs/WOF-DESIGN.md §2).
+ * The payload is the format descriptor only: the unnamed $DATA of a
+ * WOF file is a sparse stream holding no data, and the compressed
+ * chunks live in the named "WofCompressedData" $DATA stream.
+ */
+#define WOF_PROVIDER_WIM	cpu_to_le32(1)
+#define WOF_PROVIDER_FILE	cpu_to_le32(2)
+#define WOF_PROVIDER_CURRENT_VERSION cpu_to_le32(1)
+#define WOF_CURRENT_VERSION	cpu_to_le32(1)
+
+#define WOF_COMPRESSION_XPRESS4K	cpu_to_le32(0)
+#define WOF_COMPRESSION_LZX		cpu_to_le32(1)
+#define WOF_COMPRESSION_XPRESS8K	cpu_to_le32(2)
+#define WOF_COMPRESSION_XPRESS16K	cpu_to_le32(3)
+
+struct wof_reparse_data {
+	__le32 version;
+	__le32 provider;
+	__le32 provider_version;
+	__le32 compression_format;
+} __packed;
+
 __le16 reparse_index_name[] = {cpu_to_le16('$'), cpu_to_le16('R'), 0};
 
 
@@ -82,6 +107,22 @@ static bool valid_reparse_data(struct ntfs_inode *ni, bool dir_record,
 		return false;
 
 	switch (reparse_attr->reparse_tag) {
+	case IO_REPARSE_TAG_WOF: {
+		/*
+		 * WOF detection (round 42, docs/WOF-DESIGN.md §4
+		 * step 5): only the payload size is checked here.
+		 * Upstream 2bef615ebf28 moved the strict
+		 * version/provider/format checks out of validation
+		 * into the parse step, leniently -- a WOF payload
+		 * with an unknown version, a WIM provider, or an
+		 * unknown format is still a WOF file, and must fail
+		 * loudly with -EOPNOTSUPP on read, not be
+		 * downgraded to a plain file that reads as zeros.
+		 */
+		if (data_len < sizeof(struct wof_reparse_data))
+			return false;
+		break;
+	}
 	case IO_REPARSE_TAG_LX_SYMLINK:
 		if (data_len <= sizeof(wsl_reparse_data->type) ||
 		    wsl_reparse_data->type != cpu_to_le32(2))
@@ -186,6 +227,59 @@ unsigned int ntfs_make_symlink(struct ntfs_inode *ni, bool dir_record)
 				}
 			}
 			break;
+		case IO_REPARSE_TAG_WOF: {
+			/*
+			 * WOF detection (round 42, docs/WOF-DESIGN.md §4
+			 * step 5): mark the file WOF-compressed and record
+			 * the decompression block size from the format.
+			 * The strict version/provider/format checks live
+			 * HERE, leniently (upstream 2bef615ebf28): an
+			 * unknown version, a WIM provider, or an unknown
+			 * format still sets the flag but leaves
+			 * block_size_bits 0, so the inode loads and the
+			 * read fails -EOPNOTSUPP instead of returning
+			 * the sparse stream's zeros. No decompressor runs
+			 * yet (wof.c is the next step); the flag alone is
+			 * what makes the read path refuse.
+			 */
+			const struct wof_reparse_data *wof_data =
+				(const struct wof_reparse_data *)reparse_attr->reparse_data;
+
+			NInoSetWofCompressed(ni);
+			VFS_I(ni)->i_mode &= ~0222;
+#if NTFS_WOF_COMPRESSION
+			if (wof_data->version == WOF_CURRENT_VERSION &&
+			    wof_data->provider == WOF_PROVIDER_FILE &&
+			    wof_data->provider_version ==
+			    WOF_PROVIDER_CURRENT_VERSION) {
+				switch (wof_data->compression_format) {
+				case WOF_COMPRESSION_XPRESS4K:
+					ni->itype.compressed.block_size_bits = 12;
+					break;
+				case WOF_COMPRESSION_XPRESS8K:
+					ni->itype.compressed.block_size_bits = 13;
+					break;
+				case WOF_COMPRESSION_XPRESS16K:
+					ni->itype.compressed.block_size_bits = 14;
+					break;
+				case WOF_COMPRESSION_LZX:
+					ni->itype.compressed.block_size_bits = 15;
+					break;
+				default:
+					ni->itype.compressed.block_size_bits = 0;
+					break;
+				}
+			} else {
+				ni->itype.compressed.block_size_bits = 0;
+			}
+			if (ni->itype.compressed.block_size_bits)
+				ni->itype.compressed.block_size =
+					1 << ni->itype.compressed.block_size_bits;
+			else
+				ni->itype.compressed.block_size = 0;
+#endif
+			break;
+		}
 		case IO_REPARSE_TAG_SYMLINK:
 		case IO_REPARSE_TAG_MOUNT_POINT: {
 			/*

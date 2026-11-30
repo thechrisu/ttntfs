@@ -1158,6 +1158,17 @@ view_index_meta:
 			if (a->flags & ATTR_COMPRESSION_MASK) {
 				NInoSetCompressed(ni);
 				ni->flags |= FILE_ATTR_COMPRESSED;
+				/*
+				 * WOF detection (round 42): a WOF file's
+				 * unnamed $DATA is sparse, never natively
+				 * compressed. Native compression on a WOF
+				 * file is corrupt -- refuse the inode.
+				 */
+				if (NInoWofCompressed(ni)) {
+					ntfs_error(vi->i_sb,
+						   "Found native compression on a WOF file.");
+					goto unm_err_out;
+				}
 				if (vol->cluster_size > 4096) {
 					ntfs_error(vi->i_sb,
 						"Found compressed data but compression is disabled due to cluster size (%i) > 4kiB.",
@@ -1186,7 +1197,8 @@ view_index_meta:
 		}
 		if (a->non_resident) {
 			NInoSetNonResident(ni);
-			if (NInoCompressed(ni) || NInoSparse(ni)) {
+			if (NInoCompressed(ni) ||
+			    (NInoSparse(ni) && !NInoWofCompressed(ni))) {
 				if (NInoCompressed(ni) &&
 				    a->data.non_resident.compression_unit != 4) {
 					ntfs_error(vi->i_sb,
@@ -1281,7 +1293,7 @@ no_data_attr_special_case:
 	 * sizes of all non-resident attributes present to give us the Linux
 	 * correct size that should go into i_blocks (after division by 512).
 	 */
-	if (S_ISREG(vi->i_mode) && (NInoCompressed(ni) || NInoSparse(ni)))
+	if (S_ISREG(vi->i_mode) && (NInoCompressed(ni) || (NInoSparse(ni) && !NInoWofCompressed(ni))))
 		vi->i_blocks = ni->itype.compressed.size >> 9;
 	else
 		vi->i_blocks = ni->allocated_size >> 9;
@@ -1465,7 +1477,7 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 				"Attribute name is placed after the mapping pairs array.");
 			goto unm_err_out;
 		}
-		if (NInoCompressed(ni) || NInoSparse(ni)) {
+		if (NInoCompressed(ni) || (NInoSparse(ni) && !NInoWofCompressed(ni))) {
 			if (NInoCompressed(ni) && a->data.non_resident.compression_unit != 4) {
 				ntfs_error(vi->i_sb,
 					"Found non-standard compression unit (%u instead of 4).  Cannot handle this.",
@@ -1498,7 +1510,7 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 		ni->allocated_size = le64_to_cpu(a->data.non_resident.allocated_size);
 	}
 	vi->i_mapping->a_ops = &ntfs_aops;
-	if ((NInoCompressed(ni) || NInoSparse(ni)) && ni->type != AT_INDEX_ROOT)
+	if ((NInoCompressed(ni) || (NInoSparse(ni) && !NInoWofCompressed(ni))) && ni->type != AT_INDEX_ROOT)
 		vi->i_blocks = ni->itype.compressed.size >> 9;
 	else
 		vi->i_blocks = ni->allocated_size >> 9;

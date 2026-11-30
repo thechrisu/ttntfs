@@ -270,16 +270,22 @@ load, and the fork's junction/symlink handling depends on the
 WOF `case` to the existing `ntfs_make_symlink()` and to the existing
 `valid_reparse_data()`, and keeps the name, signature and fail-open
 semantics. What *is* adopted from upstream is the *lenient* WOF
-validation in the parse step itself (`2bef615ebf28` moved the strict
-checks out of `valid_reparse_data`): a WOF payload with an unknown
-version/provider/format still sets `NInoWofCompressed` but leaves
-`block_size_bits` 0, so the read fails `-EOPNOTSUPP` while the inode
-loads fine. The strict validation (version 1, provider FILE, known
-format) lives in `valid_reparse_data()` as the WOF case, matching
-`760c9d271d40`'s version of it — a payload failing *that* check is
-treated like any other invalid reparse point (flag cleared, file loads
-as a plain file). The two layers must not be confused; the port
-commit message must state which layer a given check lives in.
+validation in the parse step itself: `2bef615ebf28` moved the strict
+checks out of `valid_reparse_data`, so the fork's WOF case in
+`valid_reparse_data()` checks only the payload size (structural), and
+the version/provider/format checks live in the `ntfs_make_symlink()`
+WOF case, leniently — a WOF payload with an unknown version, a WIM
+provider, or an unknown format still sets `NInoWofCompressed` but
+leaves `block_size_bits` 0, so the inode loads fine and the read fails
+`-EOPNOTSUPP`. A payload that is too short for the 16-byte struct is
+the only thing `valid_reparse_data()` rejects, and it is treated like
+any other invalid reparse point (flag cleared, file loads as a plain
+file). The two layers must not be confused; the port commit message
+must state which layer a given check lives in. (Correction, round 42:
+the design as first landed described the strict checks as living in
+`valid_reparse_data()`; the implementation follows upstream's final
+`2bef615ebf28` state instead, for the reason above — a WIM-provider
+file downgraded to a plain file would read as silent zeros.)
 
 ### 5.5 Everything else ports as written
 
@@ -294,10 +300,25 @@ commit message must state which layer a given check lives in.
   and `ntfs_new_attr_flags()` at `core/ntfs/ea.c:850`.
 - The `file.c` guards port verbatim: the fork has the same three
   `NInoCompressed || NInoEncrypted` `-EOPNOTSUPP` sites
-  (`core/vfs/file.c:53` trim, `:231` setattr-size, `:531` setattr);
+  (`core/vfs/file.c:53` trim, `:231` setattr-size, `:531` fallocate);
   each gains `|| NInoWofCompressed(ni)`, plus the new guards
-  (`write_iter`, `fallocate`, `mmap`, direct I/O, llseek, fiemap) at
-  their fork equivalents.
+  (`do_write` in `core/vfs/api.c`, the `ntfs_vfs_setattr` size path
+  via `ntfs_setattr_size`). The fork has NO `llseek`/`fiemap`/`mmap`/
+  direct-I/O/`bmap`/`swap` operations at all, so upstream's guards
+  for those have no fork equivalent and nothing to port — the
+  fork's only read entry is `ntfs_read`/`do_read` and its only
+  write entry is `ntfs_write`/`do_write`.
+- Fork divergence found at port time (round 42): upstream's single
+  read hook in `ntfs_read_folio` suffices upstream because the
+  kernel read path always goes through the page cache. The fork's
+  `do_read` (`core/vfs/api.c`) has two more paths that bypass it —
+  `resident_read()` for resident `$DATA`, and
+  `ntfs_vfs_direct_read()` for page-aligned mid-ranges — and an
+  all-hole WOF file's read takes a third (the `memset` zeros path
+  when `initialized_size` is 0, never touching a folio). The
+  detection commit therefore refuses in `do_read` itself, next to
+  the encrypted check, and keeps the `ntfs_read_folio` hook as
+  defence in depth for the folio entry point.
 - The `bdev-io.c` hunk does **not** port (Linux API rename, no fork
   equivalent) — record as not-applicable in the triage row.
 - `ntfs_wof_free_workspaces()` is called from the module-exit path

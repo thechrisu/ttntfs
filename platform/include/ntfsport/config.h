@@ -27,4 +27,16 @@
 #define NTFS_PAGECACHE_MAX_FOLIOS (64 * 1024)	/* 256 MiB at 4 KiB */
 #endif
 
+/*
+ * WOF (Windows Overlay Filter) system-compression support. Default-on:
+ * it gates the decompression code (core/ntfs/wof.c + lib/) and the
+ * block-size assignment in the reparse parse; detection of WOF files
+ * (the NInoWofCompressed flag) is unconditional, so a WOF file on a
+ * build with the gate off still fails loudly with -EOPNOTSUPP instead
+ * of reading as zeros. Upstream CONFIG_NTFS_FS_WOF_COMPRESSION.
+ */
+#ifndef NTFS_WOF_COMPRESSION
+#define NTFS_WOF_COMPRESSION 1
+#endif
+
 #endif /* NTFSPORT_CONFIG_H */

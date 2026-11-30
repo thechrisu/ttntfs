@@ -3692,9 +3692,43 @@ Porting progress (one commit per item, in the order above):
   routing test (discriminating — reverted tree reads zeros), real
   codec chunks (fixture source open: checked-in blobs vs a Python
   encoder), per-bound corrupt-table fixtures, resident + spanning +
-  both page sizes. Tally unchanged: 61 ported, 14 already-covered,
-  35 not-applicable, 15 needs-work (the 9 WOF rows stay needs-work
-  until their port steps land), 0 remaining.
+  both page sizes.
+
+- 2026-11-30: WOF detection landed (round 42, second commit): the
+  parse step (`760c9d271d40`) + config gate (`d38ce59d16d5`).
+  `NI_WofCompressed` flag, `wof_reparse_data`, lenient parse in
+  `ntfs_make_symlink()` (upstream's final `2bef615ebf28` state —
+  validation checks only the payload size; version/provider/format
+  checked leniently in the parse, unknown → `block_size_bits` 0),
+  read refusal in `do_read` (the fork's `resident_read()` and
+  `ntfs_vfs_direct_read()` paths bypass `ntfs_read_folio`, and an
+  all-hole file's read never touches a folio — so the refusal lives
+  in `do_read`, with the folio hook as defence in depth) and write /
+  truncate / fallocate / trim guards, plus the `ea.c` flags guard
+  (`ntfs_validate_fattr`, ported verbatim — refuses changing
+  SPARSE/REPARSE on a WOF file with `-EPERM`) and the
+  `NTFS_WOF_COMPRESSION` build macro (default-on). Fork divergences
+  found at port time: `validate_fattr` is WOF-only (upstream's
+  version is too — the earlier reading that it refused
+  COMPRESSED/SPARSE generally was wrong; the fork's only
+  compression-setting API is this setxattr path, and the
+  COMPRESSED-on-WOF hazard is blocked in `ntfs_new_attr_flags()`
+  instead); the design doc's D7 paragraph was corrected to match
+  (strict checks live in the parse, not in validation). New
+  `core/tests/test_wof.c` (78 checks: XPRESS4K + WIM-provider +
+  unknown-format cases, read/write/truncate/fallocate refusals,
+  flags guards, plain-file control) + `tools/mkfixtures/patch_wof.py`
+  (turns a driver-made all-hole sparse file into a Windows WOF
+  record). Fixture lesson: a fully-written sparse file does not stay
+  sparse — the expand path clears `ATTR_IS_SPARSE` once the runlist
+  has no holes — so the fixture extends with a hole (`ntfs_truncate`)
+  instead of writing content, which is also the faithful WOF shape
+  (data_size set, allocated 0). Negative control run: guard removed
+  → the 3 read assertions fail (read returns 8192 zeros); that run
+  also caught a test bug (the WOF reads overwrote the shared `buf`
+  the plain-file control compared against — fixed by re-filling it).
+  Tally now: 63 ported, 14 already-covered, 35 not-applicable, 13
+  needs-work (7 WOF rows left), 0 remaining.
 
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/

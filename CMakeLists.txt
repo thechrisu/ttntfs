@@ -289,6 +289,21 @@ if(NTFS_BUILD_TESTS)
   set_tests_properties(links PROPERTIES
     ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_reparse.py;NTFS_PATCH_INTERIX=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_interix.py;NTFS_PATCH_EA=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_ea.py;NTFS_PATCH_SDMODE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_sdmode.py;NTFS_PATCH_STALE_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_stale_reparse.py;NTFS_PATCH_ERR_MREF=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_err_mref.py;NTFS_PATCH_NONRES_ATTR=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_nonres_attr.py;NTFS_PATCH_IB_USA=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_ib_usa.py;NTFS_PATCH_OOB_EA=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_oob_ea.py;NTFS_PATCH_SHORT_SDH=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_short_sdh.py;NTFS_READ_SDSTATE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/read_sdstate.py;NTFS_INDEX_UNION=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/index_union.py")
 
+  # WOF detection (round 42, docs/WOF-DESIGN.md §4 step 5): a WOF file is
+  # detected at inode load and every read/mutation path refuses it. The
+  # fixture is built with mkntfs and patched by patch_wof.py, so the test
+  # needs NTFS_MKNTFS and NTFS_PATCH_WOF; it skips (not fails) when the
+  # patcher is unavailable, per the round-39 lesson.
+  add_executable(test_wof core/tests/test_wof.c)
+  target_link_libraries(test_wof ntfscore ntfsplatform)
+  target_include_directories(test_wof PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/logfile
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
+  add_test(NAME wof COMMAND test_wof)
+  set_tests_properties(wof PROPERTIES
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_PATCH_WOF=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_wof.py")
+
   # The three name and xattr decisions in PORTING.md section 6, which were
   # recorded and then enforced by nothing: Windows-illegal names rejected,
   # case-insensitive and case-preserving lookup, and xattrs stored as alternate

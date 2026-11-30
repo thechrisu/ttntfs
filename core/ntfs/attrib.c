@@ -1954,7 +1954,14 @@ int ntfs_attr_make_non_resident(struct ntfs_inode *ni, const u32 data_size)
 	/*
 	 * Calculate new offsets for the name and the mapping pairs array.
 	 */
-	if (NInoSparse(ni) || NInoCompressed(ni))
+	/*
+	 * WOF detection (round 42): a WOF file's $DATA is sparse, but
+	 * its resident part has no compressed_size field to skip -- the
+	 * chunk table lives in the named WofCompressedData stream, not
+	 * in this attribute. Treat a WOF file like a plain attribute
+	 * here, or the converted record's offsets would be wrong.
+	 */
+	if ((NInoSparse(ni) && !NInoWofCompressed(ni)) || NInoCompressed(ni))
 		name_ofs = (offsetof(struct attr_record,
 				data.non_resident.compressed_size) +
 				sizeof(a->data.non_resident.compressed_size) +

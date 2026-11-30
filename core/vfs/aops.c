@@ -286,6 +286,16 @@ static int ntfs_read_folio(struct address_space *mapping, struct folio *folio)
 	if (ni->type != AT_INDEX_ALLOCATION) {
 		if (NInoEncrypted(ni))
 			return -EOPNOTSUPP;
+		/*
+		 * WOF detection (round 42, docs/WOF-DESIGN.md §4
+		 * step 5): a WOF file's unnamed $DATA is a sparse
+		 * stream holding no data. Reading it through the
+		 * ordinary path would return silent zeros -- fail
+		 * loudly instead. The decompressor (wof.c, the
+		 * next step) replaces this refusal with real data.
+		 */
+		if (NInoWofCompressed(ni))
+			return -EOPNOTSUPP;
 		if (NInoNonResident(ni) && NInoCompressed(ni)) {
 			err = ntfs_read_compressed_block(folio);
 			folio_lock(folio);

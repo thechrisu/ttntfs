@@ -846,6 +846,27 @@ out:
 	return err;
 }
 
+/*
+ * Validate a userspace-supplied file-attributes value before it is
+ * applied. Upstream 2bef615ebf28, ported verbatim: on a WOF file the
+ * SPARSE and REPARSE_POINT bits are structural -- the file IS a
+ * sparse reparse point -- so any setxattr that would change them is
+ * refused with -EPERM. The DOS_ATTRIB path preserves those bits
+ * from ni->flags (see below), so an ordinary DOS-attribute set on a
+ * WOF file passes this check; only a NTFS_ATTRIB set that drops or
+ * adds them fails.
+ */
+static int ntfs_validate_fattr(struct ntfs_inode *ni, __le32 fattr)
+{
+	const __le32 wof_flags = FILE_ATTR_SPARSE_FILE |
+				 FILE_ATTR_REPARSE_POINT;
+
+	if (NInoWofCompressed(ni) && ((ni->flags ^ fattr) & wof_flags))
+		return -EPERM;
+
+	return 0;
+}
+
 /* See ea.h: non-static so tests can drive it directly. */
 static int ntfs_new_attr_flags(struct ntfs_inode *ni, __le32 fattr)
 {
@@ -888,6 +909,22 @@ static int ntfs_new_attr_flags(struct ntfs_inode *ni, __le32 fattr)
 
 	if (new_aflags == a->flags) {
 		err = 0;
+		goto err_out;
+	}
+
+	/*
+	 * WOF detection (round 42): a WOF file's $DATA flags are
+	 * defined by its reparse payload (sparse, never natively
+	 * compressed). Setting native compression here would corrupt
+	 * the WOF structure and make the file unopenable on remount
+	 * (the inode load refuses native compression on a WOF
+	 * file). Refuse any real flag change; a no-op set (same
+	 * flags) is allowed through. The SPARSE/REPARSE bits are
+	 * already guarded by ntfs_validate_fattr() at the setxattr
+	 * entry points, which runs before this function.
+	 */
+	if (NInoWofCompressed(ni)) {
+		err = -EOPNOTSUPP;
 		goto err_out;
 	}
 
@@ -1109,7 +1146,16 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 			err = -EINVAL;
 			goto out;
 		}
-		fattr = cpu_to_le32(*(u8 *)value);
+		/*
+		 * WOF detection (round 42, upstream 2bef615ebf28):
+		 * system.dos_attrib is one byte, but ni->flags holds
+		 * the full 32-bit $SI flags. Preserve the upper bytes
+		 * (SPARSE, COMPRESSED, REPARSE_POINT, ...) instead of
+		 * zeroing them, or setting a DOS attribute would strip
+		 * a WOF file's reparse/sparse bits.
+		 */
+		fattr = cpu_to_le32((le32_to_cpu(ni->flags) & ~0xffU) |
+				    *(u8 *)value);
 		goto set_fattr;
 	}
 
@@ -1124,6 +1170,10 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 		else
 			fattr = cpu_to_le32(*(u32 *)value);
 
+		err = ntfs_validate_fattr(ni, fattr);
+		if (err)
+			goto out;
+
 		if (S_ISREG(inode->i_mode)) {
 			mutex_lock(&ni->mrec_lock);
 			err = ntfs_new_attr_flags(ni, fattr);
@@ -1137,6 +1187,10 @@ set_fattr:
 			fattr |= FILE_ATTR_DIRECTORY;
 		else
 			fattr &= ~FILE_ATTR_DIRECTORY;
+
+		err = ntfs_validate_fattr(ni, fattr);
+		if (err)
+			goto out;
 
 		if (ni->flags != fattr) {
 			ni->flags = fattr;

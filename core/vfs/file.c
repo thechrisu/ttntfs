@@ -50,7 +50,12 @@ int ntfs_vfs_trim_prealloc(struct inode *vi)
 	ssize_t rc;
 	int err = 0;
 
-	if (NInoCompressed(ni) || !NInoNonResident(ni))
+	/* The file is compressed, WOF-compressed, or resident; there is
+	 * nothing to trim. (WOF detection, round 42: a WOF file's
+	 * sparse $DATA must never be trimmed -- its runs are holes by
+	 * design, and trimming them would corrupt the chunk table's
+	 * mapping.) */
+	if (NInoCompressed(ni) || NInoWofCompressed(ni) || !NInoNonResident(ni))
 		return 0;
 
 	inode_lock(vi);
@@ -228,10 +233,15 @@ static int ntfs_setattr_size(struct inode *vi, struct iattr *attr,
 	int err;
 	loff_t old_size = vi->i_size;
 
-	if (NInoCompressed(ni) || NInoEncrypted(ni)) {
+	/*
+	 * WOF detection (round 42): size changes on a WOF file would
+	 * rewrite the sparse $DATA and its chunk table, so refuse
+	 * them like compressed and encrypted files.
+	 */
+	if (NInoCompressed(ni) || NInoEncrypted(ni) || NInoWofCompressed(ni)) {
 		ntfs_warning(vi->i_sb,
 			"Changes in inode size are not supported yet for %s files, ignoring.",
-			NInoCompressed(ni) ? "compressed" : "encrypted");
+			NInoEncrypted(ni) ? "encrypted" : "compressed");
 		return -EOPNOTSUPP;
 	}
 
@@ -528,7 +538,7 @@ int ntfs_vfs_fallocate(struct inode *vi, int mode, loff_t offset, loff_t len)
 
 	old_size = i_size_read(vi);
 
-	if (NInoCompressed(ni) || NInoEncrypted(ni))
+	if (NInoCompressed(ni) || NInoEncrypted(ni) || NInoWofCompressed(ni))
 		return -EOPNOTSUPP;
 
 	/*

@@ -68,7 +68,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 61 ported items, in the order they landed, highest first)
+## Porting order (the 63 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -128,24 +128,37 @@ fetched separately from torvalds/linux and triaged here.
    crash-safety story. Current behaviour the design names: WOF files
    read as silent zeros today; the parse step converts that to a loud
    `-EOPNOTSUPP`, the `wof.c` step to correct data.
+8. **Round 42 (continued).** WOF detection landed — the parse step
+   (`760c9d271d40`) plus the config gate (`d38ce59d16d5`): `NI_WofCompressed`
+   flag, `wof_reparse_data` + lenient parse (upstream's final `2bef615ebf28`
+   state — validation checks only the payload size, the parse checks
+   version/provider/format leniently), read refusal in `do_read` (the
+   fork's resident/direct read paths bypass `ntfs_read_folio`, so the
+   refusal lives there, with the folio hook as defence in depth) and
+   write/size/fallocate/trim guards plus the `ea.c` flags guard
+   (`ntfs_validate_fattr`, verbatim) and the `NTFS_WOF_COMPRESSION`
+   build macro. New `core/tests/test_wof.c` (78 checks) +
+   `tools/mkfixtures/patch_wof.py`; the read assertion is discriminating
+   (guard removed → read returns 8192 zeros). Tally now: 63 ported,
+   14 already-covered, 35 not-applicable, 13 needs-work.
 
-## Needs-work (15)
+## Needs-work (13)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 9 commits, one feature.**
+- **WOF (Windows Overlay Filter) — 7 commits left of 9, one feature.**
   `2bef615ebf28` (non-resident decompression), `a7b842f182d1`
-  (resident), `760c9d271d40` (parse REPARSE_TAG_WOF),
-  `41a52ba4a5fe` (chunk reads outside the lock), `f2240a2ff4db`
-  (codec interface), `7ddb3fef3532` (LZX/XPRESS codec ops),
-  `c34e33a60fc7` (LZNT1 codec ops), `f39cd3f7fcaf` (LZX/XPRESS
-  decompressors from ntfs-3g-system-compression), `d38ce59d16d5`
-  (config option). The port has no `wof.c`, no codec interface and
-  no lib/ decompressors; WOF-compressed files are currently
-  unreadable. This is the biggest remaining feature after §1.2.
-  Design: `docs/WOF-DESIGN.md` (round 42) — port sequence §4, one
-  commit per upstream commit; the 9 rows stay needs-work until their
-  steps land.
+  (resident), `41a52ba4a5fe` (chunk reads outside the lock),
+  `f2240a2ff4db` (codec interface), `7ddb3fef3532` (LZX/XPRESS codec
+  ops), `c34e33a60fc7` (LZNT1 codec ops), `f39cd3f7fcaf` (LZX/XPRESS
+  decompressors from ntfs-3g-system-compression). The parse step
+  (`760c9d271d40`) and config gate (`d38ce59d16d5`) landed in round 42
+  (see the master table); WOF files are now detected and refused
+  `-EOPNOTSUPP` instead of reading as zeros, but the port still has no
+  `wof.c`, no codec interface and no lib/ decompressors. This is the
+  biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
+  (round 42) — port sequence §4, one commit per upstream commit; the
+  7 rows stay needs-work until their steps land.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -273,7 +286,7 @@ Features and design-first items, in rough size order:
 | `71feaa7686fb` | ntfs: apply Windows name checks only with windows_names | **ported** | Ported 2026-11-26: the two blocks in ntfs_check_bad_windows_name() (core/vfs/namei.c) swapped verbatim, so the NVolCheckWindowsNames early return now precedes ntfs_check_bad_char(). No new test: no discriminating test is possible through the public harness — the only caller is ntfs_vfs_validate_uname(), which already returns 0 when the flag is clear (core/vfs/namei.c:1091), so the upstream bug was already masked at every reachable path; the function takes the internal struct ntfs_volume *, which tests cannot construct (opaque handle). Verified empirically: test_names 471 checks, 0 failures both with and without the fix; the existing test_windows_illegal_allowed coverage (co:lon.txt created on an allowillegal mount) passes on old code too. | core/vfs/namei.c:65 |
 | `7266767f67e0` | ntfs: clean up target name conversion for WSL symlinks | **not-applicable** | Behaviour-preserving cleanup only; port still uses the old __le16 signature with the ntfs_ucstonls round-trip, which works identically | core/ntfs/reparse.c:882 |
 | `737362c7012a` | fs: port ->set_acl() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->set_acl() | core/ntfs/ea.c, ea.h |
-| `760c9d271d40` | ntfs: parse REPARSE_TAG_WOF | **needs-work** | Tag constant exists but no WOF case in reparse validation/parsing and no NInoWofCompressed flag; prerequisite of the WOF feature | core/ntfs/layout.h:2255; core/ntfs/reparse.c:91-131 |
+| `760c9d271d40` | ntfs: parse REPARSE_TAG_WOF | **ported** (round 42, WOF detection) | `NI_WofCompressed` flag, `wof_reparse_data`, lenient parse in `ntfs_make_symlink()` (upstream's final `2bef615ebf28` state: validation checks only the payload size), read refusal in `do_read` + `ntfs_read_folio`, write/size/fallocate/trim guards, `ea.c` flags guard, inode carve-outs; new `test_wof.c` (78 checks) + `patch_wof.py`, read assertion discriminating (guard removed → 8192 zeros) | core/ntfs/reparse.c; core/ntfs/inode.h; core/vfs/inode.c; core/vfs/aops.c; core/vfs/api.c; core/vfs/file.c; core/ntfs/ea.c; core/ntfs/attrib.c |
 | `766062a82e1c` | ntfs: reject invalid empty mapping pairs | **ported** | Ported 2026-11-26: both hunks verbatim in ntfs_mapping_pairs_decompress() (empty array refused unless zero-length attribute; genuinely-empty attribute reuses the old runlist); regression test test_empty_mapping_pairs (core/tests/test_compress.c) + fixture patcher tools/mkfixtures/patch_empty_mapping_pairs.py. Without the fix the read succeeds and returns the file's bytes as zeroes; with it, -EIO. | core/ntfs/runlist.c:772-775 |
 | `772e4c8f2555` | ntfs: remove empty EA attribute pair | **already-covered** | Covered by the 41e1cf4ec10d port (2026-11-26): the teardown block it adds is a subset of what that port restored (the two $EA / $EA_INFORMATION removes, plus restore-on-failure); test_ea_pair_teardown verifies it. No separate change. | core/ntfs/ea.c |
 | `77dc384207d5` | ntfs: avoid self-deadlock during inode eviction | **not-applicable** | Linux ntfs_writepages/iomap-writeback construct; port has no ntfs_writepages (per-folio writeback only) and ntfs_drop_big_inode() is a stub noting the kernel writeback race does not exist in the port | core/vfs/inode.c:380; core/ntfs/mft.c:2956 |
@@ -320,7 +333,7 @@ Features and design-first items, in rough size order:
 | `c8504fc1245f` | ntfs: bound $AttrDef table walk to the loaded table size | **ported** | Walk bounds only the entry start, not the whole 160-byte entry; loader also accepts any i_size > 0 instead of requiring >= one entry. Ported 2026-11-26: loop guard now requires the whole entry to lie within attrdef_size (<= attrdef_size - sizeof(*ad)), and load_and_init_attrdef() rejects i_size < sizeof(struct attr_def); new regression test test_attrdef_too_small_refused (core/tests/test_mount.c) + fixture patcher tools/mkfixtures/patch_attrdef_size.py (shrinks record 4 $DATA to 120 bytes). | core/ntfs/attrib.c:1599-1600; core/ntfs/super.c:1340 |
 | `cc9d09fef784` | ntfs: reject invalid MFT LCNs from boot sector | **ported** | Ported 2026-11-26 (with 323751a604e7): s64 ll -> u64 ll in parse_ntfs_boot_sector(), (u64) cast dropped on the nr_clusters check, (u64) cast added on the vol->nr_clusters comparisons, %lli -> %llu (core/ntfs/super.c). Two new cases in test_boot_sector_geometry_refusals (core/tests/test_mount.c): mft_lcn and mftmirr_lcn with the high bit set (top byte 0x80) — both mount without the fix (the u64 shift in NTFS_CLU_TO_B wraps the high bit away) and are refused with it. | core/ntfs/super.c:616,789-799 |
 | `cf06dcd57284` | ntfs: fix kmap_local leak in write_mft_record_nolock() error paths | **ported** | Ported 2026-11-26: upstream's two changes verbatim in write_mft_record_nolock() (core/ntfs/mft.c) — pre_write_mst_fixup failure now goes to new label unmap_err_out instead of err_out, and unmap_err_out runs kunmap_local(kaddr) before err_out, covering both that path and the put_bio_out path (bio_add_folio failure). No new test, honestly: in this port kunmap_local is a no-op shim (platform/include/linux/highmem.h:14) and kmap_local_folio just returns a pointer, so the leak has no observable effect here; the fix is upstream fidelity in case the shim ever becomes real. | core/ntfs/mft.c:561,599,614 |
-| `d38ce59d16d5` | ntfs: add WOF compression config option | **needs-work** | Kconfig gate for the absent WOF feature; port has no such option or WOF code to gate | n/a |
+| `d38ce59d16d5` | ntfs: add WOF compression config option | **ported** (round 42, WOF detection) | `NTFS_WOF_COMPRESSION` build macro (default-on) in `platform/include/ntfsport/config.h`, not Kconfig; gates the block-size assignment in the reparse parse. Detection itself is unconditional, so a WOF file on a gate-off build still fails loudly. | platform/include/ntfsport/config.h; core/ntfs/reparse.c |
 | `d7aa04984f12` | ntfs: return errors from inode initialization | **already-covered** | Port's ntfs_iget() already returns ERR_PTR(err) for any init error, not just -ENOMEM | core/vfs/inode.c:175 |
 | `d8f1df2e133f` | ntfs: support creating Windows native symlinks | **already-covered** | Native symlink creation already exists via the port's own ntfs_reparse_set_win_symlink() (per-link Windows-safety rule instead of a mount option); only the symlink= option itself is missing | core/ntfs/reparse.c:827; core/vfs/namei.c:537 |
 | `d97a36bae86a` | ntfs: sanitize MFT references returned from ntfs_lookup_inode_by_name() | **ported** | Ported 2026-11-26: static inline ntfs_check_mref() added after I30 (core/ntfs/dir.c) and all four lookup return paths wrapped -- error-marked mrefs normalize to ERR_MREF(-EIO). New test test_lookup_err_mref_normalized (core/tests/test_links.c) + patcher tools/mkfixtures/patch_err_mref.py: the $I30 entry for victim.txt is set to error-bit \| 0x42 (the fixture's root index is large, so the entry lives in an $INDEX_ALLOCATION INDX block, not the $INDEX_ROOT). With the fix ntfs_lookup returns -EIO; without it, 0 with a bogus handle (MREF_ERR 66, which IS_ERR() misses). test_links 475 checks, 0 failures. | core/ntfs/dir.c:185,283,459,582 |
