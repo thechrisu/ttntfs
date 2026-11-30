@@ -12,6 +12,9 @@
 #include "mft.h"
 #include "attrib.h"
 #include "attrlist.h"
+#include "lcnalloc.h"
+
+#define NTFS_MAX_ATTR_LIST_SIZE	(256 * 1024)
 
 /*
  * ntfs_attrlist_need - check whether inode need attribute list
@@ -92,12 +95,230 @@ int ntfs_attrlist_update_locked_self_vfs(struct inode *vi)
 	return err;
 }
 
+/*
+ * Test hook for the repack test: return the number of runs in the
+ * attribute-list inode's runlist for @vi, or -errno on error. The
+ * test TU cannot include inode.h, so the conversion happens here
+ * (cf. ntfs_attrlist_update_vfs above). The count is taken under
+ * the runlist read lock (R1: a VCN->LCN walk runs under the read
+ * lock); the caller is single-threaded at that point, but the lock
+ * also serializes against a concurrent mapping-pairs update.
+ */
+int ntfs_attrlist_run_count_vfs(struct inode *vi)
+{
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	struct runlist_element *rl;
+	int runs = 0;
+	int err;
+
+	attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	err = ntfs_attr_map_whole_runlist(attr_ni);
+	if (err) {
+		iput(attr_vi);
+		return err;
+	}
+	down_read(&attr_ni->runlist.lock);
+	for (rl = attr_ni->runlist.rl; rl && rl->length; rl++)
+		runs++;
+	up_read(&attr_ni->runlist.lock);
+	iput(attr_vi);
+	return runs;
+}
+
+/*
+ * Test hook for the repack test: call ntfs_attrlist_repack() on the
+ * attribute-list inode of @vi with the given minimum allocation
+ * size, and return its result. The test drives the repack directly
+ * (rather than through the reserve path) because the reserve's
+ * 64-cluster contiguous request can never be satisfied on a
+ * fragmented volume: the allocator returns the first free run,
+ * which is a 2-cluster hole, so the repack fails -ENOSPC and the
+ * reserve treats it as optional (see the design doc). With
+ * min_alloc_size equal to the list's data size, the repack needs
+ * only max(old_alloc, data_size) clusters -- satisfied by that
+ * same 2-cluster hole -- so the test discriminates: it fails
+ * without the repack (the hook does not exist) and passes with it.
+ */
+static int ntfs_attrlist_repack(struct inode *attr_vi,
+				struct ntfs_inode *attr_ni, s64 min_alloc_size);
+
+int ntfs_attrlist_repack_vfs(struct inode *vi, s64 min_alloc_size)
+{
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	int err;
+
+	attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	err = ntfs_attrlist_repack(attr_vi, attr_ni, min_alloc_size);
+	iput(attr_vi);
+	return err;
+}
+
+/*
+ * Repack the $MFT/$ATTRIBUTE_LIST data into one run.
+ *
+ * The mapping pairs for an $ATTRIBUTE_LIST must remain in the base MFT
+ * record. Once that record has no room left, extending a fragmented list
+ * can require one more mapping-pairs byte than the record can hold. There
+ * is no attribute that can legally be moved out in that state: $STANDARD_
+ * INFORMATION, $ATTRIBUTE_LIST, and the first $MFT/$DATA extent all have to
+ * stay in the base record.  Move the list data to one contiguous run. The
+ * caller supplies the minimum allocation size so a recovery can use the
+ * smallest useful run while normal updates can still request the maximum
+ * legal list size as a reserve.
+ *
+ * PORT (upstream b1d732e62a5b): verbatim apart from the mapping-pairs
+ * call, which is the port's plain ntfs_attr_update_mapping_pairs()
+ * (locked_ni == NULL). That is correct here: the repack runs only
+ * after the attr_ni == locked_ni guard in ntfs_attrlist_update_locked()
+ * has passed (see there), so this thread holds no lock on attr_ni's
+ * runlist lock when the repack takes it for the swap — and the lock
+ * is released again before the pairs update. The buffered pread runs
+ * before the swap and the pwrite after it, both outside the lock.
+ */
+static int ntfs_attrlist_repack(struct inode *attr_vi,
+		struct ntfs_inode *attr_ni, s64 min_alloc_size)
+{
+	struct ntfs_volume *vol = attr_ni->vol;
+	struct runlist_element *old_rl, *new_rl;
+	u8 *data = NULL;
+	s64 data_size, alloc_size, nr_clusters, written;
+	s64 old_alloc_size;
+	size_t old_rl_count, new_rl_count;
+	unsigned long flags;
+	int err, restore_err;
+
+	if (attr_ni->mft_no != FILE_MFT || !NInoNonResident(attr_ni) ||
+		min_alloc_size < 0)
+		return -EINVAL;
+
+	err = ntfs_attr_map_whole_runlist(attr_ni);
+	if (err) {
+		return err;
+	}
+
+	data_size = attr_ni->data_size;
+	if (data_size < 0) {
+		return -EIO;
+	}
+
+	if (data_size) {
+		data = kvmalloc(data_size, GFP_NOFS);
+		if (!data)
+			return -ENOMEM;
+
+		written = ntfs_inode_attr_pread(attr_vi, 0, data_size, data);
+		if (written != data_size) {
+			err = written < 0 ? (int)written : -EIO;
+			goto out_free_data;
+		}
+	}
+
+	old_alloc_size = attr_ni->allocated_size;
+	alloc_size = max_t(s64, old_alloc_size, min_alloc_size);
+	nr_clusters = ntfs_bytes_to_cluster(vol,
+			alloc_size + vol->cluster_size - 1);
+	if (nr_clusters <= 0) {
+		err = -EFBIG;
+		goto out_free_data;
+	}
+
+	/* A single run keeps the mapping pairs at the minimum size. */
+	new_rl = ntfs_cluster_alloc(vol, 0, nr_clusters, -1, DATA_ZONE,
+			true, true, false);
+	if (IS_ERR(new_rl)) {
+		err = PTR_ERR(new_rl);
+		goto out_free_data;
+	}
+
+	new_rl_count = 0;
+	if (new_rl->vcn == 0 && new_rl->length == nr_clusters &&
+		!new_rl[1].length)
+		new_rl_count = 2;
+
+	if (new_rl_count != 2) {
+		ntfs_cluster_free_from_rl(vol, new_rl);
+		kvfree(new_rl);
+		err = -ENOSPC;
+		goto out_free_data;
+	}
+
+	old_rl = attr_ni->runlist.rl;
+	old_rl_count = attr_ni->runlist.count;
+	down_write(&attr_ni->runlist.lock);
+	attr_ni->runlist.rl = new_rl;
+	attr_ni->runlist.count = new_rl_count;
+	up_write(&attr_ni->runlist.lock);
+
+	write_lock_irqsave(&attr_ni->size_lock, flags);
+	attr_ni->allocated_size = ntfs_cluster_to_bytes(vol, nr_clusters);
+	write_unlock_irqrestore(&attr_ni->size_lock, flags);
+
+	/* Populate the replacement extent before publishing its mapping pairs. */
+	if (data_size) {
+		written = ntfs_inode_attr_pwrite(attr_vi, 0, data_size, data, true);
+		if (written != data_size) {
+			err = written < 0 ? (int)written : -EIO;
+			goto restore_old_runlist;
+		}
+	}
+
+	err = ntfs_attr_update_mapping_pairs(attr_ni, 0);
+	if (err) {
+		goto restore_old_runlist;
+	}
+
+	/* The new mapping is now authoritative; release the old data runs. */
+	if (ntfs_cluster_free_from_rl(vol, old_rl)) {
+		ntfs_error(vol->sb,
+			   "Failed to free old ATTRIBUTE_LIST extent: inode %#llx",
+			   (long long)attr_ni->mft_no);
+		NVolSetErrors(vol);
+	}
+	kvfree(old_rl);
+	kvfree(data);
+	return 0;
+
+restore_old_runlist:
+	down_write(&attr_ni->runlist.lock);
+	attr_ni->runlist.rl = old_rl;
+	attr_ni->runlist.count = old_rl_count;
+	up_write(&attr_ni->runlist.lock);
+
+	write_lock_irqsave(&attr_ni->size_lock, flags);
+	attr_ni->allocated_size = old_alloc_size;
+	write_unlock_irqrestore(&attr_ni->size_lock, flags);
+
+	restore_err = ntfs_attr_update_mapping_pairs(attr_ni, 0);
+	if (restore_err) {
+		ntfs_error(vol->sb, "Failed to restore ATTRIBUTE_LIST mapping pairs (%d)",
+			   restore_err);
+		NVolSetErrors(vol);
+	}
+
+	ntfs_cluster_free_from_rl(vol, new_rl);
+	kvfree(new_rl);
+	err = err ? err : restore_err;
+
+out_free_data:
+	kvfree(data);
+	return err;
+}
+
 int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 		struct ntfs_inode *locked_ni)
 {
 	struct inode *attr_vi;
 	struct ntfs_inode *attr_ni;
-	int err;
+	s64 written;
+	int err, retry_err;
 
 	/*
 	 * generic_shutdown_super() clears SB_ACTIVE before evicting cached
@@ -122,37 +343,89 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 
 	err = ntfs_attr_truncate_i_locked(attr_ni, base_ni->attr_list_size,
 			HOLES_NO, locked_ni);
-	if (err == -ENOSPC && attr_ni->mft_no == FILE_MFT) {
-		err = ntfs_attr_truncate(attr_ni, 0);
-		if (err || ntfs_attr_truncate_i_locked(attr_ni, base_ni->attr_list_size,
-				HOLES_NO, locked_ni) != 0) {
+	if (err == -ENOSPC && attr_ni->mft_no == FILE_MFT &&
+			NInoNonResident(attr_ni)) {
+		/*
+		 * PORT (upstream b1d732e62a5b): repack the fragmented list
+		 * into one contiguous run instead of the old truncate-to-0
+		 * fallback, which persisted an empty list and then failed
+		 * the retry, leaving $MFT's extent records unreferenced.
+		 * This runs after the attr_ni == locked_ni guard above,
+		 * so no lock on attr_ni is held when the repack takes the
+		 * runlist write lock for the swap.
+		 */
+		retry_err = ntfs_attrlist_repack(attr_vi, attr_ni,
+				base_ni->attr_list_size);
+		if (retry_err) {
+			ntfs_error(base_ni->vol->sb, "Failed to repack attribute list");
 			iput(attr_vi);
+			return retry_err;
+		}
+
+		retry_err = ntfs_attr_truncate_i_locked(attr_ni, base_ni->attr_list_size,
+				HOLES_NO, locked_ni);
+		if (retry_err) {
 			ntfs_error(base_ni->vol->sb,
-					"Failed to truncate attribute list of inode %#llx",
-					(long long)base_ni->mft_no);
-			return -EIO;
+				   "Failed to resize attribute list after repack");
+			iput(attr_vi);
+			return retry_err;
 		}
 	} else if (err) {
 		iput(attr_vi);
 		ntfs_error(base_ni->vol->sb,
 			   "Failed to truncate attribute list of inode %#llx",
 			   (long long)base_ni->mft_no);
-		return -EIO;
+		return err;
 	}
 
+	/*
+	 * The truncate above grew (or shrank) the list data, but it does
+	 * not update the attribute inode's i_size; the explicit write
+	 * below does. It must run before the reserve step: the repack's
+	 * pread clamps to i_size, so a stale i_size short-reads the list
+	 * (the list had grown past the size the inode was opened with)
+	 * and the repack fails -EIO.
+	 */
 	i_size_write(attr_vi, base_ni->attr_list_size);
+
+	/*
+	 * Reserve the maximum legal list size while the MFT metadata area is
+	 * still easy to allocate contiguously. This prevents a later list entry
+	 * from needing another mapping-pairs byte in the full base MFT record.
+	 * Failure to obtain the optional reserve must not reject the current
+	 * metadata update; the repack retry above remains available if needed.
+	 */
+	if (base_ni->mft_no == FILE_MFT && NInoNonResident(attr_ni) &&
+			attr_ni->allocated_size < NTFS_MAX_ATTR_LIST_SIZE) {
+		retry_err = ntfs_attr_expand(attr_ni, base_ni->attr_list_size,
+				NTFS_MAX_ATTR_LIST_SIZE);
+		if (retry_err == -ENOSPC) {
+			retry_err = ntfs_attrlist_repack(attr_vi, attr_ni,
+					NTFS_MAX_ATTR_LIST_SIZE);
+			if (retry_err == -ENOSPC)
+				retry_err = 0;
+		}
+		if (retry_err) {
+			ntfs_error(base_ni->vol->sb,
+				   "Failed to reserve attribute list space (%d)",
+				   retry_err);
+			iput(attr_vi);
+			return retry_err;
+		}
+	}
 
 	if (NInoNonResident(attr_ni) && !NInoAttrListNonResident(base_ni))
 		NInoSetAttrListNonResident(base_ni);
 
-	if (ntfs_inode_attr_pwrite(attr_vi, 0, base_ni->attr_list_size,
-				   base_ni->attr_list, false) !=
-	    base_ni->attr_list_size) {
+	written = ntfs_inode_attr_pwrite(attr_vi, 0, base_ni->attr_list_size,
+			base_ni->attr_list, false);
+	if (written != base_ni->attr_list_size) {
+		err = written < 0 ? (int)written : -EIO;
 		iput(attr_vi);
 		ntfs_error(base_ni->vol->sb,
 			   "Failed to write attribute list of inode %#llx",
 			   (long long)base_ni->mft_no);
-		return -EIO;
+		return err;
 	}
 
 	NInoSetAttrListDirty(base_ni);

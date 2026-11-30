@@ -1349,6 +1349,8 @@ struct inode;
 int ntfs_attrlist_update_vfs(struct inode *vi);
 int ntfs_attrlist_need_vfs(struct inode *vi);
 int ntfs_attrlist_update_locked_self_vfs(struct inode *vi);
+int ntfs_attrlist_run_count_vfs(struct inode *vi);
+int ntfs_attrlist_repack_vfs(struct inode *vi, s64 min_alloc_size);
 
 /*
  * Upstream 91709ba5d6d7: ntfs_attrlist_update_locked() returns
@@ -1743,6 +1745,614 @@ out:
 	printf("test_mft_extent_stays_writable\n");
 }
 
+/* ====================================================================== */
+/* 6. $MFT/$ATTRIBUTE LIST repack (round 51, upstream b1d732e62a5b)        */
+/* ====================================================================== */
+
+/*
+ * Raw-image surgery helpers, ported from the verified probe
+ * (~/workspace/ttntfs-work/tmp/probe_surgery.c): split $MFT's
+ * $ATTRIBUTE_LIST from one run into two, on the unmounted image.
+ * The test file's own raw helpers (read_boot, read_record,
+ * write_record, find_attr, image_io, le_at, put_le) do the I/O;
+ * only the mapping-pairs codec is new here.
+ */
+struct srun {
+	int64_t vcn, lcn, len;
+};
+
+/* Decode mapping pairs into runs; returns run count or -1. */
+static int spairs_decode(const uint8_t *pairs, unsigned len,
+			 struct srun *runs, int maxruns)
+{
+	unsigned off = 0;
+	int64_t lcn = 0, vcn = 0;
+	int n = 0;
+
+	while (off < len) {
+		uint8_t h = pairs[off];
+		unsigned lb, ob, i;
+		uint64_t length = 0;
+		int64_t delta = 0;
+
+		if (h == 0)
+			break;
+		lb = h & 0xf;
+		ob = h >> 4;
+		if (lb == 0 || lb > 8 || ob > 8 || off + 1 + lb + ob > len)
+			return -1;
+		for (i = 0; i < lb; i++)
+			length |= (uint64_t)pairs[off + 1 + i] << (8 * i);
+		if (ob) {
+			for (i = 0; i < ob; i++)
+				delta |= (int64_t)pairs[off + 1 + lb + i] << (8 * i);
+			/* sign-extend */
+			if (pairs[off + 1 + lb + ob - 1] & 0x80)
+				delta -= (int64_t)1 << (8 * ob);
+			lcn += delta;
+		} else {
+			lcn = -1; /* hole */
+		}
+		if (n >= maxruns)
+			return -1;
+		runs[n].vcn = vcn;
+		runs[n].lcn = lcn;
+		runs[n].len = (int64_t)length;
+		n++;
+		vcn += (int64_t)length;
+		off += 1 + lb + ob;
+	}
+	return n;
+}
+
+/* Minimal bytes to encode unsigned v (at least 1). */
+static unsigned sbytes_u(uint64_t v)
+{
+	unsigned n = 1;
+
+	while (v >>= 8)
+		n++;
+	return n;
+}
+
+/* Minimal bytes to encode signed v (two's complement, at least 1). */
+static unsigned sbytes_s(int64_t v)
+{
+	unsigned n = 1;
+
+	while (1) {
+		int64_t min = -((int64_t)1 << (8 * n - 1));
+		int64_t max = ((int64_t)1 << (8 * n - 1)) - 1;
+
+		if (v >= min && v <= max)
+			return n;
+		n++;
+	}
+}
+
+/* Encode runs into pairs; returns pairs length (incl. terminator) or -1. */
+static int spairs_encode(const struct srun *runs, int n, uint8_t *out,
+			 unsigned outlen)
+{
+	unsigned off = 0;
+	int64_t prev_lcn = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		unsigned lb = sbytes_u((uint64_t)runs[i].len);
+		int64_t delta = runs[i].lcn - prev_lcn;
+		unsigned ob = runs[i].lcn < 0 ? 0 : sbytes_s(delta);
+		unsigned j;
+
+		if (off + 1 + lb + ob + 1 > outlen)
+			return -1;
+		out[off++] = (uint8_t)((ob << 4) | lb);
+		for (j = 0; j < lb; j++)
+			out[off++] = (uint8_t)((uint64_t)runs[i].len >> (8 * j));
+		for (j = 0; j < ob; j++)
+			out[off++] = (uint8_t)((uint64_t)delta >> (8 * j));
+		prev_lcn = runs[i].lcn;
+	}
+	if (off + 1 > outlen)
+		return -1;
+	out[off++] = 0;
+	return (int)off;
+}
+
+/*
+ * Split $MFT's $ATTRIBUTE_LIST from 1 run to 2 runs, on the
+ * unmounted image. The list must be non-resident with a single
+ * 1-cluster run. On success, *out_lcn is the list's first-run LCN
+ * and *out_size its data size. Returns 0 or -1 (CHECK_MSG'd by the
+ * caller). Record 0 is written back to $MFT and to its $MFTMirr
+ * copy, and the new second cluster is marked used in $Bitmap.
+ * Attribute lengths and bytes_in_use stay 8-byte aligned (ntfsck
+ * rejects a misaligned "used size").
+ */
+static int split_attrlist_run(uint64_t *out_lcn, uint64_t *out_size)
+{
+	uint8_t bs[512];
+	uint64_t mirr_lcn;
+	uint8_t *rec0 = NULL, *rec6 = NULL, *bitmap = NULL;
+	int64_t at0;
+	uint32_t aoff, boff;
+	struct srun runs[64];
+	int n;
+	uint64_t data_size, alloc_size, bitmap_size = 0;
+	uint64_t d_lcn = 0;
+	uint8_t newpairs[64];
+	int newpairs_len, oldpairs_len;
+	struct srun newruns[2];
+
+	if (read_boot() != 0)
+		return -1;
+	if (image_io(bs, sizeof(bs), 0, false) != 0)
+		return -1;
+	mirr_lcn = le_at(bs + 0x38, 8);
+	rec0 = malloc(bmp.rec_size);
+	rec6 = malloc(bmp.rec_size);
+	if (!rec0 || !rec6)
+		goto fail;
+	at0 = read_record(0, rec0);
+	if (at0 < 0)
+		goto fail;
+	aoff = find_attr(rec0, 0x20);
+	if (!aoff || !rec0[aoff + 8])
+		goto fail;
+	{
+		uint32_t poff = (uint32_t)le_at(rec0 + aoff + 0x20, 2);
+		uint32_t alen = (uint32_t)le_at(rec0 + aoff + 4, 4);
+
+		oldpairs_len = (int)(alen - poff);
+		n = spairs_decode(rec0 + aoff + poff, oldpairs_len, runs, 64);
+		data_size = le_at(rec0 + aoff + 48, 8);
+		alloc_size = le_at(rec0 + aoff + 40, 8);
+	}
+	if (n != 1 || runs[0].len != 1 || runs[0].vcn != 0)
+		goto fail;
+	/* Read $Bitmap (record 6) and find a free cluster far from C. */
+	if (read_record(6, rec6) < 0)
+		goto fail;
+	boff = find_attr(rec6, 0x80);
+	if (!boff || !rec6[boff + 8])
+		goto fail;
+	{
+		uint32_t poff = (uint32_t)le_at(rec6 + boff + 0x20, 2);
+		uint32_t blen = (uint32_t)le_at(rec6 + boff + 4, 4);
+		struct srun bruns[64];
+		int bn = spairs_decode(rec6 + boff + poff, blen - poff,
+				       bruns, 64);
+		int i;
+		uint64_t done = 0;
+
+		bitmap_size = le_at(rec6 + boff + 48, 8);
+		if (bn < 0)
+			goto fail;
+		bitmap = malloc(bitmap_size);
+		if (!bitmap)
+			goto fail;
+		for (i = 0; i < bn && done < bitmap_size; i++) {
+			uint64_t want = (uint64_t)bruns[i].len * bmp.cluster_size;
+
+			if (want > bitmap_size - done)
+				want = bitmap_size - done;
+			if (image_io(bitmap + done, want,
+				     (uint64_t)bruns[i].lcn * bmp.cluster_size,
+				     false) != 0)
+				goto fail;
+			done += want;
+		}
+	}
+	{
+		uint64_t c;
+
+		for (c = bmp.nr_clusters; c-- > 0;) {
+			if (!(bitmap[c / 8] & (1u << (c % 8)))) {
+				if ((int64_t)c - runs[0].lcn > 100 ||
+				    runs[0].lcn - (int64_t)c > 100) {
+					d_lcn = c;
+					break;
+				}
+			}
+		}
+	}
+	if (!d_lcn)
+		goto fail;
+	bitmap[d_lcn / 8] |= (1u << (d_lcn % 8));
+	/* New runlist: (C,1) + (D,1). */
+	newruns[0].vcn = 0; newruns[0].lcn = runs[0].lcn; newruns[0].len = 1;
+	newruns[1].vcn = 1; newruns[1].lcn = (int64_t)d_lcn; newruns[1].len = 1;
+	newpairs_len = spairs_encode(newruns, 2, newpairs, sizeof(newpairs));
+	if (newpairs_len < 0)
+		goto fail;
+	{
+		uint32_t alen = (uint32_t)le_at(rec0 + aoff + 4, 4);
+		uint32_t poff = (uint32_t)le_at(rec0 + aoff + 0x20, 2);
+		uint32_t new_alen = (uint32_t)((poff + newpairs_len + 7) & ~7u);
+		uint8_t *after = rec0 + aoff + alen;
+		uint8_t *rec0m;
+		size_t tail;
+		int delta = (int)new_alen - (int)alen;
+		int i;
+
+		if (delta < 0)
+			goto fail;
+		tail = (uint32_t)le_at(rec0 + 24, 4) - (aoff + alen);
+		memmove(after + delta, after, tail);
+		put_le(rec0 + aoff + 4, new_alen, 4);
+		memcpy(rec0 + aoff + poff, newpairs, newpairs_len);
+		memset(rec0 + aoff + poff + newpairs_len, 0,
+		       new_alen - (poff + newpairs_len));
+		put_le(rec0 + aoff + 40, alloc_size + bmp.cluster_size, 8);
+		put_le(rec0 + aoff + 24, 1, 8); /* highest_vcn = 1 */
+		put_le(rec0 + 24, le_at(rec0 + 24, 4) + delta, 4);
+		/* Mirror copy: same bytes, fixups redone. */
+		rec0m = malloc(bmp.rec_size);
+		if (!rec0m)
+			goto fail;
+		memcpy(rec0m, rec0, bmp.rec_size);
+		if (write_record(at0, rec0) != 0) {
+			free(rec0m);
+			goto fail;
+		}
+		{
+			uint32_t usa = (uint32_t)le_at(rec0m + 4, 2);
+			uint32_t nn = (uint32_t)le_at(rec0m + 6, 2);
+
+			for (i = 1; (uint32_t)i < nn && i * 512 <= bmp.rec_size; i++) {
+				memcpy(rec0m + usa + 2 * i, rec0m + i * 512 - 2, 2);
+				memcpy(rec0m + i * 512 - 2, rec0m + usa, 2);
+			}
+		}
+		if (image_io(rec0m, bmp.rec_size,
+			     mirr_lcn * bmp.cluster_size, true) != 0) {
+			free(rec0m);
+			goto fail;
+		}
+		free(rec0m);
+	}
+	/* Write the bitmap back through its runlist. */
+	{
+		uint32_t poff = (uint32_t)le_at(rec6 + boff + 0x20, 2);
+		uint32_t blen = (uint32_t)le_at(rec6 + boff + 4, 4);
+		struct srun bruns[64];
+		int bn = spairs_decode(rec6 + boff + poff, blen - poff,
+				       bruns, 64);
+		int i;
+		uint64_t done = 0;
+
+		for (i = 0; i < bn && done < bitmap_size; i++) {
+			uint64_t want = (uint64_t)bruns[i].len * bmp.cluster_size;
+
+			if (want > bitmap_size - done)
+				want = bitmap_size - done;
+			if (image_io(bitmap + done, want,
+				     (uint64_t)bruns[i].lcn * bmp.cluster_size,
+				     true) != 0)
+				goto fail;
+			done += want;
+		}
+	}
+	*out_lcn = (uint64_t)runs[0].lcn;
+	*out_size = data_size;
+	free(rec0);
+	free(rec6);
+	free(bitmap);
+	return 0;
+fail:
+	free(rec0);
+	free(rec6);
+	free(bitmap);
+	return -1;
+}
+
+/*
+ * Build the repack fixture: a 32 MB volume whose $MFT $ATTRIBUTE_LIST
+ * is non-resident, then split into 2 runs by raw surgery. Leaves the
+ * image unmounted. Returns 0 on success and fills *out_lcn (the
+ * list's first-run LCN) and *out_size (its data size).
+ */
+static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int err, need = -22;
+	int i, nfiles = 0;
+	uint8_t *wbuf;
+	char name[32];
+
+	if (make_image("repack", 32) != 0)
+		return -1;
+	if ((err = mount_rw(&dev, &vol)) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0)
+		goto fail_umount;
+	wbuf = malloc(8192);
+	if (!wbuf)
+		goto fail_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nfiles++;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	free(wbuf);
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, vol);
+	while (nfiles < 20000) {
+		if ((err = mount_rw(&dev, &vol)) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0)
+			goto fail_umount;
+		for (i = 0; i < 100 && nfiles < 20000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		umount_vol(dev, vol);
+		if ((err = mount_rw(&dev, &vol)) != 0)
+			return -1;
+		if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0)
+			goto fail_umount;
+		need = ntfs_attrlist_need_vfs((struct inode *)mft);
+		ntfs_inode_put(mft);
+		mft = NULL;
+		if (need == 1)
+			break;
+		umount_vol(dev, vol);
+	}
+	if (need != 1)
+		goto fail_umount;
+	umount_vol(dev, vol);
+	if (split_attrlist_run(out_lcn, out_size) != 0)
+		return -1;
+	return 0;
+fail_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	return -1;
+}
+
+/*
+ * Upstream b1d732e62a5b: $MFT/$ATTRIBUTE_LIST repack. The fixture's
+ * list is fragmented into 2 runs by surgery; the repack must merge
+ * it back into 1 run, with the list data intact and ntfsck clean.
+ * The repack is driven directly through the test hook (rather than
+ * through the reserve path) because the reserve's 64-cluster
+ * contiguous request can never be satisfied on a fragmented volume:
+ * the allocator returns the first free run, a 2-cluster hole, so
+ * the repack fails -ENOSPC and the reserve treats it as optional.
+ * With min_alloc_size equal to the list data size, the repack needs
+ * only max(old_alloc, data_size) clusters -- satisfied by that
+ * same 2-cluster hole -- so this test discriminates: without the
+ * repack the hook does not exist and the test cannot pass.
+ */
+static void test_attrlist_repack(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	uint64_t list_lcn = 0, list_size = 0;
+	int err, runs;
+
+	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
+		CHECK_MSG(false, "repack fixture build failed");
+		goto out;
+	}
+	CHECK_MSG(list_size > 0, "fixture list size 0");
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(runs == 2, "fixture list runs %d, want 2", runs);
+	if (runs != 2)
+		goto out_umount;
+	err = ntfs_attrlist_repack_vfs((struct inode *)mft, (s64)list_size);
+	CHECK_MSG(err == 0, "repack returned %d", err);
+	if (err != 0)
+		goto out_umount;
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(runs == 1, "list runs after repack %d, want 1", runs);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	/* The list data must be intact: files stay lookup-able. */
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	CHECK(ntfs_lookup(root, "d00001", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "e03000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("repack");
+out:
+	drop_image();
+	printf("test_attrlist_repack\n");
+}
+
+/* A device whose writes of one exact buffer fail while armed. */
+static const struct ntfs_bdev_ops *wreal_ops;
+static struct ntfs_bdev_ops wfaulty_ops;
+static struct {
+	bool armed;
+	const uint8_t *match;
+	size_t match_len;
+	int fired;
+} wfault;
+
+static ssize_t faulty_pwrite(struct ntfs_bdev *d, const void *b, size_t c,
+			     u64 o)
+{
+	/* Prefix match: the repack's sync pwrite goes through a bio,
+	 * which writes a whole cluster (the folio), not just the list
+	 * data -- so the count is the cluster size, while the buffer
+	 * starts with the list data. */
+	if (wfault.armed && c >= wfault.match_len &&
+	    memcmp(b, wfault.match, wfault.match_len) == 0) {
+		wfault.fired++;
+		return -EIO;
+	}
+	return wreal_ops->pwrite(d, b, c, o);
+}
+
+static int mount_faulty_pwrite(struct ntfs_bdev **dev, ntfs_volume_t **vol)
+{
+	int err;
+
+	memset(&wfault, 0, sizeof(wfault));
+	*dev = ntfs_bdev_open_path(img, false);
+	if (!*dev)
+		return -ENOENT;
+	wreal_ops = (*dev)->ops;
+	wfaulty_ops = *wreal_ops;
+	wfaulty_ops.pwrite = faulty_pwrite;
+	(*dev)->ops = &wfaulty_ops;
+	err = ntfs_mount(*dev, &RW_OPTS, vol);
+	if (err)
+		ntfs_bdev_close(*dev);
+	return err;
+}
+
+/*
+ * The repack's data write must not be silently ignored (upstream
+ * b1d732e62a5b, inode.c hunk: check submit_bio_wait in the sync
+ * pwrite). The fixture's list data is read from the image raw, and
+ * the faulty pwrite fails exactly the repack's data pwrite (content
+ * match on the whole list-data buffer). The repack must return an
+ * error and restore the old runlist: run count stays 2, data
+ * intact, ntfsck clean. Negative control: with the inode.c bio
+ * hunk reverted, the failed pwrite is ignored, the pairs are
+ * published for the unpopulated run and the old runs are freed, so
+ * the list reads back as zeros and ntfsck must fail.
+ */
+static void test_attrlist_repack_write_fail(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	uint64_t list_lcn = 0, list_size = 0;
+	uint8_t *list_data = NULL;
+	int err, runs;
+
+	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
+		CHECK_MSG(false, "repack fixture build failed");
+		goto out;
+	}
+	CHECK_MSG(list_size > 0, "fixture list size 0");
+	/* Read the list data from the image raw (first run's LCN). */
+	if (read_boot() != 0) {
+		CHECK_MSG(false, "read_boot failed");
+		goto out;
+	}
+	list_data = malloc(list_size);
+	if (!list_data) {
+		CHECK_MSG(false, "malloc list data");
+		goto out;
+	}
+	if (image_io(list_data, list_size, list_lcn * bmp.cluster_size,
+		     false) != 0) {
+		CHECK_MSG(false, "read list data failed");
+		goto out;
+	}
+	if ((err = mount_faulty_pwrite(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(runs == 2, "fixture list runs %d, want 2", runs);
+	if (runs != 2)
+		goto out_umount;
+	/* Arm the fault only around the repack call. */
+	wfault.match = list_data;
+	wfault.match_len = list_size;
+	wfault.armed = true;
+	err = ntfs_attrlist_repack_vfs((struct inode *)mft, (s64)list_size);
+	wfault.armed = false;
+	CHECK_MSG(err != 0, "repack with failed pwrite returned 0");
+	CHECK_MSG(wfault.fired == 1, "faulty pwrite fired %d times, want 1",
+		  wfault.fired);
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(runs == 2, "list runs after failed repack %d, want 2", runs);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	/* The list data must be intact: files stay lookup-able. */
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	CHECK(ntfs_lookup(root, "d00001", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "e03000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("repack");
+out:
+	free(list_data);
+	drop_image();
+	printf("test_attrlist_repack_write_fail\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -1754,6 +2364,8 @@ int main(void)
 	test_attrlist_update_locked_guard();
 	test_shrink_expand_concurrent();
 	test_mft_extent_stays_writable();
+	test_attrlist_repack();
+	test_attrlist_repack_write_fail();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

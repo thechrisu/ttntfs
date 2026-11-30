@@ -430,3 +430,84 @@ design, and its expand-then-repack code is the same code the
 - No change to the `$MFT/$DATA` allocation policy beyond the
   `AT_ATTRIBUTE_LIST` contiguity request in expand.
 - The reserve success path (§6c) is not asserted in this round.
+
+## 9. Prerequisite fixes found while building the fixture (round 51)
+
+Two port bugs blocked the fixture from reaching the repack state at
+all; both are fixed in this round as separate, labelled commits
+ahead of the repack port, because the repack's test cannot run
+without them. Neither changes the repack logic itself.
+
+### 9a. Journal-begin failures must warn, not error (7 sites)
+
+`__ntfs_error()` calls `ntfs_handle_error()`, which remounts the
+volume read-only under the default `errors=remount-ro`. All seven
+journal-begin sites (`create`, `unlink`, `rename`, `setattr`,
+compressed write, set/remove xattr) logged a begin failure with
+`ntfs_error()` and then proceeded unjournaled — their comments all
+say "warn and proceed unjournaled" — so the first begin failure
+remounted the volume and the operation then failed `-EROFS`.
+That is what happened when `$MFT` grew its first extent: the
+journal snapshot (`find_attr`, `journal.c`) cannot find an
+attribute that moved out of record 0, so every later create's
+begin fails `-ENOENT`, and the first such failure killed the
+volume. The fix changes all seven sites to `ntfs_warning()`
+(the comment at the create site records why it must stay a
+warning). A begin failure now degrades to unjournaled, as the
+comments always intended. The snapshot's extent-blindness itself
+is a separate follow-up (the journal degrades gracefully rather
+than failing the volume); it is not fixed here.
+
+### 9b. `i_size` must be current before the reserve's repack
+
+`ntfs_attrlist_update_locked()` grew the list data with
+`ntfs_attr_truncate_i_locked()` but only wrote the attribute
+inode's `i_size` afterwards. The repack's pread clamps to
+`i_size`, so the reserve's repack (which runs between the
+truncate and the old `i_size_write`) short-read the list — the
+list had grown past the size the inode was opened with — and
+failed `-EIO`. The fix moves the `i_size_write()` to right after
+the truncate (before the reserve), so the repack's pread sees
+the new size. The `-ENOSPC`-retry repack is unaffected: its
+truncate failed, so the size never changed.
+
+### 9c. Fixture recipe (measured 30 Nov, probe `probe_frag2`)
+
+- 32 MiB image, 3000 data files of 8 KiB, delete every other
+  one (1500 two-cluster holes), then empty files. `$MFT` `$DATA`
+  stays 1 run through the MFT zone, fragments into the holes
+  once the zone is exhausted (~2200 files), record 0 fills at
+  ~5100 files, the first `$MFT` extent appears and the list
+  becomes non-resident (1 run, 4096 allocated) at ~5200 files.
+- The list does NOT fragment organically: the `is_contig`
+  request keeps it 1 run, and the reserve's expand fails
+  `-ENOSPC` (no 64-cluster contiguous `DATA_ZONE` run on this
+  fragmented volume), so the reserve is skipped per D6. The
+  surgery (§6b step) splits the list's run. The repack is driven
+  DIRECTLY through a new test hook `ntfs_attrlist_repack_vfs()`
+  (round-50 hook pattern), not through the reserve: the reserve
+  can never trigger the repack on this volume, because the
+  allocator returns the first free run -- a 2-cluster hole -- for
+  the reserve's 64-cluster contiguous request, so the repack
+  fails `-ENOSPC` and the reserve treats it as optional. With
+  `min_alloc_size` equal to the list data size, the repack needs
+  only `max(old_alloc, data_size)` clusters, which that same
+  2-cluster hole satisfies, so the hook-driven test
+  discriminates: it fails without the repack (the hook does not
+  exist) and passes with it.
+- The write-fail test arms a faulty `pwrite` that fails exactly
+  the repack's data write by content match on the list-data
+  buffer. The match is a prefix match, because the repack's sync
+  `pwrite` goes through a bio that writes a whole cluster (the
+  folio), not just the list data. Negative control: with the
+  `inode.c` bio hunk reverted, the failed `pwrite` is silently
+  ignored, the pairs are published for the unpopulated run and
+  the old runs are freed, so the list reads back as zeros and
+  `ntfsck` fails.
+- 16 MiB caps at ~8000 files (`-ENOSPC`); 32 MiB is the fixture
+  size. 64 MiB exposed a mapping-pairs decompress failure
+  (`Missing length entry` / `Invalid length`) at ~14000 files,
+  with 47 runs at 13 bytes/run — a pre-existing pairs issue
+  with wide LCN deltas, not caused by this round (none of its
+  changes touch pairs encode/decode or `$MFT` `$DATA`
+  allocation); recorded as a follow-up, not fixed here.
