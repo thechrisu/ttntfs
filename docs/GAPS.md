@@ -3884,6 +3884,36 @@ Porting progress (one commit per item, in the order above):
   already-covered, 35 not-applicable, 9 needs-work (3 WOF rows
   left), 0 remaining.
 
+- 2026-11-30: WOF non-resident decompression landed (round 47,
+  design §4 step 6, upstream `2bef615ebf28`): new `core/ntfs/wof.c`
+  (fallback decode only, design D4 — no direct folio decode;
+  `NTFS_WOF_COMPRESSION` guard after the includes so the macro is
+  visible), routing in `core/vfs/aops.c` (`ntfs_read_folio`, WOF
+  branch before `NInoCompressed`) and `core/vfs/api.c` (`do_read`
+  via `cached_read`, replacing the round-42 refusal), teardown in
+  `core/ntfs/super.c` (`ntfs_wof_free_workspaces()`). The round-42
+  hunks (reparse lenient parse, `ea.c` fattr, `attrib.c` sparse
+  carve-out, `file.c`/`api.c`/`inode.c` guards) already matched
+  upstream's final state and were not re-ported. Test: new
+  `test_wof_decompress` group in `core/tests/test_wof.c` (4336
+  checks) — hand-built XPRESS/LZX verbatim streams decoded
+  end-to-end through `wof.c` (15 good cases incl. multi-chunk,
+  short tail, whole-file + partial + write-refusal; 6 corrupt
+  cases expecting `-EINVAL`), fixture built by
+  `tools/mkfixtures/patch_wof.py` `add_wof_stream` (named
+  `WofCompressedData` stream + sparse-hole unnamed `$DATA` with
+  `mp_ofs` 72 / `compressed_size` 0 and `allocated_size` = hole
+  range, so ntfsck passes); `test_wof` 4492 checks, 0 failures.
+  Two bugs found by the test, both fixed in the round: the LZX
+  maincode is 496 symbols (256 + 30 offset slots x 8 length
+  headers), not 512 — the builder emitted 16 extra presyms in the
+  second half; and a sparse `$DATA` must carry its runlist at
+  `mp_ofs` 72 (leaving 0x40 for `compressed_size` 0), else ntfsck
+  reads the hole bytes as the allocated size. Tally now: 68
+  ported, 14 already-covered, 35 not-applicable, 8 needs-work (2
+  WOF rows left: resident `a7b842f182d1`, lock rework
+  `41a52ba4a5fe`), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

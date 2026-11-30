@@ -287,15 +287,25 @@ static int ntfs_read_folio(struct address_space *mapping, struct folio *folio)
 		if (NInoEncrypted(ni))
 			return -EOPNOTSUPP;
 		/*
-		 * WOF detection (round 42, docs/WOF-DESIGN.md §4
-		 * step 5): a WOF file's unnamed $DATA is a sparse
-		 * stream holding no data. Reading it through the
-		 * ordinary path would return silent zeros -- fail
-		 * loudly instead. The decompressor (wof.c, the
-		 * next step) replaces this refusal with real data.
+		 * WOF decompression (round 47, docs/WOF-DESIGN.md §4
+		 * step 6): a WOF file's unnamed $DATA is a sparse
+		 * stream holding no data; wof.c decodes the chunks
+		 * from the WofCompressedData stream into this folio.
+		 * Same order as upstream (before the NInoCompressed
+		 * branch), and the same folio-lock dance: wof.c
+		 * unlocks the folio itself, so re-take the lock.
+		 * Gate off (NTFS_WOF_COMPRESSION undefined) keeps
+		 * the round-42 loud refusal -- never silent zeros.
 		 */
-		if (NInoWofCompressed(ni))
+		if (NInoWofCompressed(ni)) {
+#ifdef NTFS_WOF_COMPRESSION
+			err = ntfs_read_wof_compressed_block(folio);
+			folio_lock(folio);
+			return err;
+#else
 			return -EOPNOTSUPP;
+#endif
+		}
 		if (NInoNonResident(ni) && NInoCompressed(ni)) {
 			err = ntfs_read_compressed_block(folio);
 			folio_lock(folio);

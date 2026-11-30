@@ -69,22 +69,24 @@ volumes, including ones whose chunk tables are corrupt (§6).
 
 ## 2. Current state in the port — silent zeros
 
-| Piece | Upstream v7.3 | Port today |
+| Piece | Upstream v7.3 | Port today (round 47) |
 |---|---|---|
 | `IO_REPARSE_TAG_WOF` constant | `layout.h` | exists (`core/ntfs/layout.h:2278`, 0x80000017) |
-| `NInoWofCompressed` flag | `inode.h` NI enum | **absent** |
-| Reparse parse case | `reparse.c` | **absent** — `valid_reparse_data()` has no WOF case, so a WOF reparse point passes the generic buffer-size check and `ntfs_make_symlink()` returns mode 0 for it |
-| `wof.c` | 757 lines | **absent** |
-| `ntfs_codec.h` | 54 lines | **absent** |
-| `lib/` decompressors | 1,458 lines (5 files) | **absent** (no `core/ntfs/lib/`) |
-| Read-path routing | `aops.c` | **absent** — `core/vfs/aops.c:ntfs_read_folio()` routes only `NInoCompressed` |
-| Write guards | `file.c`, `ea.c`, `inode.c`, `attrib.c` | **absent** — the fork's `NInoCompressed` guards do not cover WOF |
+| `NInoWofCompressed` flag | `inode.h` NI enum | exists as `NI_WofCompressed` (round 42) |
+| Reparse parse case | `reparse.c` | exists — lenient parse, upstream's final `2bef615ebf28` state (round 42) |
+| `wof.c` | 757 lines | exists — ~470 lines, fallback decode only, design D4 (round 47) |
+| `ntfs_codec.h` | 54 lines | exists — 46 lines, all five codecs (round 44) |
+| `lib/` decompressors | 1,458 lines (5 files) | exist — verbatim from upstream (round 43) |
+| Read-path routing | `aops.c` | exists — `ntfs_read_folio` WOF branch + `do_read` via `cached_read` (round 47) |
+| Write guards | `file.c`, `ea.c`, `inode.c`, `attrib.c` | exist (round 42) |
 
 Consequence: a WOF file loads as an ordinary sparse regular file and
 reads return the unnamed stream's holes — **all zeros, with success**.
 That is silent wrong data, strictly worse than an error. The first port
 step (§4, step 5) converts it to a loud `-EOPNOTSUPP`; the later steps
-convert that to correct data (decision D3).
+convert that to correct data (decision D3). After round 47 the
+non-resident case reads correct data; resident WOF (step 7) still
+refuses `-EOPNOTSUPP`.
 
 ## 3. The 9 upstream commits
 
@@ -388,12 +390,13 @@ carrier begins. There is no WOF carrier to design.
 
 New suite `core/tests/test_wof.c`, registered in the top-level
 `CMakeLists.txt` next to `test_compress` and in ctest. Fixture builder
-`tools/mkfixtures/mkwof.py` (Python, following the existing
+`tools/mkfixtures/patch_wof.py` (Python, following the existing
 `patch_reparse.py` / `patch_short_sdh.py` pattern): takes a scratch
 image and adds a WOF file — reparse point with a chosen format/version/
 provider, unnamed sparse `$DATA` of a chosen logical size, named
-`WofCompressedData` stream with a chosen chunk table and chunk payloads.
-Fixture-preparing tests must carry the `have_fixture` guard (round-39
+`WofCompressedData` stream with a chosen chunk table and chunk payloads
+(`add_wof_stream`, round 47 — see §8 for the patcher-owns-the-stream
+decision). Fixture-preparing tests must carry the `have_fixture` guard (round-39
 lesson: macOS CI runs ctest before building fixtures).
 
 - **T1 routing (discriminating).** A WOF file with *stored* chunks
@@ -403,11 +406,22 @@ lesson: macOS CI runs ctest before building fixtures).
   test must fail on the unpatched tree, not merely pass on the patched
   one.
 - **T2 codecs.** Real XPRESS4K / XPRESS8K / XPRESS16K / LZX chunks
-  decode byte-identical. Fixture source is an open item for the port
-  round: either checked-in blobs cut from a Windows-created volume
-  (compact.exe) or a small Python XPRESS encoder in the fixture
-  builder (LZX encoding by hand is not reasonable; LZX chunks come
-  from blobs). Do not claim codec coverage from stored chunks alone.
+  decode byte-identical. **Decided in round 47: hand-crafted streams,
+  no blobs, no Python encoder.** The test builds the streams itself
+  (`build_xpress_run`, `build_lzx_verbatim_run` via a 16-bit-LE
+  MSB-first bitwriter in `core/tests/test_wof.c`): XPRESS runs of
+  `A`/`B` from the round-43 header + bit pattern, LZX verbatim blocks
+  with a 2-symbol maincode (one literal + symbol 256). The LZX
+  maincode is 496 symbols (256 literals + 30 offset slots x 8 length
+  headers) — the second half is 240 symbols, not 256; emitting 256
+  misaligns the stream by 16 bits. An LZX uncompressed (stored) block
+  can never pass through `wof.c`: it is 32,784 bytes out for 32,768
+  in, which trips the chunk-size check (`chunk_size > decomp_size`
+  → `-EINVAL`); stored blocks work only at the lib level. The
+  fixture itself is built by the patcher, not the test (see §8):
+  the driver writes the stream bytes through the public API, then
+  `patch_wof.py` `add_wof_stream` re-homes the clusters into the
+  named stream.
 - **T3 chunk-table validation.** Each bound in §6(4) gets a crafted
   corrupt fixture (backwards offsets, offset past end of stream, chunk
   bigger than its decompressed size, zero-size chunk, table bigger
@@ -443,8 +457,27 @@ lesson: macOS CI runs ctest before building fixtures).
 
 - **Direct decode** (D4) — deferred optimization, shape sketched in
   §5.2. Needs the lock-ordering re-check in §6 before it lands.
-- **Codec-fixture source** (T2) — blobs vs a Python encoder; the port
-  round decides with evidence in hand.
+- **Codec-fixture source** (T2) — decided in round 47: hand-crafted
+  streams in the test, no blobs, no Python encoder (see §7 T2).
+- **Fixture ownership — decided in round 47: the patcher owns the
+  stream.** The `WofCompressedData` stream is built by
+  `tools/mkfixtures/patch_wof.py` (`add_wof_stream`), not by the
+  test. The driver does public-API work only (write the stream bytes
+  into the unnamed `$DATA`, which allocates the clusters); the
+  patcher does offline surgery (re-home those clusters into the
+  named stream verbatim, restore the unnamed `$DATA` as a sparse
+  hole of the logical size, add the reparse point). No `$Bitmap`
+  changes — the clusters were already allocated. This follows the
+  fork's fixture philosophy (driver does public-API work, patcher
+  does offline surgery) and the design's anticipation that
+  `patch_wof.py` would gain stream creation when the decompressor
+  landed. Two sparse-file layout rules the patcher must honour,
+  both learned from a driver-made sparse file and ntfsck: the
+  unnamed `$DATA`'s `allocated_size` is the hole range rounded up
+  (holes count — `0` trips libntfs's VCN-coverage check), and its
+  mapping pairs start at `mp_ofs` 72, leaving 0x40 for
+  `compressed_size` 0 (a runlist at 0x40 overlaps that field and
+  ntfsck reads the hole bytes as the allocated size).
 - **WIM-provider files** — out of scope; they stay `-EOPNOTSUPP`
   (unknown provider → `block_size_bits` 0 → read refuses).
 - **WOF compression (writing)** — out of scope, permanently unless a

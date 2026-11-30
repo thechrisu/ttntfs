@@ -3,9 +3,16 @@
  *
  * Round 42, docs/WOF-DESIGN.md §4 step 5: a WOF-compressed file is
  * detected at inode load (NInoWofCompressed, set from the REPARSE_TAG_WOF
- * payload) and every path that would read or mutate it refuses with
- * -EOPNOTSUPP, because the unnamed $DATA is a sparse stream holding no
- * data: reading it through the ordinary path would return silent zeros.
+ * payload) and every path that would read or mutate it refuses, because
+ * the unnamed $DATA is a sparse stream holding no data: reading it
+ * through the ordinary path would return silent zeros. Round 47
+ * (wof.c) replaces the read refusal with real decompression: a file
+ * with a valid format and a WofCompressedData stream now reads back
+ * its content (test_wof_decompress), while this group's stream-less
+ * fixture fails in the decompressor -- -ENOENT for a valid format
+ * with no stream (upstream returns the iget error verbatim), still
+ * -EOPNOTSUPP for a WIM provider or an unknown format (no workspace
+ * exists for those). Mutation paths still refuse -EOPNOTSUPP.
  *
  * The fixture is a driver-made sparse file that tools/mkfixtures/
  * patch_wof.py turns into what Windows leaves after `compact /c
@@ -593,19 +600,612 @@ static void test_wof_codec_ops_lznt1(void)
 	CHECK(ntfs_lznt1_codec_ops.scratch_size == NULL);
 }
 
+/* ---- WOF decompression (round 47) -------------------------------------- */
+
+/*
+ * test_wof_decompress - non-resident WOF decompression (round 47,
+ * docs/WOF-DESIGN.md §4 step 6, upstream 2bef615ebf28).
+ *
+ * The fixtures are driver-made WOF files with a REAL WofCompressedData
+ * stream: each file is created sparse through the driver and the
+ * stream's bytes (table + chunks, built below) are written into the
+ * file's unnamed $DATA through the public API, which allocates the
+ * clusters; patch_wof.py then re-homes those clusters into the
+ * named stream and restores the unnamed $DATA as a sparse hole of
+ * the logical size, and adds the reparse point. No Windows round
+ * trip and no checked-in blobs: every chunk is built from its own
+ * format, by hand, in this file. The stream is built by the patcher
+ * rather than here because creating a named $DATA stream needs
+ * ntfs_attr_add(), which lives in core/ntfs/inode.h, and tests
+ * cannot include that header (its struct ntfs_attr / ntfs_getattr
+ * collide with the public ones in ntfscore.h -- see test_links.c
+ * and the $EA hook in test_journal.c).
+ *
+ * Chunk builders (no encoder exists in the fork):
+ *  - stored: the chunk IS the plaintext (src_len == dst_len), so any
+ *    plaintext works; the table + routing are exercised, not a codec.
+ *  - XPRESS: a run of one literal. The 256-byte Huffman header is the
+ *    round-43 2-symbol table ('A' code 0, 'B' code 1); a run of 'A's
+ *    is all-zero bits, 'B's all-one bits.
+ *  - LZX: one verbatim block decoding a run of one literal. The
+ *    block header, the precode (symbols 0/1/16, lengths 1/2/2) and
+ *    the delta-coded maincode/lencode lengths are emitted by a
+ *    bit-writer below; the data is out_len 1-bit codes. An LZX
+ *    uncompressed block can NOT be used here: wof.c rejects a chunk
+ *    whose stored size exceeds its decompressed size, and an
+ *    uncompressed block carries 16 bytes of header over its payload.
+ *    (The lib-level test still covers uncompressed blocks.)
+ * Both real-codec builders are validated by decoding through the
+ * ops table directly before any fixture is built, so a builder bug
+ * fails here with a clear location instead of as a mystery in the
+ * fixture read.
+ *
+ * Coverage (design §7): T1 (stored chunks, all four formats, plus
+ * multi-chunk files and a short tail chunk), T2 (real XPRESS4K/8K/16K
+ * and LZX chunks through wof.c -- the codec tables are chosen by
+ * reparse format), T3 (six crafted corrupt chunk tables, each
+ * returning -EINVAL with the volume still mounted), T7 (chunks
+ * spanning 2/4/8/16 folios). T4/T5 stay in test_wof_detection.
+ * The page-size matrix (NTFS_PAGE_SHIFT 14) is not run: no 16K-page
+ * build exists in CI yet; the fallback path is page-size agnostic
+ * by construction (it never assumes folio == chunk).
+ *
+ * Discriminating: without this commit ntfs_read on these files
+ * returns -EOPNOTSUPP (round-42 refusal) or -ENOENT (no stream);
+ * with it the reads return the plaintext. On the pre-wof.c tree
+ * every good case below fails.
+ */
+
+/*
+ * The WofCompressedData stream itself is built by patch_wof.py, not
+ * here: creating a named $DATA stream needs ntfs_attr_add(), which
+ * lives in core/ntfs/inode.h, and tests cannot include that header
+ * (its struct ntfs_attr / ntfs_getattr collide with the public ones
+ * in ntfscore.h -- see test_links.c and the $EA hook in
+ * test_journal.c). So phase 1 writes each stream's bytes into the
+ * file's unnamed $DATA through the public API (a normal write, which
+ * allocates the clusters), and phase 2's patcher re-homes those
+ * clusters into the named stream and restores the unnamed $DATA as
+ * a sparse hole of the logical size. The file is truncated to the
+ * stream length first, so the unnamed $DATA's data_size is the
+ * stream length the patcher reads back.
+ */
+
+/* Chunk builders work in these scratch buffers (largest case: a
+ * 64 KiB stored file, stream 64 KiB + table). */
+static u8 wof_stream_buf[128 * 1024];
+static u8 wof_plain_buf[128 * 1024];
+
+/*
+ * build_xpress_run - one XPRESS chunk decoding a run of one literal.
+ * The 256-byte header is the round-43 2-symbol table; the bitstream
+ * is ceil(out_len/8) bytes of all-0 ('A') or all-1 ('B') bits.
+ */
+static int build_xpress_run(int sym, u32 out_len, u8 *out, size_t cap,
+			    size_t *out_len_out)
+{
+	size_t need = sizeof(xpress_hdr) + (out_len + 7) / 8;
+
+	if (cap < need)
+		return -ENOMEM;
+	memcpy(out, xpress_hdr, sizeof(xpress_hdr));
+	memset(out + sizeof(xpress_hdr), sym == 'B' ? 0xff : 0,
+	       (out_len + 7) / 8);
+	*out_len_out = need;
+	return 0;
+}
+
+/* A bit-writer emitting 16-bit little-endian units, MSB-first,
+ * the order LZX reads them (decompress_common.h). */
+struct bitwriter {
+	u8 *buf;
+	size_t cap, len;
+	u32 acc;
+	int nbits;
+	bool failed;
+};
+
+static int bw_put(struct bitwriter *w, u32 val, int n)
+{
+	int i;
+
+	if (w->failed)
+		return -ENOMEM;
+	for (i = n - 1; i >= 0; i--) {
+		w->acc = (w->acc << 1) | ((val >> i) & 1u);
+		if (++w->nbits == 16) {
+			if (w->len + 2 > w->cap) {
+				w->failed = true;
+				return -ENOMEM;
+			}
+			w->buf[w->len++] = (u8)w->acc;
+			w->buf[w->len++] = (u8)(w->acc >> 8);
+			w->acc = 0;
+			w->nbits = 0;
+		}
+	}
+	return 0;
+}
+
+static int bw_flush(struct bitwriter *w)
+{
+	if (w->failed)
+		return -ENOMEM;
+	if (w->nbits) {
+		while (w->nbits < 16) {
+			w->acc <<= 1;
+			w->nbits++;
+		}
+		if (w->len + 2 > w->cap)
+			return -ENOMEM;
+		w->buf[w->len++] = (u8)w->acc;
+		w->buf[w->len++] = (u8)(w->acc >> 8);
+		w->acc = 0;
+		w->nbits = 0;
+	}
+	return 0;
+}
+
+/* Precode lengths (20 symbols): presyms 0, 1 and 16 have lengths 1, 2, 2;
+ * canonical Huffman gives them the codes "0", "10" and "11". */
+static const u8 lzx_precode_lens[20] = {
+	1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+};
+
+#define BW_PUT(w, v, n) do { if (bw_put((w), (v), (n))) return -ENOMEM; } while (0)
+
+/*
+ * build_lzx_verbatim_run - one LZX verbatim block decoding a run of
+ * one literal (lit_sym 'A'/'B', i.e. 65/66). The maincode has only
+ * two symbols of length 1 (lit_sym and 256, codes 0/1); every other
+ * symbol has length 0. That is a COMPLETE Huffman code, which
+ * make_huffman_decode_table() requires (an incomplete code returns
+ * -1); the length code is empty (no matches, so lencode is never
+ * consulted). The presym delta is SUBTRACTED from the old length
+ * (lzx_read_codeword_lens: len = old - presym, mod 17), so a length
+ * stays 0 with presym 0, and lit_sym / 256 reach length 1 from 0
+ * with presym 16. The data is out_len 1-bit codes.
+ * lzx_decompress() memsets the code lengths to 0 at entry, so the
+ * delta-coded presyms start from 0.
+ */
+static int build_lzx_verbatim_run(int lit_sym, u32 out_len, u8 *out,
+				  size_t cap, size_t *out_len_out)
+{
+	struct bitwriter w = { .buf = out, .cap = cap, .len = 0,
+			       .acc = 0, .nbits = 0, .failed = false };
+	int i;
+
+	BW_PUT(&w, 1, 3);		/* verbatim block */
+	BW_PUT(&w, 0, 1);		/* explicit size follows */
+	BW_PUT(&w, out_len, 16);
+	/* Maincode first half (symbols 0..255). */
+	for (i = 0; i < 20; i++)
+		BW_PUT(&w, lzx_precode_lens[i], 4);
+	for (i = 0; i < lit_sym; i++)
+		BW_PUT(&w, 0, 1);	/* presym 0: length stays 0 */
+	BW_PUT(&w, 0b11, 2);		/* presym 16: length 0 -> 1 */
+	for (i = lit_sym + 1; i < 256; i++)
+		BW_PUT(&w, 0, 1);	/* presym 0: length stays 0 */
+	/* Maincode second half (symbols 256..495): symbol 256 only.
+	 * The maincode has 496 symbols (256 literals + 30 offset slots x
+	 * 8 length headers), so the second half is 240 symbols, not 256.
+	 */
+	for (i = 0; i < 20; i++)
+		BW_PUT(&w, lzx_precode_lens[i], 4);
+	BW_PUT(&w, 0b11, 2);		/* presym 16: length 0 -> 1 */
+	for (i = 257; i < 496; i++)
+		BW_PUT(&w, 0, 1);	/* presym 0: length stays 0 */
+	/* Length code: all zero (no matches used). */
+	for (i = 0; i < 20; i++)
+		BW_PUT(&w, lzx_precode_lens[i], 4);
+	for (i = 0; i < 249; i++)
+		BW_PUT(&w, 0, 1);	/* presym 0: delta +0 */
+	/* Data: out_len literals, 1 bit each. */
+	for (i = 0; i < (int)out_len; i++)
+		BW_PUT(&w, 0, 1);
+	if (bw_flush(&w))
+		return -ENOMEM;
+	*out_len_out = w.len;
+	return 0;
+}
+
+enum wof_chunk_kind { WOF_STORED, WOF_XPRESS, WOF_LZX };
+
+/*
+ * wof_build_stream - build a WofCompressedData stream for a file of
+ * @logical bytes with @unit-byte compression units: the chunk table
+ * followed by the chunk payloads. @plain receives the logical
+ * plaintext (what a correct read must return). Chunk i is a run of
+ * ('A' + (i & 1)) for the real codecs, or a byte pattern for stored
+ * chunks. Returns 0 or -ENOMEM (buffer too small).
+ */
+static int wof_build_stream(u32 logical, u32 unit, enum wof_chunk_kind kind,
+			    u8 *stream, size_t stream_cap, size_t *stream_len,
+			    u8 *plain, size_t plain_cap)
+{
+	u32 nchunks = (logical + unit - 1) / unit;
+	u32 table_size = (nchunks - 1) * 4;
+	size_t off = table_size;
+	u32 i;
+
+	if (plain_cap < logical || stream_cap < table_size)
+		return -ENOMEM;
+	for (i = 0; i < nchunks; i++) {
+		u32 clen = logical - i * unit;
+		size_t chunk_start = off - table_size;
+		size_t pay_len = 0;
+		int fill = (i & 1) ? 'B' : 'A';
+
+		if (clen > unit)
+			clen = unit;
+		/* Fill the plaintext for this chunk. */
+		if (kind == WOF_STORED) {
+			u32 j;
+			for (j = 0; j < clen; j++)
+				plain[i * unit + j] =
+					(u8)((i * unit + j) * 31 + 7);
+		} else {
+			memset(plain + i * unit, fill, clen);
+		}
+		switch (kind) {
+		case WOF_STORED:
+			if (off + clen > stream_cap)
+				return -ENOMEM;
+			memcpy(stream + off, plain + i * unit, clen);
+			pay_len = clen;
+			break;
+		case WOF_XPRESS:
+			if (build_xpress_run(fill, clen, stream + off,
+					     stream_cap - off, &pay_len))
+				return -ENOMEM;
+			break;
+		case WOF_LZX:
+			if (build_lzx_verbatim_run(fill, clen, stream + off,
+						   stream_cap - off, &pay_len))
+				return -ENOMEM;
+			break;
+		default:
+			return -EINVAL;
+		}
+		/* The table entry for this chunk (all but the last) is
+		 * the end offset of its payload. */
+		if (i + 1 < nchunks) {
+			u32 end = (u32)chunk_start + (u32)pay_len;
+
+			stream[i * 4] = end & 0xff;
+			stream[i * 4 + 1] = (end >> 8) & 0xff;
+			stream[i * 4 + 2] = (end >> 16) & 0xff;
+			stream[i * 4 + 3] = (end >> 24) & 0xff;
+		}
+		off += pay_len;
+	}
+	*stream_len = off;
+	return 0;
+}
+
+static void test_wof_decompress(void)
+{
+	static const struct {
+		const char *name, *fmt;
+		u32 logical, unit;
+		enum wof_chunk_kind kind;
+	} good[] = {
+		/* T1 stored: one chunk per format. */
+		{ "wofx4s.bin", "xpress4k", 4096, 4096, WOF_STORED },
+		{ "wofx8s.bin", "xpress8k", 8192, 8192, WOF_STORED },
+		{ "wofx16s.bin", "xpress16k", 16384, 16384, WOF_STORED },
+		{ "woflzxs.bin", "lzx", 32768, 32768, WOF_STORED },
+		/* T1 stored: multi-chunk (2/2/2/2 chunks). */
+		{ "wofx4m.bin", "xpress4k", 12288, 4096, WOF_STORED },
+		{ "wofx8m.bin", "xpress8k", 16384, 8192, WOF_STORED },
+		{ "wofx16m.bin", "xpress16k", 32768, 16384, WOF_STORED },
+		{ "woflzxm.bin", "lzx", 65536, 32768, WOF_STORED },
+		/* T1 stored: short tail chunk (10000 = 2*4096 + 1808). */
+		{ "wofx4t.bin", "xpress4k", 10000, 4096, WOF_STORED },
+		/* T2 real codecs: one chunk per format. */
+		{ "wofx4r.bin", "xpress4k", 4096, 4096, WOF_XPRESS },
+		{ "wofx8r.bin", "xpress8k", 8192, 8192, WOF_XPRESS },
+		{ "wofx16r.bin", "xpress16k", 16384, 16384, WOF_XPRESS },
+		{ "woflzxr.bin", "lzx", 4096, 32768, WOF_LZX },
+		/* T2 real codecs: multi-chunk (3 XPRESS chunks, 2 LZX). */
+		{ "wofx4mr.bin", "xpress4k", 12288, 4096, WOF_XPRESS },
+		{ "woflzxmr.bin", "lzx", 65536, 32768, WOF_LZX },
+	};
+	/* T3 corrupt chunk tables: each file's read must fail -EINVAL
+	 * with the volume still mounted. The stream is built by hand:
+	 * @table holds the raw table entries, @lens the payload
+	 * lengths (filler bytes); @raw_len != 0 means the stream is
+	 * exactly @raw_len filler bytes (bad-table: the stream is
+	 * shorter than the table it claims). */
+	static const struct {
+		const char *name;
+		u32 logical, unit;
+		u32 table[2];
+		u32 ntable;
+		u32 lens[3];
+		u32 nchunks;
+		size_t raw_len;
+	} bad[] = {
+		/* Backwards offsets: chunk 1 ends before it starts. */
+		{ "wofbadback.bin", 12288, 4096, { 4096, 100 }, 2,
+		  { 4096, 4096, 4096 }, 3, 0 },
+		/* Offset past the end of the chunk data. */
+		{ "wofbadpast.bin", 8192, 4096, { 8292 }, 1,
+		  { 4096, 4096 }, 2, 0 },
+		/* Chunk bigger than its decompressed size. */
+		{ "wofbadbig.bin", 8192, 4096, { 5000 }, 1,
+		  { 5000, 4096 }, 2, 0 },
+		/* Zero-size chunk (two equal consecutive offsets). */
+		{ "wofbadzero.bin", 12288, 4096, { 4096, 4096 }, 2,
+		  { 4096, 0, 4096 }, 3, 0 },
+		/* Table bigger than the stream (4-byte stream, 3 chunks). */
+		{ "wofbadtable.bin", 12288, 4096, { 0, 0 }, 0,
+		  { 0, 0, 0 }, 0, 4 },
+		/* Single chunk bigger than the file. */
+		{ "wofbadsingle.bin", 4096, 4096, { 0 }, 0,
+		  { 8192 }, 1, 0 },
+	};
+	const size_t ngood = ARRAY_SIZE(good), nbad = ARRAY_SIZE(bad);
+	const char *py = getenv("NTFS_PATCH_WOF");
+	ntfs_inode_t *root = NULL, *f = NULL;
+	u64 mftno[21] = { 0 };
+	u8 *buf;
+	char cmd[PATH_MAX * 2 + 256];
+	size_t i;
+	int rc;
+
+	printf("test_wof_decompress\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_wof_decompress: NTFS_PATCH_WOF not set\n");
+		return;
+	}
+	if (make_image("wofd", 16) != 0)
+		return;
+	buf = malloc(128 * 1024);
+	CHECK(buf != NULL);
+	if (!buf) { unlink(scratch); return; }
+
+	/* Validate the real-codec builders by decoding through the
+	 * ops tables directly, before any fixture is built. */
+	{
+		const struct ntfs_codec_ops *ops = &ntfs_xpress4k_codec_ops;
+		void *scratch;
+		size_t len = 0;
+		int rc2;
+
+		CHECK_EQ(build_xpress_run('A', 4096, wof_stream_buf,
+					  sizeof(wof_stream_buf), &len),
+			 0, "xpress builder");
+		scratch = malloc(ops->scratch_size(4096));
+		CHECK_MSG(scratch != NULL, "xpress scratch alloc");
+		if (scratch) {
+			memset(scratch, 0, ops->scratch_size(4096));
+			memset(buf, 0, 4096);
+			rc2 = ops->decompress_chunk(scratch, wof_stream_buf,
+						    len, buf, 4096, 4096);
+			CHECK_EQ(rc2, 0, "xpress builder decode");
+			memset(wof_plain_buf, 'A', 4096);
+			CHECK_MSG(!memcmp(buf, wof_plain_buf, 4096),
+				  "xpress builder output");
+			free(scratch);
+		}
+	}
+	{
+		const struct ntfs_codec_ops *ops = &ntfs_lzx32k_codec_ops;
+		void *scratch;
+		size_t len = 0;
+		int rc2;
+
+		CHECK_EQ(build_lzx_verbatim_run('B', 32768, wof_stream_buf,
+						sizeof(wof_stream_buf), &len),
+			 0, "lzx builder");
+		scratch = malloc(ops->scratch_size(32768));
+		CHECK_MSG(scratch != NULL, "lzx scratch alloc");
+		if (scratch) {
+			memset(scratch, 0, ops->scratch_size(32768));
+			memset(buf, 0, 32768);
+			rc2 = ops->decompress_chunk(scratch, wof_stream_buf,
+						    len, buf, 32768, 32768);
+			CHECK_EQ(rc2, 0, "lzx builder decode");
+			memset(wof_plain_buf, 'B', 32768);
+			CHECK_MSG(!memcmp(buf, wof_plain_buf, 32768),
+				  "lzx builder output");
+			free(scratch);
+		}
+	}
+
+	/* Phase 1: build all fixtures mounted. The driver writes each
+	 * stream's bytes into the file's unnamed $DATA (a normal write
+	 * through the public API, which allocates the clusters); the
+	 * patcher re-homes those clusters into the named
+	 * WofCompressedData stream in phase 2. Each file is truncated
+	 * to the stream length first, so the unnamed $DATA's data_size
+	 * is the stream length the patcher reads back. */
+	if (mount_scratch()) { failures++; checks++; free(buf); unlink(scratch); return; }
+	CHECK_EQ(ntfs_volume_root(g_vol, &root), 0, "root");
+	if (!root) { umount_scratch(); free(buf); unlink(scratch); return; }
+	for (i = 0; i < ngood; i++) {
+		size_t slen = 0;
+
+		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
+					  good[i].kind, wof_stream_buf,
+					  sizeof(wof_stream_buf), &slen,
+					  wof_plain_buf, sizeof(wof_plain_buf)),
+			 0, "build good stream");
+		CHECK_EQ(ntfs_create(root, good[i].name, 0100644, &f), 0, "create");
+		if (!f)
+			continue;
+		CHECK_EQ(set_data_flags(f, FATTR_SPARSE), 0, "make sparse");
+		CHECK_EQ(ntfs_truncate(f, slen), 0, "extend with a hole");
+		CHECK_EQ(ntfs_write(f, wof_stream_buf, slen, 0), (ssize_t)slen,
+			 "write stream");
+		mftno[i] = ntfs_inode_number(f);
+		ntfs_inode_put(f); f = NULL;
+	}
+	for (i = 0; i < nbad; i++) {
+		size_t slen = 0, off;
+		u32 j;
+
+		if (bad[i].raw_len) {
+			memset(wof_stream_buf, 0xaa, bad[i].raw_len);
+			slen = bad[i].raw_len;
+		} else {
+			for (j = 0; j < bad[i].ntable; j++) {
+				wof_stream_buf[j * 4] = bad[i].table[j] & 0xff;
+				wof_stream_buf[j * 4 + 1] =
+					(bad[i].table[j] >> 8) & 0xff;
+				wof_stream_buf[j * 4 + 2] =
+					(bad[i].table[j] >> 16) & 0xff;
+				wof_stream_buf[j * 4 + 3] =
+					(bad[i].table[j] >> 24) & 0xff;
+			}
+			off = bad[i].ntable * 4;
+			for (j = 0; j < bad[i].nchunks; j++) {
+				memset(wof_stream_buf + off, 0xaa,
+				       bad[i].lens[j]);
+				off += bad[i].lens[j];
+			}
+			slen = off;
+		}
+		CHECK_EQ(ntfs_create(root, bad[i].name, 0100644, &f), 0, "create");
+		if (!f)
+			continue;
+		CHECK_EQ(set_data_flags(f, FATTR_SPARSE), 0, "make sparse");
+		CHECK_EQ(ntfs_truncate(f, slen), 0, "extend with a hole");
+		CHECK_EQ(ntfs_write(f, wof_stream_buf, slen, 0), (ssize_t)slen,
+			 "write stream");
+		mftno[ngood + i] = ntfs_inode_number(f);
+		ntfs_inode_put(f); f = NULL;
+	}
+	/* Plain control: a normal file, written through the driver. */
+	CHECK_EQ(ntfs_create(root, "plain.bin", 0100644, &f), 0, "create plain");
+	if (f) {
+		for (i = 0; i < 4096; i++)
+			wof_plain_buf[i] = (u8)(i * 7 + 3);
+		CHECK_EQ(ntfs_write(f, wof_plain_buf, 4096, 0), 4096, "seed plain");
+		ntfs_inode_put(f); f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(g_vol), 0, "volume sync");
+	ntfs_inode_put(root);
+	umount_scratch();
+
+	/* Phase 2: patch the reparse points (and the streams) on.
+	 * The extra argument is the file's logical size: the patcher
+	 * moves the stream bytes out of the unnamed $DATA and restores
+	 * it as a sparse hole of that size. */
+	for (i = 0; i < ngood; i++) {
+		if (!mftno[i]) {
+			CHECK_MSG(0, "no MFT number for %s (create failed?)",
+				  good[i].name);
+			continue;
+		}
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %llu %s %s %llu >/dev/null 2>&1",
+			 py, scratch, (unsigned long long)mftno[i],
+			 good[i].fmt, "file", (unsigned long long)good[i].logical);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_wof.py failed for %s (rc %d)", good[i].name, rc);
+	}
+	for (i = 0; i < nbad; i++) {
+		if (!mftno[ngood + i]) {
+			CHECK_MSG(0, "no MFT number for %s (create failed?)",
+				  bad[i].name);
+			continue;
+		}
+		snprintf(cmd, sizeof(cmd), "python3 %s %s %llu %s %s %llu >/dev/null 2>&1",
+			 py, scratch, (unsigned long long)mftno[ngood + i],
+			 "xpress4k", "file", (unsigned long long)bad[i].logical);
+		rc = system(cmd);
+		CHECK_MSG(rc == 0, "patch_wof.py failed for %s (rc %d)", bad[i].name, rc);
+	}
+	fsck("wof decompress patch");
+
+	/* Phase 3: remount and verify reads. */
+	if (mount_scratch()) {
+		fprintf(stderr, "FAIL test_wof_decompress: remount failed\n");
+		failures++; checks++; free(buf); unlink(scratch); return;
+	}
+	for (i = 0; i < ngood; i++) {
+		size_t slen = 0;
+		ssize_t n;
+		u32 nchunks = (good[i].logical + good[i].unit - 1) /
+			      good[i].unit;
+
+		CHECK_EQ(wof_build_stream(good[i].logical, good[i].unit,
+					  good[i].kind, wof_stream_buf,
+					  sizeof(wof_stream_buf), &slen,
+					  wof_plain_buf, sizeof(wof_plain_buf)),
+			 0, "rebuild plain");
+		f = open_root_file(good[i].name);
+		CHECK_MSG(f != NULL, "lookup(%s)", good[i].name);
+		if (!f)
+			continue;
+		n = ntfs_read(f, buf, good[i].logical, 0);
+		CHECK_EQ(n, (ssize_t)good[i].logical, "read whole");
+		CHECK_MSG(memcmp(buf, wof_plain_buf, good[i].logical) == 0,
+			  "read matches plaintext");
+		/* A read spanning a chunk boundary (or mid-chunk for
+		 * single-chunk files) must match the same slice. */
+		{
+			u64 off = nchunks > 1 ? good[i].unit - 100 : 100;
+			u32 len = nchunks > 1 ? 200 : 100;
+
+			n = ntfs_read(f, buf, len, off);
+			CHECK_EQ(n, (ssize_t)len, "read span");
+			CHECK_MSG(memcmp(buf, wof_plain_buf + off, len) == 0,
+				  "span matches plaintext");
+		}
+		/* The file stays read-only now that it decompresses. */
+		if (i == 0) {
+			n = ntfs_write(f, buf, 4, 0);
+			CHECK_EQ(n, (ssize_t)-EOPNOTSUPP, "write refused");
+		}
+		ntfs_inode_put(f); f = NULL;
+	}
+	for (i = 0; i < nbad; i++) {
+		ssize_t n;
+
+		f = open_root_file(bad[i].name);
+		CHECK_MSG(f != NULL, "lookup(%s)", bad[i].name);
+		if (!f)
+			continue;
+		n = ntfs_read(f, buf, bad[i].logical, 0);
+		CHECK_EQ(n, (ssize_t)-EINVAL, "corrupt table read");
+		ntfs_inode_put(f); f = NULL;
+	}
+	/* The volume is still mounted and healthy after the -EINVALs. */
+	f = open_root_file("plain.bin");
+	CHECK_MSG(f != NULL, "lookup(plain.bin)");
+	if (f) {
+		CHECK_EQ(ntfs_read(f, buf, 4096, 0), 4096, "plain file reads");
+		for (i = 0; i < 4096; i++)
+			CHECK_EQ(buf[i], (u8)(i * 7 + 3), "plain bytes");
+		ntfs_inode_put(f); f = NULL;
+	}
+	umount_scratch();
+	fsck("wof decompress");
+	free(buf);
+	unlink(scratch);
+}
+
 static void test_wof_detection(void)
 {
 	static const struct {
 		const char *name, *fmt, *provider;
+		int read_err; /* what ntfs_read returns for a stream-less file */
 	} cases[] = {
-		{ "wof4k.bin",  "xpress4k", "file" }, /* the ordinary case */
-		{ "wofwim.bin", "xpress4k", "wim" },  /* WIM provider: no FILE
-						       * decompressor, must
-						       * still refuse, not
-						       * misread */
-		{ "wofunk.bin", "unknown",  "file" }, /* unknown format: the
-						       * lenient parse leaves
-						       * block_size_bits 0 */
+		{ "wof4k.bin",  "xpress4k", "file", -ENOENT },
+			/* the ordinary case: valid format, so wof.c
+			 * runs and finds no WofCompressedData stream
+			 * (this fixture predates the decompressor and
+			 * never had one) -- upstream returns the iget
+			 * error verbatim, so -ENOENT, still loud */
+		{ "wofwim.bin", "xpress4k", "wim", -EOPNOTSUPP },
+			/* WIM provider: no FILE decompressor, must
+			 * still refuse, not misread */
+		{ "wofunk.bin", "unknown",  "file", -EOPNOTSUPP },
+			/* unknown format: the lenient parse leaves
+			 * block_size_bits 0, so wof.c refuses before
+			 * looking for the stream */
 	};
 	const size_t N = sizeof(cases) / sizeof(cases[0]);
 	const char *py = getenv("NTFS_PATCH_WOF");
@@ -711,8 +1311,12 @@ static void test_wof_detection(void)
 		 * hole, and a caller would take those zeros for the
 		 * file's content. That silent wrong data is exactly
 		 * what the detection exists to prevent. With detection
-		 * it refuses before any folio is touched. */
-		CHECK_EQ(ntfs_read(f, buf, WOF_SIZE, 0), -EOPNOTSUPP,
+		 * it refuses before any folio is touched -- and with
+		 * wof.c (round 47) the refusal is the decompressor's
+		 * own error for this fixture (see cases[]: -ENOENT
+		 * for a valid format with no stream, -EOPNOTSUPP
+		 * for a format no decompressor knows). */
+		CHECK_EQ(ntfs_read(f, buf, WOF_SIZE, 0), cases[i].read_err,
 			 "read refused");
 		CHECK_EQ(ntfs_write(f, buf, WOF_SIZE, 0), -EOPNOTSUPP,
 			 "write refused");
@@ -786,6 +1390,7 @@ int main(void)
 		{ test_wof_codec_ops, "wof_codec_ops" },
 		{ test_wof_codec_ops_lznt1, "wof_codec_ops_lznt1" },
 		{ test_wof_detection, "wof_detection" },
+		{ test_wof_decompress, "wof_decompress" },
 	};
 
 	/* Per-group counts, so a group that silently stopped checking anything

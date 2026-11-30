@@ -10,16 +10,16 @@ more recovered from a merge aggregate (see the quota note below) —
 > Pin moved to v7.3 on 2026-11-29 (round 38): the pristine copy is now
 > `upstream/linux-v7.3/fs/ntfs/`, and the next drift run compares v7.3
 > against the latest stable tag. All 125 rows below were adjudicated
-> before the move; the `needs-work` 16 are design-first features queued
+> before the move; the `needs-work` items are design-first features queued
 > for later rounds, not untriaged drift. Round 41 landed the first of
-> them (`115446b06fb7`); 15 remain.
+> them (`115446b06fb7`); 8 remain after round 47.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 61 items, all landed on main (38 by doc creation
+  fix applies. 68 items, all landed on main (38 by doc creation
   2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
-  in round 41). The "Porting order" section below is the order they
+  in round 41, the WOF steps in rounds 42–47). The "Porting order" section below is the order they
   landed in. (The draft tally said 61 port / 13 already-covered; the
   table as created has 60 port-track / 14 already-covered — the table
   is authoritative.)
@@ -28,8 +28,9 @@ more recovered from a merge aggregate (see the quota note below) —
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 15 items
-  (16 at doc creation; `115446b06fb7` landed in round 41).
+- **needs-work** — a feature or a fix that needs a design first. 8 items
+  (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
+  steps in rounds 42–47).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -68,7 +69,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 63 ported items, in the order they landed, highest first)
+## Porting order (the 68 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -190,25 +191,40 @@ fetched separately from torvalds/linux and triaged here.
     defined in the new objects and absent from the pre-commit blobs
     on main. Tally now: 66 ported, 14 already-covered, 35
     not-applicable, 10 needs-work.
+12. **Round 46.** LZNT1 codec ops landed — the `c34e33a60fc7` step:
+    `ntfs_lznt1_codec_ops` binds the fork's existing live compression
+    code (`ntfs_decompress()` / `ntfs_compress_block()`) behind the ops
+    interface. Test: new `test_wof_codec_ops_lznt1` group (6 checks);
+    `test_compress` unchanged 775/0; `test_wof` 78/0. Tally now: 67
+    ported, 14 already-covered, 35 not-applicable, 9 needs-work.
+13. **Round 47.** WOF non-resident decompression landed — the
+    `2bef615ebf28` step (design §4 step 6): new `core/ntfs/wof.c`
+    (fallback decode only, design D4), read-path routing in
+    `core/vfs/aops.c` + `core/vfs/api.c`, teardown in `core/ntfs/super.c`.
+    The round-42 hunks already matched upstream's final state and were
+    not re-ported. Test: new `test_wof_decompress` group (4336 checks)
+    — hand-built XPRESS/LZX streams decoded end-to-end through `wof.c`,
+    fixture built by `patch_wof.py` `add_wof_stream`; `test_wof`
+    4492/0. Tally now: 68 ported, 14 already-covered, 35
+    not-applicable, 8 needs-work.
 
-## Needs-work (10)
+## Needs-work (8)
 
 Features and design-first items, in rough size order:
 
-- **WOF (Windows Overlay Filter) — 3 commits left of 9, one feature.**
-  `2bef615ebf28` (non-resident decompression), `a7b842f182d1`
-  (resident), `41a52ba4a5fe` (chunk reads outside the lock).
-  The parse step (`760c9d271d40`) and config gate
+- **WOF (Windows Overlay Filter) — 2 commits left of 9, one feature.**
+  `a7b842f182d1` (resident), `41a52ba4a5fe` (chunk reads outside
+  the lock). The parse step (`760c9d271d40`) and config gate
   (`d38ce59d16d5`) landed in round 42 (see the master table), the
   `lib/` decompressors (`f39cd3f7fcaf`) in round 43, the codec
   interface (`f2240a2ff4db`) in round 44, the codec ops
-  (`7ddb3fef3532`) in round 45, and the LZNT1 codec ops
-  (`c34e33a60fc7`) in round 46; WOF files are now detected
-  and refused `-EOPNOTSUPP` instead of reading as zeros, but the port
-  still has no `wof.c`. This is the
+  (`7ddb3fef3532`) in round 45, the LZNT1 codec ops
+  (`c34e33a60fc7`) in round 46, and the non-resident decompression
+  (`2bef615ebf28`, new `wof.c`) in round 47; WOF files are now
+  detected and decoded, not refused. This is the
   biggest remaining feature after §1.2. Design: `docs/WOF-DESIGN.md`
   (round 42) — port sequence §4, one commit per upstream commit; the
-  3 rows stay needs-work until their steps land.
+  2 rows stay needs-work until their steps land.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since
@@ -301,7 +317,7 @@ Features and design-first items, in rough size order:
 | `229e8188307b` | ntfs: fix $MFTMirr write offset when it spans multiple folios | **already-covered** | Port already adds (folio->index << PAGE_SHIFT) to the mirror base; no cluster_size_mask truncation | core/ntfs/mft.c:512-513 (+ PORT comment, UPSTREAM-BUGS finding 15) |
 | `2b58f93a1313` | ntfs: support following Windows native symlink with absolute paths | **already-covered** | Port's own decoder handles IO_REPARSE_TAG_SYMLINK/MOUNT_POINT absolute targets (prefix/drive-letter stripping) and link_target() rewrites them volume-relative | core/ntfs/reparse.c:194; core/vfs/api.c:624 |
 | `2bd734ee2cc8` | ntfs: punch all-zero compressed blocks | **already-covered** | Port already punches the block when allocated, via its own cb_is_allocated guard (upstream punches unconditionally) | core/ntfs/compress.c:1418-1432 |
-| `2bef615ebf28` | ntfs: add non-resident WOF decompression | **needs-work** | Whole WOF feature absent: no wof.c, no NInoWofCompressed, no WOF routing in read path | n/a (no core/ntfs/wof.c) |
+| `2bef615ebf28` | ntfs: add non-resident WOF decompression | **ported** (round 47) | New `core/ntfs/wof.c` (fallback decode only, design D4 — no direct folio decode; guard after includes so `NTFS_WOF_COMPRESSION` is visible), routing in `core/vfs/aops.c` (`ntfs_read_folio`, WOF branch before `NInoCompressed`) and `core/vfs/api.c` (`do_read` via `cached_read`, replacing the round-42 refusal), teardown in `core/ntfs/super.c` (`ntfs_wof_free_workspaces()`). The round-42 hunks (reparse lenient parse, `ea.c` fattr, `attrib.c` sparse carve-out, `file.c`/`api.c`/`inode.c` guards) already matched upstream's final state and were not re-ported. Test: new `test_wof_decompress` group (4336 checks) — hand-built XPRESS/LZX verbatim streams decoded end-to-end through `wof.c` (15 good cases incl. multi-chunk, short tail, whole-file + partial + write-refusal; 6 corrupt cases expecting `-EINVAL`), fixture built by `patch_wof.py` `add_wof_stream` (named `WofCompressedData` stream + sparse-hole unnamed `$DATA`, `mp_ofs` 72 / `compressed_size` 0 so ntfsck passes); `test_wof` 4492/0. LZX builder note: the maincode is 496 symbols (256 + 30x8), not 512 — the second half is 240 symbols. | core/ntfs/wof.c; core/ntfs/ntfs.h; core/vfs/aops.c; core/vfs/api.c; core/ntfs/super.c; core/tests/test_wof.c; tools/mkfixtures/patch_wof.py |
 | `323751a604e7` | ntfs: reject invalid sectors_per_cluster in the boot sector | **ported** | Ported 2026-11-26 (with cc9d09fef784): old range test replaced with upstream's is_power_of_2 check in is_boot_sector_ntfs() (core/ntfs/super.c). New counting-bdev test test_boot_sector_spc_refused_early (core/tests/test_mount.c): spc=3 and spc=5 refused with zero reads past sector 0; without the fix the mount still fails (-EINVAL) but only after reading $MFT record 0 at offset 2048 (past0=1, maxoff=2048). | core/ntfs/super.c:528-529 |
 | `33200693eb22` | ntfs: reuse the compression context during writes | **ported** | Ported 2026-11-26: ntfs_compress_block() takes the context as a parameter instead of kvzalloc/kvfree per 4 KiB sub-block; ntfs_write_cb() takes and passes it; ntfs_compress_write() allocates one context per write request and frees it in out:. Port adaptations: the port has no kvzalloc_obj, so the plain kvzalloc(sizeof(struct compress_context), GFP_NOFS) the old code used is kept, once per request; the port's ntfs_write_cb has no page_offset parameter, so ctx is its 5th argument. Measured on this VM (scratch 256 MiB image, 16 MiB compressible write, 5 reps each, same box): old median 216 ms (212/216/319/396/188), new median 92 ms (137/90/91/115/92) — ~2.4x faster, ranges do not overlap (new max 137 < old min 188). Correctness: the context's hash chains are reset per sub-block exactly as before (the memset in ntfs_compress_block is untouched); plain/UBSan/ASan ctest 15/15 each and fixtures 265/0/0 confirm no behaviour change, and the benchmark's remount read-back verifies byte-exact data. | core/ntfs/compress.c:1097,1115 |
 | `34d22551add7` | ntfs: dir: use kmemdup() instead of kmalloc() and memcpy() | **not-applicable** | Mechanical kmalloc+memcpy to kmemdup, no behaviour change; port's readdir has no such pair | n/a |

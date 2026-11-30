@@ -1101,20 +1101,19 @@ static ssize_t do_read(struct inode *vi, void *buf, size_t count, loff_t pos)
 		goto out;
 	}
 	/*
-	 * WOF detection (round 42, docs/WOF-DESIGN.md §4 step 5):
-	 * refuse here, next to the encrypted check, not only in
-	 * ntfs_read_folio. Upstream's kernel read path always goes
-	 * through the page cache, so its single read_folio hook
-	 * suffices; the fork's do_read has two more paths that
-	 * bypass it -- resident_read() for resident $DATA, and
-	 * ntfs_vfs_direct_read() for page-aligned mid-ranges -- and
-	 * a WOF file read through either would return the sparse
-	 * stream's bytes (or zeros) as if they were the content.
-	 * The aops.c hook stays as defence in depth for the folio
-	 * entry point (readahead and any direct folio user).
+	 * WOF decompression (round 47, docs/WOF-DESIGN.md §4 step 6):
+	 * the round-42 refusal stood here because a WOF file read
+	 * through resident_read() or the direct-read path would return
+	 * the sparse stream's bytes (or zeros) as if they were the
+	 * content. With wof.c landed, WOF reads go through the page
+	 * cache instead -- like NInoCompressed files below -- so every
+	 * folio is filled by ntfs_read_wof_compressed_block and the
+	 * resident/direct paths are bypassed. The aops.c hook stays as
+	 * the folio entry point (readahead and any direct folio user).
 	 */
 	if (NInoWofCompressed(ni)) {
-		ret = -EOPNOTSUPP;
+		err = cached_read(vi, buf, pos, count);
+		ret = err ? err : (ssize_t)count;
 		goto out;
 	}
 	if (!NInoNonResident(ni)) {

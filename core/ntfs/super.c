@@ -1801,6 +1801,13 @@ static void ntfs_volume_free(struct ntfs_volume *vol)
 	}
 
 	free_compression_buffers();
+#ifdef NTFS_WOF_COMPRESSION
+	/* WOF workspaces (round 47): same lifecycle as the global
+	 * compression buffers -- lazily allocated on first use by
+	 * ntfs_wof_workspace_prepare(), freed here at volume teardown.
+	 * A later volume's first WOF read re-prepares them. */
+	ntfs_wof_free_workspaces();
+#endif
 
 	mutex_unlock(&ntfs_lock);
 	if (vol->upcase) {
