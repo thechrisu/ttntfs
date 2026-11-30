@@ -120,6 +120,14 @@ fetched separately from torvalds/linux and triaged here.
 6. **Round 41.** `115446b06fb7` (native_symlink mount option) — the
    first needs-work item, landed after the doc's creation; see the
    master table row.
+7. **Round 42.** WOF design — `docs/WOF-DESIGN.md`. The 9 WOF commits
+   stay needs-work until their port steps land; the design's §4 is the
+   port sequence (one commit per upstream commit, dependency order),
+   and §5–§6 record the fork divergences (no reparse rename, fallback
+   decode path first, `NTFS_WOF_COMPRESSION` build macro) and the
+   crash-safety story. Current behaviour the design names: WOF files
+   read as silent zeros today; the parse step converts that to a loud
+   `-EOPNOTSUPP`, the `wof.c` step to correct data.
 
 ## Needs-work (15)
 
@@ -135,6 +143,9 @@ Features and design-first items, in rough size order:
   (config option). The port has no `wof.c`, no codec interface and
   no lib/ decompressors; WOF-compressed files are currently
   unreadable. This is the biggest remaining feature after §1.2.
+  Design: `docs/WOF-DESIGN.md` (round 42) — port sequence §4, one
+  commit per upstream commit; the 9 rows stay needs-work until their
+  steps land.
 - **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
   in the port at all. Design question: how `locked_ni` /
   `defer_attrlist` threads through the FSKit-vfs write paths, since

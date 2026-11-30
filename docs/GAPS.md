@@ -3663,6 +3663,39 @@ Porting progress (one commit per item, in the order above):
   now: 61 ported, 14 already-covered, 35 not-applicable, 15
   needs-work, 0 remaining.
 
+- 2026-11-30: WOF design landed (round 42, docs-only):
+  `docs/WOF-DESIGN.md` + triage-doc pointer. The 9-commit WOF cluster
+  is the biggest remaining feature after §1.2; the port has no `wof.c`,
+  no codec interface and no `lib/` decompressors, and WOF files today
+  read as silent zeros (the unnamed `$DATA` is sparse holes — the
+  content lives in the named `WofCompressedData` stream). The design
+  records the on-disk format, the 9 upstream commits in dependency
+  order with sizes (+2,647/−207, most of it new files), the port
+  sequence (one commit per upstream commit: `lib/` → codec interface
+  → codec ops → config gate → reparse parse → `wof.c` → resident →
+  lock rework), and the fork divergences: no reparse rename (the
+  fork's `ntfs_make_symlink()` keeps its name, `dir_record` parameter
+  and fail-open semantics — upstream's hard-error-on-invalid-reparse
+  is not adopted); fallback decode path first (no folio collection /
+  `vmap` in phase 1 — the fork's folios are single-page with plain
+  malloc'd `folio->data`); config gate is a `NTFS_WOF_COMPRESSION`
+  build macro in `platform/include/ntfsport/config.h`, not Kconfig;
+  the `bdev-io.c` hunk does not port (Linux API rename). Crash-safety:
+  WOF is read-only in the driver, so there is no journal class — the
+  read path writes nothing, every mutation path refuses
+  `-EOPNOTSUPP`, the `ea.c` flags guard (refuse clearing
+  SPARSE/REPARSE on a WOF file) is the safety-critical piece, and
+  chunk-table bounds turn corrupt on-disk data into `-EINVAL`. The
+  parse step converts silent zeros to a loud `-EOPNOTSUPP`; the
+  `wof.c` step converts that to correct data. Test plan (§7): new
+  `core/tests/test_wof.c` + `tools/mkfixtures/mkwof.py`, stored-chunk
+  routing test (discriminating — reverted tree reads zeros), real
+  codec chunks (fixture source open: checked-in blobs vs a Python
+  encoder), per-bound corrupt-table fixtures, resident + spanning +
+  both page sizes. Tally unchanged: 61 ported, 14 already-covered,
+  35 not-applicable, 15 needs-work (the 9 WOF rows stay needs-work
+  until their port steps land), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
