@@ -4072,6 +4072,44 @@ Porting progress (one commit per item, in the order above):
   commit lands. Tally unchanged: 71 ported, 14
   already-covered, 35 not-applicable, 5 needs-work, 0 remaining.
 
+- 2026-11-30: Dynamic MFT tail reservation design landed (round 52,
+  upstream `6d8c197c9992`): new `docs/MFT-TAIL-RESERVE-DESIGN.md`
+  following the round-51 pattern. Design answers the triage
+  questions: the first-normal-record floor drops 64 → 24 and the
+  record-400 give-up is replaced by the per-allocation
+  `mft_data_vcn` ceiling (an extent record must sit below its
+  extent's lowest VCN, preserving bootstrap reachability without
+  a magic number); the in-memory tail reserve (up to 4 records)
+  is created on bitmap-scan seeding and on tail init, skipped by
+  normal allocation, consumed by `$MFT` metadata allocation, and
+  rewound on free/undo; records 15/12/13/14 are the bootstrap
+  fallback in that order, validated by `mft_reserved_is_free()`.
+  Locking (§3): reserve fields under `mftbmp_lock` except on the
+  `$MFT`-extent path, which relies on the caller's serialization
+  (the round-50 `_locked` mapping-pairs contract) exactly as
+  upstream; no new lock ordering. Crash-safety (§5): the reserve
+  is in-memory only, bootstrap records keep their bitmap bits set
+  for life, and the `631946431ddc` free counter stays exact
+  (forced records never touch it). Port sequence §4: `volume.h`
+  (two fields), `mft.h` (new parameter), `mft.c` (bitmap scan
+  rename + per-bit loop, two-record extend minimum, alloc reserve
+  logic, free keep-reserved), `attrib.c` (four call sites, one
+  `stop_vcn` conditional), `namei.c` (one call site). Kept fork
+  additions: `631946431ddc` accounting, PORT `-ENOSPC`/U11
+  handling, `kmalloc` + `memcpy`; dropped: `mft_end`/Finding-28
+  comment (subsumed by upstream's `pass_end` clamp), `ffz` pick,
+  64 floor, 400 give-up. Test plan §6: `test_mft_tail_reserve`
+  (reserve created/skipped/consumed via one new VFS hook),
+  `test_mft_first_normal_record_24`, `test_mft_extent_below_vcn`
+  (round-51 growth recipe + raw `$ATTRIBUTE_LIST` parse), and
+  the bootstrap fallback attempted with surgery, recorded
+  honestly if unreachable. Decisions D1–D8, including D8
+  (round-51 follow-up (c), the cluster allocator's contiguity
+  request, is NOT fixed here — the record-level reserve is
+  independent of it). The row stays needs-work until the code
+  commit lands. Tally unchanged: 72 ported, 14
+  already-covered, 35 not-applicable, 4 needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
