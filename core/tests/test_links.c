@@ -2994,14 +2994,18 @@ static void test_symlink_ea_migration(void)
  * reads outside the record (KASAN use-after-free on a real volume).
  *
  * Deterministic trigger: mount sets vol->mft_data_pos = 24, so after a
- * remount the allocator reuses the lowest free record >= 24. Create A
- * (record R, discovered via getattr -- 295 on basic-4k.img, whose $MFT
- * bitmap already has records 24..294 in use), C (record R+1) and D
- * (record R+2, a live "FILE" record), delete C, unmount, patch C's
- * usa_ofs to mft_record_size (1024). R+1 is a multiple of 4, so its
- * record starts a 4 KiB page and the unguarded read at m+1024 lands on
- * the first two bytes of record R+2 -- "FI" = 0x4946 -- deterministically
- * (a non-page-aligned target would read past the mapped folio instead,
+ * remount the allocator reuses the lowest free record >= 24. Create a run
+ * of files and take the first three consecutive records R, R+1, R+2 whose
+ * middle record starts a 4 KiB page (R+1 a multiple of 4); on basic-4k.img,
+ * whose $MFT bitmap already has records 24..294 in use, that is
+ * (299, 300, 301) — the first create takes 295 and seeds the dynamic tail
+ * reserve over 296..298, so the run starts at 299 and is consecutive from
+ * there (the reserve only seeds while it is empty, so later creates do not
+ * re-seed it). Delete the middle file, unmount, patch its usa_ofs to
+ * mft_record_size (1024). R+1 is a multiple of 4, so its record starts a
+ * 4 KiB page and the unguarded read at m+1024 lands on the first two
+ * bytes of record R+2 -- "FI" = 0x4946 -- deterministically (a
+ * non-page-aligned target would read past the mapped folio instead,
  * which is the same bug but with a heap-garbage value). Remount, create
  * B: it reuses record R+1. Without the fix the preserved usn 0x4946 is
  * restored into B's record (and then incremented by each
@@ -3010,6 +3014,14 @@ static void test_symlink_ea_migration(void)
  * fixup increments it: 3 in this flow). The remount between patch and
  * create matters: the allocator reads through the page cache, so
  * patching while mounted would be invisible.
+ *
+ * The reuse is not one create: the tail reserve is in-memory only, so
+ * after the remount the records it skipped (296..298 here) are free
+ * again and the first create takes the lowest of those, re-seeding the
+ * reserve over the rest. The remount half therefore creates files until
+ * one of them lands on the target — the filler takes the skipped
+ * records, the next create takes the target, the lowest free record
+ * outside the re-seeded reserve — and that file is B.
  */
 static uint16_t le16_at(const uint8_t *p)
 {
@@ -3022,10 +3034,13 @@ static uint16_t le16_at(const uint8_t *p)
 static void test_mft_alloc_usa_ofs_validated(void)
 {
 	struct vol v;
-	ntfs_inode_t *a = NULL, *c = NULL, *d = NULL, *b = NULL;
+	ntfs_inode_t *b = NULL, *f = NULL;
 	struct ntfs_attr attr;
 	struct ntfs_image img;
 	uint64_t rec_no = 0, target = 0, rec_off;
+	uint64_t nums[32];
+	int nnums = 0, i, found = 0;
+	char name[32], target_name[32];
 	uint8_t rec[512];
 	uint16_t usa_ofs, usn, patch;
 	int fd;
@@ -3040,34 +3055,40 @@ static void test_mft_alloc_usa_ofs_validated(void)
 		unlink(scratch);
 		return;
 	}
-	CHECK(ntfs_create(v.root, "a.txt", 0100644, &a) == 0);
-	if (a) {
-		CHECK(ntfs_getattr(a, &attr) == 0);
-		rec_no = attr.inode_no;
-		ntfs_inode_put(a);
-		a = NULL;
+	/* Find three consecutive records R, R+1, R+2 with the middle one
+	 * page-aligned: the first create seeds the tail reserve, so the
+	 * run is not consecutive from the start. */
+	for (i = 0; i < 32 && !found; i++) {
+		snprintf(name, sizeof(name), "t%02d.txt", i);
+		CHECK(ntfs_create(v.root, name, 0100644, &f) == 0);
+		if (!f)
+			break;
+		CHECK(ntfs_getattr(f, &attr) == 0);
+		nums[nnums++] = attr.inode_no;
+		ntfs_inode_put(f);
+		f = NULL;
+		if (nnums >= 3 &&
+		    nums[nnums - 3] + 1 == nums[nnums - 2] &&
+		    nums[nnums - 2] + 1 == nums[nnums - 1] &&
+		    nums[nnums - 2] % 4 == 0)
+			found = 1;
 	}
-	CHECK(ntfs_create(v.root, "c.txt", 0100644, &c) == 0);
-	if (c) {
-		CHECK(ntfs_getattr(c, &attr) == 0);
-		CHECK(attr.inode_no == rec_no + 1);
-		target = attr.inode_no;
-		/* The target must start a page, or the unguarded read lands
-		 * past the mapped folio instead of on the next record. */
-		CHECK(target % 4 == 0);
-		ntfs_inode_put(c);
-		c = NULL;
+	CHECK(found);
+	if (!found) {
+		vol_down(&v);
+		unlink(scratch);
+		return;
 	}
-	CHECK(ntfs_create(v.root, "d.txt", 0100644, &d) == 0);
-	if (d) {
-		CHECK(ntfs_getattr(d, &attr) == 0);
-		/* D must be the very next record: its first two bytes ("FI")
-		 * are what the unguarded read lands on. */
-		CHECK(attr.inode_no == rec_no + 2);
-		ntfs_inode_put(d);
-		d = NULL;
-	}
-	CHECK(ntfs_unlink(v.root, "c.txt") == 0);
+	rec_no = nums[nnums - 3];
+	target = nums[nnums - 2];
+	/* The target must start a page, or the unguarded read lands
+	 * past the mapped folio instead of on the next record; the
+	 * third record must be the very next one, since its first two
+	 * bytes ("FI") are what the unguarded read lands on. */
+	CHECK(target % 4 == 0);
+	CHECK(nums[nnums - 1] == rec_no + 2);
+	snprintf(target_name, sizeof(target_name), "t%02d.txt", nnums - 2);
+	CHECK(ntfs_unlink(v.root, target_name) == 0);
 	vol_down(&v);
 
 	/* Patch the target record's usa_ofs (u16 at record offset 4). */
@@ -3103,7 +3124,25 @@ static void test_mft_alloc_usa_ofs_validated(void)
 		unlink(scratch);
 		return;
 	}
-	CHECK(ntfs_create(v.root, "b.txt", 0100644, &b) == 0);
+	/* Reuse the target: the reserve is in-memory only, so the first
+	 * creates here take the records it skipped in the first mount
+	 * (and re-seed it over the rest); the next create then takes the
+	 * target, the lowest free record outside the reserve. */
+	for (i = 0; i < 16 && !b; i++) {
+		snprintf(name, sizeof(name), "fill%02d.txt", i);
+		CHECK(ntfs_create(v.root, name, 0100644, &f) == 0);
+		if (!f)
+			break;
+		CHECK(ntfs_getattr(f, &attr) == 0);
+		if (attr.inode_no == target) {
+			b = f;
+			f = NULL;
+		} else {
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	CHECK(b != NULL);
 	if (b) {
 		CHECK(ntfs_getattr(b, &attr) == 0);
 		CHECK(attr.inode_no == target);

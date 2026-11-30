@@ -251,51 +251,95 @@ All in `core/tests/test_alloc.c` (the `test_alloc` suite), on the
 16 MB `make_image` fixture unless noted, with `check_image`
 (`ntfsck -n` clean) at the end of each test.
 
-### 6a. `test_mft_tail_reserve` — reserve created, skipped, consumed
+### 6a. `test_mft_tail_reserve` — reserve created, skipped, seeded
 
-- Grow `$MFT` by creating files until the reserve hook reports a
-  non-empty reserve (`pos < end`). The reserve appears on the
-  first tail allocation, when `$MFT` extends its initialized
-  size.
-- Create 50 more files; read each record number via `getattr`
-  and assert none falls inside `[pos, end)` — normal allocation
-  skips the reserve.
-- Drive one `$MFT` metadata extent allocation through a VFS
-  hook that calls `ntfs_mft_record_alloc(vol, 0, &ni, mft_ni,
-  NULL, -1)` and returns the record number; assert it lies
-  inside the snapshotted reserve range and that `reserve_pos`
-  advanced by one. Free the record afterwards (which rewinds
-  the reserve) and assert `ntfsck -n` is clean.
-- Negative control: with the port reverted (pre-patch `mft.c`
-  from GitHub), the reserve hook reports `pos == end == 0`,
-  so the non-empty assertion fails.
+As built (the design's first draft of this section was wrong
+about the first create — corrected here): on a fresh 16 MB
+image `$MFT` has 28 allocated / 27 initialized records, so
+the first create takes record 27 and tail growth extends the
+allocation by 16 records, initializes through 31, and
+reserves `[28, 32)` — the reserve IS created on the first
+create, not the second. The next creates skip the reserve
+(32, 33, ...), asserted by exact record number via
+`ntfs_inode_number()`, with the hook reporting `[28, 32)`
+before and after. A second fresh image checks seeding: the
+hook on a fresh image seeds the reserve from the free run at
+16 (`[17, 20)`), and a normal create leaves it alone
+(first file still 27).
+
+The reserve hook (`ntfs_mft_reserve_vfs()`) mirrors the
+allocation path: it runs one `$MFT`-extent bitmap scan and,
+when the reserve is empty, applies the scan's candidate end
+to the volume fields — the scan alone only reports the
+candidate. A second hook, `ntfs_mft_reserve_peek_vfs()`,
+reads the fields without scanning, for use where seeding
+would hide the state being observed (see 6a-bis).
+
+Negative control: without the port, the hook does not exist
+(link failure) and the first create takes record 64, the
+second 65 — the reserve never exists and nothing is skipped.
+
+### 6a-bis. `test_mft_reserve_consume` — reserve consumed in order, freed in reverse
+
+Deterministic consumption, no growth recipe: on a fresh
+image the reserve hook seeds `[17, 20)`, then
+`ntfs_mft_extent_alloc_vfs()` (one real `$MFT` extent record
+allocation through `ntfs_mft_record_alloc()`, left attached)
+must take the reserve head in order — 17, 18, 19 — with the
+peek hook reporting the reserve advanced by one each time.
+Once the reserve is empty the probe falls back to the bitmap
+scan and takes record 16. Freeing in reverse order
+(`ntfs_mft_extent_free_vfs()`) rewinds the reserve step by
+step (19, then 18, then 17); freeing 16 (not adjacent to
+the reserve) does not rewind it. The probe record is never
+linked into the `$ATTRIBUTE_LIST`, so freeing restores the
+pre-call state and `ntfsck -n` stays clean.
+
+(The first version of this test observed the reserve with
+the seeding hook and failed: calling it on an empty reserve
+seeds `[21, 24)` from the free run at 20, hiding the empty
+state and breaking the rewind chain. The peek hook exists
+because of that failure.)
 
 ### 6b. `test_mft_first_normal_record_24` — the floor moves to 24
 
-- On a fresh fixture, clear the `$MFT/$BITMAP` bits for records
-  24–63 on the unmounted image (raw surgery; those records are
-  empty), remount, create one file, and assert its record number
-  is in 24–63. With the old floor of 64 the create lands at 64
-  or above — the negative control.
-- Feasibility note: if the fresh `mkntfs` image already leaves
-  records in 24–63 free, no surgery is needed and the test just
-  creates and asserts. Probe first.
+- On a fresh fixture, create one file and assert its record
+  number is 27 (records 24-26 are in use by `mkntfs`, so no
+  surgery is needed — the probe confirmed the first free
+  record >= 24 is 27). With the old floor of 64 the create
+  lands at 64 — the negative control.
 
 ### 6c. `test_mft_extent_below_vcn` — the `max_mft_no` ceiling
 
 - Reuse the round-51 growth recipe (3000 × 8 KiB files, delete
   every other one, grow until the `$ATTRIBUTE_LIST` is
   non-resident) so `$MFT/$DATA` gains an extent record through
-  the real `__ntfs_attr_update_mapping_pairs()` caller.
+  the real `__ntfs_attr_update_mapping_pairs()` caller. The
+  growth runs in a single mount (round 51 remounted between
+  batches; here the in-memory reserve must survive, so the
+  reserve is hooked at the start of each 100-create batch and
+  `need` is checked in the same mount).
 - On the unmounted image, parse record 0's `$ATTRIBUTE_LIST`
-  entries; for each unnamed-`$DATA` entry living in an extent
-  record, assert the extent record number is below that
-  entry's `lowest_vcn` in record units
-  (`mft_no < (lowest_vcn * cluster_size) >> record_size_bits`).
-- Negative control: the pre-patch allocator has no ceiling, so
-  the same fixture can place an extent record at or above the
-  bound (the old scan starts at 0 for `$MFT` and only gives up
-  past 400).
+  entries (resident or non-resident; data_size is at offset
+  0x30, mft_reference at entry offset 16, and the list has no
+  terminator — its end is the value size); for each
+  unnamed-`$DATA` entry living in an extent record, assert the
+  extent record number is below that entry's `lowest_vcn` in
+  record units (`mft_no < (lowest_vcn * cluster_size) >>
+  record_size_bits`).
+- The batch where `need` flips to 1 is NOT necessarily the
+  batch that allocated the first extent — the list can outgrow
+  the base record several extents in, and the first extent may
+  predate the growth loop — so no consumption assertion is
+  made here (an earlier draft made one; it failed because the
+  extent record was 18 while the reserve head at the flip
+  batch was 17, the hook having re-seeded it). Reserve
+  consumption is tested deterministically by 6a-bis instead.
+- The extent-below-VCN invariant may also hold on old code
+  (the old allocator's 16-64 reservation usually kept extent
+  records low) — that part is a characterization check. The
+  reserve-consumption check is the discriminating one: old
+  code has no reserve at all.
 
 ### 6d. Bootstrap fallback (attempt; record honestly if unreachable)
 
@@ -316,6 +360,21 @@ All in `core/tests/test_alloc.c` (the `test_alloc` suite), on the
 - Concurrent reserve consume/seed: the fork has no concurrent
   `$MFT` extension path in the test harness; serialization is
   by the §3 locking argument, not a test.
+
+### 6f. Round-51 repack fixture adaptation (port side effect)
+
+`build_repack_fixture()` in the same file broke under the
+port: `ntfs_attrlist_need()` returns 1 at the first `$MFT`
+extent, but the list can still be resident then — it only
+goes non-resident once the base record fills up — and with
+the tail reserve changing `$MFT`'s growth timing the list
+lags non-resident by a few batches (under the old allocator
+it converted in the same batch as the first extent). The
+fixture now keeps growing after `need == 1` until a raw
+read (`mft_list_is_nonresident()`) confirms the list is
+actually non-resident, which is `split_attrlist_run()`'s
+precondition. No driver behavior changed here — only the
+fixture's termination condition.
 
 ## 7. Decisions
 

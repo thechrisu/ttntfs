@@ -393,7 +393,7 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	mark_inode_dirty(dir);
 
 	err = ntfs_mft_record_alloc(dir_ni->vol, dir_link ? (mode & ~S_IFMT) | S_IFDIR : mode, &ni, NULL,
-				    &ni_mrec);
+				    &ni_mrec, -1);
 	if (err) {
 		if (jt)
 			ntfs_journal_create_abort(jt);

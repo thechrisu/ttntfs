@@ -2393,7 +2393,16 @@ static void test_failed_create_record_reuse(void)
 	int err, i, bad = 0, in_root = 0, in_d = 0, last_err = 0;
 	uint64_t k = 0, got = 0;
 
-	if (make_image("reuse", 4) != 0)
+	/* 6 MB, not 4: the volume size sets $MFT's high-water mark (its
+	 * $DATA data_size in records), and at 4 MB the tail reserve's
+	 * pair-at-a-time tail init lands the total on 752, a multiple of 8,
+	 * which the Finding-28 probe below cannot use (it needs the last
+	 * bitmap byte partial). 5 MB does not help: mkntfs doubles $LogFile
+	 * (1 MB -> 2 MB) and eats exactly the extra clusters, leaving the
+	 * total at 752. At 6 MB the usable clusters grow and the total moves
+	 * off a multiple of 8. The size is setup only — the probe itself is
+	 * unchanged. */
+	if (make_image("reuse", 6) != 0)
 		return;
 	fault_clear();
 	err = mount_rw(&dev, &vol);

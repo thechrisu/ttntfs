@@ -1353,6 +1353,17 @@ int ntfs_attrlist_run_count_vfs(struct inode *vi);
 int ntfs_attrlist_repack_vfs(struct inode *vi, s64 min_alloc_size);
 
 /*
+ * MFT tail-reserve hook: the test TU cannot convert the public
+ * handle to struct ntfs_inode * with NTFS_I(), so the conversion
+ * lives in core/ntfs/mft.c (same pattern as the attrlist hooks
+ * above). Probes the in-memory reserve without consuming it.
+ */
+int ntfs_mft_reserve_vfs(struct inode *vi, s64 *pos, s64 *end);
+int ntfs_mft_reserve_peek_vfs(struct inode *vi, s64 *pos, s64 *end);
+int ntfs_mft_extent_alloc_vfs(struct inode *vi, s64 *rec);
+int ntfs_mft_extent_free_vfs(struct inode *vi, s64 rec);
+
+/*
  * Upstream 91709ba5d6d7: ntfs_attrlist_update_locked() returns
  * -ENOSPC when the attribute-list inode itself is the locked one,
  * instead of truncating and rewriting the list while its runlist
@@ -2047,6 +2058,33 @@ fail:
 }
 
 /*
+ * Is $MFT's $ATTRIBUTE_LIST non-resident on the unmounted image?
+ * Returns 1 (non-resident), 0 (resident) or -1 (cannot tell).
+ * ntfs_attrlist_need() returns 1 at the first $MFT extent, but
+ * the list can still be resident then -- it only goes
+ * non-resident once the base record fills up.
+ */
+static int mft_list_is_nonresident(void)
+{
+	uint8_t *rec;
+	int64_t at;
+	uint32_t a;
+	int ret = -1;
+
+	if (read_boot() != 0)
+		return -1;
+	rec = malloc(bmp.rec_size);
+	if (!rec)
+		return -1;
+	at = read_record(0, rec);
+	a = at < 0 ? 0 : find_attr(rec, 0x20);
+	if (a)
+		ret = rec[a + 8] ? 1 : 0;
+	free(rec);
+	return ret;
+}
+
+/*
  * Build the repack fixture: a 32 MB volume whose $MFT $ATTRIBUTE_LIST
  * is non-resident, then split into 2 runs by raw surgery. Leaves the
  * image unmounted. Returns 0 on success and fills *out_lcn (the
@@ -2124,6 +2162,39 @@ static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
 	if (need != 1)
 		goto fail_umount;
 	umount_vol(dev, vol);
+	/* need==1 fires at the first $MFT extent, but the list can
+	 * still be resident then (it fits while the $DATA pairs are
+	 * short). Keep growing until it is actually non-resident:
+	 * split_attrlist_run's precondition. With the old allocator
+	 * the list went non-resident in the same batch as the first
+	 * extent; the tail reserve changes $MFT's growth timing, so
+	 * it lags by a few batches. */
+	while (nfiles < 20000) {
+		int nonres = mft_list_is_nonresident();
+
+		if (nonres == 1)
+			break;
+		if (nonres < 0)
+			return -1;
+		if ((err = mount_rw(&dev, &vol)) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0)
+			goto fail_umount;
+		for (i = 0; i < 100 && nfiles < 20000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		umount_vol(dev, vol);
+	}
+	if (mft_list_is_nonresident() != 1)
+		return -1;
 	if (split_attrlist_run(out_lcn, out_size) != 0)
 		return -1;
 	return 0;
@@ -2353,6 +2424,558 @@ out:
 	printf("test_attrlist_repack_write_fail\n");
 }
 
+/* ====================================================================== */
+/* 7. Dynamic MFT tail reservation (round 52, upstream 6d8c197c9992)     */
+/* ====================================================================== */
+
+/*
+ * Upstream 6d8c197c9992: the $MFT allocator keeps an in-memory
+ * reserve of up to 4 initialized records at the $MFT tail for
+ * $MFT metadata extents; normal allocation skips it.
+ *
+ * On a fresh 16 MB image (cluster 4096, record 1024) $MFT has
+ * 28 allocated / 27 initialized records, records 0-15 and 24-26
+ * in use, 16-23 and 27+ free. The first create takes record 27
+ * and, the reserve being empty, initializes through 31 and
+ * reserves [28, 32). The next creates skip the reserve (32, 33,
+ * ...). A hook call on a fresh image instead seeds the reserve
+ * from the free run at 16: [17, 20).
+ *
+ * Negative control: without the port, the hook does not exist
+ * (link failure) and the first create takes record 64, the
+ * second 65 -- the reserve never exists and nothing is skipped.
+ */
+static void test_mft_tail_reserve(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	s64 pos = -1, end = -1;
+	uint64_t ino;
+	int err;
+
+	/* Part 1: tail growth creates the reserve; normal creates skip it. */
+	if (make_image("tailres", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	if (ntfs_create(root, "first", 0100644, &f) != 0) {
+		CHECK_MSG(false, "create first failed");
+		goto out_umount;
+	}
+	ino = ntfs_inode_number(f);
+	CHECK_MSG(ino == 27, "first file got record %" PRIu64 ", want 27", ino);
+	ntfs_inode_put(f);
+	f = NULL;
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos, &end);
+	CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+	CHECK_MSG(pos == 28 && end == 32,
+		  "reserve after first create [%lld, %lld), want [28, 32)",
+		  (long long)pos, (long long)end);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	if (ntfs_create(root, "second", 0100644, &f) != 0) {
+		CHECK_MSG(false, "create second failed");
+		goto out_umount;
+	}
+	ino = ntfs_inode_number(f);
+	CHECK_MSG(ino == 32, "second file got record %" PRIu64 ", want 32 (reserve 28-31 skipped)", ino);
+	ntfs_inode_put(f);
+	f = NULL;
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos, &end);
+	CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+	CHECK_MSG(pos == 28 && end == 32,
+		  "reserve after second create [%lld, %lld), want [28, 32)",
+		  (long long)pos, (long long)end);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	if (ntfs_create(root, "third", 0100644, &f) != 0) {
+		CHECK_MSG(false, "create third failed");
+		goto out_umount;
+	}
+	ino = ntfs_inode_number(f);
+	CHECK_MSG(ino == 33, "third file got record %" PRIu64 ", want 33", ino);
+	ntfs_inode_put(f);
+	f = NULL;
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("tailres");
+out:
+	drop_image();
+
+	/* Part 2: on a fresh image the hook seeds the reserve from the
+	 * free run at 16, and normal allocation leaves it alone. */
+	if (make_image("tailseed", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out2;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out2_umount;
+	}
+	err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos, &end);
+	CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+	CHECK_MSG(pos == 17 && end == 20,
+		  "reserve seeded from free run [%lld, %lld), want [17, 20)",
+		  (long long)pos, (long long)end);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out2_umount;
+	if (ntfs_create(root, "first", 0100644, &f) != 0) {
+		CHECK_MSG(false, "create first failed");
+		goto out2_umount;
+	}
+	ino = ntfs_inode_number(f);
+	CHECK_MSG(ino == 27, "first file got record %" PRIu64 ", want 27", ino);
+	ntfs_inode_put(f);
+	f = NULL;
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out2_umount;
+	}
+	err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos, &end);
+	CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+	CHECK_MSG(pos == 17 && end == 20,
+		  "reserve after first create [%lld, %lld), want [17, 20)",
+		  (long long)pos, (long long)end);
+	ntfs_inode_put(mft);
+	mft = NULL;
+out2_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("tailseed");
+out2:
+	drop_image();
+	printf("test_mft_tail_reserve\n");
+}
+
+/*
+ * Upstream 6d8c197c9992: $MFT metadata extent allocations consume
+ * the tail reserve in order, and freeing the record just before
+ * the reserve rewinds it.
+ *
+ * On a fresh 16 MB image the reserve hook seeds [17, 20) from the
+ * free run at 16. Three probe allocations (real $MFT extent
+ * records, freed again afterwards) must take the reserve head in
+ * order -- 17, 18, 19 -- with the hook reporting the reserve
+ * advanced by one each time. Once the reserve is empty the probe
+ * falls back to the bitmap scan and takes record 16. Freeing in
+ * reverse order rewinds the reserve step by step (19, then 18,
+ * then 17); freeing 16 (not adjacent to the reserve) does not
+ * rewind it.
+ *
+ * Negative control: without the port there is no reserve and no
+ * probe hook; the probe allocation takes the first free record
+ * >= 16 (16) every time (after each free).
+ */
+static void test_mft_reserve_consume(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *mft = NULL;
+	s64 pos = -1, end = -1, rec = -1;
+	s64 held[4];
+	int nheld = 0;
+	int err, i;
+
+	if (make_image("resconsume", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	/* Seed the reserve from the free run at 16. */
+	err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos, &end);
+	CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+	CHECK_MSG(pos == 17 && end == 20,
+		  "reserve seeded [%lld, %lld), want [17, 20)",
+		  (long long)pos, (long long)end);
+	/* Consume the reserve in order; the fourth probe falls back
+	 * to the bitmap scan (record 16). */
+	{
+		static const s64 want_rec[] = { 17, 18, 19, 16 };
+		static const s64 want_pos[] = { 18, 19, 20, 20 };
+
+		for (i = 0; i < 4; i++) {
+			err = ntfs_mft_extent_alloc_vfs((struct inode *)mft, &rec);
+			CHECK_MSG(err == 0, "probe alloc %d failed: %d", i, err);
+			if (err != 0)
+				goto out_umount;
+			CHECK_MSG(rec == want_rec[i],
+				  "probe alloc %d took record %lld, want %lld",
+				  i, (long long)rec, (long long)want_rec[i]);
+			held[nheld++] = rec;
+			err = ntfs_mft_reserve_peek_vfs((struct inode *)mft, &pos, &end);
+			CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+			CHECK_MSG(pos == want_pos[i] && end == 20,
+				  "reserve after probe %d is [%lld, %lld), want [%lld, 20)",
+				  i, (long long)pos, (long long)end,
+				  (long long)want_pos[i]);
+		}
+	}
+	/* Free in reverse order: each free rewinds the reserve by one
+	 * (16 is not adjacent, so freeing it does not rewind). */
+	{
+		static const s64 want_pos[] = { 20, 19, 18, 17 };
+
+		for (i = nheld - 1; i >= 0; i--) {
+			err = ntfs_mft_extent_free_vfs((struct inode *)mft, held[i]);
+			CHECK_MSG(err == 0, "probe free %lld failed: %d",
+				  (long long)held[i], err);
+			err = ntfs_mft_reserve_peek_vfs((struct inode *)mft, &pos, &end);
+			CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+			CHECK_MSG(pos == want_pos[nheld - 1 - i] && end == 20,
+				  "reserve after freeing %lld is [%lld, %lld), want [%lld, 20)",
+				  (long long)held[i], (long long)pos, (long long)end,
+				  (long long)want_pos[nheld - 1 - i]);
+		}
+		nheld = 0;
+	}
+out_umount:
+	/* Free anything still held (failure path) before unmounting. */
+	if (mft) {
+		for (i = nheld - 1; i >= 0; i--)
+			ntfs_mft_extent_free_vfs((struct inode *)mft, held[i]);
+		ntfs_inode_put(mft);
+	}
+	umount_vol(dev, vol);
+	check_image("resconsume");
+out:
+	drop_image();
+	printf("test_mft_reserve_consume\n");
+}
+
+/*
+ * Upstream 6d8c197c9992: record 24 is the first normal record;
+ * the old 64-record reservation is gone. On a fresh 16 MB image
+ * the first created file takes record 27 (records 24-26 are in
+ * use by mkntfs). Negative control: without the port the first
+ * file takes record 64.
+ */
+static void test_mft_first_normal_record_24(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	uint64_t ino;
+	int err;
+
+	if (make_image("first24", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	if (ntfs_create(root, "first", 0100644, &f) != 0) {
+		CHECK_MSG(false, "create first failed");
+		goto out_umount;
+	}
+	ino = ntfs_inode_number(f);
+	CHECK_MSG(ino == 27, "first file got record %" PRIu64 ", want 27", ino);
+	ntfs_inode_put(f);
+	f = NULL;
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	umount_vol(dev, vol);
+	check_image("first24");
+out:
+	drop_image();
+	printf("test_mft_first_normal_record_24\n");
+}
+
+/*
+ * Upstream 6d8c197c9992: when $MFT/$DATA needs a new extent, the
+ * extent record must lie below the new extent's lowest VCN, so
+ * the extent is reachable without the extent itself. The
+ * allocator enforces this with mft_data_vcn (max_mft_no) and
+ * takes the record from the tail reserve when it can.
+ *
+ * Recipe (round 51's growth): 3000 x 8 KiB files, delete every
+ * other, then empty creates in batches of 100 in a single mount
+ * until the $ATTRIBUTE_LIST no longer fits the base record
+ * (need == 1). After 100 more creates the list is read back raw
+ * and every $DATA extent entry is checked: extent record <
+ * lowest_vcn byte offset >> 10.
+ *
+ * The reserve is hooked at the start of each batch (reported in
+ * the debug line), but the batch where need flips is NOT
+ * necessarily the batch that allocated the first extent -- the
+ * list can outgrow the base record several extents in, and the
+ * first extent may predate the growth loop -- so no consumption
+ * assertion is made here. Reserve consumption is tested
+ * deterministically by test_mft_reserve_consume instead.
+ *
+ * The extent-below-VCN invariant may also hold on old code (the
+ * old allocator's 16-64 reservation usually kept extent records
+ * low) -- this is a characterization check, reported as such.
+ *
+ * 6e is not tested: reserve seeding from free runs on a
+ * Windows-made volume, and concurrent reserve consume/seed.
+ */
+static void test_mft_extent_below_vcn(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int err, need = -22;
+	int i, nfiles = 0, extra = 0;
+	uint8_t *wbuf;
+	char name[32];
+	s64 pos0 = -1, end0 = -1;
+	uint8_t *rec = NULL, *list = NULL;
+	uint64_t list_size = 0;
+	int extents = 0;
+
+	if (make_image("mftvcn", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* 3000 x 8 KiB data files, then delete every other one: the
+	 * holes fragment $MFT $DATA once the MFT zone is exhausted. */
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nfiles++;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	free(wbuf);
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, vol);
+	/* Grow $MFT with empty files until its $ATTRIBUTE_LIST is
+	 * non-resident (need == 1): past the first $MFT extent.
+	 * Single mount, so the in-memory reserve survives between
+	 * batches; hook it at each batch start. */
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "remount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root)
+		goto out_umount;
+	while (nfiles < 8000) {
+		if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+			CHECK_MSG(false, "iget $MFT failed");
+			goto out_umount;
+		}
+		err = ntfs_mft_reserve_vfs((struct inode *)mft, &pos0, &end0);
+		ntfs_inode_put(mft);
+		mft = NULL;
+		CHECK_MSG(err == 0, "reserve hook failed: %d", err);
+		if (err != 0)
+			goto out_umount;
+		for (i = 0; i < 100 && nfiles < 8000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+			CHECK_MSG(false, "iget $MFT failed");
+			goto out_umount;
+		}
+		need = ntfs_attrlist_need_vfs((struct inode *)mft);
+		ntfs_inode_put(mft);
+		mft = NULL;
+		if (need == 1)
+			break;
+	}
+	CHECK_MSG(need == 1, "list never became non-resident (need %d)", need);
+	if (need != 1)
+		goto out_umount;
+	/* Past the extent: 100 more creates must all succeed. */
+	for (i = 0; i < 100; i++) {
+		snprintf(name, sizeof(name), "x%05d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_MSG(err == 0, "create past first $MFT extent failed: %d", err);
+		if (err != 0)
+			break;
+		ntfs_inode_put(f);
+		f = NULL;
+		extra++;
+	}
+	CHECK_MSG(extra == 100, "only %d/100 creates past the extent succeeded", extra);
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, vol);
+	/* Read $MFT's $ATTRIBUTE_LIST back raw and check every $DATA
+	 * extent entry. The reserve head at the flip batch's start
+	 * (pos0) must be one of the extent records: the first extent
+	 * consumed it. */
+	if (read_boot() != 0) {
+		CHECK_MSG(false, "read_boot failed");
+		goto out;
+	}
+	rec = malloc(bmp.rec_size);
+	if (!rec) {
+		CHECK_MSG(false, "malloc record");
+		goto out;
+	}
+	{
+		int64_t at;
+		uint32_t a;
+		uint64_t pairs_off, pairs_len, data_off = 0;
+
+		at = read_record(0, rec);
+		a = at < 0 ? 0 : find_attr(rec, 0x20);
+		CHECK_MSG(a != 0, "$MFT has no $ATTRIBUTE_LIST");
+		if (!a)
+			goto out;
+		if (!rec[a + 8]) {
+			/* Resident list: value inline. */
+			data_off = a + le_at(rec + a + 0x14, 2);
+			list_size = le_at(rec + a + 0x10, 4);
+			list = malloc(list_size ? list_size : 1);
+			if (!list) {
+				CHECK_MSG(false, "malloc list");
+				goto out;
+			}
+			memcpy(list, rec + data_off, list_size);
+		} else {
+			/* Non-resident: decode the runs and read the data. */
+			struct srun runs[64];
+			uint64_t voff = 0;
+			int n, r;
+
+			list_size = le_at(rec + a + 0x30, 8);
+			pairs_off = le_at(rec + a + 0x20, 2);
+			pairs_len = le_at(rec + a + 4, 4) - pairs_off;
+			n = spairs_decode(rec + a + pairs_off,
+					  (unsigned)pairs_len, runs, 64);
+			CHECK_MSG(n > 0, "could not decode $ATTRIBUTE_LIST runs");
+			if (n <= 0)
+				goto out;
+			list = malloc(list_size ? list_size : 1);
+			if (!list) {
+				CHECK_MSG(false, "malloc list");
+				goto out;
+			}
+			for (r = 0; r < n; r++) {
+				uint64_t len = (uint64_t)runs[r].len * bmp.cluster_size;
+
+				if (runs[r].lcn < 0)
+					continue;
+				if (voff + len > list_size)
+					len = list_size - voff;
+				if (image_io(list + voff, (size_t)len,
+					     (uint64_t)runs[r].lcn * bmp.cluster_size,
+					     false) != 0) {
+					CHECK_MSG(false, "read list run %d failed", r);
+					goto out;
+				}
+				voff += len;
+			}
+		}
+	}
+	{
+		uint64_t off = 0;
+
+		while (off + 32 <= list_size) {
+			uint64_t type = le_at(list + off, 4);
+			uint64_t len, lowest_vcn, mref, ext_rec, bound;
+
+			if (type == 0xFFFFFFFF)
+				break;
+			len = le_at(list + off + 4, 2);
+			if (len < 32 || off + len > list_size) {
+				CHECK_MSG(false, "bad list entry at offset %" PRIu64, off);
+				break;
+			}
+			lowest_vcn = le_at(list + off + 8, 8);
+			mref = le_at(list + off + 16, 8);
+			if (type == 0x80 && lowest_vcn > 0) {
+				ext_rec = mref & 0xFFFFFFFFFFFFULL;
+				bound = (lowest_vcn * bmp.cluster_size) >> 10;
+				CHECK_MSG(ext_rec < bound,
+					  "$DATA extent record %" PRIu64 " not below lowest VCN %" PRIu64 " (bound %" PRIu64 ")",
+					  ext_rec, lowest_vcn, bound);
+				extents++;
+			}
+			off += len;
+		}
+	}
+	CHECK_MSG(extents > 0, "no $DATA extent entries in list (reserve head was %lld)",
+		  (long long)pos0);
+	check_image("mftvcn");
+	goto out;
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("mftvcn");
+out:
+	free(rec);
+	free(list);
+	drop_image();
+	printf("test_mft_extent_below_vcn\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -2366,6 +2989,10 @@ int main(void)
 	test_mft_extent_stays_writable();
 	test_attrlist_repack();
 	test_attrlist_repack_write_fail();
+	test_mft_tail_reserve();
+	test_mft_reserve_consume();
+	test_mft_first_normal_record_24();
+	test_mft_extent_below_vcn();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
