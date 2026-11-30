@@ -718,7 +718,10 @@ int ntfs_rmdir(ntfs_inode_t *dir, const char *name)
  * native symlink, whose drive letter reparse.c has already dropped -- is
  * ni->target with one "../" per directory between the link and the volume
  * root, so it resolves from wherever the volume is mounted without our
- * needing to know where that is. This is Linux ntfs3's convention.
+ * needing to know where that is. This is Linux ntfs3's convention, and
+ * the port's default (native_symlink=rel). Under native_symlink=raw the
+ * volume-absolute target is returned verbatim instead (upstream
+ * 115446b06fb7).
  *
  * Depth is the link's PHYSICAL depth, found by walking $FILE_NAME parent
  * references, so a hard-linked or bind-mounted view cannot skew it. A
@@ -737,7 +740,12 @@ static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize)
 	if (!ni->target)
 		return -EINVAL;
 	tlen = strlen(ni->target);
-	if (ni->target_volume_abs) {
+	/* Upstream 115446b06fb7 (native_symlink=raw|rel): only translate a
+	 * volume-absolute target into a volume-relative one when the mount
+	 * asked for rel. Under raw the decoded target is returned verbatim.
+	 * The port's default is rel (see NTFS_MOUNT_NATIVE_SYMLINK_RAW);
+	 * upstream's default is raw. */
+	if (ni->target_volume_abs && NVolNativeSymlinkRel(ni->vol)) {
 		int guard = 0;
 
 		cur = vi->i_ino;

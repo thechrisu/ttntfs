@@ -3633,6 +3633,36 @@ Porting progress (one commit per item, in the order above):
   (the $Secure record never flushed after the remount-ro), leaving
   the $SDS entry for 258 orphaned, which dedup heals on retry.
 
+- 2026-11-30: `115446b06fb7` native_symlink option landed (round 41,
+  first needs-work drift item): `NV_NativeSymlinkRel` + bit ops
+  (`core/ntfs/volume.h`), `native_symlink=raw|rel` enum option +
+  parse case (`core/ntfs/super.c`), `NTFS_MOUNT_NATIVE_SYMLINK_RAW`
+  (bit 12) + glue apply (`core/include/ntfscore.h`,
+  `core/vfs/super_glue.c`), and `link_target()` gates the `../`
+  prefix on the flag (`core/vfs/api.c`). New test
+  `test_native_symlink_option` (`core/tests/test_links.c`, winlinks
+  fixture + `patch_reparse.py`): a depth-1 absolute junction reads
+  `../sub` under rel and `sub` under raw, a relative link reads
+  `target` in both; `test_links` 963 checks, 0 failures (was 931).
+  Negative control (gate reverted): 1 failure, exactly on the raw
+  readlink (`'../sub'`, expected `'sub'`).
+  PORT (default): rel, not upstream's raw. Upstream made raw the
+  default because bind-mounted subtrees make the rel translation
+  resolve to unexpected locations; the FSKit driver mounts whole
+  volumes, so that rationale does not apply — and raw-by-default
+  would silently change every absolute link's readlink result on
+  volumes already mounted (the port's decode strips the drive letter
+  and leading separator, so port-raw returns a bare relative-looking
+  target that resolves against the link's parent, not the volume
+  root). Upstream's `ntfs_show_options` hunk has no port equivalent
+  (the port's show_options is a stub — no /proc/mounts). The
+  `ntfs_readlink` no-`ni->target` fallback path already returns the
+  target without the `../` prefix (pre-existing quirk, out of
+  upstream scope — upstream has no such fallback since its get_link
+  errors when `!ni->target`); left as-is. Tally over 125 drift rows
+  now: 61 ported, 14 already-covered, 35 not-applicable, 15
+  needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

@@ -174,6 +174,12 @@ static int ntfs_glue_apply_options(struct fs_context *fc,
 	if ((opts->flags & NTFS_MOUNT_HIDE_DOT_FILES) &&
 	    (err = ntfs_glue_param(fc, "hide_dot_files", NULL)))
 		return err;
+	/* Always issued, like case_sensitive/nocase above: the default is
+	 * rel (the port's long-standing behaviour), raw is opt-in. */
+	if ((err = ntfs_glue_param(fc, "native_symlink",
+				   opts->flags & NTFS_MOUNT_NATIVE_SYMLINK_RAW ?
+				   "raw" : "rel")))
+		return err;
 	/*
 	 * No pre-allocation slack: writes allocate exactly what they need, so
 	 * allocated_size never exceeds data_size rounded up to a cluster and

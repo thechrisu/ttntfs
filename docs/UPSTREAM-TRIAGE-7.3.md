@@ -11,22 +11,25 @@ more recovered from a merge aggregate (see the quota note below) —
 > `upstream/linux-v7.3/fs/ntfs/`, and the next drift run compares v7.3
 > against the latest stable tag. All 125 rows below were adjudicated
 > before the move; the `needs-work` 16 are design-first features queued
-> for later rounds, not untriaged drift.
+> for later rounds, not untriaged drift. Round 41 landed the first of
+> them (`115446b06fb7`); 15 remain.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 60 items, all landed on main (38 by doc creation
-  2026-11-26, 22 more in 19 commits the same day). The "Porting order"
-  section below is the order they landed in. (The draft tally said 61
-  port / 13 already-covered; the table as created has 60 port-track /
-  14 already-covered — the table is authoritative.)
+  fix applies. 61 items, all landed on main (38 by doc creation
+  2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
+  in round 41). The "Porting order" section below is the order they
+  landed in. (The draft tally said 61 port / 13 already-covered; the
+  table as created has 60 port-track / 14 already-covered — the table
+  is authoritative.)
 - **already-covered** — the port already contains the fix's substance,
   either via its own implementation or via an earlier gap fix. 14 items.
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 16 items.
+- **needs-work** — a feature or a fix that needs a design first. 15 items
+  (16 at doc creation; `115446b06fb7` landed in round 41).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -65,7 +68,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 60 ported items, in the order they landed, highest first)
+## Porting order (the 61 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -114,8 +117,11 @@ fetched separately from torvalds/linux and triaged here.
    the port hard-codes 4K pages while macOS on Apple Silicon uses
    16K pages, so it needs a page-size design decision first, not a
    straight port.
+6. **Round 41.** `115446b06fb7` (native_symlink mount option) — the
+   first needs-work item, landed after the doc's creation; see the
+   master table row.
 
-## Needs-work (16)
+## Needs-work (15)
 
 Features and design-first items, in rough size order:
 
@@ -146,12 +152,10 @@ Features and design-first items, in rough size order:
   with it — they touch the same allocator.
 - **Index root relocation — `9badcfb91bc3`.** Design question is
   whether the port wants index roots in extent records at all.
-- **Native-symlink mount option — `115446b06fb7`.** The port
-  already decodes and creates native symlinks via its own
-  implementation (see already-covered below); only the
-  `native_symlink=` option is missing — the port always translates
-  absolute targets volume-relative (upstream `rel` behaviour) with
-  no `raw` mode.
+- **Native-symlink mount option — `115446b06fb7`.** LANDED in round
+  41 — see the master table row. (Was: the port already decodes and
+  creates native symlinks via its own implementation; only the
+  `native_symlink=` option was missing.)
 - **mrec_lock ABBA in rename — `eb94f5a41a19`.** Both sides of the
   ABBA exist in the port; needs the upstream reordering designed
   in (rename: old inode -> old dir -> target inode -> target dir;
@@ -170,7 +174,7 @@ Features and design-first items, in rough size order:
   port diverged from upstream here before 7.2, and its decoder
   handles absolute and relative targets plus mount-point reparse
   points. `121dedb3b666` and `05a5ff86a7f1` are covered the same
-  way. Only the mount option (`115446b06fb7`, above) is missing.
+  way. The mount option (`115446b06fb7`) landed in round 41.
 - **`229e8188307b`** ($MFTMirr write offset) — already fixed in the
   port with a PORT comment (UPSTREAM-BUGS finding 15).
 - **`a79899ca38af`** (record-size UB) — the §5.2 bound caps the
@@ -214,7 +218,7 @@ Features and design-first items, in rough size order:
 | `0e4c83990541` | ntfs: do not mark the volume clean in sync_fs when errors were recorded | **ported** | Ported 2026-11-26: ntfs_sync_fs() (core/ntfs/super.c) now clears VOLUME_IS_DIRTY only when !NVolErrors(vol), matching put_super and the remount path. Discriminating test: test_write_fail_midtransfer() in core/tests/test_faults.c now ends with check_torn_volume_left_dirty() instead of check_image(). The torn transfer is the $Volume record write (fault writes the first 512 bytes, new USN, and fails on the second half), so $MFT record 3 is left with mismatched sector USNs; before the fix the sync rewrote the record while clearing the dirty bit, repairing the tear and hiding the error, so ntfsck called the image clean. With the fix the volume stays dirty with the torn record visible (asserted three ways: dirty bit still set on disk, torn USA, ntfsck reporting record 3); all three fail without the fix. Note: the upstream reproducer (a $MFTMirr mismatch leaving a read-write mount with errors set) is NOT the route used -- it is unreachable in this port, because the glue forces errors=remount-ro on every mount (core/vfs/super_glue.c:146), ntfs_glue_make_rw() refuses RW whenever NVolErrors is set, and a mirror-mismatch mount fails with -EROFS (verified empirically with a python patcher that flips one byte in the mirror's copy of record 1; patcher deleted). | core/ntfs/super.c:2026 |
 | `0ebe8f625ab0` | ntfs: fail attrlist updates when the superblock is inactive | **ported** | Ported 2026-11-26, verbatim upstream: SB_ACTIVE guard at the top of ntfs_attrlist_update() (core/ntfs/attrlist.c), returns -EIO. New test test_attrlist_update_inactive_sb (core/tests/test_links.c): grows a list by hard-linking to overflow the 1024-byte base record, active update 0, inactive -EIO, restored 0; 525 checks, 0 failures with the fix, 1 failure without. Test hooks ntfs_attrlist_update_vfs()/ntfs_attrlist_need_vfs() in attrlist.c (test TU cannot include inode.h). | core/ntfs/attrlist.c:70-90 |
 | `0fecc393f206` | ntfs: take invalidate_lock in ntfs_filemap_page_mkwrite() | **not-applicable** | Port has no page_mkwrite handler at all (no Linux mmap fault path in the FSKit glue) | n/a - no page_mkwrite in core/vfs/file.c |
-| `115446b06fb7` | ntfs: add native_symlink mount option | **needs-work** | No native_symlink= option exists; port always translates absolute targets volume-relative (upstream rel behaviour) with no raw mode | n/a - no native_symlink in core/ntfs/super.c or core/ntfs/volume.h |
+| `115446b06fb7` | ntfs: add native_symlink mount option | **ported** (round 41) | Ported: `NV_NativeSymlinkRel` + bit ops (core/ntfs/volume.h), `native_symlink=raw\|rel` enum option + parse case (core/ntfs/super.c), `NTFS_MOUNT_NATIVE_SYMLINK_RAW` bit 12 + glue apply (core/include/ntfscore.h, core/vfs/super_glue.c), `link_target()` gates the `../` prefix on the flag (core/vfs/api.c). New test `test_native_symlink_option` (core/tests/test_links.c): depth-1 absolute junction reads `../sub` under rel and `sub` under raw, relative link unchanged in both; test_links 963 checks, 0 failures (was 931); negative control (gate reverted) fails exactly on the raw readlink. PORT: default is rel, not upstream's raw — upstream's raw default is motivated by bind-mounted subtrees, which the FSKit whole-volume mount model does not have, and raw-by-default would silently change every absolute link's readlink result (the port's decode strips the drive letter, so port-raw returns a bare relative-looking target that resolves against the link's parent). Upstream's `ntfs_show_options` hunk has no port equivalent (the port's show_options is a stub — no /proc/mounts). The `ntfs_readlink` no-`ni->target` fallback path already returns the target without the `../` prefix (pre-existing quirk, out of upstream scope — upstream has no such fallback); left as-is. | core/ntfs/volume.h, core/ntfs/super.c, core/include/ntfscore.h, core/vfs/super_glue.c, core/vfs/api.c:740 |
 | `121dedb3b666` | ntfs: simplify ntfs_reparse_set_native_symlink() | **already-covered** | Port's equivalent writer never had the strlen loop; / to \ is done inline in the copy loop | core/ntfs/reparse.c:827 |
 | `16d90b57d843` | fs: port xattr to const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* signature change on xattr handlers | core/ntfs/ea.c |
 | `1923eeffa63e` | ntfs: propagate folio errors | **ported** | Pre-fix line verbatim in the FGP_CREAT branch: __filemap_get_folio() failure is replaced with -ENOMEM instead of PTR_ERR(folio) (the adjacent partial-page branch already propagates correctly). Ported 2026-11-26 (one line, verbatim): ret = PTR_ERR(folio) in core/vfs/inode.c. The failure itself is not triggerable through the public API (no allocation-failure hook; only -EINVAL from a destroyed mapping, unreachable for a live attribute inode), so the propagation is proven by the verbatim diff per the round-8 precedent; new test test_folio_fullpage_write (core/tests/test_links.c) proves the FGP_CREAT branch is exercised (page-sized EA append to a non-resident $EA, same-mount + remount gets byte-exact), 501 checks 0 failures. Plain ctest 15/15, UBSan 15/15, fixtures 265/0/0. Writing that test exposed a second fork-found bug (GAPS.md §5.3): a page-sized write at an unaligned offset misplaces the data (offset assumed 0); fix follows. | core/vfs/inode.c:3631 |

@@ -89,6 +89,18 @@ enum ntfs_mount_flags {
 	 * litter Explorer on a disk shared with Windows. Only affects files this
 	 * driver creates; existing files are left alone. */
 	NTFS_MOUNT_HIDE_DOT_FILES	= 1u << 10,
+	/* Return absolute Windows symlink/junction targets verbatim
+	 * (native_symlink=raw) instead of translating them volume-relative
+	 * (native_symlink=rel, the default). Under rel, a volume-absolute
+	 * target reads back with one "../" per directory between the link and
+	 * the volume root, so it resolves from wherever the volume is
+	 * mounted. Under raw, readlink returns the decoded target as stored
+	 * (drive letter already stripped at decode), which resolves relative
+	 * to the link's parent directory. Upstream 115446b06fb7; the port
+	 * keeps rel as the default (upstream made raw the default for
+	 * bind-mounted subtrees, which the FSKit whole-volume mount model
+	 * does not have) — see docs/GAPS.md §5.3. */
+	NTFS_MOUNT_NATIVE_SYMLINK_RAW = 1u << 12,
 };
 
 enum ntfs_ro_reason {

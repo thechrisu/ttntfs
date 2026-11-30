@@ -860,6 +860,124 @@ static void test_windows_dir_links(void)
 }
 
 /*
+ * Upstream 115446b06fb7: native_symlink mount option (raw|rel).
+ *
+ * The port always translated absolute Windows targets volume-relative
+ * (the "../" prefix in link_target), with no raw mode. Under
+ * native_symlink=raw the decoded target is returned verbatim; under rel
+ * (the default) it is translated as before. The discriminating case is
+ * a junction one level deep: rel reads "../sub", raw reads "sub". A
+ * relative symlink is unaffected in both modes.
+ *
+ * PORT: the default is rel, not upstream's raw (see
+ * NTFS_MOUNT_NATIVE_SYMLINK_RAW in core/include/ntfscore.h) — the
+ * bind-mount rationale for raw does not apply to the FSKit
+ * whole-volume mount model, and raw-by-default would silently change
+ * every absolute link's readlink result on volumes already mounted.
+ * The fixture is the winlinks one, patched the same way as
+ * test_windows_dir_links, but only the one junction is needed here.
+ */
+static void test_native_symlink_option(void)
+{
+	static const struct { const char *path, *rel, *raw; } cases[] = {
+		{ "sub/updir", "../sub", "sub" },	/* absolute junction, depth 1 */
+		{ "rdir",      "target", "target" },	/* relative symlink: unchanged */
+	};
+	const size_t N = sizeof(cases) / sizeof(cases[0]);
+	const char *py = getenv("NTFS_PATCH_REPARSE");
+	const char *info = getenv("NTFS_NTFSINFO");
+	struct vol v;
+	ntfs_inode_t *sub = NULL, *d = NULL, *t = NULL, *l = NULL;
+	char cmd[PATH_MAX * 2 + 256];
+	int pass;
+	long mftno = -1;
+	FILE *p;
+	int rc;
+
+	printf("test_native_symlink_option\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_native_symlink_option: NTFS_PATCH_REPARSE not set\n");
+		return;
+	}
+	if (!info || !*info || access(info, X_OK) != 0) {
+		fprintf(stderr, "SKIP test_native_symlink_option: NTFS_NTFSINFO not set\n");
+		return;
+	}
+	if (copy_fixture("winlinks") != 0) {
+		fprintf(stderr, "SKIP test_native_symlink_option: no fixture\n");
+		return;
+	}
+
+	/* Phase 1: the directories, plus a relative link through the driver. */
+	if (vol_up(&v, 022, 022, 501, 20)) { unlink(scratch); return; }
+	CHECK(ntfs_mkdir(v.root, "target", 0755, &t) == 0);
+	if (t) { ntfs_inode_put(t); t = NULL; }
+	CHECK(ntfs_mkdir(v.root, "sub", 0755, &sub) == 0);
+	CHECK(ntfs_mkdir(sub, "updir", 0755, &d) == 0);
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (sub) { ntfs_inode_put(sub); sub = NULL; }
+	CHECK(ntfs_symlink(v.root, "rdir", "target", &l) == 0);
+	if (l) { ntfs_inode_put(l); l = NULL; }
+	vol_down(&v);
+
+	/* Phase 2: turn sub/updir into what Windows would have left. */
+	snprintf(cmd, sizeof(cmd),
+		 "%s -F /sub/updir %s 2>/dev/null | grep -m1 'Dumping Inode' | grep -oE '[0-9]+' | head -1",
+		 info, scratch);
+	p = popen(cmd, "r");
+	if (p && fgets(cmd, sizeof(cmd), p)) mftno = strtol(cmd, NULL, 10);
+	if (p) pclose(p);
+	if (mftno <= 0) {
+		fprintf(stderr, "SKIP test_native_symlink_option: no MFT number for sub/updir\n");
+		unlink(scratch);
+		return;
+	}
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %ld junction '\\??\\C:\\sub' 'C:\\sub' >/dev/null 2>&1",
+		 py, scratch, mftno);
+	rc = system(cmd);
+	CHECK_MSG(rc == 0, "patch_reparse.py failed for sub/updir (rc %d)", rc);
+	if (rc != 0) { unlink(scratch); return; }
+
+	/* Phase 3: same image, two mounts — default (rel), then raw. */
+	for (pass = 0; pass < 2; pass++) {
+		uint32_t flags = pass ? NTFS_MOUNT_NATIVE_SYMLINK_RAW : 0;
+		size_t i;
+
+		if (vol_up_flags(&v, flags, 022, 022, 501, 20)) {
+			fprintf(stderr, "FAIL test_native_symlink_option: mount failed (pass %d)\n", pass);
+			failures++; checks++; unlink(scratch); return;
+		}
+		for (i = 0; i < N; i++) {
+			struct ntfs_attr at;
+			char buf[256];
+			size_t n = 0;
+			const char *want = pass ? cases[i].raw : cases[i].rel;
+			ntfs_inode_t *dir = v.root;
+			const char *name = cases[i].path, *slash = strchr(name, '/');
+
+			if (slash) { CHECK(ntfs_lookup(v.root, "sub", &sub) == 0); dir = sub; name = slash + 1; }
+			CHECK_MSG(ntfs_lookup(dir, name, &l) == 0, "lookup(%s) pass %d", cases[i].path, pass);
+			if (l) {
+				CHECK(ntfs_getattr(l, &at) == 0);
+				CHECK_MSG((at.mode & S_IFMT) == S_IFLNK,
+					  "%s pass %d: mode %o is not S_IFLNK", cases[i].path, pass, at.mode);
+				CHECK_MSG(ntfs_readlink(l, buf, sizeof(buf), &n) == 0, "readlink(%s) pass %d", cases[i].path, pass);
+				CHECK_MSG(n == strlen(want) && !memcmp(buf, want, n),
+					  "%s pass %d (%s): readlink '%.*s', expected '%s'",
+					  cases[i].path, pass, pass ? "raw" : "rel", (int)n, buf, want);
+				CHECK_MSG(at.size == (int64_t)n, "%s pass %d: size %lld != readlink length %zu",
+					  cases[i].path, pass, (long long)at.size, n);
+				ntfs_inode_put(l); l = NULL;
+			}
+			if (sub) { ntfs_inode_put(sub); sub = NULL; }
+		}
+		vol_down(&v);
+	}
+	fsck_clean("native symlink option");
+	unlink(scratch);
+}
+
+/*
  * ntfs-3g Interix symlinks (docs/GAPS.md §2.1).
  *
  * Stock ntfs-3g -- the most deployed third-party NTFS driver -- writes its
@@ -5098,6 +5216,7 @@ int main(void)
 	test_symlink_tag_choice();
 	test_reparse_index_failure_propagates();
 	test_windows_dir_links();
+	test_native_symlink_option();
 	test_sdmode_wiring();
 	test_sd_alloc();
 	test_sdh_short_entry();
