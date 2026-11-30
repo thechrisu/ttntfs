@@ -1500,7 +1500,7 @@ static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *ne
 	}
 
 	tried = true;
-	err = ntfs_attr_update_mapping_pairs(ni, 0);
+	err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 	if (!err) {
 		*keep = true;
 		up_write(&ni->runlist.lock);
@@ -1519,7 +1519,7 @@ restore:
 	ni->runlist.rl_hint = -1;
 	if (tried) {
 		/* The failed update may have changed the record already. */
-		err2 = ntfs_attr_update_mapping_pairs(ni, 0);
+		err2 = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 		if (err2) {
 			NVolSetErrors(vol);
 			ntfs_error(vol->sb, "Failed to restore a compression block's mapping pairs (%d).",

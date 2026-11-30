@@ -67,7 +67,33 @@ int ntfs_attrlist_need_vfs(struct inode *vi)
 	return ntfs_attrlist_need(NTFS_I(vi));
 }
 
-int ntfs_attrlist_update(struct ntfs_inode *base_ni)
+/*
+ * Test hook for the runlist-locking guard: call
+ * ntfs_attrlist_update_locked() with the attribute-list inode itself
+ * as locked_ni, i.e. asserting its runlist write lock is held (and
+ * holding it for real). The guard must return -ENOSPC without
+ * touching the attribute list.
+ */
+int ntfs_attrlist_update_locked_self_vfs(struct inode *vi)
+{
+	struct ntfs_inode *base_ni = NTFS_I(vi);
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	int err;
+
+	attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	down_write(&attr_ni->runlist.lock);
+	err = ntfs_attrlist_update_locked(base_ni, attr_ni);
+	up_write(&attr_ni->runlist.lock);
+	iput(attr_vi);
+	return err;
+}
+
+int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
+		struct ntfs_inode *locked_ni)
 {
 	struct inode *attr_vi;
 	struct ntfs_inode *attr_ni;
@@ -88,11 +114,18 @@ int ntfs_attrlist_update(struct ntfs_inode *base_ni)
 		return err;
 	}
 	attr_ni = NTFS_I(attr_vi);
+	/* Truncation and page-cache writes can reacquire this runlist lock. */
+	if (attr_ni == locked_ni) {
+		iput(attr_vi);
+		return -ENOSPC;
+	}
 
-	err = ntfs_attr_truncate_i(attr_ni, base_ni->attr_list_size, HOLES_NO);
+	err = ntfs_attr_truncate_i_locked(attr_ni, base_ni->attr_list_size,
+			HOLES_NO, locked_ni);
 	if (err == -ENOSPC && attr_ni->mft_no == FILE_MFT) {
 		err = ntfs_attr_truncate(attr_ni, 0);
-		if (err || ntfs_attr_truncate_i(attr_ni, base_ni->attr_list_size, HOLES_NO) != 0) {
+		if (err || ntfs_attr_truncate_i_locked(attr_ni, base_ni->attr_list_size,
+				HOLES_NO, locked_ni) != 0) {
 			iput(attr_vi);
 			ntfs_error(base_ni->vol->sb,
 					"Failed to truncate attribute list of inode %#llx",
@@ -125,6 +158,11 @@ int ntfs_attrlist_update(struct ntfs_inode *base_ni)
 	NInoSetAttrListDirty(base_ni);
 	iput(attr_vi);
 	return 0;
+}
+
+int ntfs_attrlist_update(struct ntfs_inode *base_ni)
+{
+	return ntfs_attrlist_update_locked(base_ni, NULL);
 }
 
 /*

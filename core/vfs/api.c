@@ -1477,7 +1477,7 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 		} else {
 			ni->runlist.rl = rl;
 			ni->runlist.count = new_count;
-			err = ntfs_attr_update_mapping_pairs(ni, 0);
+			err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 		}
 	}
 	if (err && punch_rl) {
@@ -1497,7 +1497,7 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 			ni->runlist.rl = rl;
 			ni->runlist.count = new_count;
 			punch_rl = NULL;	/* the merge took it */
-			err2 = ntfs_attr_update_mapping_pairs(ni, 0);
+			err2 = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 		}
 	}
 	up_write(&ni->runlist.lock);

@@ -59,6 +59,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <pthread.h>
 #include <sys/mman.h>
 
 /*
@@ -1331,6 +1332,280 @@ out:
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
+/* ====================================================================== */
+/* 6. runlist locking (upstream 91709ba5d6d7)                            */
+/* ====================================================================== */
+
+/*
+ * Attrlist hooks: the test TU cannot include inode.h (its struct
+ * ntfs_attr collides with ntfscore.h), so it cannot convert the
+ * public handle (a struct ntfs_inode_handle *) to struct ntfs_inode *
+ * with NTFS_I(). These wrappers do the conversion in
+ * core/ntfs/attrlist.c. struct inode is only ever used as a pointer
+ * here, so a forward declaration suffices (cf. test_links.c, which
+ * includes <linux/fs.h> for the same cast).
+ */
+struct inode;
+int ntfs_attrlist_update_vfs(struct inode *vi);
+int ntfs_attrlist_need_vfs(struct inode *vi);
+int ntfs_attrlist_update_locked_self_vfs(struct inode *vi);
+
+/*
+ * Upstream 91709ba5d6d7: ntfs_attrlist_update_locked() returns
+ * -ENOSPC when the attribute-list inode itself is the locked one,
+ * instead of truncating and rewriting the list while its runlist
+ * lock is held (truncation and page-cache writes can reacquire
+ * that lock). The guard is a pointer-identity check (attr_ni ==
+ * locked_ni), so this test is deterministic: the hook below
+ * passes the list inode as locked_ni and holds its runlist write
+ * lock for real, and the call must return -ENOSPC immediately.
+ *
+ * The test is self-validating about its setup. The plain update
+ * first proves the list is stable (it rewrites the list and
+ * returns 0, so the list inode's data size already equals the
+ * list size). That matters for the control: without the guard,
+ * the hook's inner truncate is a no-op (size already correct)
+ * and the write succeeds, so the call returns 0 -- the guard is
+ * the only thing that can produce -ENOSPC here.
+ *
+ * Negative control: with the guard removed (the attr_ni ==
+ * locked_ni check deleted from ntfs_attrlist_update_locked()),
+ * the hook returns 0 and the CHECK fails. No deadlock is
+ * expected in the control: locked_ni is threaded through
+ * ntfs_attr_truncate_i_locked() into shrink/expand, which skip
+ * the lock take when locked_ni == ni, so no lock is re-taken.
+ * (The deadlock the guard exists to prevent is the page-cache
+ * writeback re-acquisition, and upstream the repack re-entry --
+ * neither is deterministic in a test, which is why the control
+ * is the return value, not a hang.)
+ */
+static void test_attrlist_update_locked_guard(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err, need, err_active, err_guard;
+	char name[16];
+	int i, links = 0;
+
+	if (make_image("rlguard", 8) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_create(root, "guard.bin", 0100644, &f) == 0);
+	if (!root || !f)
+		goto out_umount;
+	/*
+	 * Grow an $ATTRIBUTE_LIST: each hard link adds a $FILE_NAME
+	 * to the 1024-byte base MFT record until it overflows into
+	 * an extension record (the test_links.c §20 method).
+	 */
+	for (i = 0; i < 20; i++) {
+		snprintf(name, sizeof(name), "gd%02d", i);
+		if (ntfs_link(f, root, name) != 0)
+			break;
+		links++;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, vol);
+
+	/* A fresh lookup loads $ATTRIBUTE_LIST from disk: the
+	 * in-memory inode from ntfs_create() does not pick up the
+	 * list the link path grew. */
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "remount: %d", err);
+		goto out;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_lookup(root, "guard.bin", &f) == 0);
+	if (!root || !f)
+		goto out_umount;
+	need = ntfs_attrlist_need_vfs((struct inode *)f);
+	CHECK_MSG(need >= 0, "no attribute list after %d links (need %d)",
+		  links, need);
+	if (need < 0)
+		goto out_umount;
+	/* The list is stable: the plain update rewrites it and returns 0. */
+	err_active = ntfs_attrlist_update_vfs((struct inode *)f);
+	CHECK_MSG(err_active == 0, "active update returned %d, expected 0",
+		  err_active);
+	/* The guard: the list inode itself is the locked one. */
+	err_guard = ntfs_attrlist_update_locked_self_vfs((struct inode *)f);
+	CHECK_MSG(err_guard == -ENOSPC,
+		  "guarded update returned %d, expected -ENOSPC (-28)",
+		  err_guard);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	umount_vol(dev, vol);
+	check_image("rlguard");
+out:
+	drop_image();
+	printf("test_attrlist_update_locked_guard\n");
+}
+
+/*
+ * Shrink under the runlist lock, against a concurrent reader.
+ *
+ * Upstream 91709ba5d6d7: ntfs_non_resident_attr_shrink() freed
+ * clusters, truncated the runlist and rewrote the mapping pairs
+ * with no lock held, while a concurrent reader could map the
+ * runlist. One thread truncates a 1 MiB file down to 256 KiB and
+ * back, the other reads the first 256 KiB (the part the shrink
+ * never removes) and checks the bytes. Per-thread failure
+ * counters, not the shared CHECK macro -- the globals are not
+ * thread-safe (cf. test_wof_concurrent).
+ *
+ * This is a structural test, not a race reproducer: ntfs_read()
+ * takes inode_lock_shared() and the size change takes
+ * inode_lock(), so the two threads serialize at the VFS layer
+ * and the race window is closed there; and the reader's first
+ * 256 KiB stay in the page cache, so later rounds may not
+ * re-map the runlist at all (the shrink itself drops the folios
+ * past the new size on every round, so the shrink path still
+ * runs cold). What it pins is the locking-correctness of the new
+ * code: shrink takes the runlist lock on every round, no
+ * deadlock, the surviving bytes are intact, and the volume is
+ * clean afterwards. The deterministic proof is
+ * test_attrlist_update_locked_guard above.
+ */
+struct shrink_arg {
+	ntfs_inode_t *f;
+	uint64_t size;
+	uint64_t small;
+	int rounds;
+	int failures;
+};
+
+static void *shrink_thread(void *arg)
+{
+	struct shrink_arg *a = arg;
+	int i;
+
+	for (i = 0; i < a->rounds; i++) {
+		if (ntfs_truncate(a->f, a->small) != 0)
+			a->failures++;
+		if (ntfs_truncate(a->f, a->size) != 0)
+			a->failures++;
+	}
+	return NULL;
+}
+
+struct shrink_reader_arg {
+	ntfs_inode_t *f;
+	uint8_t *buf;
+	const uint8_t *plain;
+	uint64_t len;
+	int rounds;
+	int failures;
+};
+
+static void *shrink_reader_thread(void *arg)
+{
+	struct shrink_reader_arg *a = arg;
+	int i;
+
+	for (i = 0; i < a->rounds; i++) {
+		ssize_t n = ntfs_read(a->f, a->buf, (size_t)a->len, 0);
+
+		if (n != (ssize_t)a->len) {
+			a->failures++;
+			continue;
+		}
+		if (memcmp(a->buf, a->plain, (size_t)a->len) != 0)
+			a->failures++;
+	}
+	return NULL;
+}
+
+static void test_shrink_expand_concurrent(void)
+{
+	const uint64_t size = 1024 * 1024, small = 256 * 1024;
+	const int rounds = 10;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	uint8_t *plain = NULL, *rbuf = NULL;
+	struct shrink_arg sa;
+	struct shrink_reader_arg ra;
+	pthread_t th_shrink = 0, th_read = 0;
+	int err, i;
+	uint64_t off;
+
+	if (make_image("rlconc", 16) != 0)
+		return;
+	plain = malloc((size_t)size);
+	rbuf = malloc((size_t)small);
+	CHECK(plain && rbuf);
+	if (!plain || !rbuf)
+		goto out_free;
+	for (i = 0; i < (int)size; i++)
+		plain[i] = (uint8_t)(i * 7 + 3);
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out_free;
+	}
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_create(root, "conc.bin", 0100644, &f) == 0);
+	if (!root || !f)
+		goto out_umount;
+	for (off = 0; off < size; off += 65536)
+		CHECK(ntfs_write(f, plain + off, 65536, off) == 65536);
+	ntfs_volume_sync(vol);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.f = f;
+	sa.size = size;
+	sa.small = small;
+	sa.rounds = rounds;
+	memset(&ra, 0, sizeof(ra));
+	ra.f = f;
+	ra.buf = rbuf;
+	ra.plain = plain;
+	ra.len = small;
+	ra.rounds = rounds;
+	if (pthread_create(&th_shrink, NULL, shrink_thread, &sa) != 0 ||
+	    pthread_create(&th_read, NULL, shrink_reader_thread, &ra) != 0) {
+		CHECK_MSG(false, "pthread_create failed");
+		goto out_join;
+	}
+out_join:
+	if (th_shrink)
+		pthread_join(th_shrink, NULL);
+	if (th_read)
+		pthread_join(th_read, NULL);
+	CHECK_MSG(sa.failures == 0, "shrink thread: %d truncate failures",
+		  sa.failures);
+	CHECK_MSG(ra.failures == 0, "reader thread: %d read failures",
+		  ra.failures);
+	/* Cold check after the rounds: the surviving bytes are intact. */
+	if (ntfs_read(f, rbuf, (size_t)small, 0) == (ssize_t)small)
+		CHECK_MSG(memcmp(rbuf, plain, (size_t)small) == 0,
+			  "final read of the first 256 KiB mismatches");
+	else
+		CHECK_MSG(false, "final read failed");
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	umount_vol(dev, vol);
+	check_image("rlconc");
+out_free:
+	free(plain);
+	free(rbuf);
+	drop_image();
+	printf("test_shrink_expand_concurrent\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -1339,6 +1614,8 @@ int main(void)
 	test_fallocate_hole_zeroes();
 	test_free_with_unreadable_bitmap();
 	test_run_past_volume_end();
+	test_attrlist_update_locked_guard();
+	test_shrink_expand_concurrent();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

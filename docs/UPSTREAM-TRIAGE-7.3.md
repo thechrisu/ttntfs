@@ -235,28 +235,37 @@ fetched separately from torvalds/linux and triaged here.
     next mount is refused; the pre-rework round-48 `wof.c` passes
     3/3 (serialized, but correct). Tally now: 70 ported, 14
     already-covered, 35 not-applicable, 6 needs-work.
-16. **Round 50 (design only).** Runlist-locking design —
-    `docs/RUNLIST-LOCKING-DESIGN.md`. Upstream `91709ba5d6d7`
-    (shrink takes the runlist lock; `_locked` plumbing with
-    `locked_ni` / `defer_attrlist`; map-cluster rollback — the
-    rollback itself was already backported in U20, this round only
-    renames its two calls to `_locked`). The design audits every
-    `ntfs_attr_update_mapping_pairs()` call site in the port for
-    whether `ni`'s runlist write lock is held, records the locking
-    model (R1–R6), the port sequence (§4, one code commit after
-    this design commit), the crash-safety story (§5 — no on-disk
-    protocol change, the `-ENOSPC` deferral is fail-closed), and
-    the test plan (§6: a deterministic
-    `test_attrlist_update_locked_guard` plus a structural
-    `test_shrink_expand_concurrent`). Decisions D1–D9, including
-    no repack (the `ntfs_attrlist_repack()` hunks do not port),
-    the port-only `punch_clusters()` site getting `_locked`, and
-    the errno-preserving shape in the `AT_ATTRIBUTE_LIST` branch.
-    The row stays needs-work until the code commit lands. Tally
-    unchanged: 70 ported, 14 already-covered, 35 not-applicable,
-    6 needs-work.
+16. **Round 50.** Runlist locking landed — the `91709ba5d6d7`
+    step. Design first (`docs/RUNLIST-LOCKING-DESIGN.md`, commit
+    1): §2 audits every `ntfs_attr_update_mapping_pairs()` call
+    site for whether `ni`'s runlist write lock is held (the bug:
+    shrink holds none), §3 records the locking model (R1–R6),
+    §5 the crash-safety story (no on-disk protocol change, the
+    `-ENOSPC` deferral is fail-closed), §6 the test plan.
+    Code (commit 2, design §4 port sequence): shrink takes the
+    runlist write lock around free + truncate + mapping-pairs
+    update and again around the resident conversion; `_locked`
+    plumbing with `locked_ni` / `defer_attrlist` for
+    `ntfs_attr_update_mapping_pairs()`, `ntfs_attrlist_update()`,
+    `ntfs_attr_expand()` and `ntfs_attr_truncate_i()`; the
+    map-cluster rollback calls become `_locked`, completing the
+    U20 backport; the port-only `punch_clusters()` site gets
+    `_locked`; no repack (the `ntfs_attrlist_repack()` hunks do
+    not port). Fork divergences kept: the `AT_ATTRIBUTE_LIST`
+    branch keeps its errno-preserving shape (free-space failure
+    -ENOSPC, attrlist-update failure -EIO), the expand rollback
+    defers (failure logged, not fatal), the truncate-to-0
+    fallback calls plain `ntfs_attr_truncate`. Test: new
+    `test_attrlist_update_locked_guard` (deterministic: the hook
+    returns -ENOSPC with the guard, 0 without it) plus structural
+    `test_shrink_expand_concurrent` (10 truncate down/up rounds
+    against a concurrent reader; passes 3/3 on the pre-patch
+    shrink too, so it is structural — the deterministic proof is
+    the guard test); `test_alloc` 135 checks, 0 failures. Tally
+    now: 71 ported, 14 already-covered, 35 not-applicable, 5
+    needs-work.
 
-## Needs-work (6)
+## Needs-work (5)
 
 Features and design-first items, in rough size order:
 
@@ -273,11 +282,15 @@ Features and design-first items, in rough size order:
   WOF files are now detected and decoded, not refused. Design:
   `docs/WOF-DESIGN.md` (round 42) — port sequence §4, one commit
   per upstream commit; no WOF row remains needs-work.)
-- **Runlist locking — `91709ba5d6d7`.** No `_locked` plumbing exists
-  in the port at all. Design question: how `locked_ni` /
-  `defer_attrlist` threads through the FSKit-vfs write paths, since
-  the upstream `ntfs_write_cb` / `ntfs_trim_prealloc` callers live
-  in the port's `core/vfs/` glue, not core.
+- **Runlist locking — `91709ba5d6d7`.** LANDED in round 50 — see
+  the master table row. (Was: no `_locked` plumbing exists in the
+  port at all. Design question: how `locked_ni` / `defer_attrlist`
+  threads through the FSKit-vfs write paths, since the upstream
+  `ntfs_write_cb` / `ntfs_trim_prealloc` callers live in the port's
+  `core/vfs/` glue, not core. Answered in
+  `docs/RUNLIST-LOCKING-DESIGN.md` §3: `locked_ni` never crosses
+  the vfs/core boundary as a parameter — the vfs callers pass
+  their own `ni`.)
 - **$MFT/$ATTRIBUTE LIST repack — `b1d732e62a5b`.** Needs a new
   function, contiguous-reserve allocation, and a buffered $MFT-list
   rewrite with rollback; design question is whether the repack's
@@ -418,7 +431,7 @@ Features and design-first items, in rough size order:
 | `8d139e3635c8` | ntfs: fix incorrect MFT record pointer passed to ntfs_attr_record_resize | **ported** | Ported 2026-11-25 (same commit): resize uses ctx->mrec, not the base record m. No behavioural test - only reachable for an attribute in an extent record, which the flag toggle cannot produce through the test API; verified by the function being byte-identical to upstream v7.3. | core/ntfs/ea.c:719 |
 | `8ee61322bb53` | fs: port ->rename() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->rename() | VFS op only; port has no namei.c |
 | `8efe00b098b5` | ntfs: preserve error code in ntfs_resident_attr_record_add() | **ported** | Ported 2026-11-26 (with ba1b61ddaa76, one commit): put_err_out returned -EIO instead of err, defeating the -ENOSPC resident-to-non-resident fallback in ntfs_attr_add(); the non-resident hunk returned the literal -1 (propagated as -EPERM). Both now return err. New regression test test_attr_add_enospc_fallback (core/tests/test_links.c): sets an 8 KiB EA on /files/sz/0 in basic-4k.img (fixture file with no $EA, so ntfs_set_ea takes the ntfs_attr_add path); the resident record (~8.2 KiB) fits in no record, so the fallback must convert it to non-resident. Evidence: test_links 701 checks 0 failures with the fix; without it exactly 2 failures, the set returning -EIO (-5). The non-resident hunk has no behavioural test (the non-resident record is ~80 bytes and ntfs_attr_add only calls it on a record it already checked has room, so its put_err_out is unreachable through the public API); proven by the verbatim one-line diff. Plain ctest 15/15, UBSan ctest 15/15, run-tests.sh all 265 passed 0 failed with NTFS_REQUIRE_FSCK=1. | core/ntfs/attrib.c:2406,2545 |
-| `91709ba5d6d7` | ntfs: protect runlist updates with the runlist lock | **needs-work** | No _locked plumbing exists anywhere in the port (locked_ni, ntfs_attr_update_mapping_pairs_locked, ntfs_attrlist_update_locked all absent); shrink/expand call lock-requiring helpers without the runlist lock | core/ntfs/attrib.c:4061 (ntfs_non_resident_attr_shrink, no runlist lock); zero _locked/locked_ni hits |
+| `91709ba5d6d7` | ntfs: protect runlist updates with the runlist lock | **ported** (round 50) | Ported per docs/RUNLIST-LOCKING-DESIGN.md §4: shrink takes the runlist write lock around free + truncate + mapping-pairs update and again around the resident conversion (unlock_runlist: label for the free-block error paths); _locked plumbing (locked_ni, defer_attrlist) for ntfs_attr_update_mapping_pairs() (__ntfs_attr_update_mapping_pairs + locked/plain wrappers), ntfs_attrlist_update() (guard: attr_ni == locked_ni returns -ENOSPC), ntfs_attr_expand() and ntfs_attr_truncate_i() (both split into _locked + plain wrappers; expand's need_lock bool becomes locked_ni, rollback takes the lock only when ni != locked_ni and restores pairs via __ntfs_attr_update_mapping_pairs(..., true)); __ntfs_attr_truncate_vfs passes ni to expand (it holds the lock) and NULL to shrink; map-cluster rollback calls become _locked(ni, 0, ni), completing the U20 backport (alloc_count check kept); the port-only punch_clusters() site gets _locked; mft.c ntfs_mft_attr_extend() gains locked_ni (bitmap-extend caller/undo pass mftbmp_ni, data-extend caller passes NULL, data-extend undo untouched per upstream); no repack (ntfs_attrlist_repack() does not exist in the port). Fork divergences kept: the AT_ATTRIBUTE_LIST branch keeps its errno-preserving shape (free-space failure -ENOSPC, attrlist-update failure -EIO), the expand rollback defers (failure logged, not fatal), the truncate-to-0 fallback calls plain ntfs_attr_truncate. Test: new test_attrlist_update_locked_guard (deterministic: hook returns -ENOSPC with the guard, 0 without it) + test_shrink_expand_concurrent (structural); test_alloc 135 checks, 0 failures. | core/ntfs/attrib.c; core/ntfs/attrib.h; core/ntfs/attrlist.c; core/ntfs/attrlist.h; core/ntfs/compress.c; core/ntfs/mft.c; core/tests/test_alloc.c; core/vfs/api.c; core/vfs/file.c; core/vfs/inode.c |
 | `9692b1b4fc00` | ntfs: propagate reparse index insertion failure | **ported** | Ported 2026-11-25: `err = set_reparse_index(...); if (err && oldsize > 0)` — the failure now propagates even when there was no previous reparse data (oldsize == 0), which is the case that bit symlink creation. Regression test `test_reparse_index_failure_propagates` in core/tests/test_links.c with fixture patcher tools/mkfixtures/patch_stale_reparse.py (plants a stale $R entry for the record the next created file takes; the record number is learned at runtime from a sacrificial file, allocation is sequential from the fixture's highest used record 294). Evidence: test_links 657 checks 0 failures with the fix, 2 failures without it (create returns 0, half-created link left behind); plain ctest 15/15, UBSan ctest 15/15, `run-tests.sh all` 265 passed 0 failed with NTFS_REQUIRE_FSCK=1. | core/ntfs/reparse.c:618 |
 | `98716c9fce21` | ntfs: fix off-by-one page overflow in ntfs_decompress() | **ported** | Ported 2026-11-26: one character, `dp_addr > dp_sb_end` to `dp_addr >= dp_sb_end` in the token-loop range check in ntfs_decompress() (core/ntfs/compress.c:356); the pre-tag check at :343 keeps `>` exactly as upstream. When a sub-block decompresses to exactly 4096 bytes with tags remaining, the old code parsed one more token and wrote past the sub-block end. No new test, honestly: ntfs_decompress() is static, reachable only through the full read path, and the boundary needs a byte-exact hand-crafted LZ77 stream — no compressed-stream fixture helper exists in the repo. Ported for upstream fidelity, same precedent as 71feaa7686fb. | core/ntfs/compress.c:356 |
 | `9969d58a9b04` | ntfs: fix resource leak in ntfs_new_attr_flags | **ported** | Ported 2026-11-25 (same commit): no-change early return now goes through err_out (unmap_mft_record + ntfs_attr_put_search_ctx). No behavioural test - the map pin count is not observable from the test API; verified by the byte-identical diff to upstream v7.3. | core/ntfs/ea.c:682-683 |

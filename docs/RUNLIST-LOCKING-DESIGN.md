@@ -415,10 +415,10 @@ file's existing `make_image()` / `mount_rw()` helpers.
 
 ### 6a. `test_attrlist_update_locked_guard` — deterministic
 
-Builds a file with an `$ATTRIBUTE_LIST` (many scattered clusters,
-the U20 `full.bin` pattern: a full base record plus a resident
-stream, so the mapping pairs outgrow the record and an extent
-record is needed), then calls a new test hook
+Builds a file with an `$ATTRIBUTE_LIST` (hard links, the
+test_links.c §20 method: each link adds a `$FILE_NAME` to the
+1024-byte base MFT record until it overflows into an extension
+record with an `$ATTRIBUTE_LIST`), then calls a new test hook
 `ntfs_attrlist_update_locked_self_vfs(vi)` (added in
 `core/ntfs/attrlist.c`, mirroring the existing
 `ntfs_attrlist_update_vfs` hook — the test TU cannot include

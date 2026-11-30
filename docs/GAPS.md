@@ -4003,6 +4003,39 @@ Porting progress (one commit per item, in the order above):
   unchanged: 70 ported, 14 already-covered, 35 not-applicable, 6
   needs-work, 0 remaining.
 
+- 2026-11-30: Runlist-locking code landed (round 50, upstream
+  `91709ba5d6d7`, design §4): shrink takes the runlist write
+  lock around free + truncate + mapping-pairs update and again
+  around the resident conversion (`unlock_runlist:` label for
+  the free-block error paths; the inner shadow search context
+  is gone, the outer one is reused); `_locked` plumbing
+  (`locked_ni`, `defer_attrlist`) for
+  `ntfs_attr_update_mapping_pairs()`,
+  `ntfs_attrlist_update()`, `ntfs_attr_expand()` and
+  `ntfs_attr_truncate_i()`; the map-cluster rollback calls
+  become `_locked`, completing the U20 backport (the
+  `alloc_count` check stays); the port-only `punch_clusters()`
+  site gets `_locked`; `ntfs_mft_attr_extend()` gains
+  `locked_ni` (bitmap-extend caller/undo pass `mftbmp_ni`,
+  data-extend caller passes NULL, data-extend undo untouched
+  per upstream); no repack. Fork divergences kept: the
+  `AT_ATTRIBUTE_LIST` branch keeps its errno-preserving shape,
+  the expand rollback defers (failure logged, not fatal), the
+  truncate-to-0 fallback calls plain `ntfs_attr_truncate`.
+  Test: new `test_attrlist_update_locked_guard` in
+  `core/tests/test_alloc.c` (deterministic — the hook returns
+  `-ENOSPC` with the guard, 0 without it; negative control
+  verified: guard removed → exactly 1 failure, "guarded update
+  returned 0") plus structural
+  `test_shrink_expand_concurrent` (10 truncate down/up rounds
+  against a concurrent reader; passes 3/3 on the pre-patch
+  shrink too — the VFS `inode_lock` serializes the threads at
+  the public API layer, so it is structural and the
+  deterministic proof is the guard test). `test_alloc` 135
+  checks, 0 failures. Triage row `91709ba5d6d7` → ported.
+  Tally now: 71 ported, 14 already-covered, 35 not-applicable,
+  5 needs-work, 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's
