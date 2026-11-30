@@ -3785,6 +3785,42 @@ Porting progress (one commit per item, in the order above):
   ported, 14 already-covered, 35 not-applicable, 11 needs-work (5
   WOF rows left), 0 remaining.
 
+- 2026-11-30: `platform_malloc` `_FORTIFY_SOURCE` abort fixed (round
+  44, second commit; follow-up found by round 43). Both slack-zeroing
+  `memset`s (`platform/src/mem.c:55` in `platform_malloc`,
+  `mem.c:83` in `krealloc`) aborted under `_FORTIFY_SOURCE=3`
+  (Ubuntu gcc's default at `-O1+`, including
+  `-DCMAKE_BUILD_TYPE=RelWithDebInfo`): fortify knows the allocation
+  is only `size` bytes, so the write past it is out of bounds. The
+  exact cause is the level: `_FORTIFY_SOURCE=2` uses the static
+  object size (unknown for a runtime-sized malloc, no check), level 3
+  uses the dynamic object size and aborts — reproduced standalone
+  both ways (level 2 passes, RelWithDebInfo aborts with `*** buffer
+  overflow detected ***`, exit 134, on the first `kmalloc(16)`).
+  Fix: a `zero_slack()` helper that zeroes `[size, usable)` with a
+  volatile byte loop through a `noinline` pointer-laundering helper
+  (`opaque_ptr()`). The loop alone was not enough: it dodges
+  `_FORTIFY_SOURCE` (no fortified call, never folded back into a
+  `memset`) but UBSan's object-size check (part of
+  `-fsanitize=undefined`) still sees the store is past the requested
+  size and aborts — caught by the new test in the first pre-push
+  (8/9, only UBSan `mem_fortify` failing). The laundering makes the
+  pointer's size unknown to both checkers, which is correct here:
+  the write stays inside the usable size. The slack-zeroing contract
+  is unchanged (a `__GFP_ZERO` `krealloc` must see a zeroed tail,
+  `test_bdev`'s `p[16] == 0` check); the alternative — tracking
+  requested sizes instead of usable sizes in `krealloc` — would need
+  allocator bookkeeping, so the minimal fix is the safe choice. The
+  other two `memset`s in the file are within the requested size and
+  unaffected. Test: new
+  `platform/tests/test_mem_fortify.c` (12 checks) with `mem.c`
+  compiled into the binary at `-O2 -D_FORTIFY_SOURCE=3` via a
+  `mem_fortify` OBJECT library (linked ahead of `ntfsplatform`, so
+  the archive's `mem.o` is never pulled); negative control: old
+  `memset`s restored → the test aborts (exit 134) on the first
+  `kmalloc`. Tally unchanged: 65 ported, 14 already-covered, 35
+  not-applicable, 11 needs-work (5 WOF rows left), 0 remaining.
+
 - 2026-11-26: §1.3 replay atomicity proven at the engine level.
   New test `test_replay_cut_points` (core/logfile/tests/
   test_logfile.c) + a write-budget fault hook on the fake volume's

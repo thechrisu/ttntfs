@@ -36,6 +36,38 @@
 /* ------------------------------------------------------------------ */
 /* kmalloc                                                             */
 
+/* Launder a pointer past the compiler's object-size tracking.
+ * glibc's malloc_usable_size() says the bytes in [size, usable)
+ * are usable, but the compiler's object-size model only knows the
+ * requested size, so a write into the slack looks like an overflow
+ * to both checkers that use it: _FORTIFY_SOURCE=3's __memset_chk
+ * (Ubuntu gcc's default at -O1+) and UBSan's object-size check
+ * (part of -fsanitize=undefined). Routing the pointer through a
+ * noinline function makes its size unknown to both, which is
+ * correct here: the write stays inside the usable size. */
+static noinline void *opaque_ptr(void *p)
+{
+	return p;
+}
+
+/* Zero [size, usable) of an allocation. This must NOT go through
+ * memset(): under _FORTIFY_SOURCE=3 the fortified memset knows the
+ * allocation is only `size` bytes and aborts on the write past it,
+ * so any -O1+ gcc build aborted on the first kmalloc. A volatile
+ * byte loop is not a fortified call and is never folded back into a
+ * memset, and the pointer is laundered through opaque_ptr() so
+ * UBSan's object-size check cannot see the store is past the
+ * requested size either. */
+static void zero_slack(void *p, size_t size, size_t usable)
+{
+	volatile unsigned char *s =
+		(volatile unsigned char *)opaque_ptr((char *)p + size);
+	size_t n = usable - size;
+
+	while (n--)
+		*s++ = 0;
+}
+
 void *platform_malloc(size_t size, gfp_t gfp)
 {
 	void *p = malloc(size ? size : 1);
@@ -52,7 +84,7 @@ void *platform_malloc(size_t size, gfp_t gfp)
 	if (p && size) {
 		size_t usable = malloc_size(p);
 		if (usable > size)
-			memset((char *)p + size, 0, usable - size);
+			zero_slack(p, size, usable);
 	}
 	return p;
 }
@@ -76,11 +108,12 @@ void *krealloc(const void *p, size_t new_size, gfp_t gfp)
 		memset((char *)n + old_size, 0, new_size - old_size);
 	/* Zero the new allocation's slack too, for the same reason as in
 	 * platform_malloc(): the next krealloc must not see stale bytes
-	 * between the requested size and the usable size. */
+	 * between the requested size and the usable size. Same fortify
+	 * rule as there: zero_slack(), not memset(). */
 	if (n && new_size) {
 		size_t usable = malloc_size(n);
 		if (usable > new_size)
-			memset((char *)n + new_size, 0, usable - new_size);
+			zero_slack(n, new_size, usable);
 	}
 	return n;
 }

@@ -362,6 +362,23 @@ if(NTFS_BUILD_TESTS)
   target_link_libraries(test_bdev ntfsplatform)
   add_test(NAME platform_bdev COMMAND test_bdev)
 
+  # platform_malloc fortify regression (round 44, GAPS.md §5.3): mem.c
+  # is compiled into this binary with -O2 -D_FORTIFY_SOURCE=3, or the
+  # abort the test exists for cannot fire (the project's own builds
+  # are -O0, no fortify). The object is linked ahead of ntfsplatform,
+  # so the archive's mem.o is never pulled: every symbol it defines
+  # is already defined. On macOS there is no glibc fortify, so the
+  # binary is the contract check only.
+  add_library(mem_fortify OBJECT platform/src/mem.c)
+  target_include_directories(mem_fortify PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
+  if(NOT APPLE)
+    target_compile_options(mem_fortify PRIVATE -O2 -D_FORTIFY_SOURCE=3)
+  endif()
+  add_executable(test_mem_fortify platform/tests/test_mem_fortify.c)
+  target_link_libraries(test_mem_fortify $<TARGET_OBJECTS:mem_fortify> ntfsplatform)
+  add_test(NAME mem_fortify COMMAND test_mem_fortify)
+
   # The page cache's own tests, linked against the full platform library
   # (its standalone_shims.c is only for the standalone build).
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/platform/pagecache/tests/test_pagecache.c)
