@@ -54,7 +54,9 @@
 
 struct mft_attr_snapshot {
 	u64 alloc, valid, data, total;
-	u16 attr_off;		/* attribute offset in record 0 */
+	u64 mft_no;		/* MFT record holding this segment */
+	u64 lowest_vcn;		/* segment's lowest VCN (0 = first) */
+	u16 attr_off;		/* attribute offset in its record */
 	u16 pairs_off;		/* mapping-pairs offset within the attribute */
 	u16 pairs_len;		/* mapping-pairs byte length */
 	u16 flags;		/* attribute flags (ATTR_IS_SPARSE et al) */
@@ -65,10 +67,18 @@ struct mft_attr_snapshot {
 struct ntfs_journal_txn {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
-	/* Record 0's $DATA and $BITMAP as they stood at begin, before
-	 * the allocation. The staging call compares the live record 0
-	 * against these and logs what moved. */
-	struct mft_attr_snapshot snap_data, snap_bmp;
+	/* $MFT's $DATA and $BITMAP as they stood at begin, before the
+	 * allocation. The staging call compares the live records
+	 * against these and logs what moved. One snapshot per segment,
+	 * in lowest_vcn order (round 55): past the first $MFT extent
+	 * $BITMAP lives in an extent record and $DATA's pairs split
+	 * across segments, so a single record-0 snapshot cannot
+	 * describe them. */
+#define NTFS_JOURNAL_MAX_MFT_SEGS 8
+	struct mft_attr_snapshot snap_data[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_data;
+	struct mft_attr_snapshot snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_bmp;
 	bool snap_ok;
 	/* $Reparse's MFT record number, when the create staged a $R
 	 * index entry there (a symlink): the commit stamps its MR_LSN
@@ -321,16 +331,19 @@ static const struct attr_record *find_attr(const struct mft_record *m,
 /* ---- transaction lifetime ---------------------------------------------- */
 
 /*
- * Snapshot one non-resident attribute of record 0 (its sizes and its
- * mapping pairs) into @snap. The caller maps record 0; this only reads
- * it. The compressed size lives at offset 0x40 and is present only
- * when the attribute is at least 0x48 long (AT_NONRESIDENT_EX_SIZE);
- * shorter attributes carry 0 there. @name/@name_len select a named
- * attribute (the xattr class's ADS); NULL/0 selects the unnamed one
- * (the truncate class's $DATA).
+ * Snapshot one non-resident attribute of the record @m0 (its sizes
+ * and its mapping pairs) into @snap. The caller maps the record;
+ * this only reads it. The compressed size lives at offset 0x40 and
+ * is present only when the attribute is at least 0x48 long
+ * (AT_NONRESIDENT_EX_SIZE); shorter attributes carry 0 there.
+ * @name/@name_len select a named attribute (the xattr class's ADS);
+ * NULL/0 selects the unnamed one (the truncate class's $DATA).
+ * @lowest_vcn selects one segment of a multi-segment attribute
+ * (the create path's $MFT $DATA/$BITMAP, round 55); (u64)-1 takes
+ * the first match, as the single-segment callers need.
  */
 static int snapshot_mft_attr(const struct mft_record *m0, __le32 type,
-			     const __le16 *name, u8 name_len,
+			     const __le16 *name, u8 name_len, u64 lowest_vcn,
 			     struct mft_attr_snapshot *snap)
 {
 	const struct attr_record *a;
@@ -340,6 +353,9 @@ static int snapshot_mft_attr(const struct mft_record *m0, __le32 type,
 
 	a = find_attr(m0, type, name, name_len, &off);
 	if (!a || !a->non_resident)
+		return -ENOENT;
+	if (lowest_vcn != (u64)-1 &&
+	    le64_to_cpu(a->data.non_resident.lowest_vcn) != lowest_vcn)
 		return -ENOENT;
 	len = le32_to_cpu(a->length);
 	pairs_off = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
@@ -374,6 +390,157 @@ static void free_snapshot(struct mft_attr_snapshot *snap)
 	snap->pairs = NULL;
 }
 
+/* Free every per-segment snapshot a create transaction holds. */
+static void free_mft_snapshots(struct ntfs_journal_txn *t)
+{
+	int i;
+
+	for (i = 0; i < t->n_data; i++)
+		free_snapshot(&t->snap_data[i]);
+	for (i = 0; i < t->n_bmp; i++)
+		free_snapshot(&t->snap_bmp[i]);
+	t->n_data = t->n_bmp = 0;
+}
+
+/*
+ * Resolve the segments of $MFT's attribute (@type, @name/@name_len):
+ * the full MFT reference and lowest VCN of each segment, in
+ * lowest_vcn order (the list is sorted by type, name, lowest_vcn).
+ * With no $ATTRIBUTE_LIST there is one segment in record 0. With a
+ * list, the segments come from the $MFT inode's in-memory copy of it
+ * (NInoAttrList), which the list-maintenance code keeps in sync with
+ * the on-disk list. Every bound is validated: a corrupt list aborts
+ * the transaction to unjournaled rather than staging from a wrong
+ * record. Returns the segment count, or a negative errno (-ENOENT
+ * when the attribute is not listed at all, -ENOSPC when it has more
+ * segments than @max, -EIO on a malformed list).
+ */
+static int resolve_mft_attr_segs(struct ntfs_volume *vol, __le32 type,
+				 const __le16 *name, u8 name_len,
+				 u64 *mrefs, u64 *lowest_vcns, int max)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	int n = 0;
+
+	if (!NInoAttrList(mft_ni)) {
+		if (max < 1)
+			return -ENOSPC;
+		mrefs[0] = 0;
+		lowest_vcns[0] = 0;
+		return 1;
+	}
+	{
+		u8 *al = mft_ni->attr_list;
+		u32 size = mft_ni->attr_list_size, p = 0;
+
+		if (!al || size < 26)
+			return -EIO;
+		while (p + 26 <= size) {
+			const struct attr_list_entry *e =
+				(const struct attr_list_entry *)(al + p);
+			u16 elen = le16_to_cpu(e->length);
+
+			if (elen < 26 || (elen & 7) || p + elen > size)
+				return -EIO;
+			if (le32_to_cpu(e->type) == le32_to_cpu(type) &&
+			    e->name_length == name_len &&
+			    (name_len == 0 ||
+			     (e->name_offset >= 26 &&
+			      e->name_offset + name_len * 2 <= elen &&
+			      !memcmp(al + p + e->name_offset, name,
+				      name_len * 2)))) {
+				if (n >= max)
+					return -ENOSPC;
+				mrefs[n] = le64_to_cpu(e->mft_reference);
+				lowest_vcns[n] = le64_to_cpu(e->lowest_vcn);
+				n++;
+			}
+			p += elen;
+		}
+	}
+	return n ? n : -ENOENT;
+}
+
+/*
+ * Map the MFT record holding one $MFT-attribute segment: record 0
+ * through the $MFT inode, an extent record through
+ * map_extent_mft_record. @ni_out receives the inode whose record is
+ * mapped (the $MFT inode itself for record 0, the extent inode
+ * otherwise). Unmap with unmap_mft_seg_record().
+ */
+static struct mft_record *map_mft_seg_record(struct ntfs_volume *vol,
+					     u64 mref, struct ntfs_inode **ni_out)
+{
+	if (MREF(mref) == 0) {
+		*ni_out = NTFS_I(vol->mft_ino);
+		return map_mft_record(*ni_out);
+	}
+	return map_extent_mft_record(NTFS_I(vol->mft_ino), mref, ni_out);
+}
+
+static void unmap_mft_seg_record(struct ntfs_volume *vol, u64 mref,
+				 struct ntfs_inode *ni)
+{
+	if (MREF(mref) == 0)
+		unmap_mft_record(NTFS_I(vol->mft_ino));
+	else
+		unmap_extent_mft_record(ni);
+}
+
+/*
+ * Snapshot every segment of $MFT's attribute (@type, @name/@name_len)
+ * into @snaps (at most @max, in lowest_vcn order). Returns the segment
+ * count or a negative errno. Each segment lives in its own record (as
+ * the $ATTRIBUTE_LIST assigns it), so snapshot_mft_attr's first-match
+ * scan finds the right attribute in that record. A segment that
+ * cannot be resolved, mapped or snapshotted fails the whole
+ * snapshot: the transaction aborts to unjournaled, as for any
+ * undescribable mutation.
+ */
+static int snapshot_mft_attr_segs(struct ntfs_volume *vol, __le32 type,
+				  const __le16 *name, u8 name_len,
+				  struct mft_attr_snapshot *snaps, int max)
+{
+	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n, i, err = 0;
+
+	n = resolve_mft_attr_segs(vol, type, name, name_len, mrefs,
+				  lowest_vcns, max);
+	if (n <= 0)
+		return n ? n : -ENOENT;
+	for (i = 0; i < n; i++) {
+		struct ntfs_inode *ni = NULL;
+		struct mft_record *m = map_mft_seg_record(vol, mrefs[i], &ni);
+
+		if (IS_ERR(m)) {
+			err = PTR_ERR(m);
+			break;
+		}
+		if (MREF(mrefs[i]) != 0 &&
+		    le16_to_cpu(m->sequence_number) != MSEQNO(mrefs[i])) {
+			unmap_mft_seg_record(vol, mrefs[i], ni);
+			err = -EIO;
+			break;
+		}
+		snaps[i].pairs = NULL;
+		err = snapshot_mft_attr(m, type, name, name_len,
+					lowest_vcns[i], &snaps[i]);
+		unmap_mft_seg_record(vol, mrefs[i], ni);
+		if (err)
+			break;
+		snaps[i].mft_no = MREF(mrefs[i]);
+		snaps[i].lowest_vcn = lowest_vcns[i];
+	}
+	if (err) {
+		while (i-- > 0)
+			free_snapshot(&snaps[i]);
+		return err;
+	}
+	return n;
+}
+
+
 int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 			      struct ntfs_journal_txn **out)
 {
@@ -401,8 +568,16 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 		return -ENOMEM;
 	jt->vol = vol;
 	jt->t = NULL;
-	jt->snap_data.pairs = NULL;
-	jt->snap_bmp.pairs = NULL;
+	jt->n_data = 0;
+	jt->n_bmp = 0;
+	{
+		int i;
+
+		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++) {
+			jt->snap_data[i].pairs = NULL;
+			jt->snap_bmp[i].pairs = NULL;
+		}
+	}
 	jt->snap_ok = false;
 	jt->reparse_mft_no = 0;
 	mutex_lock(&vol->log_txn_lock);
@@ -419,30 +594,40 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	 * is held, so the flush is WAL-safe. */
 	ntfs_journal_maybe_flush_log(vol);
 	/*
-	 * Snapshot record 0's $DATA and $BITMAP before the allocation:
+	 * Snapshot $MFT's $DATA and $BITMAP before the allocation:
 	 * ntfs_mft_record_alloc extends $MFT (sizes, and the runs when
 	 * the allocation itself grows) and the $MFT bitmap (its sizes
 	 * every 8 records), and the log must describe the change from
 	 * these values to the post-alloc ones. A snapshot failure is a
 	 * begin failure: the create proceeds unjournaled rather than
-	 * half-journaled. Record 0 is mapped only for the copy.
+	 * half-journaled. One snapshot per segment, in lowest_vcn
+	 * order (round 55): past the first $MFT extent $BITMAP lives
+	 * in an extent record and $DATA's pairs split across segments,
+	 * so a record-0-only snapshot cannot describe them. Each
+	 * segment's record is mapped only for the copy.
 	 */
 	{
-		struct mft_record *m0 = map_mft_record(NTFS_I(vol->mft_ino));
+		int nd = snapshot_mft_attr_segs(vol, AT_DATA, NULL, 0,
+						jt->snap_data,
+						NTFS_JOURNAL_MAX_MFT_SEGS);
 
-		if (IS_ERR(m0))
-			err = PTR_ERR(m0);
+		if (nd < 0)
+			err = nd;
 		else {
-			err = snapshot_mft_attr(m0, AT_DATA, NULL, 0, &jt->snap_data);
-			if (!err)
-				err = snapshot_mft_attr(m0, AT_BITMAP, NULL, 0,
-							&jt->snap_bmp);
-			unmap_mft_record(NTFS_I(vol->mft_ino));
+			int nb;
+
+			jt->n_data = nd;
+			nb = snapshot_mft_attr_segs(vol, AT_BITMAP, NULL, 0,
+						    jt->snap_bmp,
+						    NTFS_JOURNAL_MAX_MFT_SEGS);
+			if (nb < 0)
+				err = nb;
+			else
+				jt->n_bmp = nb;
 		}
 	}
 	if (err) {
-		free_snapshot(&jt->snap_data);
-		free_snapshot(&jt->snap_bmp);
+		free_mft_snapshots(jt);
 		(void)ntfs_log_txn_abort(jt->t);
 		mutex_unlock(&vol->log_txn_lock);
 		kfree(jt);
@@ -459,8 +644,7 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 	if (!t)
 		return;
 	(void)ntfs_log_txn_abort(t->t);
-	free_snapshot(&t->snap_data);
-	free_snapshot(&t->snap_bmp);
+	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
 	kfree(t);
@@ -532,8 +716,7 @@ int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 		 * skip check is this record's MR_LSN. */
 		stamp_reparse_mft_lsn(t->vol, t->reparse_mft_no, last_lsn);
 	}
-	free_snapshot(&t->snap_data);
-	free_snapshot(&t->snap_bmp);
+	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
 	kfree(t);
@@ -1130,30 +1313,51 @@ int ntfs_journal_create_bitmap(struct ntfs_journal_txn *t,
 }
 
 /*
- * Stage one record-0 attribute's extension: the mapping pairs first
- * (redo order is extend the runs, then the sizes that name them),
- * then the sizes. The records target the $MFT:$DATA open attribute —
- * the record is addressed through $MFT:$DATA's runs — and select the
- * attribute inside record 0 by its offset (roff): that is how a
+ * Stage one $MFT-attribute segment's extension: the mapping pairs
+ * first (redo order is extend the runs, then the sizes that name
+ * them), then the sizes — but the sizes only for the first segment
+ * (lowest_vcn 0): the whole-attribute sizes live in the first
+ * segment's header, and continuation headers carry 0. The records
+ * target the $MFT:$DATA open attribute — the record is addressed
+ * through $MFT:$DATA's runs — and select the attribute inside its
+ * own record by its offset (roff): that is how a
  * SetNewAttributeSizes for $MFT:$BITMAP is expressed, since the
  * replay's H1 check requires the target to be $MFT:$DATA. The
- * pairs/sizes the log carries are the live bytes read from record 0,
- * never reconstructed.
+ * pairs/sizes the log carries are the live bytes read from the
+ * segment's record, never reconstructed. The segment must still be
+ * where the snapshot found it (same record, same lowest VCN), or
+ * the transaction aborts to unjournaled.
  */
-static int stage_mft_attr(struct ntfs_journal_txn *t,
-			  const struct mft_record *m0, __le32 type,
-			  const struct mft_attr_snapshot *snap,
-			  u64 vcn, u16 cluster_off, u64 page_lcn)
+static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
+			      const struct mft_attr_snapshot *snap, u64 mref)
 {
+	struct ntfs_inode *ni = NULL;
+	struct mft_record *m;
 	const struct attr_record *a;
-	u16 off = 0, pairs_off;
+	u64 vcn, page_lcn;
+	u16 cluster_off, off = 0, pairs_off;
 	u32 len;
 	u64 alloc, valid, data, total;
 	int err;
 
-	a = find_attr(m0, type, NULL, 0, &off);
-	if (!a || !a->non_resident)
+	if (MREF(mref) != snap->mft_no)
 		return -ENOENT;
+	m = map_mft_seg_record(t->vol, mref, &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = -EIO;
+	if (MREF(mref) != 0 &&
+	    le16_to_cpu(m->sequence_number) != MSEQNO(mref))
+		goto out;
+	a = find_attr(m, type, NULL, 0, &off);
+	if (!a || !a->non_resident) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (le64_to_cpu(a->data.non_resident.lowest_vcn) != snap->lowest_vcn) {
+		err = -ENOENT;
+		goto out;
+	}
 	len = le32_to_cpu(a->length);
 	pairs_off = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
 	/* The create path extends $MFT $DATA/$BITMAP by allocation, never
@@ -1163,10 +1367,20 @@ static int stage_mft_attr(struct ntfs_journal_txn *t,
 	 * attribute. */
 	if (off != snap->attr_off || pairs_off != snap->pairs_off ||
 	    le16_to_cpu(a->flags) != snap->flags ||
-	    le16_to_cpu(a->name_offset) != snap->name_off)
-		return -ENOENT;
-	if (pairs_off >= len)
-		return -EIO;
+	    le16_to_cpu(a->name_offset) != snap->name_off) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (pairs_off >= len) {
+		err = -EIO;
+		goto out;
+	}
+	/* The segment's own record coordinates: the log record is
+	 * addressed through $MFT:$DATA's runs, and the roff selects
+	 * the attribute inside this record. */
+	err = mft_coords(t->vol, snap->mft_no, &vcn, &cluster_off, &page_lcn);
+	if (err)
+		goto out;
 	if (len - pairs_off != snap->pairs_len ||
 	    memcmp((const u8 *)a + pairs_off, snap->pairs,
 		   snap->pairs_len) != 0) {
@@ -1178,25 +1392,64 @@ static int stage_mft_attr(struct ntfs_journal_txn *t,
 			snap->flags, snap->name_off, snap->pairs_off,
 			snap->pairs, snap->pairs_len);
 		if (err)
-			return err;
+			goto out;
 	}
-	alloc = le64_to_cpu(a->data.non_resident.allocated_size);
-	valid = le64_to_cpu(a->data.non_resident.initialized_size);
-	data = le64_to_cpu(a->data.non_resident.data_size);
-	/* Same rule as the snapshot: compressed_size exists only
-	 * when the pairs start after it (pairs_off >= 0x48). A
-	 * short-form attribute's offset 0x40 is the pairs, and
-	 * reading it as a size would stage a spurious sizes record
-	 * on every create (the snapshot reads 0, this reads the
-	 * pairs bytes). */
-	total = pairs_off >= 0x48 ?
-		le64_to_cpu(a->data.non_resident.compressed_size) : 0;
-	if (alloc != snap->alloc || valid != snap->valid ||
-	    data != snap->data || total != snap->total) {
-		err = ntfs_log_txn_set_attr_sizes(
-			t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
-			page_lcn, off, alloc, valid, data, total,
-			snap->alloc, snap->valid, snap->data, snap->total);
+	/* Sizes live in the first segment's header only (round 55):
+	 * continuation headers carry 0, so a sizes record for one
+	 * would log 0s and the replay would zero $MFT's sizes. */
+	if (snap->lowest_vcn == 0) {
+		alloc = le64_to_cpu(a->data.non_resident.allocated_size);
+		valid = le64_to_cpu(a->data.non_resident.initialized_size);
+		data = le64_to_cpu(a->data.non_resident.data_size);
+		/* Same rule as the snapshot: compressed_size exists only
+		 * when the pairs start after it (pairs_off >= 0x48). A
+		 * short-form attribute's offset 0x40 is the pairs, and
+		 * reading it as a size would stage a spurious sizes record
+		 * on every create (the snapshot reads 0, this reads the
+		 * pairs bytes). */
+		total = pairs_off >= 0x48 ?
+			le64_to_cpu(a->data.non_resident.compressed_size) : 0;
+		if (alloc != snap->alloc || valid != snap->valid ||
+		    data != snap->data || total != snap->total) {
+			err = ntfs_log_txn_set_attr_sizes(
+				t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
+				page_lcn, off, alloc, valid, data, total,
+				snap->alloc, snap->valid, snap->data, snap->total);
+			if (err)
+				goto out;
+		}
+	}
+	err = 0;
+out:
+	unmap_mft_seg_record(t->vol, mref, ni);
+	return err;
+}
+
+/*
+ * Stage one $MFT attribute's extension, all segments: re-resolve
+ * the live segments and stage each against its snapshot. The
+ * segment set must be unchanged since begin (same count, same
+ * record and lowest VCN per segment) — a segment appearing,
+ * vanishing or moving mid-transaction aborts to unjournaled
+ * rather than staging from a stale snapshot.
+ */
+static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
+			  const struct mft_attr_snapshot *snaps, int n_snaps)
+{
+	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_live, i, err = 0;
+
+	n_live = resolve_mft_attr_segs(t->vol, type, NULL, 0, mrefs,
+				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
+	if (n_live <= 0)
+		return n_live ? n_live : -ENOENT;
+	if (n_live != n_snaps)
+		return -ENOENT;
+	for (i = 0; i < n_live; i++) {
+		if (lowest_vcns[i] != snaps[i].lowest_vcn)
+			return -ENOENT;
+		err = stage_mft_attr_seg(t, type, &snaps[i], mrefs[i]);
 		if (err)
 			return err;
 	}
@@ -1225,48 +1478,71 @@ static int stage_bitmap_range_txn(struct ntfs_volume *vol,
  * crash hits. A no-op when $MFT did not extend (no run reaches
  * past the snapshot's cluster count). The extension is an append
  * by allocation, never a hole, so the new clusters are exactly
- * the runs at or past the snapshot's cluster count.
+ * the runs at or past the snapshot's cluster count. Every live
+ * $DATA segment is scanned (round 55): past the first $MFT extent
+ * the new clusters may be in a later segment's pairs. The run
+ * VCNs decompress to absolute values (each segment's pairs start
+ * at its lowest_vcn), so the comparison against the snapshot's
+ * cluster count is unchanged per segment.
  */
-static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t,
-				      const struct mft_record *m0)
+static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 {
-	const struct attr_record *a;
-	struct runlist_element *rl = NULL;
-	size_t count = 0, i;
+	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
 	u64 old_clusters;
-	u16 off = 0;
-	int err = 0;
+	int n_live, i, err = 0;
 
-	a = find_attr(m0, AT_DATA, NULL, 0, &off);
-	if (!a || !a->non_resident)
+	n_live = resolve_mft_attr_segs(t->vol, AT_DATA, NULL, 0, mrefs,
+				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
+	if (n_live <= 0)
+		return n_live ? n_live : -ENOENT;
+	if (n_live != t->n_data)
 		return -ENOENT;
-	old_clusters = t->snap_data.alloc >> t->vol->cluster_size_bits;
-	rl = ntfs_mapping_pairs_decompress(t->vol, a, NULL, &count);
-	if (IS_ERR(rl))
-		return PTR_ERR(rl);
-	for (i = 0; i < count && !err; i++) {
-		s64 vcn = rl[i].vcn, lcn = rl[i].lcn, len = rl[i].length;
-		s64 new_start, new_len;
+	old_clusters = t->snap_data[0].alloc >> t->vol->cluster_size_bits;
+	for (i = 0; i < n_live && !err; i++) {
+		struct ntfs_inode *ni = NULL;
+		struct mft_record *m;
+		const struct attr_record *a;
+		struct runlist_element *rl = NULL;
+		size_t count = 0, j;
+		u16 off = 0;
 
-		if (lcn < 0 || len <= 0)
-			continue;	/* hole or terminator */
-		if (vcn + len <= (s64)old_clusters)
-			continue;	/* entirely pre-extension */
-		new_start = vcn < (s64)old_clusters ? (s64)old_clusters : vcn;
-		new_len = vcn + len - new_start;
-		err = stage_bitmap_range_txn(t->vol, t->t,
-					     (u64)(lcn + (new_start - vcn)),
-					     (u64)new_len, true);
+		if (MREF(mrefs[i]) != t->snap_data[i].mft_no ||
+		    lowest_vcns[i] != t->snap_data[i].lowest_vcn)
+			return -ENOENT;
+		m = map_mft_seg_record(t->vol, mrefs[i], &ni);
+		if (IS_ERR(m))
+			return PTR_ERR(m);
+		a = find_attr(m, AT_DATA, NULL, 0, &off);
+		if (!a || !a->non_resident) {
+			unmap_mft_seg_record(t->vol, mrefs[i], ni);
+			return -ENOENT;
+		}
+		rl = ntfs_mapping_pairs_decompress(t->vol, a, NULL, &count);
+		unmap_mft_seg_record(t->vol, mrefs[i], ni);
+		if (IS_ERR(rl))
+			return PTR_ERR(rl);
+		for (j = 0; j < count && !err; j++) {
+			s64 vcn = rl[j].vcn, lcn = rl[j].lcn, len = rl[j].length;
+			s64 new_start, new_len;
+
+			if (lcn < 0 || len <= 0)
+				continue;	/* hole or terminator */
+			if (vcn + len <= (s64)old_clusters)
+				continue;	/* entirely pre-extension */
+			new_start = vcn < (s64)old_clusters ? (s64)old_clusters : vcn;
+			new_len = vcn + len - new_start;
+			err = stage_bitmap_range_txn(t->vol, t->t,
+						     (u64)(lcn + (new_start - vcn)),
+						     (u64)new_len, true);
+		}
+		kfree(rl);
 	}
-	kfree(rl);
 	return err;
 }
 
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 {
-	struct mft_record *m0;
-	u64 vcn, page_lcn;
-	u16 cluster_off;
 	int err;
 
 	if (!t || !t->snap_ok)
@@ -1275,29 +1551,23 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 * Record 0's MR_LSN is not stamped by the commit (only the new
 	 * record and the parent are): the sizes/pairs records are
 	 * idempotent (absolute sizes, whole pairs), and the replay's
-	 * apply stamps record 0's MR_LSN itself, so a second replay
-	 * skips them. A concurrent unjournaled operation (e.g. mkdir)
-	 * extending $MFT inside the begin→staging window would be
-	 * folded into these records: redo stays correct, but undo
-	 * would restore the pre-mkdir sizes — it needs a simultaneous
-	 * crash in a microscopic window, the same class as the
-	 * documented $SI mtime gap, and the log_txn_lock serialises
-	 * all journaled creates against each other.
+	 * apply stamps each touched record's MR_LSN itself, so a
+	 * second replay skips them. A concurrent unjournaled operation
+	 * (e.g. mkdir) extending $MFT inside the begin→staging window
+	 * would be folded into these records: redo stays correct, but
+	 * undo would restore the pre-mkdir sizes — it needs a
+	 * simultaneous crash in a microscopic window, the same class
+	 * as the documented $SI mtime gap, and the log_txn_lock
+	 * serialises all journaled creates against each other. Past
+	 * the first $MFT extent the transaction touches the extent
+	 * records too (round 55): the replay stamps each one's MR_LSN
+	 * as it applies, exactly as it stamps record 0's.
 	 */
-	err = mft_coords(t->vol, 0, &vcn, &cluster_off, &page_lcn);
-	if (err)
-		return err;
-	m0 = map_mft_record(NTFS_I(t->vol->mft_ino));
-	if (IS_ERR(m0))
-		return -ENOENT;
-	err = stage_mft_attr(t, m0, AT_DATA, &t->snap_data,
-			     vcn, cluster_off, page_lcn);
+	err = stage_mft_attr(t, AT_DATA, t->snap_data, t->n_data);
 	if (!err)
-		err = stage_mft_attr(t, m0, AT_BITMAP, &t->snap_bmp,
-				     vcn, cluster_off, page_lcn);
+		err = stage_mft_attr(t, AT_BITMAP, t->snap_bmp, t->n_bmp);
 	if (!err)
-		err = stage_mft_extension_bitmap(t, m0);
-	unmap_mft_record(NTFS_I(t->vol->mft_ino));
+		err = stage_mft_extension_bitmap(t);
 	return err;
 }
 
@@ -2098,7 +2368,7 @@ static int truncate_snapshot(struct ntfs_volume *vol,
 	m = map_mft_record(ni);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
-	err = snapshot_mft_attr(m, AT_DATA, NULL, 0, &t->snap);
+	err = snapshot_mft_attr(m, AT_DATA, NULL, 0, (u64)-1, &t->snap);
 	if (!err) {
 		/* Snapshot the $STANDARD_INFORMATION flags too: a
 		 * resize that flips the file sparse changes them, and
@@ -3406,7 +3676,7 @@ static int stage_secure_sds(struct ntfs_journal_setattr *st,
 		return -ENOENT;
 	if (off != st->sd_sds_snap.attr_off)
 		return -ENOENT;
-	err = snapshot_mft_attr(sec_mrec, AT_DATA, sds_name, 4, &new_snap);
+	err = snapshot_mft_attr(sec_mrec, AT_DATA, sds_name, 4, (u64)-1, &new_snap);
 	if (err)
 		return err;
 	/* A header change (flags, name or pairs offset moved) is not
@@ -3789,7 +4059,7 @@ static int sd_snapshot(struct ntfs_volume *vol,
 	m = map_mft_record(sec_ni);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
-	err = snapshot_mft_attr(m, AT_DATA, sds_name, 4, &st->sd_sds_snap);
+	err = snapshot_mft_attr(m, AT_DATA, sds_name, 4, (u64)-1, &st->sd_sds_snap);
 	unmap_mft_record(sec_ni);
 	if (err)
 		return err;
@@ -4025,7 +4295,7 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 		xt->ads_old_len = alen;
 		if (a->non_resident) {
 			err = snapshot_mft_attr(m, AT_DATA, uname, ulen,
-						&xt->ads_snap);
+						(u64)-1, &xt->ads_snap);
 			if (err)
 				goto out_unmap;
 			xt->old_rl = ntfs_mapping_pairs_decompress(
@@ -4278,7 +4548,7 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		if (ads_off != xt->ads_attr_off)
 			return -ENOENT;
 		err = snapshot_mft_attr(mrec, AT_DATA, xt->uname,
-					xt->ulen, &new_snap);
+					xt->ulen, (u64)-1, &new_snap);
 		if (err) {
 			return err;
 		}
@@ -4869,7 +5139,7 @@ static int cwrite_snapshot(struct ntfs_volume *vol,
 	m = map_mft_record(ni);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
-	err = snapshot_mft_attr(m, AT_DATA, NULL, 0, &t->snap);
+	err = snapshot_mft_attr(m, AT_DATA, NULL, 0, (u64)-1, &t->snap);
 	if (!err) {
 		const struct attr_record *si;
 		u16 si_off = 0;

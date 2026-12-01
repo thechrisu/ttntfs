@@ -145,20 +145,46 @@ logic; the mapping itself still uses the tested helpers
   then `$BITMAP` segments, then the extension bitmap over the live
   `$DATA` segments.
 
-## §5. Replay: no changes
+## §5. Replay: the runs-refresh must cover extent segments (corrected)
 
-The replay already handles extent targets. `oa_load`
-(`core/logfile/logfile_replay.c`) walks record 0's attributes, then
-the `$ATTRIBUTE_LIST` via `read_attr_value` (which handles a
-non-resident list), and `oa_load_extent` unions every matching
-segment's runs into `oa->runs` — so H1 checks the logged LCNs against
-the union of all segments, and an extent record at any VCN resolves.
-The apply path is record-agnostic (`mft_no = vbo / rs`,
-`ovl_get_mft(r, mft_no, ...)`, `attr = rec + roff`). The
-`is_mft_data` runs-refresh correctly keys on `mft_no == 0`: a pairs
-record targeting segment 1 (record 2986) does not refresh `$MFT`'s
-runs, because it does not rewrite `$MFT:$DATA` itself — only record
-0's `$DATA` does.
+The replay already handles extent targets for loading and applying:
+`oa_load` walks record 0's attributes, then the `$ATTRIBUTE_LIST` via
+`read_attr_value` (which handles a non-resident list), and
+`oa_load_extent` unions every matching segment's runs into `oa->runs`
+— so H1 checks the logged LCNs against the union of all segments,
+and an extent record at any VCN resolves. The apply path is
+record-agnostic (`mft_no = vbo / rs`, `ovl_get_mft(r, mft_no, ...)`,
+`attr = rec + roff`).
+
+But the runs-refresh (round 53) did NOT handle extent segments, and
+that was a real replay bug this round exposed: `is_mft_data` keyed on
+`mft_no == 0`, so a pairs record updating a `$MFT:$DATA` continuation
+segment in an extent record never refreshed `oa->runs` or the image's
+run list, and the write-back of a record in the extension failed
+`-ENOENT` (record 3292 at `$MFT` VCN 823, unmappable — the image's
+runs still ended at the old size). A `$MFT:$DATA` continuation segment
+in an extent record IS `$MFT:$DATA`'s runs; only another file's `$DATA`
+(e.g. record 40's, logged against the `$MFT:$DATA` handle because MFT
+ops are) must not refresh them. The fix:
+
+- `struct open_attr` gains a segment list (`seg_mft[]/seg_vcn[]`,
+  cap 32), populated by `oa_load` from record 0's own matching
+  attributes and from every `$ATTRIBUTE_LIST` extent entry.
+- `is_mft_data` is now: the attribute is an unnamed `$DATA` AND
+  `(mft_no, lowest_vcn)` is in that list. Record 0's `$DATA`
+  (0, 0) still qualifies; an extent segment (29, 807) now qualifies;
+  another file's `$DATA` (40, 0) does not.
+- The refresh rebuilds the union instead of replacing it: the old
+  code set `oa->runs = tmp.runs` (the updated segment's runs alone),
+  which would drop the other segments' VCNs. `oa_rebuild_runs`
+  re-decodes every segment's pairs from the overlay records and
+  unions them, then `update_mft_runs` refreshes the image's run list
+  with the union.
+
+The design doc's first version said "Replay: no changes" and that
+`is_mft_data` "correctly keys on `mft_no == 0`" — both wrong, corrected
+by the test's replay leg (see §9). The original §5 text is superseded
+by this section.
 
 ## §6. Crash safety
 
@@ -176,9 +202,10 @@ skips them. A torn volume is detected by the existing validation
 
 - D1 (replay does NOT clear `VOLUME_IS_DIRTY`) is untouched: this
   round adds no flag handling.
-- The runs-refresh (round 53) only fires for `mft_no == 0` `$DATA`
-  pairs records (§5); continuation pairs records target other records
-  and correctly do not refresh.
+- The runs-refresh (round 53) now fires for any `$MFT:$DATA` segment,
+  record 0 or an extent record (§5); a continuation pairs record
+  targeting an extent record refreshes the union, while another
+  file's `$DATA` correctly does not.
 - The `$Bitmap` `SetBits` for the extension (§2) is the round-53 leg-C
   mechanism extended to split `$DATA`; without it the leg-C proof
   would regress on a split `$MFT`.
@@ -196,23 +223,53 @@ the snapshot is a best-effort read and the staging compare is the
 guard against a concurrent unjournaled move (the documented
 microscopic window in `ntfs_journal_create_mft_sizes`).
 
-## §9. Test plan
+## §9. Test plan (as run)
 
 - `test_journal`, new `test_create_journaled_past_mft_extent`: grow
-  the round-51 fixture to the first `$MFT` extent (same recipe), do a
-  create, snapshot, walk the log. Assert the walk contains the create
-  transaction's `$MFT` sizes records (the create is journaled, not
-  merely successful — the round-51 test only asserted success). Then
-  force an `$MFT` extension past the split (creates until `$MFT:$DATA`
-  gains a run) and assert the walk contains an `UpdateMappingPairs`
-  targeting the extent record holding the last `$DATA` segment, with
-  the new pairs. Replay the snapshot and assert the creates are
-  present, `$MFT` sizes agree with its runs, and `ntfsck -n` is clean.
-  Negative controls: with the resolve helper forced to record-0-only,
-  the same test shows the create unjournaled (no `$MFT` records in the
-  walk) and the probe's `journal begin failed (-2)` warnings; with the
-  pairs staging reverted, the extension test's replay leaves `$MFT`
-  sizes disagreeing with its runs.
+  the round-51 fixture to the first `$MFT` extent (same recipe:
+  3000 x 8 KiB files, delete every other, empty creates until the
+  `$ATTRIBUTE_LIST` is non-resident), then cleanly unmount and
+  remount (see the remount note below), then mkdir + create — no
+  sync — until a record number reaches 8 past the old `$MFT` end
+  (two clusters, so new clusters are actually allocated and the
+  last `$DATA` segment's pairs change; stopping at the first record
+  past the end only grows the data size inside already-allocated
+  clusters and stages no pairs). Assert the walk contains an
+  `UpdateMappingPairs` targeting a record past record 0
+  (`target_vcn != 0`): the extension staged the `$DATA` segment's
+  pairs into the extent record. No `SetNewAttributeSizes` targeting
+  an extent record is asserted: `$DATA`'s sizes live in record 0
+  and the `$BITMAP`'s sizes do not change on a routine extension
+  (the bitmap already covers 3328 records here). Then sync (flushes
+  the `$MFT` pages, including the grown list), one more create in
+  the extending subdirectory with no sync after it, snapshot, replay
+  the snapshot copy and assert the replay redoes that create
+  (`records_redone > 0`), both files are present, and `ntfsck -n`
+  is clean.
+  Negative controls (run, both fail as expected): (a) `journal.c`
+  reverted to the pre-fix blob — every create past the extent is
+  unjournaled (the `$BITMAP` snapshot fails: it lives in the extent
+  record), the walk holds no `$MFT` records at all (pairs 0, sizes
+  0), the replay redoes nothing and the post-sync file is missing
+  (4 failures); (b) only the pairs staging reverted — the walk holds
+  sizes but no pairs (pairs 0, sizes 10), the replay fails `-ENOENT`
+  part-way (it cannot write records in the extension: the sizes say
+  `$MFT` is bigger but the runs were never refreshed), and the
+  existing `test_create_journaled` log-sequence assertions fail too
+  (39 records, want 40 — the pairs record is missing).
+  Remount note: the growth phase stages `$MFT` `$DATA` sizes records
+  while the list is still resident (`$DATA` at 0x130); the list going
+  non-resident then moves `$DATA` to 0xe0, so those pre-shift records
+  carry a stale record offset and the replay refuses them
+  (`SetNewAttributeSizes: inconsistent`) — record 0's `MR_LSN` is
+  never stamped by the driver, so nothing tells the replay they are
+  already applied. That is a separate replay gap (follow-up, §10),
+  not this round's snapshot fix; the clean remount checkpoints the
+  growth log away so the test's replay exercises only this fix.
+  The crash-during-list-growth case — no sync between the extension
+  and the crash, so the on-disk list is shorter than the log's
+  record offsets — is NOT covered: it needs the list growth itself
+  journaled (follow-up, §10).
 - `test_crash`: one cut-point sweep for the create-past-extent
   (round-51/53 pattern) if it fits the round cheaply; the journal +
   replay evidence above is the required bar, the sweep is the
@@ -220,7 +277,7 @@ microscopic window in `ntfs_journal_create_mft_sizes`).
 - Counts to state in the commit message: `test_journal`, `test_alloc`
   (round-51 extent test still green), `test_mount` leg C still green.
 
-## §10. Out of scope
+## §10. Out of scope / follow-ups
 
 - A2 (mapping-pairs wide-LCN bug) and A3 (allocator 2-cluster hole)
   — separate sweep items, not this round.
@@ -230,4 +287,25 @@ microscopic window in `ntfs_journal_create_mft_sizes`).
   handles it (the snapshot loops segments for both attributes), but no
   fixture is built for it: `$BITMAP` is small and single-segment in
   practice.
+- Stale record offsets after a record-0 layout shift (found by this
+  round's test, not fixed here): the growth phase stages `$MFT` `$DATA`
+  sizes records while the `$ATTRIBUTE_LIST` is resident (`$DATA` at
+  0x130); the list going non-resident moves `$DATA` to 0xe0, and the
+  replay refuses the pre-shift sizes records because record 0's
+  `MR_LSN` is never stamped by the driver, so nothing tells the
+  replay they are already applied. Fix candidates: stamp `MR_LSN` on
+  flush, or re-resolve the attribute by type in the replay instead of
+  trusting `roff`. Needs its own design.
+- Crash during `$ATTRIBUTE_LIST` growth (found by this round's test,
+  not fixed here): no sync between the extension and the crash leaves
+  the on-disk list shorter than the log's record offsets, so the
+  replay refuses the sizes records. Needs the list growth itself
+  journaled (resident list via `UpdateResidentValue`; non-resident
+  list has no log op for its data clusters — needs a design).
+- A `$MFT:$DATA` segment created mid-replay is not in the segment
+  list (populated at `oa_load` time), so its pairs update would not
+  refresh the runs. The test extends an existing segment, so it does
+  not hit this; a transaction that creates a brand-new segment
+  mid-replay needs the list updated (or the segment inferred from a
+  lowest_vcn that extends the union contiguously).
 - The spill-create journaling gap (round 53 §9) — unrelated.

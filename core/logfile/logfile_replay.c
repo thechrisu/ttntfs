@@ -39,6 +39,14 @@ struct run {
 	uint64_t vcn, lcn, len;	/* lcn == SPARSE_LCN for holes */
 };
 
+/* Cap on the $MFT:$DATA segment records an open attribute tracks
+ * (round 55): one entry per segment record holding the attribute.
+ * $MFT:$DATA rarely exceeds a handful of segments (each record
+ * holds ~900 bytes of pairs); past the cap the extra segments are
+ * simply not recorded, and the pairs-refresh check falls back to
+ * the base record only for them. */
+#define OA_MAX_SEGS 32
+
 struct open_attr {
 	bool loaded, failed;
 	bool in_extent;		/* some runs came from an $ATTRIBUTE_LIST extent */
@@ -53,6 +61,15 @@ struct open_attr {
 	uint32_t nruns, cap_runs;
 	struct run *ovr;	/* per-vcn overrides from the dirty page table */
 	uint32_t novr, cap_ovr;
+	/* Segment records holding this attribute (round 55): the base
+	 * record plus every $ATTRIBUTE_LIST extent record, with the
+	 * segment's lowest VCN. The pairs-refresh check uses it to
+	 * tell a $MFT:$DATA continuation segment in an extent record
+	 * (whose pairs ARE $MFT:$DATA's runs) from another file's
+	 * $DATA (whose pairs are not). */
+	uint64_t seg_mft[OA_MAX_SEGS];
+	uint64_t seg_vcn[OA_MAX_SEGS];
+	uint32_t nseg;
 };
 
 struct replay {
@@ -650,6 +667,75 @@ static int oa_load_extent(struct replay *r, struct open_attr *oa, const uint8_t 
 	return decode_mapping_pairs(oa, attr + mpo, alen - mpo, lf_get64(attr + AT_LOWEST_VCN));
 }
 
+/* Record one segment record holding this attribute (round 55).
+ * No-op past the cap or for a duplicate. Only non-resident
+ * attributes have runs, so only those are recorded. */
+static void oa_record_seg(struct open_attr *oa, uint64_t mft_no, uint64_t lowest_vcn)
+{
+	uint32_t i;
+
+	for (i = 0; i < oa->nseg; i++)
+		if (oa->seg_mft[i] == mft_no && oa->seg_vcn[i] == lowest_vcn)
+			return;
+	if (oa->nseg >= OA_MAX_SEGS)
+		return;
+	oa->seg_mft[oa->nseg] = mft_no;
+	oa->seg_vcn[oa->nseg] = lowest_vcn;
+	oa->nseg++;
+}
+
+/* Is (mft_no, lowest_vcn) a segment of this open attribute? */
+static bool oa_seg_contains(const struct open_attr *oa, uint64_t mft_no, uint64_t lowest_vcn)
+{
+	uint32_t i;
+
+	for (i = 0; i < oa->nseg; i++)
+		if (oa->seg_mft[i] == mft_no && oa->seg_vcn[i] == lowest_vcn)
+			return true;
+	return false;
+}
+
+/* Rebuild an open attribute's run union from the overlay records of
+ * its segments (round 55): after a pairs update to one segment, the
+ * union is all segments' runs together, not the updated segment's
+ * runs alone — replacing it with one segment's runs would drop the
+ * other segments' VCNs and unmap their records. Reads each segment
+ * record from the overlay (so it sees pairs already applied by
+ * earlier records of this replay) and re-decodes its pairs. */
+static int oa_rebuild_runs(struct replay *r, struct open_attr *oa)
+{
+	uint32_t i;
+
+	free(oa->runs);
+	oa->runs = NULL;
+	oa->nruns = 0;
+	oa->cap_runs = 0;
+	for (i = 0; i < oa->nseg; i++) {
+		struct ovl_mft *m;
+		uint32_t eo;
+		int err = ovl_get_mft(r, oa->seg_mft[i], false, &m);
+
+		if (err)
+			return err;
+		if (m->bad || !check_file_record(r, m->rec))
+			return -EINVAL;
+		for (eo = lf_get16(m->rec + MR_ATTRS_OFFSET);
+		     lf_get32(m->rec + eo + AT_TYPE) != ATTR_TYPE_END;
+		     eo += lf_get32(m->rec + eo + AT_LENGTH)) {
+			const uint8_t *attr = m->rec + eo;
+
+			if (attr_matches(attr, oa->type, oa->name, oa->name_len) &&
+			    attr[AT_NON_RESIDENT] &&
+			    lf_get64(attr + AT_LOWEST_VCN) == oa->seg_vcn[i]) {
+				err = oa_load_extent(r, oa, attr);
+				if (err)
+					return err;
+			}
+		}
+	}
+	return 0;
+}
+
 /* Read the whole value of a resident-or-nonresident attribute in @rec. */
 static int read_attr_value(struct replay *r, const uint8_t *attr, uint8_t **out, uint32_t *len)
 {
@@ -752,6 +838,8 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 				oa->failed = true;
 				return err;
 			}
+			if (attr[AT_NON_RESIDENT])
+				oa_record_seg(oa, oa->mft_no, lf_get64(attr + AT_LOWEST_VCN));
 		}
 	}
 	if (attr_list) {
@@ -795,6 +883,7 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 							oa->failed = true;
 							return err;
 						}
+						oa_record_seg(oa, ref_no, lvcn);
 					}
 				}
 			}
@@ -1195,22 +1284,33 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			memmove(attr + poff, pairs, pairs_len);
 			/* Recompute highest_vcn from the new mapping pairs.
 			 * Then refresh the cached runs — but only when this
-			 * op rewrites $MFT:$DATA itself (record 0's unnamed
-			 * $DATA). The oa in this branch is always $MFT:$DATA
-			 * (H1), yet the op may target another record's
-			 * attribute (e.g. record 40's $DATA, logged against
-			 * the $MFT:$DATA handle because MFT ops are); those
-			 * pairs must never touch $MFT:$DATA's runs. Without
-			 * the refresh, a $MFT extension staged by an earlier
-			 * record in the same transaction is invisible to the
-			 * records that follow it, and the replay refuses the
-			 * volume (round 53). */
+			 * op rewrites a segment of $MFT:$DATA itself. The oa
+			 * in this branch is always $MFT:$DATA (H1), yet the
+			 * op may target another record's attribute (e.g.
+			 * record 40's $DATA, logged against the $MFT:$DATA
+			 * handle because MFT ops are); those pairs must never
+			 * touch $MFT:$DATA's runs. The segment list tells
+			 * them apart: a $MFT:$DATA continuation segment in
+			 * an extent record (round 55) IS $MFT:$DATA's runs
+			 * and must refresh them, while another file's $DATA
+			 * is not in the list. The old mft_no == 0 test
+			 * missed the extent segments, so a $MFT extension
+			 * past the split left the image's run list at the
+			 * old size and the write-back of a record in the
+			 * extension failed -ENOENT. The refresh rebuilds the
+			 * union from all segments' overlay records: replacing
+			 * it with the updated segment's runs alone would drop
+			 * the other segments' VCNs. Without the refresh, a
+			 * $MFT extension staged by an earlier record in the
+			 * same transaction is invisible to the records that
+			 * follow it, and the replay refuses the volume
+			 * (round 53). */
 			{
 				struct open_attr tmp;
 				uint16_t mpo = lf_get16(attr + AT_MAPPING_PAIRS_OFFSET);
-				bool is_mft_data = (mft_no == 0 &&
-						    lf_get32(attr + AT_TYPE) == ATTR_TYPE_DATA &&
-						    !attr[AT_NAME_LENGTH]);
+				bool is_mft_data = (lf_get32(attr + AT_TYPE) == ATTR_TYPE_DATA &&
+						    !attr[AT_NAME_LENGTH] &&
+						    oa_seg_contains(oa, mft_no, lf_get64(attr + AT_LOWEST_VCN)));
 				memset(&tmp, 0, sizeof(tmp));
 				if (decode_mapping_pairs(&tmp, attr + mpo, nsize - mpo, lf_get64(attr + AT_LOWEST_VCN))) {
 					free(tmp.runs);
@@ -1223,10 +1323,9 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 					free(tmp.runs);
 					break;
 				}
-				free(oa->runs);
-				oa->runs = tmp.runs;
-				oa->nruns = tmp.nruns;
-				oa->cap_runs = tmp.cap_runs;
+				free(tmp.runs);
+				if (oa_rebuild_runs(r, oa))
+					return INCOHERENT(r, "UpdateMappingPairs: cannot rebuild $MFT runs");
 				/* The image's own run list must follow: it is
 				 * what maps MFT record numbers to disk offsets
 				 * for the write-back, and it still describes

@@ -23,6 +23,24 @@
  *                        ntfsck -n is clean afterwards. A second
  *                        replay of the same dirty snapshot redoes the
  *                        same zero records: replay is idempotent.
+ *   create_journaled_past_mft_extent
+ *                        round 55: the round-51 fixture grown until
+ *                        $MFT's $ATTRIBUTE_LIST is non-resident
+ *                        (past the first $MFT extent, $BITMAP in an
+ *                        extent record and $DATA's pairs split
+ *                        across segments), then a create that extends
+ *                        $MFT past the split. The walk holds an
+ *                        UpdateMappingPairs targeting a record past
+ *                        record 0 — the extension staged the $DATA
+ *                        segment's pairs into the extent record —
+ *                        and replaying the crash snapshot (a
+ *                        post-sync create, no sync after it) redoes
+ *                        that create and leaves both files present
+ *                        and ntfsck -n clean. Without the fix every
+ *                        create past the extent is unjournaled and
+ *                        the walk holds no such record. The
+ *                        crash-during-list-growth case is a
+ *                        follow-up, not covered here.
  *   flush_notify_retires_dirty_pages
  *                        a sync flushes the $MFT folios and the bitmap
  *                        folio, the flush notification retires the
@@ -1082,6 +1100,19 @@ static int read_mft0_data_attr(const char *path, uint16_t *off_out,
 	ntfs_image_apply(&img, &ap);
 	err = ap.read_mft_record(ap.ctx, 0, buf);
 	if (!err) {
+		/* The apply path reads raw disk bytes: the sector tails
+		 * still hold the USA sequence number, so a field that
+		 * straddles a sector boundary (here the $BITMAP length
+		 * at 508-511) reads the sequence, not its real bytes.
+		 * Apply the fixup first, as the driver and ntfsck do. */
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (!err) {
 		uint16_t off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
 		uint32_t used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
 			((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
@@ -1119,6 +1150,173 @@ static int read_mft0_data_attr(const char *path, uint16_t *off_out,
 		}
 	}
 	free(buf);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Read record 0's $ATTRIBUTE_LIST from the image at @path: 1 when it
+ * is non-resident (past the first $MFT extent), 0 when resident,
+ * -ENOENT when record 0 has no $ATTRIBUTE_LIST yet (no extent), -EIO
+ * on a corrupt record. Follows read_mft0_data_attr's pattern. */
+static int mft_attrlist_nonresident(const char *path)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint8_t *buf;
+	int err, ret = -ENOENT;
+
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	buf = malloc(img.mft_record_size);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_img;
+	}
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, 0, buf);
+	if (!err) {
+		/* The apply path reads raw disk bytes: the sector tails
+		 * still hold the USA sequence number, so a field that
+		 * straddles a sector boundary (here the $BITMAP length
+		 * at 508-511) reads the sequence, not its real bytes.
+		 * Apply the fixup first, as the driver and ntfsck do. */
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (!err) {
+		uint16_t off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
+		uint32_t used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
+			((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
+
+		/* Scan cleanly: ret stays -ENOENT (no list yet) unless
+		 * the list is found; only a malformed record is -EIO. */
+		err = 0;
+		while (off + 8 <= used) {
+			uint32_t type = (uint32_t)buf[off] |
+				((uint32_t)buf[off + 1] << 8) |
+				((uint32_t)buf[off + 2] << 16) |
+				((uint32_t)buf[off + 3] << 24);
+			uint32_t len = (uint32_t)buf[off + 4] |
+				((uint32_t)buf[off + 5] << 8) |
+				((uint32_t)buf[off + 6] << 16) |
+				((uint32_t)buf[off + 7] << 24);
+
+			if (type == 0xffffffff)
+				break;	/* end marker: list absent */
+			if (len < 8 || off + len > used) {
+				err = -EIO;
+				break;
+			}
+			/* Unnamed $ATTRIBUTE_LIST: type 0x20, name_length 0. */
+			if (type == 0x20 && buf[off + 9] == 0) {
+				ret = buf[off + 8] ? 1 : 0;
+				break;
+			}
+			off += (uint16_t)len;
+		}
+	}
+	free(buf);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err ? err : ret;
+}
+
+/* What the extent walk saw: SetNewAttributeSizes / UpdateMappingPairs
+ * counts, and whether any of each targets a record past record 0
+ * (target_vcn != 0 — record 0 sits at VCN 0 of $MFT:$DATA). Unlike
+ * rec_seen this counts every record in the log, with no 256-record
+ * cap: the growth phase writes thousands of transactions, and the
+ * extending create's records are at the tail. */
+struct ext_seen {
+	int sizes_count;
+	int pairs_count;
+	int sizes_extent;
+	int pairs_extent;
+	uint64_t sizes_extent_vcn;
+	uint16_t sizes_extent_roff;
+	uint64_t pairs_extent_vcn;
+	uint16_t pairs_extent_roff;
+};
+
+static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
+{
+	struct ext_seen *s = ctx;
+
+	if (r->record_type != LFS_RECORD_TYPE_CLIENT)
+		return 0;
+	if (r->redo_op == LOP_SetNewAttributeSizes) {
+		s->sizes_count++;
+		if (r->target_vcn != 0 && !s->sizes_extent) {
+			s->sizes_extent = 1;
+			s->sizes_extent_vcn = r->target_vcn;
+			s->sizes_extent_roff = r->record_off;
+		}
+	}
+	if (r->redo_op == LOP_UpdateMappingPairs) {
+		s->pairs_count++;
+		if (r->target_vcn != 0 && !s->pairs_extent) {
+			s->pairs_extent = 1;
+			s->pairs_extent_vcn = r->target_vcn;
+			s->pairs_extent_roff = r->record_off;
+		}
+	}
+	return 0;
+}
+
+/* Walk the log of the image at @path (read-only) with collect_ext_rec.
+ * Mirrors walk_log's open/walk, from the oldest LSN. */
+static int walk_log_ext(const char *path, struct ext_seen *s)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_io log_io;
+	struct ntfs_log_geometry geom;
+	ntfs_logfile_t *log = NULL;
+	int err;
+
+	memset(s, 0, sizeof(*s));
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_log_io(&img, &log_io);
+	ntfs_image_geometry(&img, &geom);
+	err = ntfs_logfile_open(&log_io, &geom, &log);
+	if (err)
+		goto out_img;
+	{
+		struct ntfs_logfile_info info;
+
+		ntfs_logfile_get_info(log, &info);
+		err = ntfs_logfile_walk(log, info.oldest_lsn, collect_ext_rec, s);
+	}
+	ntfs_logfile_close(log);
 out_img:
 	ntfs_image_close(&img);
 out_dev:
@@ -1803,6 +2001,294 @@ out:
 	unlink(snap);
 	unlink(snap1);
 	unlink(snap2);
+}
+
+/* ---- 1a. create past the first $MFT extent (round 55) -------------------
+ *
+ * The journal snapshot was record-0-only: once $MFT grew its first
+ * extent (round 51), $BITMAP lived in an extent record and $DATA's
+ * pairs split across segments, so the snapshot could not find them
+ * and every later create's begin failed -ENOENT — the create went
+ * ahead unjournaled. Round 55 makes the snapshot follow the
+ * $ATTRIBUTE_LIST and stage each segment in its own record.
+ *
+ * The test grows the round-51 fixture (3000 x 8 KiB files, delete
+ * every other one, then empty creates) until $MFT's $ATTRIBUTE_LIST
+ * is non-resident, then cleanly unmounts and remounts (the growth
+ * log's pre-shift sizes records — staged while the list was
+ * resident, $DATA at 0x130 — carry a stale record offset once the
+ * list goes non-resident and $DATA moves to 0xe0, and the replay
+ * refuses them because record 0's MR_LSN is never stamped; a
+ * separate replay gap, follow-up), then mkdirs + creates — no sync
+ * — until a create's record number reaches the old $MFT end, which
+ * is the create that extends $MFT past the split. The walk must
+ * then hold an UpdateMappingPairs targeting a record past record 0
+ * (target_vcn != 0): the extension staged the $DATA segment's
+ * pairs into the extent record. (No SetNewAttributeSizes targets
+ * an extent record here: $DATA's sizes live in record 0 and the
+ * $BITMAP's sizes do not change — the bitmap already covers 3328
+ * records.) A sync then flushes the $MFT pages, including the
+ * $ATTRIBUTE_LIST the extension grew, and one more create (no sync
+ * after it) leaves a crash snapshot whose replay must redo that
+ * create and leave both files present and ntfsck -n clean. Without
+ * the fix the extending create is unjournaled and the walk holds
+ * no record with target_vcn != 0. The crash-during-list-growth
+ * case — no sync between the extension and the crash, so the
+ * on-disk list is shorter than the log's record offsets — is NOT
+ * covered here: it needs the list growth itself journaled
+ * (follow-up).
+ */
+static void test_create_journaled_past_mft_extent(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ext_seen es;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char name[32], sub[32], ext_sub[32];
+	int err = 0, i, nfiles = 0, list_state = -1, grew = 0;
+	uint64_t mft_recs = 0, ino = 0;
+	uint16_t off = 0;
+	uint64_t alloc = 0, data = 0;
+	uint32_t rec_size = 0;
+
+	printf("test_create_journaled_past_mft_extent\n");
+	scratch_path(orig, sizeof(orig), "xorig");
+	scratch_path(snap, sizeof(snap), "xsnap");
+	scratch_path(snap1, sizeof(snap1), "xsnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_create_journaled_past_mft_extent: mkntfs unavailable\n");
+		return;
+	}
+	ext_sub[0] = '\0';
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* 3000 x 8 KiB data files, then delete every other one: the
+	 * holes fragment $MFT $DATA once the MFT zone is exhausted
+	 * (round-51 fixture, test_mft_extent_stays_writable). */
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nfiles++;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Grow $MFT with empty files until its $ATTRIBUTE_LIST is
+	 * non-resident (list_state == 1): past the first $MFT extent. */
+	list_state = mft_attrlist_nonresident(orig);
+	while (list_state != 1 && nfiles < 8000) {
+		for (i = 0; i < 100 && nfiles < 8000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		/* -ENOENT means no list yet (no extent): keep growing.
+		 * Any other error is a real failure. */
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	/* Clean unmount + remount: checkpoints the growth log away.
+	 * The growth phase staged $MFT $DATA sizes records while
+	 * the list was still resident ($DATA at 0x130); the list
+	 * going non-resident then moved $DATA to 0xe0, so those
+	 * pre-shift records carry a stale record offset and the
+	 * replay — record 0's MR_LSN is never stamped by the driver,
+	 * so nothing tells it they are already applied — refuses
+	 * them (SetNewAttributeSizes: inconsistent). That is a
+	 * separate replay gap (follow-up: stamp MR_LSN on flush, or
+	 * re-resolve the attribute by type), not this round's
+	 * snapshot fix. The remount starts a fresh log whose records
+	 * are all staged against the current (non-resident-list)
+	 * layout, so the replay below exercises only this fix. */
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	vol = NULL;
+	ntfs_bdev_close(dev);
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	/* $MFT's record count at the split: a create whose record
+	 * number reaches it extends $MFT. */
+	CHECK_EQ(read_mft0_data_attr(orig, &off, &alloc, &data, &rec_size), 0);
+	if (!rec_size)
+		goto out_umount;
+	mft_recs = data / rec_size;
+	CHECK(mft_recs > 0);
+	if (!mft_recs)
+		goto out_umount;
+	/* Past the extent: mkdir + create, no sync, until a record
+	 * number reaches 8 past the old $MFT end — that is two
+	 * clusters (4 records each) past the split, so $MFT has
+	 * allocated new clusters and the last $DATA segment's pairs
+	 * have actually changed. Stopping at the first record past
+	 * the end is not enough: the data size can grow inside
+	 * already-allocated clusters, which stages sizes but no
+	 * pairs and touches no extent record. Each mkdir goes in the
+	 * root and each create in its own fresh subdirectory, so
+	 * both stay journaled (a create in the root, or in a
+	 * subdirectory grown past its $INDEX_ROOT, lands in an
+	 * $INDEX_ALLOCATION and goes unjournaled). No sync runs
+	 * here, so the snapshot below is a crash state: the log
+	 * records are on disk (commit flushes them) while the $MFT
+	 * pages are still dirty in memory. ext_sub is the
+	 * subdirectory of the first crossing create. */
+	for (i = 0; i < 3000 && !grew; i++) {
+		snprintf(sub, sizeof(sub), "x%05d", i);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		ino = ntfs_inode_number(d);
+		if (ino >= mft_recs && ext_sub[0] == '\0')
+			snprintf(ext_sub, sizeof(ext_sub), "%s", sub);
+		if (ino >= mft_recs + 8)
+			grew = 1;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ino = ntfs_inode_number(f);
+		if (ino >= mft_recs && ext_sub[0] == '\0')
+			snprintf(ext_sub, sizeof(ext_sub), "%s", sub);
+		if (ino >= mft_recs + 8)
+			grew = 1;
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(grew, "no create extended $MFT past the split in 3000 tries");
+	if (!grew)
+		goto out_umount;
+	/* Sync: flush the $MFT pages, including the $ATTRIBUTE_LIST
+	 * the extension grew. A crash before that flush leaves the
+	 * replay unable to apply the extension records — the log's
+	 * record offsets are computed against the grown list, but the
+	 * on-disk record 0 still has the shorter one, so the
+	 * SetNewAttributeSizes check fails (follow-up: journal the
+	 * list growth itself). With the list flushed, the replay
+	 * applies the extension records against the layout they were
+	 * staged for. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* One more journaled create in the extending subdirectory,
+	 * no sync after it: its records are on disk (commit flushes
+	 * them) while its $MFT record is still dirty in memory, so
+	 * the snapshot below is a crash state for it and the replay
+	 * must redo it. It allocates from the free records the
+	 * extension just added, so it extends nothing and grows no
+	 * list. Re-acquire the subdirectory first: the loop put it. */
+	err = ntfs_lookup(root, ext_sub, &d);
+	if (err == 0) {
+		err = ntfs_create(d, "g.txt", 0100644, &f);
+		if (!err) {
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_umount;
+	/* Crash snapshot: copy while still mounted, before any sync
+	 * flushes g.txt's $MFT record. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (!grew) {
+		unlink(orig);
+		unlink(snap);
+		unlink(snap1);
+		return;
+	}
+
+	/* The extension was journaled into the extent records: the
+	 * walk holds pairs and sizes records targeting a record past
+	 * record 0. Pre-fix the extending create is unjournaled and
+	 * no record in the log targets past record 0. */
+	CHECK_EQ(walk_log_ext(snap, &es), 0);
+	CHECK(es.sizes_count >= 1);
+	/* Only the pairs assertion is extent-targeted: the $DATA
+	 * segment's pairs live in the extent record, so a $MFT
+	 * extension that allocates new clusters stages an
+	 * UpdateMappingPairs there. The $BITMAP's sizes live in the
+	 * extent record too, but they do not change on a routine
+	 * extension — the bitmap already covers 3328 records here,
+	 * so allocating a few more records grows no sizes — and
+	 * $DATA's sizes live in record 0. A SetNewAttributeSizes
+	 * targeting an extent record only appears when the $BITMAP
+	 * itself grows, which this test does not force. */
+	CHECK_MSG(es.pairs_extent,
+		  "no UpdateMappingPairs targets past record 0 (pairs %d, sizes %d)",
+		  es.pairs_count, es.sizes_count);
+
+	/* Replay the crash snapshot: g.txt's create redoes from the
+	 * log, the extending file is present, and the volume is clean
+	 * — $MFT's sizes agree with its runs. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap1, ext_sub, "f.txt"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, ext_sub, "g.txt"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
 }
 
 /* ---- 1b. the flush notification retires dirty pages ----------------------
@@ -9918,6 +10404,7 @@ int main(void)
 	tool_paths();
 	ntfs_set_logger(quiet_logger, NULL);
 	test_create_journaled();
+	test_create_journaled_past_mft_extent();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_mkdir_in_root_journaled();

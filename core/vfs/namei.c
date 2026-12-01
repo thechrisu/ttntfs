@@ -378,6 +378,8 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * snapshot cannot find an attribute that moved out of record 0
 	 * (find_attr, journal.c), so every later create's begin fails
 	 * -ENOENT, and the first such failure remounted the volume.
+	 * Fixed in round 55: the snapshot now follows the
+	 * $ATTRIBUTE_LIST and stages each segment in its own record.
 	 * The same warning-not-error rule applies to the other six
 	 * journal-begin sites (unlink, rename, setattr, compressed
 	 * write, set/remove xattr).

@@ -338,11 +338,14 @@ stages after each mutation, and commits after
 `ntfs_index_add_filename`; `err_out` aborts first, before
 the rollback writes (the gate must be down before they run).
 A stage failure of `-ENOENT` means the sub-mutation cannot be
-described in the log — the attribute went to an extent, the
-index entry went to an `$INDEX_ALLOCATION` block — and is
-**not** a create failure: `journal_stage` aborts the
+described in the log — the attribute went to an extent the snapshot
+does not cover, the index entry went to an `$INDEX_ALLOCATION` block
+— and is **not** a create failure: `journal_stage` aborts the
 transaction and the create proceeds unjournaled, exactly as
-the driver did before Phase 2. The mkntfs/Windows volume root
+the driver did before Phase 2. (`$MFT` `$DATA`/`$BITMAP` moving to
+an extent record is covered since round 55 — the snapshot follows
+the `$ATTRIBUTE_LIST` per segment — so it no longer aborts a
+create.) The mkntfs/Windows volume root
 already has an `$INDEX_ALLOCATION` block and its END entry
 points down at it, so a create in the root is always
 unjournaled on such images; a create in a driver-made
@@ -484,13 +487,20 @@ when its sizes grow (every 8 records). New builders
 `ntfs_log_txn_set_attr_sizes` /
 `ntfs_log_txn_update_mapping_pairs` in
 `core/logfile/logfile_write.c`; `ntfs_journal_create_begin`
-snapshots record 0's `$DATA` and `$BITMAP` before the allocation
-and `ntfs_journal_create_mft_sizes` stages after it
+snapshots `$DATA` and `$BITMAP` before the allocation — per segment,
+following the `$ATTRIBUTE_LIST` into extent records (round 55; before
+that it snapshotted record 0 only, so once `$MFT` split every create
+past the extent went unjournaled) — and
+`ntfs_journal_create_mft_sizes` stages after it
 (`core/vfs/journal.c`, `core/vfs/namei.c`); a snapshot failure or
 an unreadable/moved attribute aborts to unjournaled, never fails
 the create. The sizes record is idempotent (absolute sizes) and
-the replay apply stamps record 0's `MR_LSN` itself, so record 0
-needs no commit-time stamp. The sweep exposed a second bug in
+the replay apply stamps each touched record's `MR_LSN` itself, so
+record 0 needs no commit-time stamp. The replay's runs-refresh
+(round 53) covers `$MFT:$DATA` segments in extent records too
+(round 55: it keyed on `mft_no == 0` only, so a pairs update to a
+continuation segment never refreshed the image's run list and the
+write-back of a record in the extension failed `-ENOENT`). The sweep exposed a second bug in
 the same work: for a short-form attribute (the `$MFT` `$DATA` is
 one — pairs at 0x40, length exactly 0x48) offset 0x40 IS the
 mapping pairs, not a `compressed_size` field, so logging the
