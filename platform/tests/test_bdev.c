@@ -324,7 +324,20 @@ static void test_work(void)
 	}
 }
 
-struct waiter_arg { wait_queue_head_t *q; int *flag; long worst_us; int iters; };
+struct waiter_arg {
+	wait_queue_head_t *q;
+	int *flag;
+	int *gen;		/* generation handshake: waiter stores i+1 on entry */
+	long worst_us;
+	int iters;
+	long *lat;		/* per-iteration wake-up latency, us */
+};
+
+static int cmp_long(const void *a, const void *b)
+{
+	long x = *(const long *)a, y = *(const long *)b;
+	return (x > y) - (x < y);
+}
 
 static void *waiter_main(void *arg)
 {
@@ -334,6 +347,9 @@ static void *waiter_main(void *arg)
 	for (i = 0; i < w->iters; i++) {
 		struct timespec t0, t1;
 		long us;
+		/* Tell the setter we are (about to be) parked in wait_event
+		 * for iteration i, so it stamps t0 only once we are waiting. */
+		__atomic_store_n(w->gen, i + 1, __ATOMIC_SEQ_CST);
 		wait_event(*w->q, __atomic_load_n(w->flag, __ATOMIC_SEQ_CST) >= i + 1);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		/* the setter stamps t0 just before wake_up */
@@ -341,30 +357,94 @@ static void *waiter_main(void *arg)
 		us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
 		if (us > w->worst_us)
 			w->worst_us = us;
+		w->lat[i] = us;
 	}
 	return NULL;
 }
 
 /* A state change followed by wake_up() must be seen promptly (the poll
  * fallback is 100 ms; a lost wake-up would show as ~100 ms latencies). */
+/* A state change followed by wake_up() must be seen promptly (the poll
+ * fallback is 100 ms; a lost wake-up would show as ~100 ms latencies).
+ *
+ * The assertion is statistical, not worst-case, on purpose. The old check
+ * (worst latency over 2000 iterations < 50 ms) flaked under host load:
+ * the waiter thread can be descheduled for 50+ ms after the broadcast,
+ * which is a scheduling delay, not a lost wake-up, and worst-of-2000
+ * means one delayed iteration failed the whole test (rounds 48/50/52/53;
+ * measured worst ~64 ms at load ~5, median 22 us). A lost wake-up is
+ * systematic, scheduling noise is sporadic, so the test asserts on the
+ * shape of the distribution instead:
+ *   - median latency < 5 ms (measured 12 us unloaded, 22 us loaded;
+ *     a lost wake-up gives a median of ~50-100 ms), and
+ *   - fewer than 1% of samples in the 90-110 ms poll band (measured 0
+ *     loaded and unloaded; a lost wake-up lands ~2000 there).
+ * The generation handshake is what makes the median meaningful: without
+ * it the setter races ahead (50 us/iteration) while a waiter stuck in a
+ * 100 ms poll timeout falls behind, so most iterations return
+ * immediately with the flag already set and a stubbed wake_up() is
+ * nearly invisible (measured median 54-93 us, worst 53 ms). With the
+ * handshake the setter stamps t0 only once the waiter has entered
+ * wait_event for that iteration, so every iteration exercises the
+ * wake-up path and a stubbed wake_up() fails decisively. The waiter's
+ * window between storing the generation and entering the timed wait is
+ * covered by wait_event's mutex protocol (the broadcast cannot slip
+ * between the condition check and the wait; worst case the waiter sees
+ * the flag already set and returns immediately, a ~0 us sample). The
+ * setter's park-wait is bounded at 100 ms per iteration: if the waiter
+ * is severely descheduled the setter proceeds anyway and that sample is
+ * just an unparked one, which the median absorbs. */
 static void test_wait(void)
 {
 	wait_queue_head_t q;
 	int flag = 0, i;
-	struct { struct waiter_arg a; struct timespec t0; } w;
+	struct { struct waiter_arg a; struct timespec t0; int gen; } w;
+	static long lat[2000];
+	long sorted[2000];
+	long median, p90, p99, poll_band = 0;
+	struct timespec park_start, now, yield_ts = { 0, 50000 }; /* 50 us */
 	pthread_t th;
 
 	init_waitqueue_head(&q);
-	w.a.q = &q; w.a.flag = &flag; w.a.worst_us = 0; w.a.iters = 2000;
+	w.a.q = &q; w.a.flag = &flag; w.a.gen = &w.gen; w.a.worst_us = 0;
+	w.a.iters = 2000; w.a.lat = lat;
+	w.gen = 0;
 	pthread_create(&th, NULL, waiter_main, &w.a);
 	for (i = 0; i < w.a.iters; i++) {
 		usleep(50);
+		/* Wait until the waiter has entered wait_event for this
+		 * iteration (bounded: a descheduled waiter must not stall
+		 * the setter forever). */
+		clock_gettime(CLOCK_MONOTONIC, &park_start);
+		while (__atomic_load_n(&w.gen, __ATOMIC_SEQ_CST) < i + 1) {
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if ((now.tv_sec - park_start.tv_sec) * 1000000L +
+			    (now.tv_nsec - park_start.tv_nsec) / 1000 > 100000)
+				break;
+			/* Polite spin: nanosleep, not sched_yield() — sched.h
+			 * is not in the macOS SDK the darwin stage uses. */
+			nanosleep(&yield_ts, NULL);
+		}
 		clock_gettime(CLOCK_MONOTONIC, &w.t0);
 		__atomic_store_n(&flag, i + 1, __ATOMIC_SEQ_CST);
 		wake_up(&q);
 	}
 	pthread_join(th, NULL);
-	CHECK(w.a.worst_us < 50000);
+	memcpy(sorted, lat, sizeof(sorted));
+	qsort(sorted, 2000, sizeof(long), cmp_long);
+	median = sorted[1000];
+	p90 = sorted[1800];
+	p99 = sorted[1980];
+	for (i = 0; i < 2000; i++)
+		if (lat[i] >= 90000 && lat[i] <= 110000)
+			poll_band++;
+	if (median >= 5000 || poll_band >= 20)
+		fprintf(stderr,
+			"test_wait: wake-up latency suspect: median=%ld us "
+			"p90=%ld p99=%ld worst=%ld poll-band[90-110ms]=%ld/2000\n",
+			median, p90, p99, w.a.worst_us, poll_band);
+	CHECK(median < 5000);
+	CHECK(poll_band < 20);
 	destroy_waitqueue_head(&q);
 }
 
