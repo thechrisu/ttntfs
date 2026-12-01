@@ -271,6 +271,108 @@ static bool page_is_subsequent(const ntfs_logfile_t *log, const uint8_t *page, u
 }
 
 /*
+ * Data length of the record ending at @end_lsn on @page (file offset
+ * @vbo, sequence @seq), by chaining record headers from data_off. The
+ * chain also validates the page: every header's THIS_LSN must match the
+ * LSN computed from its offset, and the chain must land exactly on the
+ * record ending at @end_lsn. A spanning record that runs past the page
+ * (or any incoherence) rejects the page.
+ */
+static int page_record_len(const ntfs_logfile_t *log, const uint8_t *page, uint32_t vbo,
+			   uint64_t seq, uint64_t end_lsn, uint32_t *len_out)
+{
+	uint32_t off = log->data_off;
+
+	while (off + log->record_header_len <= log->page_size) {
+		uint64_t lsn = lfs_vbo_to_lsn(log, vbo + off, seq);
+		uint32_t dlen = lf_get32(page + off + LR_CLIENT_DATA_LENGTH);
+		uint32_t end = LF_ALIGN8(off + log->record_header_len + dlen);
+
+		if (lf_get64(page + off + LR_THIS_LSN) != lsn)
+			return -EINVAL;
+		if (end > log->page_size)
+			return -EINVAL;
+		if (lsn == end_lsn) {
+			*len_out = dlen;
+			return 0;
+		}
+		if (end <= off)
+			return -EINVAL;
+		off = end;
+	}
+	return -EINVAL;
+}
+
+/*
+ * Reader wart (JOURNAL-DESIGN.md §3.7): the scan stopped at its very
+ * first page, a torn page the restart area points at, so last_lsn still
+ * claims the torn record. Walk backward from that page to the last
+ * record end on a validated page and truncate the log there, so the
+ * walk and the replay proceed from the last good state. Returns 0 on a
+ * truncation, -ENOENT when no valid truncation point exists (the caller
+ * then leaves last_lsn alone and the walk refuses as before) or -ENOMEM.
+ *
+ * Each candidate page must read clean (fixups intact), be RCRD, and
+ * carry the sequence expected at its position (the torn page's
+ * expected_seq, or one less across the first_page wrap); it must carry
+ * a record end whose LSN lies in [oldest, current). Pages with no
+ * record end (a spanning record's middle pages) and torn pages are
+ * stepped past — stepping back is always safe (an older consistent
+ * state), just more lossy. No tail copy is consulted here: the forward
+ * scan is the only place copies are validated.
+ */
+static int truncate_before_first_page(ntfs_logfile_t *log, uint32_t stop_cur, uint64_t expected_seq)
+{
+	uint8_t *page;
+	uint32_t vbo = stop_cur, max_pages;
+	uint64_t seq = expected_seq;
+	int steps = 0, err;
+
+	page = malloc(log->page_size);
+	if (!page)
+		return -ENOMEM;
+	max_pages = (log->l_size - log->first_page) >> log->page_bits;
+	for (;;) {
+		bool torn = false;
+		uint64_t end_lsn;
+		uint32_t end_len;
+
+		/* Step to the previous page in file order. */
+		if (vbo == log->first_page) {
+			vbo = log->l_size - log->page_size;
+			seq--;
+		} else {
+			vbo -= log->page_size;
+		}
+		if (++steps > (int)max_pages)
+			break;
+		err = lfs_read_page(log, vbo, page, &torn);
+		if (err || torn)
+			continue;
+		if (!page_is_rcrd(page))
+			continue;
+		if (lfs_lsn_seq(log, lf_get64(page + PG_LAST_LSN)) != seq)
+			continue;
+		if (!(lf_get32(page + PG_FLAGS) & LFS_PAGE_LOG_RECORD_END))
+			continue;
+		end_lsn = lf_get64(page + PG_LAST_END_LSN);
+		if (!end_lsn || end_lsn >= log->current_lsn || end_lsn < log->oldest_lsn)
+			continue;
+		if (page_record_len(log, page, vbo, seq, end_lsn, &end_len) != 0)
+			continue;
+		log->last_lsn = end_lsn;
+		if (log->ra)
+			lf_put32(log->ra + RA_LAST_LSN_DATA_LENGTH, end_len);
+		lfs_msg(log, 2, "tail scan: truncated at torn first page @%u, last_lsn 0x%llx",
+			stop_cur, (unsigned long long)end_lsn);
+		free(page);
+		return 0;
+	}
+	free(page);
+	return -ENOENT;
+}
+
+/*
  * Walk forward from next_page validating sequence continuity and
  * multi-page transfer bookkeeping, extending last_lsn as pages are
  * confirmed (fslog.c last_log_lsn()). A tail copy of the page being
@@ -462,6 +564,21 @@ int lfs_tail_scan(ntfs_logfile_t *log)
 					 stop_cur);
 			goto out;
 		}
+	}
+	/*
+	 * Reader wart (JOURNAL-DESIGN.md §3.7): the scan stopped at its
+	 * very first page — a torn page the restart area points at — so
+	 * last_lsn still claims the torn record and the walk would fail
+	 * -EINVAL reading it. Truncate the log at the last record end
+	 * before that page instead. A failed truncation (no valid point)
+	 * leaves last_lsn alone and the walk refuses as before; the
+	 * return value is deliberately ignored.
+	 */
+	if (!err && stop_cur && !pages_seen) {
+		uint32_t lsn_page = lfs_lsn_to_vbo(log, log->current_lsn) & ~log->page_mask;
+
+		if (stop_cur == lsn_page)
+			(void)truncate_before_first_page(log, stop_cur, expected_seq);
 	}
 	lfs_msg(log, 2, "tail scan: last_lsn 0x%llx (restart area had 0x%llx), next page @%u%s, %d override(s)",
 		(unsigned long long)log->last_lsn, (unsigned long long)log->current_lsn,

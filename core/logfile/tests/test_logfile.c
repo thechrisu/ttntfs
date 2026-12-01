@@ -2935,6 +2935,130 @@ static void test_writer_torn_tail(void)
 	free(buf);
 }
 
+/* Reader wart (JOURNAL-DESIGN.md §3.7, sweep B7): the tail scan stops
+ * at its very first page — a torn page the restart area points at —
+ * and last_lsn stays at the restart area's value, so the walk fails
+ * -EINVAL instead of truncating the log at that page. Unlike
+ * test_tail_copy_and_torn's torn page, whose restart area lags it, this
+ * log's restart area points AT the torn record, and there is no tail
+ * copy for the page. The walk and the replay must proceed from the
+ * last good record, and the writer must append after it. */
+static void test_reader_wart_first_page_torn(void)
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	struct ntfs_logfile_info info;
+	struct rec_list l;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint8_t c1[512], p1[64];
+	uint32_t n1, last_page;
+	uint64_t start, restart_lsn, last, prev, nlsn;
+	unsigned i;
+
+	printf("test_reader_wart_first_page_torn\n");
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	restart_lsn = lb_checkpoint(&b, start, 0, 0, 0, 0, 0, 0);
+	for (i = 0; i < 3; i++)
+		last = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	prev = last;
+	lb_next_page(&b);
+	last = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	last_page = b.page;
+	/* Restart area points at the last record: the tail page is its
+	 * page, and there is no tail copy for it. */
+	lb_restart(&b, last, b.last_len, start, restart_lsn, 0, false);
+	lb_protect(&b);
+	b.buf[last_page + 512 - 2] ^= 0xff;	/* sector 0 tail mismatch */
+	m.buf = b.buf; m.size = LSIZE; m.writes = 0;
+	log = open_log(&m, &io);
+	memset(&l, 0, sizeof(l));
+	CHECK_EQ(ntfs_logfile_walk(log, 0, collect, &l), 0);
+	ntfs_logfile_get_info(log, &info);
+	CHECK_EQ(info.last_lsn, prev);
+	CHECK_EQ(l.n, 5);
+	if (l.n == 5)
+		CHECK_EQ(l.lsn[l.n - 1], prev);
+	/* The replay proceeds from the last good state too. */
+	vol_init(&v);
+	vol_apply(&v, &ap);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK(!res.needs_chkdsk);
+	free(v.disk);
+	/* The writer appends after the truncated point, on the torn page
+	 * started fresh, and the new record survives a reopen. */
+	CHECK_EQ(ntfs_log_writer_open(log, &w), 0);
+	for (i = 0; i < 64; i++)
+		p1[i] = (uint8_t)(0x11 + i);
+	n1 = build_noop(c1, p1, sizeof(p1));
+	CHECK_EQ(ntfs_log_writer_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c1, n1, &nlsn), 0);
+	CHECK_EQ(ntfs_log_writer_sync(w), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+	log = open_log(&m, &io);
+	memset(&l, 0, sizeof(l));
+	CHECK_EQ(ntfs_logfile_walk(log, 0, collect, &l), 0);
+	ntfs_logfile_get_info(log, &info);
+	CHECK_EQ(info.last_lsn, nlsn);
+	CHECK_EQ(l.n, 6);
+	if (l.n == 6)
+		CHECK_EQ(l.lsn[l.n - 1], nlsn);
+	ntfs_logfile_close(log);
+	free(b.buf);
+}
+
+/* Spanning-record variant of the wart: the page before the torn page
+ * carries no record end (the record spanning pages 2-3 ends on the torn
+ * page), so the truncation steps back two pages to the last end on
+ * page 1. */
+static void test_reader_wart_first_page_torn_spanning(void)
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	struct ntfs_logfile_info info;
+	struct rec_list l;
+	uint64_t start, restart_lsn, last, prev;
+	uint32_t last_page;
+	uint8_t big[5000];
+	unsigned i;
+
+	printf("test_reader_wart_first_page_torn_spanning\n");
+	for (i = 0; i < sizeof(big); i++)
+		big[i] = (uint8_t)(i & 0xff);
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	restart_lsn = lb_checkpoint(&b, start, 0, 0, 0, 0, 0, 0);
+	for (i = 0; i < 3; i++)
+		last = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	prev = last;
+	lb_next_page(&b);
+	/* Spanning record: starts on page 2, ends on page 3. */
+	(void)lb_append(&b, LFS_RECORD_TYPE_CLIENT, 0x18, 0, big, sizeof(big));
+	last = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	last_page = b.page;
+	lb_restart(&b, last, b.last_len, start, restart_lsn, 0, false);
+	lb_protect(&b);
+	b.buf[last_page + 512 - 2] ^= 0xff;	/* sector 0 tail mismatch */
+	m.buf = b.buf; m.size = LSIZE; m.writes = 0;
+	log = open_log(&m, &io);
+	memset(&l, 0, sizeof(l));
+	CHECK_EQ(ntfs_logfile_walk(log, 0, collect, &l), 0);
+	ntfs_logfile_get_info(log, &info);
+	CHECK_EQ(info.last_lsn, prev);
+	CHECK_EQ(l.n, 5);
+	if (l.n == 5)
+		CHECK_EQ(l.lsn[l.n - 1], prev);
+	ntfs_logfile_close(log);
+	free(b.buf);
+}
+
 /* ---- Journal create-transaction tests (§1.2 Phase 2) -------------------- */
 
 /* $FILE_NAME value: parent ref, 4 timestamps, sizes, flags, ea size,
@@ -5261,6 +5385,8 @@ int main(void)
 	test_writer_reopen_append();
 	test_writer_tail_copy_crash();
 	test_writer_torn_tail();
+	test_reader_wart_first_page_torn();
+	test_reader_wart_first_page_torn_spanning();
 	test_writer_checkpoint_basic();
 	test_writer_checkpoint_reopen();
 	test_writer_checkpoint_reserve();
