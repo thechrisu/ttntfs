@@ -3503,6 +3503,17 @@ Porting progress (one commit per item, in the order above):
   check in its rework); the U20 fault test remounts read-only afterwards
   (`9ef95bf`). Only finding 34 remains of the 0.5.0 port queue.
 
+- 2026-12-01: round 59 (sweep B5) closed finding 34's two remaining
+  driver-side items: the journal stays retired after a failed discard, and
+  a successful discard hides the `$MFTMirr` error (design `05ef4464`). The
+  discard now zeroes `hiberfil.sys`'s header with a raw device write before
+  `make_rw()` touches the journal, and re-runs `check_mft_mirror()` before
+  clearing `NVolErrors`; `made_rw` is gone and the normal flow calls
+  `make_rw()` once. The `$Quota` setter named in UPSTREAM-BUGS.md was stale
+  (quota handling removed in 7.2; no Quota setter in `super.c`). The two
+  Swift/UI items (request left behind, menu offered where the discard cannot
+  succeed) are still open.
+
 - 2026-11-28: upstream 0.5.0, finding 34 landed on branch
   `upstream-0.5.0-prep` (stream F): a failed discard of the
   hibernation image now leaves the volume read-only

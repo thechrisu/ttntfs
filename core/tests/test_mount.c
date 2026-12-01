@@ -1787,6 +1787,271 @@ static void test_failed_discard_stays_read_only(void)
 }
 
 
+static bool have_fixture(const char *name);	/* defined below, §9 fixtures */
+
+/*
+ * test_failed_discard_leaves_journal_untouched - sweep B5, defect 1.
+ *
+ * The discard used to call ntfs_glue_make_rw() before zeroing
+ * hiberfil.sys, so a refused zero left the journal retired (restart
+ * pages rewritten, or the whole log erased) on a volume Windows would
+ * resume onto. The zero now runs first, raw, while the volume is
+ * still read-only: after a failed discard the $LogFile restart pages
+ * must be byte-identical to before the mount, and no device write may
+ * have happened at all.
+ *
+ * Negative control (old order restored): the restart pages differ and
+ * device writes happened before the refusal.
+ */
+static void test_failed_discard_leaves_journal_untouched(void)
+{
+	struct ntfs_mount_options o = {
+		.flags = NTFS_MOUNT_DISCARD_HIBERNATION | NTFS_MOUNT_RDONLY_FALLBACK,
+		.uid = 0, .gid = 0, .fmask = 022, .dmask = 022 };
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	struct vol_rec v;
+	uint64_t len = 0;
+	long long log, hib;
+	uint8_t before[2 * PS], after[2 * PS];
+	uint8_t magic[4] = { 0 };
+	int err, fd, fl;
+
+	if (copy_fixture("empty.img") != 0 || locate_vol_rec(scratch, &v) != 0 ||
+	    write_restart_pages(scratch, true, RESTART_VOLUME_IS_CLEAN) != 0) {
+		if (have_fixture("empty.img"))
+			CHECK(!"prepare the fixture");
+		else
+			fprintf(stderr, "SKIP failed_discard_journal: no fixture\n");
+		unlink(scratch);
+		return;
+	}
+	hib = make_hibernated(scratch);
+	CHECK(hib >= 0);
+	if (hib < 0) { unlink(scratch); return; }
+	log = attr_first_run(scratch, 2, 0x80, &len);
+	CHECK(log >= 0 && len >= 2 * PS);
+	if (log < 0) { unlink(scratch); return; }
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd < 0) { unlink(scratch); return; }
+	CHECK(pread(fd, before, sizeof before, (off_t)log) == (ssize_t)sizeof before);
+	close(fd);
+	dev = open_counting(scratch);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(scratch); return; }
+	fail_lo = (uint64_t)hib;
+	fail_hi = fail_lo + 4096;
+	fail_times = 1 << 20;
+	failed_writes = 0;
+	writes_after_fail = 0;
+	write_count = 0;
+	err = ntfs_mount(dev, &o, &vol);
+	fail_times = 0;
+	printf("  failed_discard_journal: mount %d, %lu device writes, %d refused\n",
+	       err, write_count, failed_writes);
+	CHECK(failed_writes == 1);
+	/* write_count counts attempts, refused ones included: every
+	 * attempted write was the refused zero, none got through. */
+	CHECK(write_count == failed_writes);
+	CHECK(writes_after_fail == 0);
+	CHECK(err == 0);
+	if (!err) {
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		CHECK(info.read_only);
+		CHECK(info.ro_reason == NTFS_RO_HIBERNATED);
+		CHECK(info.hibernated);
+		CHECK(ntfs_unmount(vol) == 0);
+		vol = NULL;
+	}
+	ntfs_bdev_close(dev);
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(pread(fd, after, sizeof after, (off_t)log) == (ssize_t)sizeof after);
+		CHECK(pread(fd, magic, 4, (off_t)hib) == 4);
+		close(fd);
+	}
+	CHECK(memcmp(before, after, sizeof before) == 0);
+	CHECK(memcmp(magic, "hibr", 4) == 0);
+	for (int i = 0; i < 2; i++) {
+		fl = vol_flags_on_disk(scratch, &v, i);
+		CHECK(fl >= 0 && !(fl & 0x0001));
+	}
+	fail_times = 0;
+	failed_writes = 0;
+	unlink(scratch);
+}
+
+/*
+ * test_discard_succeeds_read_write - sweep B5, the discard's happy path.
+ *
+ * With the reorder, a discard that succeeds zeroes the header with the
+ * raw device write and only then switches the volume read-write: the
+ * mount comes up read-write, the header is zeros on the disk, and a
+ * file can be created. (The old VFS zero went through the page cache
+ * after make_rw; the raw write is what the new order depends on, so
+ * the on-disk header check is the point of this test.)
+ */
+static void test_discard_succeeds_read_write(void)
+{
+	struct ntfs_mount_options o = {
+		.flags = NTFS_MOUNT_DISCARD_HIBERNATION,
+		.uid = 0, .gid = 0, .fmask = 022, .dmask = 022 };
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct vol_rec v;
+	long long hib;
+	uint8_t head[4] = { 0 };
+	uint8_t zeros[4] = { 0 };
+	int err, fd, fl;
+
+	if (copy_fixture("empty.img") != 0 || locate_vol_rec(scratch, &v) != 0) {
+		fprintf(stderr, "SKIP discard_succeeds: no fixture\n");
+		unlink(scratch);
+		return;
+	}
+	hib = make_hibernated(scratch);
+	CHECK(hib >= 0);
+	if (hib < 0) { unlink(scratch); return; }
+	dev = ntfs_bdev_open_path(scratch, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(scratch); return; }
+	err = ntfs_mount(dev, &o, &vol);
+	printf("  discard_succeeds: mount %d\n", err);
+	CHECK(err == 0);
+	if (err) { ntfs_bdev_close(dev); unlink(scratch); return; }
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK(!info.read_only);
+	CHECK(info.ro_reason == NTFS_RO_NONE);
+	CHECK(!info.hibernated);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_create(root, "after.txt", 0100644, &f) == 0);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK(ntfs_unmount(vol) == 0);
+	vol = NULL;
+	ntfs_bdev_close(dev);
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(pread(fd, head, 4, (off_t)hib) == 4);
+		close(fd);
+	}
+	CHECK(memcmp(head, zeros, 4) == 0);
+	for (int i = 0; i < 2; i++) {
+		fl = vol_flags_on_disk(scratch, &v, i);
+		CHECK(fl >= 0 && !(fl & 0x0001));
+	}
+	unlink(scratch);
+}
+
+/*
+ * test_discard_with_mft_mirror_mismatch_stays_read_only - sweep B5, defect 2.
+ *
+ * The discard cleared the one errors bit shared by every load check, so
+ * a $MFTMirr mismatch found at load was hidden and a damaged volume
+ * went read-write. The discard now re-runs the mirror comparison
+ * first: with one byte flipped in $MFTMirr's copy of record 3, the
+ * mount stays read-only for NTFS_RO_HIBERNATED, the flipped byte and
+ * the dirty flag are as found, the hibernation image is untouched, and
+ * no device write happens at all.
+ *
+ * Negative control (old code): mounts read-write and the create
+ * succeeds.
+ */
+static void test_discard_with_mft_mirror_mismatch_stays_read_only(void)
+{
+	struct ntfs_mount_options o = {
+		.flags = NTFS_MOUNT_DISCARD_HIBERNATION | NTFS_MOUNT_RDONLY_FALLBACK,
+		.uid = 0, .gid = 0, .fmask = 022, .dmask = 022 };
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct vol_rec v;
+	long long hib;
+	uint8_t rec[64];
+	uint8_t orig = 0, back = 0, magic[4] = { 0 };
+	off_t flip;
+	int err, fd, fl;
+
+	if (copy_fixture("empty.img") != 0 || locate_vol_rec(scratch, &v) != 0) {
+		fprintf(stderr, "SKIP mirror_discard: no fixture\n");
+		unlink(scratch);
+		return;
+	}
+	hib = make_hibernated(scratch);
+	CHECK(hib >= 0);
+	if (hib < 0) { unlink(scratch); return; }
+	CHECK(locate_vol_rec(scratch, &v) == 0);
+	/* Record 3 in the mirror's copy, past its header and update
+	 * sequence array, inside attribute value data. The mirror record
+	 * is only compared, never parsed, so the byte's meaning does not
+	 * matter -- but it must lie inside the compared region, so check
+	 * bytes_in_use first rather than passing vacuously. */
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd < 0) { unlink(scratch); return; }
+	CHECK(pread(fd, rec, sizeof rec, (off_t)v.rec[1]) == (ssize_t)sizeof rec);
+	CHECK(get32(rec + 0x18) > 0x100);
+	close(fd);
+	flip = (off_t)v.rec[1] + 0x100;
+	fd = open(scratch, O_RDWR);
+	CHECK(fd >= 0);
+	if (fd < 0) { unlink(scratch); return; }
+	CHECK(pread(fd, &orig, 1, flip) == 1);
+	{
+		uint8_t flipped = (uint8_t)(orig ^ 0x01);
+		CHECK(pwrite(fd, &flipped, 1, flip) == 1);
+	}
+	close(fd);
+	dev = open_counting(scratch);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(scratch); return; }
+	fail_times = 0;
+	failed_writes = 0;
+	writes_after_fail = 0;
+	write_count = 0;
+	err = ntfs_mount(dev, &o, &vol);
+	printf("  mirror_discard: mount %d, %lu device writes\n", err, write_count);
+	CHECK(err == 0);
+	CHECK(write_count == 0);
+	if (!err) {
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		CHECK(info.read_only);
+		CHECK(info.ro_reason == NTFS_RO_HIBERNATED);
+		CHECK(info.hibernated);
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		CHECK(ntfs_create(root, "after.txt", 0100644, &f) == -EROFS);
+		if (f) { ntfs_inode_put(f); f = NULL; }
+		ntfs_inode_put(root);
+		root = NULL;
+		CHECK(ntfs_unmount(vol) == 0);
+		vol = NULL;
+	}
+	ntfs_bdev_close(dev);
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(pread(fd, &back, 1, flip) == 1);
+		CHECK(pread(fd, magic, 4, (off_t)hib) == 4);
+		close(fd);
+	}
+	CHECK(back == (uint8_t)(orig ^ 0x01));
+	CHECK(memcmp(magic, "hibr", 4) == 0);
+	for (int i = 0; i < 2; i++) {
+		fl = vol_flags_on_disk(scratch, &v, i);
+		CHECK(fl >= 0 && !(fl & 0x0001));
+	}
+	unlink(scratch);
+}
+
+
 static void test_quota_removal_remount_rw(void);
 static void test_sd_lookup(void);
 
@@ -2483,6 +2748,9 @@ int main(void)
 	test_error_ro_unmount();
 	test_errors_rw_unmount();
 	test_failed_discard_stays_read_only();
+	test_failed_discard_leaves_journal_untouched();
+	test_discard_succeeds_read_write();
+	test_discard_with_mft_mirror_mismatch_stays_read_only();
 	test_clear_dirty_mounts_read_write();
 	test_dirty_volume_replay_proof();
 	test_dirty_volume_flag_survives_replay();

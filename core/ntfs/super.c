@@ -1017,8 +1017,14 @@ static bool load_and_init_mft_mirror(struct ntfs_volume *vol)
  * Note, this function also results in the mft mirror runlist being completely
  * mapped into memory.  The mft mirror write code requires this and will BUG()
  * should it find an unmapped runlist element.
+ *
+ * Non-static: the hibernation-discard path in ntfs_mount() re-runs it
+ * before clearing the errors flag (see docs/DISCARD-SAFE-DESIGN.md).
+ * The load-time call and the discard-time call compare the same two
+ * in-memory copies; nothing has written to either in between, the
+ * volume is read-only until the discard succeeds.
  */
-static bool check_mft_mirror(struct ntfs_volume *vol)
+bool check_mft_mirror(struct ntfs_volume *vol)
 {
 	struct super_block *sb = vol->sb;
 	struct ntfs_inode *mirr_ni;

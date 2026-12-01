@@ -56,6 +56,9 @@
 #include "../logfile/logfile_layout.h"
 
 extern struct file_system_type ntfs_fs_type;	/* super.c (PORT: exported) */
+extern bool check_mft_mirror(struct ntfs_volume *vol);	/* super.c: re-run
+							 * by the discard
+							 * path below */
 
 /* ---- one-time module setup ------------------------------------------- */
 
@@ -676,7 +679,7 @@ int ntfs_mount(struct ntfs_bdev *dev, const struct ntfs_mount_options *opts,
 	struct ntfs_volume_handle *h;
 	struct ntfs_volume *vol;
 	struct super_block *sb;
-	bool want_rw, made_rw = false, cleared_dirty = false;
+	bool want_rw, cleared_dirty = false;
 	int err, hib;
 
 	*vol_out = NULL;
@@ -749,49 +752,52 @@ int ntfs_mount(struct ntfs_bdev *dev, const struct ntfs_mount_options *opts,
 	if (hib > 0 && want_rw && !dev->read_only && h->logfile_clean && !h->dirty &&
 	    (opts->flags & NTFS_MOUNT_DISCARD_HIBERNATION)) {
 		/*
-		 * super.c's check_windows_hibernation_status() sets NV_Errors for
-		 * the sole purpose of stopping a hibernated volume going
-		 * read-write, so clearing it is what makes the discard possible.
-		 * Safe only because every other reason to stay read-only has been
-		 * ruled out just above (not dirty, journal clean, device
-		 * writable); it is put back if the discard does not complete.
+		 * The discard destroys state this volume does not own, so
+		 * it must disturb nothing it does not have to. Two rules:
+		 *
+		 * 1. Zero the hibernation image's header BEFORE anything
+		 *    touches the journal. ntfs_glue_make_rw() opens the
+		 *    logfile writer, which rewrites the restart pages (or,
+		 *    when the writer refuses a v2.0 log, retires the whole
+		 *    journal); a failed zero after that leaves the journal
+		 *    retired on a volume Windows resumes onto. The raw
+		 *    device write in ntfs_glue_zero_hiberfil() runs while
+		 *    the volume is still read-only, so a refusal leaves
+		 *    the journal byte-identical.
+		 *
+		 * 2. Re-verify the $MFTMirr comparison before clearing the
+		 *    errors flag. The flag is one bit shared by every load
+		 *    check (see super.c), and the mirror comparison sets
+		 *    it too; clearing it for hibernation alone would hide
+		 *    a mirror mismatch and let a damaged volume go
+		 *    read-write. The logfile needs no re-check: the
+		 *    h->logfile_clean gate above covers it.
+		 *
+		 * On success hib is cleared here and the errors flag stays
+		 * clear -- re-verification proved hibernation was the sole
+		 * load error -- and the normal flow below calls make_rw()
+		 * once. On any failure nothing was written, the errors
+		 * flag is untouched, and the volume stays read-only for
+		 * NTFS_RO_HIBERNATED. Finding 34 in docs/UPSTREAM-BUGS.md;
+		 * design in docs/DISCARD-SAFE-DESIGN.md (sweep B5).
 		 */
-		bool had_errors = NVolErrors(vol);
+		int derr;
 
-		NVolClearErrors(vol);
-		err = ntfs_glue_make_rw(vol);
-		if (err) {
-			if (had_errors)
-				NVolSetErrors(vol);
-			platform_log(PLATFORM_LOG_WARN,
-				     "ntfs: %s: cannot discard the hibernation image; staying read-only (%d)",
-				     sb->s_id, err);
+		if (!check_mft_mirror(vol)) {
+			platform_log(PLATFORM_LOG_ERR,
+				     "ntfs: %s: $MFTMirr does not match $MFT; not discarding the hibernation image",
+				     sb->s_id);
+		} else if ((derr = ntfs_glue_zero_hiberfil(vol))) {
+			platform_log(PLATFORM_LOG_ERR,
+				     "ntfs: %s: could not discard the hibernation image (%d); staying read-only",
+				     sb->s_id, derr);
 		} else {
-			made_rw = true;
-			err = ntfs_glue_zero_hiberfil(vol);
-			if (err) {
-				/*
-				 * Writable now but still hibernated: put the
-				 * errors flag back, and the volume read-only,
-				 * so that nothing more reaches it. The decision
-				 * below names the reason; it does not switch
-				 * the volume back itself. Finding 34 in
-				 * docs/UPSTREAM-BUGS.md.
-				 */
-				if (had_errors)
-					NVolSetErrors(vol);
-				sb->s_flags |= SB_RDONLY;
-				platform_log(PLATFORM_LOG_ERR,
-					     "ntfs: %s: could not discard the hibernation image (%d); staying read-only",
-					     sb->s_id, err);
-			} else {
-				hib = 0;
-				h->fc.sb_flags = sb->s_flags;
-				h->mounted_rw = true;
-				platform_log(PLATFORM_LOG_WARN,
-					     "ntfs: %s: discarded the saved Windows hibernation image on request; Windows will boot instead of resuming",
-					     sb->s_id);
-			}
+			/* Hibernation was the sole load error. */
+			NVolClearErrors(vol);
+			hib = 0;
+			platform_log(PLATFORM_LOG_WARN,
+				     "ntfs: %s: discarded the saved Windows hibernation image on request; Windows will boot instead of resuming",
+				     sb->s_id);
 		}
 	}
 	h->hibernated = hib != 0;
@@ -836,9 +842,7 @@ int ntfs_mount(struct ntfs_bdev *dev, const struct ntfs_mount_options *opts,
 	else if (h->dirty)
 		h->ro_reason = NTFS_RO_DIRTY;
 
-	if (want_rw && h->ro_reason == NTFS_RO_NONE && made_rw) {
-		err = 0;                     /* switched above, for the discard */
-	} else if (want_rw && h->ro_reason == NTFS_RO_NONE) {
+	if (want_rw && h->ro_reason == NTFS_RO_NONE) {
 		/* Clean: switch read-write. */
 		err = ntfs_glue_make_rw(vol);
 		if (!err) {

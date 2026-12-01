@@ -1868,6 +1868,7 @@ done:
 }
 
 /*
+/*
  * ntfs_glue_zero_hiberfil - discard the saved Windows hibernation image
  *
  * Windows' Fast Startup does not shut down: it saves the kernel session into
@@ -1882,42 +1883,108 @@ done:
  * one file -- and unlike replaying a journal there is no inferred on-disk
  * layout involved. What it destroys is whatever the user had open in Windows.
  *
- * The volume must already be read-write; the caller does that, and only for a
- * volume that is otherwise clean.
+ * The header is zeroed with a raw device write, run by run through the
+ * file's $DATA runs, and flushed -- while the volume is still read-only.
+ * That ordering is the point: ntfs_glue_make_rw() touches the journal
+ * first (the logfile writer rewrites the restart pages, or retires the
+ * whole journal when it refuses a v2.0 log), so zeroing after it would
+ * leave the journal retired on a volume Windows resumes onto. A raw
+ * write needs no page cache and no read-write volume, and the flush
+ * makes it durable before the caller clears the hibernation state: a
+ * crash before the flush leaves the header intact and Windows resumes,
+ * a torn 4 KiB write cannot keep both the "hibr" magic and its
+ * checksum, so Windows boots instead. Design in
+ * docs/DISCARD-SAFE-DESIGN.md (sweep B5).
+ *
+ * The file must be non-resident with every cluster of [0, 4096)
+ * allocated: resident, compressed, sparse, encrypted or WOF data, a
+ * hole, or a run that fails to resolve all refuse the discard (fail
+ * closed, stay read-only, journal untouched). The write deliberately
+ * skips the $MFT/$SI bookkeeping a VFS write would do -- the file's
+ * metadata is irrelevant once its header is gone, and touching it
+ * would itself be a write the discard does not need. Cached pages of
+ * hiberfil.sys are invalidated after the write: the hibernation check
+ * read page 0 into the cache, and a later reader must see zeros, not
+ * the stale header.
+ *
+ * Returns 0 on success or a negative errno; on failure the caller
+ * keeps the volume read-only and hibernated. A missing hiberfil.sys
+ * returns 0: there is no image left to discard.
  */
 int ntfs_glue_zero_hiberfil(struct ntfs_volume *vol)
 {
+	struct super_block *sb = vol->sb;
+	struct ntfs_bdev *dev;
 	struct inode *vi;
-	void *zeros;
-	ssize_t written;
+	struct ntfs_inode *ni;
+	u64 size, off;
+	u8 *zeros;
 	int err = 0;
 
-	if (!vol || !vol->root_ino)
+	if (!vol || !vol->root_ino || !sb || !sb->s_bdev)
 		return -EINVAL;
+	dev = sb->s_bdev;
+	if (dev->read_only)
+		return -EROFS;
+	if (!dev->ops || !dev->ops->pwrite || !dev->ops->flush)
+		return -ENODEV;
 	inode_lock_shared(vol->root_ino);
 	vi = ntfs_vfs_lookup(vol->root_ino, "hiberfil.sys", 12);
 	inode_unlock_shared(vol->root_ino);
 	if (IS_ERR(vi))
 		return PTR_ERR(vi) == -ENOENT ? 0 : PTR_ERR(vi);
-	if (IS_RDONLY(vi)) {
-		err = -EROFS;
+	ni = NTFS_I(vi);
+	if (!NInoNonResident(ni) || NInoCompressed(ni) || NInoWofCompressed(ni) ||
+	    NInoEncrypted(ni) || NInoSparse(ni)) {
+		err = -EOPNOTSUPP;
 		goto out;
 	}
-	/* Only the header identifies a resumable image; leave the rest alone so
-	 * the file keeps its size and Windows reuses it. */
+	if (ni->data_size <= 0) {
+		err = -EIO;
+		goto out;
+	}
+	size = (u64)ni->data_size < NTFS_HIBERFIL_HEADER_SIZE ?
+		(u64)ni->data_size : NTFS_HIBERFIL_HEADER_SIZE;
 	zeros = kzalloc(NTFS_HIBERFIL_HEADER_SIZE, GFP_KERNEL);
 	if (!zeros) {
 		err = -ENOMEM;
 		goto out;
 	}
-	inode_lock(vi);
-	written = do_write(vi, zeros, NTFS_HIBERFIL_HEADER_SIZE, 0);
-	inode_unlock(vi);
+	for (off = 0; off < size && !err; ) {
+		s64 vcn = (s64)ntfs_bytes_to_cluster(vol, off), lcn, count = 0;
+		u64 run_end, chunk;
+		ssize_t n;
+
+		lcn = ntfs_vfs_map_vcn(ni, vcn,
+			(s64)((size - off + vol->cluster_size - 1) >> vol->cluster_size_bits),
+			&count);
+		if (lcn < 0) {
+			ntfs_error(vol->sb,
+				   "Failed to map vcn %lld of hiberfil.sys (lcn %lld). Run chkdsk.",
+				   (long long)vcn, (long long)lcn);
+			err = lcn == LCN_ENOMEM ? -ENOMEM : -EIO;
+			break;
+		}
+		run_end = (u64)(vcn + count) << vol->cluster_size_bits;
+		chunk = run_end - off;
+		if (chunk > size - off)
+			chunk = size - off;
+		n = dev->ops->pwrite(dev, zeros, (size_t)chunk,
+			(u64)lcn * vol->cluster_size + (off & (vol->cluster_size - 1)));
+		if (n < 0)
+			err = (int)n;
+		else if ((u64)n != chunk)
+			err = -EIO;
+		else
+			off += chunk;
+	}
 	kfree(zeros);
-	if (written < 0)
-		err = (int)written;
-	else if (written != NTFS_HIBERFIL_HEADER_SIZE)
-		err = -EIO;
+	if (!err)
+		err = dev->ops->flush(dev);
+	/* Drop the page the hibernation check read, so a later reader sees
+	 * the zeros. The pages are clean (read-only so far); on failure the
+	 * volume stays read-only and hibernated either way. */
+	truncate_inode_pages(vi->i_mapping, 0);
 out:
 	iput(vi);
 	return err;

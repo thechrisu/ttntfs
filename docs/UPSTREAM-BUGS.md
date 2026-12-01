@@ -1443,8 +1443,14 @@ names the reason, and nothing switched the volume back:
   read-write volume. With U23 that sync set `VOLUME_IS_DIRTY` on the
   hibernated volume: 2 writes.
 
-The fix puts `SB_RDONLY` back when the zeroing fails. The volume is then
-read-only for `NTFS_RO_HIBERNATED`, and nothing more reaches it.
+The fix, as it stands after round 59 (sweep B5), never switches the volume
+read-write before the zero: `ntfs_glue_zero_hiberfil()` zeroes the header
+with a raw device write while the volume is still read-only, and the normal
+flow switches it read-write only after the zero succeeds. A failed zero
+leaves the volume read-only for `NTFS_RO_HIBERNATED`, and nothing more
+reaches it. (The original fix put `SB_RDONLY` back when the zeroing failed;
+the reorder in round 59 made the put-back unnecessary, and `made_rw` went
+away with it.)
 
 `test_failed_discard_stays_read_only` in `test_mount.c` makes its own
 hibernated volume: `empty.img` with a `hiberfil.sys` whose header starts
@@ -1455,21 +1461,38 @@ it, the mount must fail with `-EROFS`. Either way no device write may follow
 the refused one, the header must still read "hibr", and `VOLUME_IS_DIRTY` must
 stay clear in both copies. Without the fix the test fails 11 checks.
 
-Still open:
+Fixed in round 59 (sweep B5; design in `docs/DISCARD-SAFE-DESIGN.md`), as two
+defects of one family -- the discard destroyed state it did not own:
 
-* **The journal stays retired.** Before the zeroing is tried,
-  `ntfs_glue_make_rw()` rewrites the journal's two restart pages, or erases
-  the whole journal when it cannot parse it, and a failed zeroing puts neither
-  back. Windows then resumes onto a journal it did not write.
+* **The journal stays retired.** The discard now zeroes the hibernation
+  image's header with a raw device write (`ntfs_glue_zero_hiberfil()` in
+  `core/vfs/api.c`, run by run through the file's `$DATA` runs, flushed)
+  before `ntfs_glue_make_rw()` touches the journal, while the volume is
+  still read-only. A refused zero leaves the journal byte-identical.
+  `test_failed_discard_leaves_journal_untouched` in `test_mount.c` snapshots
+  the `$LogFile` restart pages before the mount and compares them after a
+  failed discard; without the fix the pages differ and 3 device writes
+  precede the refusal.
 * **A successful discard hides other errors found at load.** The discard
-  clears `NVolErrors()`, which the hibernation check sets to keep a hibernated
-  volume read-only. But the `$MFTMirr` comparison (`super.c:1462`) and the
-  `$Quota` load (`super.c:1719`) set it too, so a hibernated volume with one of
-  those errors mounts read-write once its image is discarded. The review of
-  this finding reproduced it: with one byte flipped in `$MFTMirr`'s copy of
-  record 3, a mount with `NTFS_MOUNT_DISCARD_HIBERNATION` came up read-write,
-  with reason `NTFS_RO_NONE`, and a create succeeded. Without the discard flag
-  the same volume stays read-only. Present in 0.4.2; deferred on 2026-11-26.
+  now re-runs the `$MFTMirr` comparison (`check_mft_mirror()`,
+  `super.c:1501`, exported from `super.c` for this) before clearing
+  `NVolErrors()`, and skips the discard entirely when it fails. (The
+  `$Quota` load named in the paragraph above as a second setter is stale:
+  quota handling was removed in 7.2 and no Quota setter remains in
+  `super.c`. The only other non-fatal load setter is the logfile-empty
+  action at `super.c:1724`, which the mount path never reaches -- it needs
+  a non-read-only superblock, and the mount starts read-only.)
+  `test_discard_with_mft_mirror_mismatch_stays_read_only` flips one byte in
+  `$MFTMirr`'s copy of record 3: without the fix the mount comes up
+  read-write with reason `NTFS_RO_NONE`, the create succeeds, the header is
+  zeroed, and the read-write mount even rewrites the flipped byte from
+  `$MFT`; with the fix it stays read-only for `NTFS_RO_HIBERNATED` with no
+  device write at all. A third test, `test_discard_succeeds_read_write`,
+  covers the happy path: the mount comes up read-write and the header is
+  zeros on the disk. `test_mount.c` 468 checks, 0 failures; the two defect
+  tests fail 9 checks without the fix.
+
+Still open:
 * **A failed discard leaves its request behind.** `discardHibernation()` in
   `fskit/NTFS/DiskInventory.swift` does not withdraw its one-shot request when
   the unmount or the remount fails, and the request is keyed by BSD name, which
