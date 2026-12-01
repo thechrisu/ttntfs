@@ -2407,6 +2407,18 @@ static void precalc_free_clusters(struct work_struct *work)
 			nr_free);
 }
 
+/*
+ * Test hook (round 62, sweep B8): cancel the volume's background
+ * precalc work without syncing or unmounting. The crash tests close
+ * the device without unmount to simulate a power cut, so they must
+ * do the piece of ntfs_put_super that stops the worker, or it
+ * dereferences the freed device through the $Bitmap read.
+ */
+void ntfs_test_cancel_precalc(struct ntfs_volume *vol)
+{
+	cancel_work_sync(&vol->precalc_work);
+}
+
 static struct lock_class_key ntfs_mft_inval_lock_key;
 
 /*

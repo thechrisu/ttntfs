@@ -5659,6 +5659,24 @@ out_rl:
 
 	if (ntfs_log_txn_is_empty(txn))
 		goto out_abort;
+
+	/*
+	 * Barrier before the commit (round 62, sweep B8): the
+	 * compressed clusters were written by direct pwrite during
+	 * this transaction, and no log record carries them — only the
+	 * sizes / compressed_size / pairs / $FILE_NAME dups are
+	 * staged. Without a flush here, a volatile-cache disk may
+	 * destage the commit record's sectors before the clusters,
+	 * and a crash then replays metadata describing stale bytes.
+	 * The flush orders the clusters before the commit append, so
+	 * the replayed state is all-old or all-new. A flush failure
+	 * aborts the transaction (the write's bytes stand live, the
+	 * metadata stays unjournaled), never a half-guaranteed
+	 * commit.
+	 */
+	err = blkdev_issue_flush(vol->sb->s_bdev);
+	if (err)
+		goto out_abort;
 	return ntfs_journal_cwrite_commit(t, ni);
 
 out_abort:

@@ -1,4 +1,4 @@
-# B8 — volatile-cache barrier for flush-before-commit (round 61, sweep B8)
+# B8 — volatile-cache barrier for flush-before-commit (round 62, sweep B8)
 
 ## The caveat, restated
 
@@ -99,16 +99,28 @@ a **hold wrapper** in `core/tests/test_crash.c`, next to `crash_ops`:
   returns, every write issued before it is persistent.
 - `hold_close`: discards pending writes — the crash. The test closes
   the device without sync/unmount after the op, so nothing releases
-  the hold except the barrier under test.
+  the hold except the barrier under test. Before the close the test
+  cancels the volume's precalc work synchronously
+  (`cancel_work_sync(&vol->precalc_work)`, exactly as
+  `ntfs_put_super` does): the mount queued that work on the
+  background workqueue and it reads the $Bitmap through the device,
+  so closing under it would let the worker dereference the freed
+  device. There is no background writeback thread in this port, so
+  nothing else touches the device after the cancel; the leaked
+  volume itself is inert.
 
 Hold ranges are computed from the image with the existing geometry
 helpers (`read_record` + `attr_runs` on the file's record): the $SDS
-attribute's runs for the chmod test ($Secure, record 11, `AT_DATA` —
-the only `$DATA` in that record), the file's `$DATA` runs for the
-compressed-write test. The test asserts its own precondition before
-asserting the outcome: after the op, the held bytes on disk must
-still be stale AND the commit record must be present — if the hold
-missed a range, the test reports a setup failure, never a pass.
+attribute's runs for the chmod test ($Secure, record 9, `AT_DATA` —
+the only `$DATA` in that record). The compressed-write test cannot
+use the file's pre-write `$DATA` runs: the overwrite's compressed
+block lands on clusters allocated *during* the write, which no
+pre-computed runlist covers — so its hold is the complement of the
+`$LogFile` runs (every pre-commit device write except the commit
+append itself is staged). The test asserts its own precondition before
+asserting the outcome: the hold must have staged at least one write
+during the run — if it staged none, the test reports a failure, never
+a pass.
 
 ### Test 1 — $SDS (`test_barrier_sds_flush_before_commit`)
 
@@ -135,12 +147,15 @@ entries must agree, mode 0600.
 Setup: fresh image, `sub/j.txt` in a compressed directory, 200 KiB
 written first so the file is non-resident compressed (the
 `crash_run_cwrite_journaled` shape, `CWRITE_OVERWRITE`: 64 KiB at
-offset 0, inside the existing allocation so no new clusters are
-needed and the pre-computed hold range covers the written clusters).
-Hold the file's `$DATA` ranges. Run the journaled compressed
-overwrite. Close without sync. Reopen plain and replay. Read the
-file back: it must be exactly the new bytes (all-new) or exactly
-the old bytes (all-old), never a mix or stale decompression.
+offset 0; the compressed block lands on a newly allocated cluster
+while the old block's clusters are freed, so the written cluster is
+not in any pre-computed runlist).
+Hold everything except the `$LogFile` runs (see above — the
+overwrite's compressed block lands on clusters allocated during the
+write). Run the journaled compressed overwrite. Close without sync. Reopen plain and replay. Read the
+file back: it must be exactly the new bytes (all-new) — the commit
+append is never held, so all-old is not an acceptable outcome here
+either.
 
 - Without the barrier: the commit is on disk, the clusters are
   stale — replay applies the new sizes/compressed_size onto old

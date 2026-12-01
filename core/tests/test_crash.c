@@ -266,6 +266,178 @@ static struct ntfs_bdev *crash_bdev_open(const char *path, long limit)
 	return dev;
 }
 
+/* ---- volatile-cache hold wrapper (round 62, sweep B8) ----------------- */
+/*
+ * A volatile write cache, modelled as a hold: writes overlapping the
+ * configured ranges are staged (acknowledged, visible to later reads)
+ * and land only on a flush; closing the device discards them — the
+ * crash. This is the reordering the in-order cut harness cannot
+ * produce: on a real disk the device may destage the commit record's
+ * sectors before the data sectors, so a commit can be durable while
+ * the data it describes is still cached. The hold makes that
+ * interleaving reachable in a test: without a barrier between the
+ * data writeback and the commit append, the crash leaves the commit
+ * on disk and the data in the pending list, and replay lands torn.
+ *
+ * Staging is coarse: a write overlapping any hold range is staged
+ * whole (the $SDS writeback and the compressed clusters are written
+ * in ranges that sit entirely inside their hold ranges, so nothing
+ * else is held in practice). Reads overlay the pending writes in
+ * issue order, so a reader sees what the driver wrote — the faithful
+ * volatile-cache semantic. A flush applies every pending write in
+ * order and then flushes for real: that is the barrier's observable
+ * effect. Discard passes through (the barrier tests never discard).
+ */
+struct hold_range { u64 start, end; };
+
+struct hold_pending {
+	u64 off;
+	size_t len;
+	unsigned char *buf;
+};
+
+static struct hold_range *hold_ranges;
+static size_t hold_n_ranges;
+static struct hold_pending *hold_pending;
+static size_t hold_n_pending;
+static size_t hold_staged;	/* writes staged since open */
+static size_t hold_applied;	/* staged writes released by a flush */
+static const struct ntfs_bdev_ops *hold_real_ops;
+static struct ntfs_bdev_ops hold_ops;
+
+static bool hold_overlaps(u64 off, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < hold_n_ranges; i++)
+		if (off < hold_ranges[i].end &&
+		    off + len > hold_ranges[i].start)
+			return true;
+	return false;
+}
+
+static ssize_t hold_pwrite(struct ntfs_bdev *d, const void *b, size_t c,
+			   u64 o)
+{
+	if (hold_overlaps(o, c)) {
+		struct hold_pending *np;
+
+		np = realloc(hold_pending,
+			     (hold_n_pending + 1) * sizeof(*np));
+		if (!np)
+			return hold_real_ops->pwrite(d, b, c, o);
+		hold_pending = np;
+		np = &hold_pending[hold_n_pending];
+		np->buf = malloc(c);
+		if (!np->buf)
+			return hold_real_ops->pwrite(d, b, c, o);
+		memcpy(np->buf, b, c);
+		np->off = o;
+		np->len = c;
+		hold_n_pending++;
+		hold_staged++;
+		return (ssize_t)c;	/* accepted into the cache */
+	}
+	return hold_real_ops->pwrite(d, b, c, o);
+}
+
+static ssize_t hold_pread(struct ntfs_bdev *d, void *b, size_t c, u64 o)
+{
+	ssize_t r = hold_real_ops->pread(d, b, c, o);
+	size_t i;
+
+	if (r <= 0)
+		return r;
+	for (i = 0; i < hold_n_pending; i++) {
+		u64 ps = hold_pending[i].off, pe = ps + hold_pending[i].len;
+		u64 rs = o, re = o + (u64)r;
+
+		if (ps < re && pe > rs) {
+			u64 lo = ps > rs ? ps : rs;
+			u64 hi = pe < re ? pe : re;
+
+			memcpy((unsigned char *)b + (lo - rs),
+			       hold_pending[i].buf + (lo - ps),
+			       (size_t)(hi - lo));
+		}
+	}
+	return r;
+}
+
+static int hold_flush(struct ntfs_bdev *d)
+{
+	size_t i;
+
+	for (i = 0; i < hold_n_pending; i++) {
+		if (hold_real_ops->pwrite(d, hold_pending[i].buf,
+					  hold_pending[i].len,
+					  hold_pending[i].off) !=
+		    (ssize_t)hold_pending[i].len) {
+			/*
+			 * The flush failed: drop the whole pending list
+			 * rather than leaving freed entries behind for a
+			 * later pread to dereference. The test fails on
+			 * the flush error either way.
+			 */
+			while (i < hold_n_pending)
+				free(hold_pending[i++].buf);
+			free(hold_pending);
+			hold_pending = NULL;
+			hold_n_pending = 0;
+			return -EIO;
+		}
+		free(hold_pending[i].buf);
+		hold_applied++;
+	}
+	free(hold_pending);
+	hold_pending = NULL;
+	hold_n_pending = 0;
+	return hold_real_ops->flush(d);
+}
+
+static int hold_discard(struct ntfs_bdev *d, u64 o, u64 l)
+{
+	return hold_real_ops->discard ?
+		hold_real_ops->discard(d, o, l) : 0;
+}
+
+static void hold_close(struct ntfs_bdev *d)
+{
+	size_t i;
+
+	/* The crash: pending writes never reach the device. */
+	for (i = 0; i < hold_n_pending; i++)
+		free(hold_pending[i].buf);
+	free(hold_pending);
+	hold_pending = NULL;
+	hold_n_pending = 0;
+	hold_real_ops->close(d);
+}
+
+static struct ntfs_bdev *hold_bdev_open(const char *path,
+					const struct hold_range *ranges,
+					size_t n_ranges)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+
+	if (!dev)
+		return NULL;
+	hold_ranges = (struct hold_range *)ranges;
+	hold_n_ranges = n_ranges;
+	hold_n_pending = 0;
+	hold_staged = 0;
+	hold_applied = 0;
+	hold_real_ops = dev->ops;
+	hold_ops = *hold_real_ops;
+	hold_ops.pread = hold_pread;
+	hold_ops.pwrite = hold_pwrite;
+	hold_ops.flush = hold_flush;
+	hold_ops.discard = hold_real_ops->discard ? hold_discard : NULL;
+	hold_ops.close = hold_close;
+	dev->ops = &hold_ops;
+	return dev;
+}
+
 /* ---- geometry: which file owns a byte offset -------------------------- */
 
 enum region { R_OTHER = 0, R_BOOT, R_MFT, R_MFTMIRR, R_BITMAP, R_LOGFILE, R_ROOTIDX };
@@ -3371,6 +3543,11 @@ struct ntfs_volume_handle_test {
  * returns — callers must unwrap the handle first. */
 int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
 		 unsigned int *mode_out);
+
+/* Crash-test hook (super.c): cancel the volume's background precalc
+ * work without syncing or unmounting. Declared here for the same
+ * reason as ntfs_sd_mode above. */
+void ntfs_test_cancel_precalc(struct ntfs_volume *vol);
 
 /* The MFT number of a path, via ntfsinfo (mirrors test_links.c's
  * sdmode_mftno). Used to patch the base file's $SI to 256. */
@@ -7486,6 +7663,502 @@ out_free:
 	printf("test_journaled_%s_cut_points\n", tag);
 }
 
+/* ---- volatile-cache barrier tests (round 62, sweep B8) -------------- */
+/*
+ * The proof the in-order cut sweeps cannot give: the data writeback
+ * and the commit append are issued in order, but a volatile-cache
+ * disk may persist them out of order. These tests hold the data
+ * ranges in the cache (see the hold wrapper above), run the
+ * operation, and crash — close with no sync and no unmount, because
+ * unmount syncs and would release the hold. The commit append is
+ * never held, so after replay the state must be all-new: the barrier
+ * is what orders the data before the commit. Without it the replay
+ * lands torn (new id / new sizes, stale bytes) and the agreement
+ * checks below fail — that is the negative control, verified by
+ * reverting the two barrier calls (see the commit message).
+ */
+
+/* Byte ranges of attribute @type's runs in record @mftno of @path. */
+static int attr_byte_ranges(const char *path, u64 mftno, uint32_t type,
+			    struct hold_range *out, size_t max, size_t *n_out)
+{
+	struct geometry g;
+	uint8_t rec[4096];
+	struct ntfs_img_run *runs = NULL;
+	uint32_t n = 0, i;
+	u64 data_size = 0;
+	int err;
+
+	*n_out = 0;
+	if (geometry_open(&g, path) != 0)
+		return -EIO;
+	err = -EIO;
+	if (g.img.mft_record_size > sizeof(rec))
+		goto out;
+	if (read_record(&g, mftno, rec) != 0)
+		goto out;
+	if (attr_runs(rec, g.img.mft_record_size, type, &runs, &n,
+		      &data_size) != 0)
+		goto out;
+	err = 0;
+	for (i = 0; i < n && *n_out < max; i++) {
+		if (runs[i].lcn == UINT64_MAX)
+			continue;	/* sparse hole: no bytes on disk */
+		out[*n_out].start = runs[i].lcn * g.img.cluster_size;
+		out[*n_out].end = out[*n_out].start +
+			runs[i].len * g.img.cluster_size;
+		(*n_out)++;
+	}
+	if (i < n)
+		err = -ENOSPC;
+out:
+	free(runs);
+	geometry_close(&g);
+	return err;
+}
+
+/*
+ * Hold ranges covering the whole image except the $LogFile runs:
+ * every pre-commit device write except the commit append itself is
+ * staged. Used for the compressed-write test, where the written
+ * clusters are allocated during the write and no pre-computed
+ * runlist covers them.
+ */
+static int logfile_except_ranges(const char *path, struct hold_range *out,
+				 size_t max, size_t *n_out)
+{
+	struct geometry g;
+	struct ntfs_img_run *runs;
+	uint32_t n, i, j;
+	u64 cur = 0;
+	int err = -EIO;
+
+	*n_out = 0;
+	if (geometry_open(&g, path) != 0)
+		return -EIO;
+	runs = g.img.log_runs;
+	n = g.img.n_log_runs;
+	/* Insertion sort by LCN: the runs arrive in VCN order. */
+	for (i = 1; i < n; i++) {
+		struct ntfs_img_run t = runs[i];
+
+		for (j = i; j > 0 && runs[j - 1].lcn > t.lcn; j--)
+			runs[j] = runs[j - 1];
+		runs[j] = t;
+	}
+	err = 0;
+	for (i = 0; i < n; i++) {
+		u64 s, e;
+
+		if (runs[i].lcn == UINT64_MAX)
+			continue;
+		s = runs[i].lcn * g.img.cluster_size;
+		e = s + runs[i].len * g.img.cluster_size;
+		if (s > cur) {
+			if (*n_out >= max) {
+				err = -ENOSPC;
+				goto out;
+			}
+			out[*n_out].start = cur;
+			out[*n_out].end = s;
+			(*n_out)++;
+		}
+		if (e > cur)
+			cur = e;
+	}
+	if (*n_out >= max) {
+		err = -ENOSPC;
+		goto out;
+	}
+	out[*n_out].start = cur;
+	out[*n_out].end = UINT64_MAX;
+	(*n_out)++;
+out:
+	geometry_close(&g);
+	return err;
+}
+
+/*
+ * The barrier run for $SDS: mount under the hold, chmod d/j.txt
+ * 0644 -> 0600, then crash — close the device with no sync and no
+ * unmount. The volume is deliberately leaked: a power cut has no
+ * teardown, and nothing touches it afterwards. Returns the number
+ * of writes the hold staged during the run, or -1 on setup failure.
+ */
+static long barrier_run_sd_alloc_hold(const char *path,
+				      const struct hold_range *ranges,
+				      size_t n_ranges)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_attr sa;
+
+	dev = hold_bdev_open(path, ranges, n_ranges);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, "j.txt", &f) == 0) {
+				memset(&sa, 0, sizeof(sa));
+				sa.mode = 0100600;
+				ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+	}
+	/*
+	 * The crash: no sync, no unmount (unmount syncs). But the
+	 * mount queued the volume's precalc work on the background
+	 * workqueue, and it reads the $Bitmap through this bdev — so
+	 * cancel it synchronously first, exactly as ntfs_put_super
+	 * does, or the worker dereferences the freed device after
+	 * the close. There is no background writeback thread in this
+	 * port, so nothing else touches the device after this; the
+	 * leaked volume itself is inert.
+	 */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	return (long)hold_staged;
+}
+
+/* The barrier run for a compressed write: the CWRITE_OVERWRITE shape
+ * (64 KiB of 'B's at offset 0, inside the existing allocation), under
+ * the hold, then the same crash. Returns staged writes, or -1. */
+static long barrier_run_cwrite_hold(const char *path,
+				    const struct hold_range *ranges,
+				    size_t n_ranges)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	unsigned char *buf;
+
+	dev = hold_bdev_open(path, ranges, n_ranges);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	buf = malloc(64 * 1024);
+	if (buf) {
+		if (ntfs_volume_root(vol, &root) == 0) {
+			if (ntfs_lookup(root, "sub", &d) == 0) {
+				if (ntfs_lookup(d, "j.txt", &f) == 0) {
+					memset(buf, 'B', 64 * 1024);
+					ntfs_write(f, buf, 64 * 1024, 0);
+					ntfs_inode_put(f);
+				}
+				ntfs_inode_put(d);
+			}
+			ntfs_inode_put(root);
+		}
+		free(buf);
+	}
+	/*
+	 * The crash: no sync, no unmount (unmount syncs). But the
+	 * mount queued the volume's precalc work on the background
+	 * workqueue, and it reads the $Bitmap through this bdev — so
+	 * cancel it synchronously first, exactly as ntfs_put_super
+	 * does, or the worker dereferences the freed device after
+	 * the close. There is no background writeback thread in this
+	 * port, so nothing else touches the device after this; the
+	 * leaked volume itself is inert.
+	 */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	return (long)hold_staged;
+}
+
+static void test_barrier_sds_flush_before_commit(void)
+{
+	const char *py = getenv("NTFS_PATCH_SDMODE");
+	char base[1024], clean[1024], work[1024];
+	char cmd[PATH_MAX * 2 + 256];
+	const char *tag = "barrier-sds";
+	long mftno, staged;
+	struct hold_range ranges[16];
+	size_t n_ranges = 0;
+	struct ntfs_logfile_analysis an, an2;
+	struct sd_aftermath a;
+	struct sd_raw r;
+	char msg_post[256] = "";
+	enum verdict v_post;
+	int err_rep, err_rep2, rc;
+
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_%s: NTFS_PATCH_SDMODE not set\n",
+			tag);
+		return;
+	}
+	if (!getenv("NTFS_READ_SDSTATE")) {
+		fprintf(stderr, "SKIP test_%s: NTFS_READ_SDSTATE not set\n",
+			tag);
+		return;
+	}
+	scratch_path(base, sizeof(base), "barsds-base");
+	scratch_path(clean, sizeof(clean), "barsds-clean");
+	scratch_path(work, sizeof(work), "barsds-work");
+	if (make_base_with_sized_file_in_dir(base, 256 * 1024) != 0) {
+		fprintf(stderr, "SKIP test_%s: mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_%s: ntfsck unavailable at '%s'\n",
+			tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	mftno = sd_mftno("d/j.txt", base);
+	if (mftno <= 0) {
+		FAILF("could not find the MFT number of d/j.txt\n");
+		unlink(base);
+		return;
+	}
+	snprintf(cmd, sizeof(cmd), "python3 %s %s %ld 256 >/dev/null 2>&1",
+		 py, base, mftno);
+	if (system(cmd) != 0) {
+		FAILF("patch_sdmode.py failed for d/j.txt\n");
+		unlink(base);
+		return;
+	}
+	/* The uncrashed control: the chmod must land all-new, or the
+	 * held run below would be measuring a broken operation. */
+	if (copy_file(base, clean) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		return;
+	}
+	if (crash_run_sd_alloc_journaled(clean, LONG_MAX) <= 0) {
+		FAILF("journaled sd-alloc chmod made no writes\n");
+		unlink(base);
+		unlink(clean);
+		return;
+	}
+	a = remount_sd(clean, "d", "j.txt");
+	rc = read_sdstate(clean, mftno, &r);
+	checks++;
+	if (!a.mounts || a.mode != 0100600u || r.si_id != 258 ||
+	    a.rc_258 != 0 || a.mode_258 != 0600u ||
+	    r.sds_258_off < 0 ||
+	    r.sii_258_off != r.sds_258_off ||
+	    r.sdh_258_off != r.sds_258_off || rc != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the uncrashed run is not all-new "
+				"(mode %o si %ld sd258 %d/%o sds258 %ld "
+				"sii258 %ld sdh258 %ld read_rc %d)\n",
+			a.mode, r.si_id, a.rc_258, a.mode_258,
+			r.sds_258_off, r.sii_258_off, r.sdh_258_off, rc);
+		unlink(base);
+		unlink(clean);
+		return;
+	}
+	unlink(clean);
+	/* The held run: the $SDS ranges are held, the chmod runs, and
+	 * the device dies. The commit append is not held, so after
+	 * replay the state must be all-new — the barrier is what
+	 * orders the entry bytes before the commit. */
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		return;
+	}
+	if (attr_byte_ranges(work, 9, 0x80, ranges, 16, &n_ranges) != 0 ||
+	    n_ranges == 0) {
+		FAILF("could not find the $SDS runs of $Secure\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+	staged = barrier_run_sd_alloc_hold(work, ranges, n_ranges);
+	if (staged < 0) {
+		FAILF("the held chmod run failed to set up\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+	checks++;
+	if (staged == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the hold staged no writes — the "
+				"$SDS writeback never reached the device, so "
+				"the test proved nothing\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+	err_rep = replay_image(work, &an);
+	err_rep2 = replay_image(work, &an2);
+	v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+	a = remount_sd(work, "d", "j.txt");
+	rc = read_sdstate(work, mftno, &r);
+	checks++;
+	if (!a.mounts || a.mode != 0100600u || r.si_id != 258 ||
+	    a.rc_258 != 0 || a.mode_258 != 0600u ||
+	    r.sds_258_off < 0 ||
+	    r.sii_258_off != r.sds_258_off ||
+	    r.sdh_258_off != r.sds_258_off || rc != 0 ||
+	    err_rep != 0 || an.needs_chkdsk ||
+	    err_rep2 != 0 || an2.records_redone != 0 ||
+	    an2.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay after the held chmod is not "
+				"all-new (mode %o si %ld sd258 %d/%o sds258 "
+				"%ld sii258 %ld sdh258 %ld read_rc %d "
+				"replay %d chkdsk %d replay2 %d redo %u "
+				"undo %u) — the commit landed without the "
+				"$SDS bytes\n",
+			a.mode, r.si_id, a.rc_258, a.mode_258,
+			r.sds_258_off, r.sii_258_off, r.sdh_258_off, rc,
+			err_rep, (int)an.needs_chkdsk, err_rep2,
+			an2.records_redone, an2.records_undone);
+	}
+	checks++;
+	if (v_post != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the replayed image is not ntfsck-clean "
+				"(%s)\n", msg_post);
+	}
+	unlink(base);
+	unlink(work);
+	printf("test_barrier_sds_flush_before_commit "
+	       "(%ld writes staged, %zu released by the barrier)\n",
+	       staged, hold_applied);
+}
+
+static void test_barrier_cwrite_flush_before_commit(void)
+{
+	char base[1024], clean[1024], work[1024];
+	const char *tag = "barrier-cwrite";
+	struct hold_range ranges[16];
+	size_t n_ranges = 0;
+	struct ntfs_logfile_analysis an, an2;
+	long staged;
+	int err_rep, err_rep2;
+	char msg_post[256] = "";
+	enum verdict v_post;
+	u64 sz = 0, al = 0, new_alloc = 0;
+	unsigned char *old_buf = NULL, *new_buf = NULL, *got = NULL;
+
+	scratch_path(base, sizeof(base), "barcw-base");
+	scratch_path(clean, sizeof(clean), "barcw-clean");
+	scratch_path(work, sizeof(work), "barcw-work");
+	if (make_base_cwrite(base) != 0) {
+		fprintf(stderr, "SKIP test_%s: mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_%s: ntfsck unavailable at '%s'\n",
+			tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	old_buf = malloc(264 * 1024);
+	new_buf = malloc(264 * 1024);
+	got = malloc(264 * 1024);
+	if (!old_buf || !new_buf || !got) {
+		FAILF("out of memory\n");
+		goto out_free;
+	}
+	cwrite_fill_random(old_buf, 264 * 1024, 12345);
+	memcpy(new_buf, old_buf, 264 * 1024);
+	memset(new_buf, 'B', 64 * 1024);
+	/* The uncrashed control: the overwrite must land all-new. */
+	if (copy_file(base, clean) != 0) {
+		FAILF("copy failed\n");
+		goto out_free;
+	}
+	if (crash_run_cwrite_journaled(clean, LONG_MAX,
+					CWRITE_OVERWRITE) <= 0) {
+		FAILF("journaled compressed write made no writes\n");
+		goto out_free;
+	}
+	if (cwrite_read_after_mount(clean, got, 264 * 1024, &sz, &al) != 0 ||
+	    sz != 200u * 1024u ||
+	    memcmp(got, new_buf, 200 * 1024) != 0) {
+		FAILF("the uncrashed run is not all-new (size %llu)\n",
+		      (unsigned long long)sz);
+		goto out_free;
+	}
+	new_alloc = al;
+	unlink(clean);
+	/* The held run: everything except $LogFile is held, the
+	 * overwrite runs, and the device dies. The commit append is
+	 * not held, so after replay the content must be all-new —
+	 * the barrier is what orders the clusters before the commit. */
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		goto out_free;
+	}
+	if (logfile_except_ranges(work, ranges, 16, &n_ranges) != 0 ||
+	    n_ranges == 0) {
+		FAILF("could not build the hold ranges\n");
+		goto out_free;
+	}
+	staged = barrier_run_cwrite_hold(work, ranges, n_ranges);
+	if (staged < 0) {
+		FAILF("the held compressed-write run failed to set up\n");
+		goto out_free;
+	}
+	checks++;
+	if (staged == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the hold staged no writes — the "
+				"compressed clusters never reached the "
+				"device, so the test proved nothing\n");
+		goto out_free;
+	}
+	err_rep = replay_image(work, &an);
+	err_rep2 = replay_image(work, &an2);
+	v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+	if (cwrite_read_after_mount(work, got, 264 * 1024, &sz, &al) != 0) {
+		FAILF("could not read j.txt after replay\n");
+		goto out_free;
+	}
+	checks++;
+	if (sz != 200u * 1024u || al != new_alloc ||
+	    memcmp(got, new_buf, 200 * 1024) != 0 ||
+	    err_rep != 0 || an.needs_chkdsk ||
+	    err_rep2 != 0 || an2.records_redone != 0 ||
+	    an2.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay after the held compressed "
+				"write is not all-new (size %llu alloc %llu "
+				"expected %llu replay %d chkdsk %d replay2 "
+				"%d redo %u undo %u) — the commit landed "
+				"without the clusters\n",
+			(unsigned long long)sz, (unsigned long long)al,
+			(unsigned long long)new_alloc, err_rep,
+			(int)an.needs_chkdsk, err_rep2,
+			an2.records_redone, an2.records_undone);
+	}
+	checks++;
+	if (v_post != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the replayed image is not ntfsck-clean "
+				"(%s)\n", msg_post);
+	}
+	printf("test_barrier_cwrite_flush_before_commit "
+	       "(%ld writes staged, %zu released by the barrier)\n",
+	       staged, hold_applied);
+out_free:
+	free(old_buf);
+	free(new_buf);
+	free(got);
+	unlink(base);
+	unlink(clean);
+	unlink(work);
+}
+
 static void test_journaled_cwrite_overwrite_cut_points(void)
 {
 	sweep_cwrite_cut_points(CWRITE_OVERWRITE);
@@ -7541,6 +8214,8 @@ int main(void)
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();
+	test_barrier_sds_flush_before_commit();
+	test_barrier_cwrite_flush_before_commit();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

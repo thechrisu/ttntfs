@@ -12,6 +12,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/blkdev.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -1576,14 +1577,22 @@ int ntfs_sd_alloc_new(struct ntfs_volume *vol, const u8 *sd,
 	 * transaction commits — the log carries the $SI id and the
 	 * index entries, but no record carries non-resident data.
 	 * filemap_write_and_wait_range only writes dirty folios, so
-	 * the 256 KiB gap between the copies costs nothing. A flush
-	 * failure fails the allocation (fail-open: the entry is
-	 * orphaned and deduped on retry).
+	 * the 256 KiB gap between the copies costs nothing. The
+	 * writeback alone is not the barrier: on a real volatile-cache
+	 * disk the device may destage the commit record's sectors
+	 * before these bytes, so the flush below (blkdev_issue_flush,
+	 * an F_FULLFSYNC here) orders the entry bytes before the
+	 * commit append (round 62, sweep B8). A flush failure fails
+	 * the allocation (fail-open: the entry is orphaned and deduped
+	 * on retry).
 	 */
 	if (flush_data) {
 		err = filemap_write_and_wait_range(
 			avi->i_mapping, offs,
 			offs + NTFS_SDS_BLOCK + entry_len - 1);
+		if (err)
+			goto out_iput;
+		err = blkdev_issue_flush(vol->sb->s_bdev);
 		if (err)
 			goto out_iput;
 	}
