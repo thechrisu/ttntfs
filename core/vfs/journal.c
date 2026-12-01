@@ -2513,6 +2513,20 @@ struct ntfs_journal_setattr {
 	bool ea_present;
 	u16 ea_value_len;
 	u8 *ea_old;
+	/* The unnamed $DATA attribute as it stood at begin: a copy
+	 * of its whole attribute record bytes, and its offset in
+	 * the base record. Taken only by the EA handler's flags
+	 * path (round 60, sweep B6), via
+	 * ntfs_journal_setattr_snapshot_data, so the finish can
+	 * stage the sparse/compressed conversion's header change
+	 * as DeleteAttribute + CreateAttribute. data_present is
+	 * false when no snapshot was taken (directories, or the
+	 * plain setattr path) and the $DATA stage step is then a
+	 * no-op. */
+	bool data_present;
+	u16 data_attr_off;
+	u32 data_old_len;
+	u8 *data_old;
 	/* The joined truncate carrier, or NULL when there was no size
 	 * change or the resize is unjournaled. */
 	struct ntfs_journal_truncate *jt;
@@ -3154,6 +3168,9 @@ static void free_setattr_snapshot(struct ntfs_journal_setattr *st)
 		return;
 	kfree(st->ea_old);
 	st->ea_old = NULL;
+	kfree(st->data_old);
+	st->data_old = NULL;
+	st->data_present = false;
 	free_snapshot(&st->sd_sds_snap);
 	kfree(st->sd_sds_old_rl);
 	st->sd_sds_old_rl = NULL;
@@ -3215,6 +3232,10 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 	st->ea_present = false;
 	st->ea_value_len = 0;
 	st->ea_old = NULL;
+	st->data_present = false;
+	st->data_attr_off = 0;
+	st->data_old_len = 0;
+	st->data_old = NULL;
 	st->jt = NULL;
 	st->truncate_failed = false;
 	st->sd_alloc_done = false;
@@ -3356,6 +3377,49 @@ void ntfs_journal_setattr_mark_truncate_unjournaled(
 {
 	if (st)
 		st->truncate_failed = true;
+}
+
+int ntfs_journal_setattr_snapshot_data(struct ntfs_journal_setattr *st,
+				       struct ntfs_inode *ni)
+{
+	struct mft_record *m;
+	const struct attr_record *a;
+	u16 off = 0;
+	u32 len;
+	int err = 0;
+
+	if (!st)
+		return -EINVAL;
+	/* Directories have no $DATA: nothing to snapshot, and the
+	 * $DATA stage step stays a no-op. */
+	if (!S_ISREG(VFS_I(ni)->i_mode))
+		return 0;
+	m = map_mft_record(ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	a = find_attr(m, AT_DATA, NULL, 0, &off);
+	if (!a) {
+		/* No $DATA in the base record: attribute list, $DATA
+		 * in an extent. The stage could not describe the
+		 * change, so fail and let the caller abort the
+		 * transaction rather than commit a $SI without its
+		 * $DATA. */
+		err = -ENOENT;
+		goto out_unmap;
+	}
+	len = le32_to_cpu(a->length);
+	st->data_old = kmalloc(len, GFP_NOFS);
+	if (!st->data_old) {
+		err = -ENOMEM;
+		goto out_unmap;
+	}
+	memcpy(st->data_old, a, len);
+	st->data_old_len = len;
+	st->data_attr_off = off;
+	st->data_present = true;
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
 }
 
 /*
@@ -3912,6 +3976,49 @@ out_unlock:
 	return err;
 }
 
+/*
+ * Stage the $DATA attribute's header change, if the begin-time
+ * snapshot exists (the EA handler's flags path, round 60, sweep
+ * B6) and the attribute changed: DeleteAttribute of the begin-time
+ * bytes at the begin-time offset, then CreateAttribute of the new
+ * bytes at their current offset — the xattr class's resident-flip
+ * pattern. The sparse/compressed conversion rewrites the header
+ * (flags bits, compressed_size field, record layout) on an empty
+ * file, so the attribute's length can change by 8 bytes and the
+ * attributes after it shift; Delete+Create is the only record pair
+ * that describes a layout change. No $Bitmap delta: the file is
+ * empty, the conversion allocates nothing. An attribute that moved
+ * for another reason aborts — the stage refuses to guess.
+ */
+static int stage_setattr_data(struct ntfs_journal_setattr *st,
+			      struct ntfs_inode *ni,
+			      const struct mft_record *mrec,
+			      u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	const struct attr_record *a;
+	u16 off = 0;
+	int err;
+
+	if (!st->data_present)
+		return 0;
+	a = find_attr(mrec, AT_DATA, NULL, 0, &off);
+	if (!a)
+		return -ENOENT;
+	if (off != st->data_attr_off)
+		return -ENOENT;
+	if (le32_to_cpu(a->length) == st->data_old_len &&
+	    !memcmp(a, st->data_old, st->data_old_len))
+		return 0;
+	err = ntfs_log_txn_delete_attr(st->t, st->vol->log_mft_data_attr,
+				       vcn, cluster_off, page_lcn,
+				       st->data_attr_off,
+				       st->data_old, st->data_old_len);
+	if (err)
+		return err;
+	return stage_create_attr(st->t, st->vol, ni, mrec,
+				 AT_DATA, NULL, 0, false);
+}
+
 static int ntfs_journal_setattr_stage(struct ntfs_journal_setattr *st,
 				      struct ntfs_inode *ni,
 				      const struct mft_record *mrec)
@@ -3926,21 +4033,31 @@ static int ntfs_journal_setattr_stage(struct ntfs_journal_setattr *st,
 		return err;
 	/* The $Secure half first (the $SI security_id, the $SDS net
 	 * effect, the $SDH/$SII index entries), then $SI (times +
-	 * flags), then the $EA pair, then the parent's $FILE_NAME —
-	 * the $Secure records are independent of the file's own
-	 * records (different byte ranges, different MFT records), so
-	 * their order against them does not matter; first keeps the
-	 * log in the order the live writes happened. */
+	 * flags), then the $DATA header when snapshotted, then the
+	 * $EA pair, then the parent's $FILE_NAME — the $Secure
+	 * records are independent of the file's own records
+	 * (different byte ranges, different MFT records), so their
+	 * order against them does not matter; first keeps the log
+	 * in the order the live writes happened. */
 	err = stage_setattr_secure(st, ni, mrec, vcn, cluster_off,
 				   page_lcn);
 	if (err)
 		return err;
-	/* $SI first (times + flags), then the $EA pair, then the
-	 * parent's $FILE_NAME — the order the driver makes the
-	 * sub-mutations in (the EA and $FILE_NAME bytes land in the
-	 * mapped record during ntfs_vfs_setattr; the $SI bytes are
-	 * built from in-memory state, which is final by now). */
+	/* $SI first (times + flags), then the $DATA header, then
+	 * the $EA pair, then the parent's $FILE_NAME — the order
+	 * the driver makes the sub-mutations in (the EA and
+	 * $FILE_NAME bytes land in the mapped record during
+	 * ntfs_vfs_setattr; the $SI bytes are built from in-memory
+	 * state, which is final by now). The $DATA step sits
+	 * between $SI and $EA for the offset argument in
+	 * docs/B6-EA-FLAGS-DESIGN.md §3.2: $SI is before $DATA, so
+	 * its begin offsets stay valid, and $EA is staged from
+	 * post-conversion offsets, valid once the record is in its
+	 * new layout. */
 	err = stage_setattr_si(st, ni, mrec, vcn, cluster_off, page_lcn);
+	if (err)
+		return err;
+	err = stage_setattr_data(st, ni, mrec, vcn, cluster_off, page_lcn);
 	if (err)
 		return err;
 	err = stage_setattr_ea(st, ni, mrec, vcn, cluster_off, page_lcn);

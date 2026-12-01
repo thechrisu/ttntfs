@@ -1085,6 +1085,16 @@ static int ntfs_new_attr_flags(struct ntfs_inode *ni, __le32 fattr)
 		ni->flags &= ~FILE_ATTR_COMPRESSED;
 	}
 
+	/* The SPARSE/COMPRESSED bits above are $SI flags, so the
+	 * parent's $FILE_NAME dup must be re-synced at writeback.
+	 * ntfs_new_attr_flags sets ni->flags itself, so the
+	 * handler's set_fattr guard (ni->flags != fattr) is already
+	 * false when the conversion runs and never marks the name
+	 * dirty — the parent's dup went stale on disk until a
+	 * replay re-applied it. Mark it here, where the bits
+	 * change (a no-change set returns early above). */
+	NInoSetFileNameDirty(ni);
+
 	mark_mft_record_dirty(ctx->ntfs_ino);
 err_out:
 	if (ctx)
@@ -1121,6 +1131,7 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ntfs_journal_ea *et = NULL;
+	struct ntfs_journal_setattr *st = NULL;
 	int err;
 	__le32 fattr;
 
@@ -1139,6 +1150,37 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	if (ntfs_is_reserved_lxattr(name) && !ntfs_caller_is_privileged()) {
 		err = -EPERM;
 		goto out;
+	}
+
+	/* PORT: Round 60 (sweep B6) — journal the flags path. The
+	 * $EA path below begins its own transaction; the flags path
+	 * reuses the setattr transaction
+	 * (docs/B6-EA-FLAGS-DESIGN.md): begin before any mutation,
+	 * snapshot the $DATA attribute for a regular file, finish
+	 * in out:. A begin failure is not a setxattr failure —
+	 * proceed unjournaled with st NULL, the api.c pattern. A
+	 * snapshot failure aborts the transaction (a $SI committed
+	 * without its $DATA would replay into a mix) and the op
+	 * proceeds unjournaled. */
+	if (!strcmp(name, SYSTEM_DOS_ATTRIB) ||
+	    !strcmp(name, SYSTEM_NTFS_ATTRIB) ||
+	    !strcmp(name, SYSTEM_NTFS_ATTRIB_BE)) {
+		err = ntfs_journal_setattr_begin(ni->vol, ni, &st);
+		if (err) {
+			ntfs_warning(ni->vol->sb,
+				     "journal begin failed (%d); setting attributes unjournaled.\n",
+				     err);
+			err = 0;
+			st = NULL;
+		}
+		if (st) {
+			err = ntfs_journal_setattr_snapshot_data(st, ni);
+			if (err) {
+				ntfs_journal_setattr_abort(st);
+				st = NULL;
+				err = 0;
+			}
+		}
 	}
 
 	if (!strcmp(name, SYSTEM_DOS_ATTRIB)) {
@@ -1253,6 +1295,34 @@ out:
 				ntfs_journal_ea_abort(et);
 			} else {
 				err = ntfs_journal_ea_finish(et, ni, mrec);
+				unmap_mft_record(ni);
+				if (err)
+					NVolSetErrors(ni->vol);
+			}
+		}
+		mutex_unlock(&ni->mrec_lock);
+	}
+	if (st) {
+		/* The flags path's setattr transaction: stage the
+		 * $SI, $DATA, $EA and $FILE_NAME records from the
+		 * live record and commit — or abort when the setxattr
+		 * failed, the stage failed, or nothing was staged.
+		 * The finish maps the record, so it runs under
+		 * mrec_lock, the same order the $EA commit uses. A
+		 * commit failure marks the volume: the next mount's
+		 * replay undoes the partial transaction and restores
+		 * the old flags. */
+		struct mft_record *mrec;
+
+		mutex_lock(&ni->mrec_lock);
+		if (err) {
+			ntfs_journal_setattr_abort(st);
+		} else {
+			mrec = map_mft_record(ni);
+			if (IS_ERR(mrec)) {
+				ntfs_journal_setattr_abort(st);
+			} else {
+				err = ntfs_journal_setattr_finish(st, ni, mrec);
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);

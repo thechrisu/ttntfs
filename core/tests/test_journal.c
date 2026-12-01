@@ -473,6 +473,15 @@ struct rec_seen {
 	 * 4 bytes are the attribute type. */
 	int ea_info_delete_hits, ea_delete_hits;
 	uint64_t ea_info_delete_lsn, ea_delete_lsn;
+	/* CreateAttribute/DeleteAttribute for $DATA (type 0x80): the
+	 * redo's (create) or undo's (delete) attribute bytes — flags
+	 * u16 at +12, non_resident byte at +8. The last such record
+	 * wins. The flags path's sparse conversion stages one of
+	 * each; the setup's file create stages one create. */
+	int data_create_hits, data_delete_hits;
+	uint64_t data_create_lsn, data_delete_lsn;
+	uint16_t data_create_flags, data_delete_flags;
+	uint8_t data_create_nonres, data_delete_nonres;
 	/* UpdateResidentValue whose payload is the $EA stream: the
 	 * redo and undo bytes, up to 256 each. Matched when either
 	 * side contains the EA name (set_ea_name picks it); the last
@@ -687,6 +696,44 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 		if (t == 0xE0) {
 			s->ea_delete_hits++;
 			s->ea_delete_lsn = r->lsn;
+		}
+	}
+	/* The $DATA attribute's CreateAttribute: the redo's first 4
+	 * bytes are the attribute type (0x80 $DATA); flags u16 at
+	 * +12, non_resident byte at +8. */
+	if (r->redo_op == LOP_CreateAttribute && r->redo &&
+	    r->redo_len >= 16) {
+		const uint8_t *pr = r->redo;
+		uint32_t t = (uint32_t)pr[0] |
+			((uint32_t)pr[1] << 8) |
+			((uint32_t)pr[2] << 16) |
+			((uint32_t)pr[3] << 24);
+
+		if (t == 0x80) {
+			s->data_create_hits++;
+			s->data_create_lsn = r->lsn;
+			s->data_create_nonres = pr[8];
+			s->data_create_flags = (uint16_t)pr[12] |
+				((uint16_t)pr[13] << 8);
+		}
+	}
+	/* The $DATA attribute's DeleteAttribute: the undo carries the
+	 * attribute bytes, so the type, flags and non_resident byte
+	 * are read from there. */
+	if (r->redo_op == LOP_DeleteAttribute && r->undo &&
+	    r->undo_len >= 16) {
+		const uint8_t *pu = r->undo;
+		uint32_t t = (uint32_t)pu[0] |
+			((uint32_t)pu[1] << 8) |
+			((uint32_t)pu[2] << 16) |
+			((uint32_t)pu[3] << 24);
+
+		if (t == 0x80) {
+			s->data_delete_hits++;
+			s->data_delete_lsn = r->lsn;
+			s->data_delete_nonres = pu[8];
+			s->data_delete_flags = (uint16_t)pu[12] |
+				((uint16_t)pu[13] << 8);
 		}
 	}
 	/* The $EA_INFORMATION value: an UpdateResidentValue with an
@@ -9100,6 +9147,690 @@ static void test_ea_failed_set_unjournaled(void)
 	unlink(snap1);
 }
 
+/* ---- 30. the flags path journals (round 60, sweep B6) ------------------ */
+
+/* Read the $SI flags off @f through the handler's get for
+ * system.ntfs_attrib (4 bytes, CPU order). */
+static int flags_get(ntfs_inode_t *f, uint32_t *flags_out)
+{
+	char buf[4];
+	int err = ea_get(f, "system.ntfs_attrib", buf, sizeof(buf));
+
+	if (err != 4)
+		return err < 0 ? err : -EIO;
+	memcpy(flags_out, buf, 4);
+	return 0;
+}
+
+static void test_flags_file_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	uint32_t old_flags = 0, new_flags = 0, got = 0;
+	char buf[64];
+	size_t len = 0;
+	int err;
+
+	printf("test_flags_file_journaled\n");
+	scratch_path(orig, sizeof(orig), "flforig");
+	scratch_path(snap, sizeof(snap), "flfsnap");
+	scratch_path(snap1, sizeof(snap1), "flfsnap1");
+	scratch_path(snap2, sizeof(snap2), "flfsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_flags_file_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+
+	/* Set HIDDEN through the handler: the flags path, not the
+	 * $EA path. */
+	err = flags_get(f, &old_flags);
+	CHECK_EQ(err, 0);
+	new_flags = old_flags | 0x2u; /* FILE_ATTRIBUTE_HIDDEN */
+	err = ea_set(f, "system.ntfs_attrib", &new_flags, 4);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the root mkdir's 21, the create's 13, the
+	 * sync's six DeleteDirtyClusters, then the flags
+	 * transaction's 5 (one open + $SI + $FILE_NAME + Commit +
+	 * Forget), plus the sync's two DeleteDirtyClusters — one
+	 * per dirtied $MFT page, the file's record and the
+	 * parent's, which sit in different 4 KiB pages. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 47);
+	if (s.n == 47) {
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.target_vcn[41], 8u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.target_vcn[42], 6u);
+		CHECK_EQ(s.redo_op[43], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[44], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[45], 0u);
+		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[46], 0u);
+		/* The $SI record carries the new flags and undoes
+		 * to the old ones; the parent dup agrees. */
+		CHECK_EQ(s.si_lsn, s.lsn[41]);
+		CHECK_EQ(s.si_redo_flags, new_flags);
+		CHECK_EQ(s.si_undo_flags, old_flags);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[42]);
+		CHECK_EQ(s.fn_redo_flags, new_flags);
+		CHECK_EQ(s.fn_undo_flags, old_flags);
+		/* No $DATA record: the flags-only shape touches
+		 * $SI and the dup, nothing else. */
+		CHECK_EQ(s.data_create_hits, 1);
+		CHECK_EQ(s.data_delete_hits, 0);
+	}
+
+	/* Replay copy 1: nothing redoes — the sync flushed the $MFT
+	 * folios, so the flush notification retired the flags
+	 * transaction's dirty pages. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+
+	/* The flags read back after a remount. */
+	CHECK_EQ(ea_after_mount(snap1, "sub", "j.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, new_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay copy 2: the same dirty snapshot redoes the same zero
+	 * records. Replay is idempotent. */
+	CHECK_EQ(copy_file(snap, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+static void test_flags_dir_journaled(void)
+{
+	char orig[1024], snap0[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *inner = NULL;
+	struct rec_seen s, s0;
+	struct ntfs_logfile_analysis an;
+	uint32_t old_flags = 0, new_flags = 0, disk_flags = 0, got = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, base;
+
+	printf("test_flags_dir_journaled\n");
+	scratch_path(orig, sizeof(orig), "fldorig");
+	scratch_path(snap0, sizeof(snap0), "fldsnap0");
+	scratch_path(snap, sizeof(snap), "fldsnap");
+	scratch_path(snap1, sizeof(snap1), "fldsnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_flags_dir_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* The directory under test is "inner" inside "sub", not
+	 * "sub" itself: a directory whose parent is the root cannot
+	 * journal a setattr at all — its $FILE_NAME entry lives in
+	 * the root's $INDEX_ALLOCATION block, which the setattr
+	 * class's find_index_entry_by_key cannot describe, so the
+	 * stage returns -ENOENT and the transaction aborts (the
+	 * in_root setattr tests pin that limit). "sub"'s $INDEX_ROOT
+	 * is resident and describable, so "inner" journals. */
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = ntfs_mkdir(d, "inner", 0100755, &inner);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap0), 0);
+	CHECK_EQ(walk_log(snap0, &s0), 0);
+	base = s0.n;
+
+	/* Set HIDDEN on the directory itself. The handler forces
+	 * FILE_ATTR_DIRECTORY into the staged $SI and the dup, so
+	 * the on-disk flags are new_flags | DIRECTORY even though
+	 * the live ni->flags carries no DIRECTORY bit (the mkdir
+	 * path never sets it in memory — the $SI writer adds it). */
+	err = flags_get(inner, &old_flags);
+	CHECK_EQ(err, 0);
+	new_flags = old_flags | 0x2u; /* FILE_ATTRIBUTE_HIDDEN */
+	disk_flags = new_flags | 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+	err = ea_set(inner, "system.ntfs_attrib", &new_flags, 4);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(inner);
+	inner = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	dev = NULL;
+	if (err) { unlink(orig); unlink(snap); unlink(snap0); return; }
+
+	/* The walk: the setup's mkdirs and their sync, then the
+	 * flags transaction's 5 (one open + $SI + $FILE_NAME +
+	 * Commit + Forget) targeting "inner" (record 32, VCN 8)
+	 * and its parent "sub" (VCN 6), plus the sync's two
+	 * DeleteDirtyClusters — one per dirtied $MFT page. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, base + 7);
+	if (s.n == base + 7) {
+		CHECK_EQ(s.redo_op[base + 0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[base + 0], 0x18u);
+		CHECK_EQ(s.redo_op[base + 1], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[base + 1], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 1], 8u);
+		CHECK_EQ(s.redo_op[base + 2], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[base + 2], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 2], 6u);
+		CHECK_EQ(s.redo_op[base + 3], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[base + 4], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[base + 5], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 5], 0u);
+		CHECK_EQ(s.redo_op[base + 6], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 6], 0u);
+		/* The $SI record carries the new flags with the
+		 * forced DIRECTORY bit, and undoes to the old ones;
+		 * the parent dup agrees. */
+		CHECK_EQ(s.si_lsn, s.lsn[base + 1]);
+		CHECK_EQ(s.si_redo_flags, disk_flags);
+		CHECK_EQ(s.si_undo_flags, old_flags);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[base + 2]);
+		CHECK_EQ(s.fn_redo_flags, disk_flags);
+		CHECK_EQ(s.fn_undo_flags, old_flags);
+		/* No $DATA record: a mkdir creates no $DATA. */
+		CHECK_EQ(s.data_create_hits, 0);
+		CHECK_EQ(s.data_delete_hits, 0);
+	}
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	CHECK_EQ(ea_after_mount(snap1, "sub", "inner",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, disk_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+out:
+	if (inner) { ntfs_inode_put(inner); inner = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	unlink(orig);
+	unlink(snap0);
+	unlink(snap);
+	unlink(snap1);
+}
+
+static void test_flags_dos_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	uint32_t old_flags = 0, new_flags = 0, got = 0;
+	u8 dos_byte = 0;
+	char buf[64];
+	size_t len = 0;
+	int err;
+
+	printf("test_flags_dos_journaled\n");
+	scratch_path(orig, sizeof(orig), "fldoorig");
+	scratch_path(snap, sizeof(snap), "fldosnap");
+	scratch_path(snap1, sizeof(snap1), "fldosnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_flags_dos_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+
+	/* Set the HIDDEN bit through the one-byte dos_attrib name:
+	 * only the low byte changes, the upper bytes are preserved
+	 * (the round-42 WOF guard). */
+	err = flags_get(f, &old_flags);
+	CHECK_EQ(err, 0);
+	dos_byte = (u8)((old_flags & 0xffu) | 0x2u); /* FILE_ATTRIBUTE_HIDDEN */
+	new_flags = (old_flags & ~0xffu) | dos_byte;
+	err = ea_set(f, "system.dos_attrib", &dos_byte, 1);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 47);
+	if (s.n == 47) {
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.target_vcn[41], 8u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.target_vcn[42], 6u);
+		CHECK_EQ(s.redo_op[43], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[44], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[45], 0u);
+		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[46], 0u);
+		CHECK_EQ(s.si_lsn, s.lsn[41]);
+		CHECK_EQ(s.si_redo_flags, new_flags);
+		CHECK_EQ(s.si_undo_flags, old_flags);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[42]);
+		CHECK_EQ(s.fn_redo_flags, new_flags);
+		CHECK_EQ(s.fn_undo_flags, old_flags);
+		CHECK_EQ(s.data_create_hits, 1);
+		CHECK_EQ(s.data_delete_hits, 0);
+	}
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	CHECK_EQ(ea_after_mount(snap1, "sub", "j.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, new_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Setup for the sparse tests: mkdir sub, create an EMPTY file
+ * (the conversion refuses a non-empty file), sync. The walk
+ * count of this setup is measured by the tests, not assumed. */
+static int flags_sparse_setup(const char *orig, struct ntfs_bdev **dev_out,
+			      ntfs_volume_t **vol_out,
+			      ntfs_inode_t **root_out,
+			      ntfs_inode_t **d_out, ntfs_inode_t **f_out,
+			      uint64_t *ino_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	int err;
+
+	dev = ntfs_bdev_open_path(orig, false);
+	if (!dev)
+		return -EIO;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); return err; }
+	err = ntfs_volume_root(vol, &root);
+	if (err) { ntfs_unmount(vol); ntfs_bdev_close(dev); return err; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "empty.txt", 0100644, &f);
+	if (err)
+		goto out;
+	*ino_out = ntfs_inode_number(f);
+	err = ntfs_volume_sync(vol);
+	if (err)
+		goto out;
+	*dev_out = dev;
+	*vol_out = vol;
+	*root_out = root;
+	*d_out = d;
+	*f_out = f;
+	return 0;
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+static void test_flags_sparse_journaled(void)
+{
+	char orig[1024], snap[1024], snap0[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s, s0;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	uint32_t old_flags = 0, new_flags = 0, got = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, base;
+
+	printf("test_flags_sparse_journaled\n");
+	scratch_path(orig, sizeof(orig), "flsporig");
+	scratch_path(snap, sizeof(snap), "flspsnap");
+	scratch_path(snap0, sizeof(snap0), "flspsnap0");
+	scratch_path(snap1, sizeof(snap1), "flspsnap1");
+	scratch_path(snap2, sizeof(snap2), "flspsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_flags_sparse_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = flags_sparse_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+
+	/* The setup's walk count, measured so the sparse
+	 * transaction's tail is indexed from it, not assumed. */
+	CHECK_EQ(copy_file(orig, snap0), 0);
+	CHECK_EQ(walk_log(snap0, &s0), 0);
+	base = s0.n;
+	unlink(snap0);
+
+	/* Set SPARSE on the empty file: the conversion shape — $SI
+	 * plus a $DATA DeleteAttribute + CreateAttribute. */
+	err = flags_get(f, &old_flags);
+	CHECK_EQ(err, 0);
+	new_flags = old_flags | 0x200u; /* FILE_ATTRIBUTE_SPARSE_FILE */
+	err = ea_set(f, "system.ntfs_attrib", &new_flags, 4);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The sparse transaction's 7 (one open + $SI + $DATA delete
+	 * + $DATA create + $FILE_NAME + Commit + Forget), plus the
+	 * sync's two DeleteDirtyClusters — one per dirtied $MFT
+	 * page, the file's record and the parent's (the conversion
+	 * marks the name dirty, so the parent's dup is flushed). */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, base + 9);
+	if (s.n == base + 9) {
+		CHECK_EQ(s.redo_op[base + 0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[base + 0], 0x18u);
+		CHECK_EQ(s.redo_op[base + 1], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[base + 1], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 1], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 2], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_vcn[base + 2], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 3], LOP_CreateAttribute);
+		CHECK_EQ(s.target_vcn[base + 3], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 4], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[base + 4], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 4], 6u);
+		CHECK_EQ(s.redo_op[base + 5], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[base + 6], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[base + 7], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 7], 0u);
+		CHECK_EQ(s.redo_op[base + 8], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 8], 0u);
+		CHECK_EQ(s.si_lsn, s.lsn[base + 1]);
+		CHECK_EQ(s.si_redo_flags, new_flags);
+		CHECK_EQ(s.si_undo_flags, old_flags);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[base + 4]);
+		CHECK_EQ(s.fn_redo_flags, new_flags);
+		CHECK_EQ(s.fn_undo_flags, old_flags);
+		/* The file stays empty: the dup sizes are 0 both
+		 * ways. */
+		CHECK_EQ(s.fn_redo_data, 0u);
+		CHECK_EQ(s.fn_undo_data, 0u);
+		/* One $DATA delete (the resident header) and one
+		 * more $DATA create than the setup's (the file
+		 * create's): the create's redo is the non-resident
+		 * sparse header, the delete's undo the resident
+		 * plain one. */
+		CHECK_EQ(s.data_create_hits, 2);
+		CHECK_EQ(s.data_delete_hits, 1);
+		CHECK_EQ(s.data_create_lsn, s.lsn[base + 3]);
+		CHECK_EQ(s.data_delete_lsn, s.lsn[base + 2]);
+		CHECK_EQ(s.data_create_nonres, 1u);
+		CHECK_EQ(s.data_create_flags & 0x8000u, 0x8000u);
+		CHECK_EQ(s.data_delete_nonres, 0u);
+		CHECK_EQ(s.data_delete_flags & 0x8000u, 0u);
+	}
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	CHECK_EQ(ea_after_mount(snap1, "sub", "empty.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, new_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	CHECK_EQ(copy_file(snap, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+static void test_flags_unsparse_journaled(void)
+{
+	char orig[1024], snap[1024], snap0[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s, s0;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	uint32_t old_flags = 0, sparse_flags = 0, got = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, base;
+
+	printf("test_flags_unsparse_journaled\n");
+	scratch_path(orig, sizeof(orig), "flusorig");
+	scratch_path(snap, sizeof(snap), "flussnap");
+	scratch_path(snap0, sizeof(snap0), "flussnap0");
+	scratch_path(snap1, sizeof(snap1), "flussnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_flags_unsparse_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = flags_sparse_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+
+	/* The setup phase: set SPARSE first, synced, so the measured
+	 * transaction clears it — the reverse direction, non-resident
+	 * to non-resident. */
+	err = flags_get(f, &old_flags);
+	CHECK_EQ(err, 0);
+	sparse_flags = old_flags | 0x200u; /* FILE_ATTRIBUTE_SPARSE_FILE */
+	err = ea_set(f, "system.ntfs_attrib", &sparse_flags, 4);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	if (err) { unlink(orig); return; }
+
+	/* The setup's walk count, measured so the clear
+	 * transaction's tail is indexed from it, not assumed. */
+	CHECK_EQ(copy_file(orig, snap0), 0);
+	CHECK_EQ(walk_log(snap0, &s0), 0);
+	base = s0.n;
+	unlink(snap0);
+
+	/* Clear SPARSE: $SI plus a $DATA DeleteAttribute +
+	 * CreateAttribute, the sparse header out, the plain header
+	 * in. */
+	err = ea_set(f, "system.ntfs_attrib", &old_flags, 4);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, base + 9);
+	if (s.n == base + 9) {
+		CHECK_EQ(s.redo_op[base + 0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[base + 0], 0x18u);
+		CHECK_EQ(s.redo_op[base + 1], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[base + 1], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 1], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 2], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_vcn[base + 2], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 3], LOP_CreateAttribute);
+		CHECK_EQ(s.target_vcn[base + 3], 8u); /* record 32, VCN 8 */
+		CHECK_EQ(s.redo_op[base + 4], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[base + 4], 0x18u);
+		CHECK_EQ(s.target_vcn[base + 4], 6u);
+		CHECK_EQ(s.redo_op[base + 5], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[base + 6], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[base + 7], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 7], 0u);
+		CHECK_EQ(s.redo_op[base + 8], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[base + 8], 0u);
+		CHECK_EQ(s.si_lsn, s.lsn[base + 1]);
+		CHECK_EQ(s.si_redo_flags, old_flags);
+		CHECK_EQ(s.si_undo_flags, sparse_flags);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[base + 4]);
+		CHECK_EQ(s.fn_redo_flags, old_flags);
+		CHECK_EQ(s.fn_undo_flags, sparse_flags);
+		CHECK_EQ(s.fn_redo_data, 0u);
+		CHECK_EQ(s.fn_undo_data, 0u);
+		/* Three $DATA creates in the whole log (the file
+		 * create's, the set's, the clear's) and two deletes
+		 * (the set's and the clear's): the clear's redo is
+		 * the plain non-resident header, its undo the sparse
+		 * one. */
+		CHECK_EQ(s.data_create_hits, 3);
+		CHECK_EQ(s.data_delete_hits, 2);
+		CHECK_EQ(s.data_create_lsn, s.lsn[base + 3]);
+		CHECK_EQ(s.data_delete_lsn, s.lsn[base + 2]);
+		CHECK_EQ(s.data_create_nonres, 1u);
+		CHECK_EQ(s.data_create_flags & 0x8000u, 0u);
+		CHECK_EQ(s.data_delete_nonres, 1u);
+		CHECK_EQ(s.data_delete_flags & 0x8000u, 0x8000u);
+	}
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	CHECK_EQ(ea_after_mount(snap1, "sub", "empty.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, old_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 static void test_symlink_journaled(void)
 {
 	symlink_journaled_case("test_symlink_journaled", "ln.txt",
@@ -10043,10 +10774,15 @@ out:
 
 	/* The walk: the root mkdir's 21 records, then the create's
 	 * 13 (2 opens + 9 data + Commit + Forget — no dumps, the
-	 * mkdir's commit already checkpointed), then the setup
-	 * write's 9 — 2 opens + 5 data + Commit + Forget, with no
-	 * dumps — then the compressed write's 10 — 2 opens + 6 data
-	 * + Commit + Forget, with no dumps. The data records, in
+	 * mkdir's commit already checkpointed), then the setup's
+	 * COMPRESSED flag set's 7 — round 60 (sweep B6) journals
+	 * the flags path, so cwrite_set_compressed stages one open
+	 * + $SI + Delete $DATA + Create $DATA + $FILE_NAME +
+	 * Commit + Forget (the empty file's $DATA converts
+	 * resident to non-resident) — then the setup write's 9 —
+	 * 2 opens + 5 data + Commit + Forget, with no dumps —
+	 * then the compressed write's 10 — 2 opens + 6 data +
+	 * Commit + Forget, with no dumps. The data records, in
 	 * staging order: the $Bitmap delta (ClearBits for the freed
 	 * old block, SetBits for the new cluster),
 	 * UpdateMappingPairs, SetNewAttributeSizes, the $SI 36
@@ -10060,8 +10796,8 @@ out:
 	 * oldest_lsn stays at the mkdir's first open and every
 	 * later transaction's records are in the walk. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 59);
-	if (s.n == 59) {
+	CHECK_EQ(s.n, 66);
+	if (s.n == 66) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -10122,21 +10858,43 @@ out:
 		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
 		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		/* The COMPRESSED flag set's 7 (round 60): one open,
+		 * the $SI 36 bytes, Delete $DATA + Create $DATA for
+		 * the empty file's resident-to-non-resident
+		 * conversion, the parent's $FILE_NAME, Commit +
+		 * Forget. No $Bitmap record: the file is empty, the
+		 * conversion allocates nothing. */
+		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[34], 0x18u);
+		CHECK_EQ(s.redo_op[35], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[35], 0x18u);
+		CHECK_EQ(s.target_vcn[35], 8u);
+		CHECK_EQ(s.redo_op[36], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[36], 0x18u);
+		CHECK_EQ(s.target_vcn[36], 8u);
+		CHECK_EQ(s.redo_op[37], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[37], 0x18u);
+		CHECK_EQ(s.target_vcn[37], 8u);
+		CHECK_EQ(s.redo_op[38], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[38], 0x18u);
+		CHECK_EQ(s.target_vcn[38], 6u);
+		CHECK_EQ(s.redo_op[39], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_ForgetTransaction);
 		/* The setup write's 9: 2 opens + SetBits for the
 		 * fresh clusters + pairs + sizes (0 -> 200 KiB) +
 		 * $SI + $FILE_NAME + Commit + Forget. No
 		 * ClearBits: the file had no clusters to free. */
-		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[34], 0x68u);
-		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[35], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x68u);
+		CHECK_EQ(s.redo_op[42], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[42], 0x18u);
 		for (i = 0; i < 5; i++) {
-			CHECK_EQ(s.redo_op[i + 36], want_setup[i]);
-			CHECK_EQ(s.target_attr[i + 36],
+			CHECK_EQ(s.redo_op[i + 43], want_setup[i]);
+			CHECK_EQ(s.target_attr[i + 43],
 				 i < 1 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[41], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[42], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
 		/* The overwrite's 10: 2 opens + the $Bitmap delta
 		 * (ClearBits for the freed old block, SetBits for
 		 * the new cluster) + pairs + sizes + $SI +
@@ -10145,33 +10903,33 @@ out:
 		 * sizes, the truncate class's order: the pairs
 		 * must name the runs before the sizes that count
 		 * them, and the bitmap must agree with both. */
-		CHECK_EQ(s.redo_op[43], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[43], 0x68u);
-		CHECK_EQ(s.redo_op[44], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[50], 0x68u);
+		CHECK_EQ(s.redo_op[51], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[51], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 45], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 45],
+			CHECK_EQ(s.redo_op[i + 52], want_op[i]);
+			CHECK_EQ(s.target_attr[i + 52],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[58], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[59], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
 		 * six DeleteDirtyClusters records after the Forget,
 		 * one per flushed cluster, all with target attribute
 		 * 0. No intermediate sync runs between the create and
 		 * the writes, so the create's records stay live. */
-		for (i = 53; i < 59; i++) {
+		for (i = 60; i < 66; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[50];
+		lsn_fn = s.lsn[57];
 		/* The freed run is the old raw block, 16 clusters;
 		 * the new block is one cluster. */
 		CHECK_EQ(s.clear_bits_count, 16u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[45]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[52]);
 		CHECK_EQ(s.bits_count, 1u);
-		CHECK_EQ(s.bits_lsn, s.lsn[46]);
+		CHECK_EQ(s.bits_lsn, s.lsn[53]);
 		/* The sizes: data_size is unchanged (an overwrite
 		 * within the file), the compressed total drops.
 		 * Four sizes records in the walk: the mkdir's
@@ -10179,7 +10937,7 @@ out:
 		 * write's, and this overwrite's — the captures
 		 * hold the last. */
 		CHECK_EQ(s.sizes_count, 4);
-		CHECK_EQ(s.sizes_lsn, s.lsn[48]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[55]);
 		CHECK_EQ(s.sizes_redo_data, 200u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
@@ -10189,7 +10947,7 @@ out:
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[49]);
+		CHECK_EQ(s.si_lsn, s.lsn[56]);
 		/* The parent's dup: the data size is unchanged, the
 		 * allocated size drops with the compressed total.
 		 * Both flags are COMPRESSED (0x800): the old dup
@@ -10369,8 +11127,8 @@ out:
 	 * oldest_lsn stays at the mkdir's first open and every
 	 * later transaction's records are in the walk. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 59);
-	if (s.n == 59) {
+	CHECK_EQ(s.n, 66);
+	if (s.n == 66) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -10431,41 +11189,62 @@ out:
 		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
 		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
-		/* The setup write's 9, as in the overwrite test. */
+		/* The COMPRESSED flag set's 7 (round 60, sweep B6),
+		 * as in the overwrite test: one open, the $SI 36
+		 * bytes, Delete $DATA + Create $DATA for the empty
+		 * file's resident-to-non-resident conversion, the
+		 * parent's $FILE_NAME, Commit + Forget. */
 		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[34], 0x68u);
-		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[34], 0x18u);
+		CHECK_EQ(s.redo_op[35], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[35], 0x18u);
+		CHECK_EQ(s.target_vcn[35], 8u);
+		CHECK_EQ(s.redo_op[36], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[36], 0x18u);
+		CHECK_EQ(s.target_vcn[36], 8u);
+		CHECK_EQ(s.redo_op[37], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[37], 0x18u);
+		CHECK_EQ(s.target_vcn[37], 8u);
+		CHECK_EQ(s.redo_op[38], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[38], 0x18u);
+		CHECK_EQ(s.target_vcn[38], 6u);
+		CHECK_EQ(s.redo_op[39], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_ForgetTransaction);
+		/* The setup write's 9, as in the overwrite test. */
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x68u);
+		CHECK_EQ(s.redo_op[42], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[42], 0x18u);
 		for (i = 0; i < 5; i++) {
-			CHECK_EQ(s.redo_op[i + 36], want_setup[i]);
-			CHECK_EQ(s.target_attr[i + 36],
+			CHECK_EQ(s.redo_op[i + 43], want_setup[i]);
+			CHECK_EQ(s.target_attr[i + 43],
 				 i < 1 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[41], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[42], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
 		/* The append's 10, in the same staging order as the
 		 * overwrite's. */
-		CHECK_EQ(s.redo_op[43], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[43], 0x68u);
-		CHECK_EQ(s.redo_op[44], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[50], 0x68u);
+		CHECK_EQ(s.redo_op[51], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[51], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 45], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 45],
+			CHECK_EQ(s.redo_op[i + 52], want_op[i]);
+			CHECK_EQ(s.target_attr[i + 52],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[58], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[59], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
 		 * six DeleteDirtyClusters records after the Forget,
 		 * one per flushed cluster, all with target attribute
 		 * 0. No intermediate sync runs between the create and
 		 * the writes, so the create's records stay live. */
-		for (i = 53; i < 59; i++) {
+		for (i = 60; i < 66; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[50];
+		lsn_fn = s.lsn[57];
 		/* The freed run is the old tail block, 3 clusters:
 		 * the 8 KiB of incompressible tail is stored raw
 		 * with the unit's sub-block framing. The new
@@ -10473,21 +11252,21 @@ out:
 		 * incompressible tail plus 56 KiB of 'B's) and the
 		 * fresh block 4. */
 		CHECK_EQ(s.clear_bits_count, 3u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[45]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[52]);
 		CHECK_EQ(s.bits_count, 4u);
-		CHECK_EQ(s.bits_lsn, s.lsn[46]);
+		CHECK_EQ(s.bits_lsn, s.lsn[53]);
 		/* The sizes: data grows 200 KiB to 264 KiB. Four
 		 * sizes records in the walk: the mkdir's, the
 		 * create's, the setup write's, and this append's. */
 		CHECK_EQ(s.sizes_count, 4);
-		CHECK_EQ(s.sizes_lsn, s.lsn[48]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[55]);
 		CHECK_EQ(s.sizes_redo_data, 264u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
 		/* The $SI times move, the flags do not. */
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[49]);
+		CHECK_EQ(s.si_lsn, s.lsn[56]);
 		/* The parent's dup: both sizes grow. */
 		CHECK_EQ(s.fn_redo_data, 264u * 1024);
 		CHECK_EQ(s.fn_undo_data, 200u * 1024);
@@ -10778,6 +11557,11 @@ int main(void)
 	test_ea_remove_last_journaled();
 	test_ea_in_root_journaled();
 	test_ea_failed_set_unjournaled();
+	test_flags_file_journaled();
+	test_flags_dir_journaled();
+	test_flags_dos_journaled();
+	test_flags_sparse_journaled();
+	test_flags_unsparse_journaled();
 	test_symlink_journaled();
 	test_symlink_wsl_journaled();
 	test_symlink_dir_journaled();

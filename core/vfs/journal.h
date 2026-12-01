@@ -538,6 +538,16 @@ void ntfs_journal_truncate_join_free(struct ntfs_journal_truncate *t);
  * The commit stamps MR_LSN = the last LSN into the file's record
  * only, as in truncate: the parent's $FILE_NAME redo is idempotent
  * and replays, which the truncate tests pin.
+ *
+ * The EA handler's flags path (round 60, sweep B6) reuses this
+ * carrier: `ntfs_setxattr` on system.ntfs_attrib /
+ * system.ntfs_dos_attrib begins one here, snapshots the $DATA
+ * attribute with ntfs_journal_setattr_snapshot_data, and finishes
+ * it after the flags mutation. The $DATA step exists because the
+ * sparse/compressed conversion rewrites the $DATA attribute header
+ * (flags bits, compressed_size field, record layout) — see
+ * docs/B6-EA-FLAGS-DESIGN.md. The plain setattr path never takes
+ * the snapshot, so its stage is unchanged.
  */
 
 /* Begin a setattr transaction, or NULL (0) when there is nothing to
@@ -550,6 +560,18 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 
 /* Abort: write nothing, lower the WAL gate, release the lock. */
 void ntfs_journal_setattr_abort(struct ntfs_journal_setattr *st);
+
+/* Snapshot the unnamed $DATA attribute's bytes and record offset as
+ * they stand at begin, for the EA handler's flags path (round 60,
+ * sweep B6): the sparse/compressed conversion rewrites the $DATA
+ * header, and the finish stages the change as DeleteAttribute +
+ * CreateAttribute when the bytes differ. Directories have no $DATA:
+ * returns 0 with nothing snapshotted. A regular file with no $DATA
+ * in its base record (attribute list, $DATA in an extent) returns
+ * -ENOENT: the caller must abort the transaction, not commit a
+ * $SI without its $DATA. Call after begin, before the mutation. */
+int ntfs_journal_setattr_snapshot_data(struct ntfs_journal_setattr *st,
+				       struct ntfs_inode *ni);
 
 /* Mark the transaction unjournaled because the joined truncate's
  * begin or stage failed: the resize stands, unlogged, so the outer

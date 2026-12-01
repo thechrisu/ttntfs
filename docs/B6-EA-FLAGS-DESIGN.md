@@ -139,6 +139,29 @@ to guess, the setattr rule.
 * `$FILE_NAME` is in the parent's record, unaffected by the file's
   layout change.
 
+### 3.3 The conversion must mark the file name dirty (live path)
+
+The journal stages the parent `$FILE_NAME` dup, but the *live* path
+must also update it in memory — that is what flushes the parent's
+record at sync and retires the dup's dirty page, so a synced replay
+skips it. The handler's `set_fattr` block marks the name dirty only
+when `ni->flags != fattr` — but `ntfs_new_attr_flags` sets the
+SPARSE/COMPRESSED bits in `ni->flags` itself during the conversion,
+so by the time control reaches `set_fattr` the guard is already false
+and the name is never marked dirty. The parent's on-disk dup then
+goes stale (old flags) until a replay re-applies it: the conversion
+case redid one `UpdateFileNameRoot` on every synced replay while the
+flags-only shapes redid zero. Found by a temporary redo-pass trace
+during round 60; the fix is in `ntfs_new_attr_flags` itself, where
+the bits change: after the SPARSE/COMPRESSED updates it calls
+`NInoSetFileNameDirty(ni)`. It only reaches there on a real change
+(a no-change set returns early), and the handler already marks the
+inode dirty on success, so the writeback runs
+`ntfs_inode_sync_filename` and the parent's dup is flushed at sync.
+With it the conversion case redids zero, like the flags-only shapes,
+and the sync writes two `DeleteDirtyClusters` (file's and parent's
+pages) instead of one.
+
 ## 4. Lock order
 
 `inode_lock` (handler entry) → `log_txn_lock` (begin) → `mrec_lock`

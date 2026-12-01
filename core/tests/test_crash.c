@@ -4495,6 +4495,472 @@ static void test_journaled_xattr_remove_big_cut_points(void)
 	sweep_xattr_cut_points(XATTR_REMOVE_BIG);
 }
 
+/* ---- flags (EA handler flags path, round 60) ------------------------ */
+
+/* The handler is declared extern here (the EA section below declares
+ * it again for its own helpers; both refer to the same table). */
+extern const struct xattr_handler *const ntfs_xattr_handlers[];
+
+/* The flags sweep. Same shape as the xattr sweep, but the operation
+ * is one journaled setxattr on a flags name through the EA handler
+ * (ntfs_xattr_handlers[0]): a cut before the commit must replay to
+ * the old flags, a cut after it to the new ones — either way
+ * ntfsck-clean, and the flags after replay are all-old or all-new,
+ * never a mix (the $SI, the $DATA conversion and the dup are one
+ * transaction). The probe reads the flags back through the handler,
+ * so old/new are the stored $SI flags (a directory's carries the
+ * DIRECTORY bit, as the handler stores it). */
+enum flags_op {
+	FLAGS_FILE,   /* set HIDDEN on d/j.txt (flags-only, file) */
+	FLAGS_DIR,    /* set HIDDEN on d/inner (flags-only, dir, non-root parent) */
+	FLAGS_SPARSE, /* set SPARSE on d/empty.txt (conversion, empty file) */
+	FLAGS_DOS,    /* set HIDDEN via system.dos_attrib on d/j.txt (byte) */
+};
+
+static const char *flags_op_tag(enum flags_op op)
+{
+	switch (op) {
+	case FLAGS_FILE:   return "flags-file";
+	case FLAGS_DIR:    return "flags-dir";
+	case FLAGS_SPARSE: return "flags-sparse";
+	case FLAGS_DOS:    return "flags-dos";
+	}
+	return "flags-unknown";
+}
+
+static const char *flags_op_name(enum flags_op op)
+{
+	if (op == FLAGS_DOS)
+		return "system.dos_attrib";
+	return "system.ntfs_attrib";
+}
+
+static uint32_t flags_op_bit(enum flags_op op)
+{
+	if (op == FLAGS_SPARSE)
+		return 0x200u; /* FILE_ATTRIBUTE_SPARSE_FILE */
+	return 0x2u; /* FILE_ATTRIBUTE_HIDDEN */
+}
+
+static const char *flags_op_target(enum flags_op op)
+{
+	if (op == FLAGS_DIR)
+		return "inner";
+	if (op == FLAGS_SPARSE)
+		return "empty.txt";
+	return "j.txt";
+}
+
+static int make_flags_base(const char *path)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d, *f, *inner;
+	int err;
+
+	if (make_image(path) != 0)
+		return -EIO;
+	dev = crash_bdev_open(path, LONG_MAX);
+	if (!dev)
+		return -EIO;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); return err; }
+	err = ntfs_volume_root(vol, &root);
+	if (!err) {
+		err = ntfs_mkdir(root, "d", 0100755, &d);
+		if (!err) {
+			err = ntfs_create(d, "j.txt", 0100644, &f);
+			if (!err)
+				ntfs_inode_put(f);
+			if (!err) {
+				err = ntfs_create(d, "empty.txt", 0100644, &f);
+				if (!err)
+					ntfs_inode_put(f);
+			}
+			if (!err) {
+				err = ntfs_mkdir(d, "inner", 0100755, &inner);
+				if (!err)
+					ntfs_inode_put(inner);
+			}
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Read the target's current flags (or DOS byte), set the op's bit,
+ * write it back through the handler. The handler is the flags path;
+ * the public ntfs_setxattr() stores xattrs as ADS and never reaches
+ * it. */
+static int flags_run_op(ntfs_inode_t *t, enum flags_op op)
+{
+	const struct xattr_handler *h = ntfs_xattr_handlers[0];
+	const char *name = flags_op_name(op);
+	int err;
+
+	if (op == FLAGS_DOS) {
+		u8 b = 0;
+
+		err = h->get(h, NULL, (struct inode *)t, name, &b, 1);
+		if (err != 1)
+			return err < 0 ? err : -EIO;
+		b |= (u8)flags_op_bit(op);
+		return h->set(h, NULL, NULL, (struct inode *)t, name,
+			      &b, 1, 0);
+	}
+	{
+		uint32_t v = 0;
+
+		err = h->get(h, NULL, (struct inode *)t, name, &v, sizeof(v));
+		if (err != 4)
+			return err < 0 ? err : -EIO;
+		v |= flags_op_bit(op);
+		return h->set(h, NULL, NULL, (struct inode *)t, name,
+			      &v, sizeof(v), 0);
+	}
+}
+
+/* The flags run: mount the base, do the one flags op on the target,
+ * sync, unmount. The write budget caps the run at @limit writes, so
+ * a cut point is a crash after exactly that many writes. */
+static long crash_run_flags_journaled(const char *path, long limit,
+				      enum flags_op op)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *t = NULL;
+
+	dev = crash_bdev_open(path, LONG_MAX);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	write_count = 0;
+	write_limit = limit;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, flags_op_target(op), &t) == 0) {
+				flags_run_op(t, op);
+				ntfs_inode_put(t);
+			}
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return write_count;
+}
+
+struct flags_aftermath {
+	bool mounts;
+	bool got;
+	uint32_t val; /* the $SI flags word, or the DOS byte zero-extended */
+};
+
+/* Read the flags off a (read-only) remount through the handler. */
+static struct flags_aftermath flags_remount(const char *path,
+					    enum flags_op op)
+{
+	struct flags_aftermath a = { 0 };
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *t = NULL;
+	const struct xattr_handler *h = ntfs_xattr_handlers[0];
+	int err;
+
+	dev = ntfs_bdev_open_path(path, true);
+	if (!dev)
+		return a;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return a;
+	}
+	a.mounts = true;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, flags_op_target(op), &t) == 0) {
+				if (op == FLAGS_DOS) {
+					u8 b = 0;
+
+					err = h->get(h, NULL, (struct inode *)t,
+						     flags_op_name(op), &b, 1);
+					if (err == 1) {
+						a.got = true;
+						a.val = b;
+					}
+				} else {
+					uint32_t v = 0;
+
+					err = h->get(h, NULL, (struct inode *)t,
+						     flags_op_name(op), &v, sizeof(v));
+					if (err == 4) {
+						a.got = true;
+						a.val = v;
+					}
+				}
+				ntfs_inode_put(t);
+			}
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+	}
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return a;
+}
+
+/* Classify a probed flags value as the all-old or the all-new
+ * outcome. The flags are one word (or one byte for DOS), so there
+ * is no partial state: any other value is a mix. */
+static void flags_classify(uint32_t old_val, uint32_t new_val,
+			   struct flags_aftermath *a,
+			   bool *is_old, bool *is_new)
+{
+	*is_old = a->got && a->val == old_val;
+	*is_new = a->got && a->val == new_val;
+}
+
+static void sweep_flags_cut_points(enum flags_op op)
+{
+	char base[1024], work[1024], probe[1024];
+	const char *tag = flags_op_tag(op);
+	struct flags_aftermath old_a;
+	uint32_t old_val, new_val;
+	long total, cut, step;
+	int n_pre_bad = 0, n_post_bad = 0, n_old = 0, n_new = 0, n_journal = 0;
+
+	scratch_path(base, sizeof(base), "fl-base");
+	scratch_path(work, sizeof(work), "fl-work");
+	scratch_path(probe, sizeof(probe), "fl-probe");
+	if (make_flags_base(base) != 0) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"ntfsck unavailable at '%s'\n", tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	/* The uncrashed baseline must itself be clean, or every verdict below
+	 * is measuring the wrong thing. */
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"journaled base does not pass ntfsck; the cut-point "
+				"table below is not meaningful\n");
+	}
+	/* The old flags, read off a probe copy so the base stays
+	 * untouched. */
+	if (copy_file(base, probe) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	old_a = flags_remount(probe, op);
+	unlink(probe);
+	if (!old_a.mounts || !old_a.got) { FAILF("the base does not mount or has no flags\n"); unlink(base); return; }
+	old_val = old_a.val;
+	new_val = old_val | flags_op_bit(op);
+	if (op == FLAGS_DIR)
+		/* set_fattr forces FILE_ATTR_DIRECTORY into the staged
+		 * $SI and dup, so the stored $SI gains the DIRECTORY
+		 * bit the mkdir path never set (the journal dir test
+		 * pins the same disk value). */
+		new_val |= 0x10u;
+	if (copy_file(base, work) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	total = crash_run_flags_journaled(work, LONG_MAX, op);
+	if (total <= 0) {
+		FAILF("journaled flags op made no writes\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  flags old/new\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+
+	/* Sample every write: the torn window is narrow, and a sparse
+	 * sweep can miss it entirely (the rename sweeps proved that). */
+	step = 1;
+	for (cut = 1; cut <= total; cut += step) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct flags_aftermath a;
+		struct geometry g;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		bool pre_bad, post_bad, is_old, is_new;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_flags_journaled(work, cut, op);
+
+		/* The raw crash state, before replay touches it. */
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+			   (v_post != V_CLEAN) || (cov_post == 1);
+		if (post_bad)
+			n_post_bad++;
+
+		/* A second replay of the same image must be a no-op: the
+		 * first one marked the log clean. */
+		err_rep2 = replay_image(work, &an2);
+
+		a = flags_remount(work, op);
+		flags_classify(old_val, new_val, &a, &is_old, &is_new);
+		if (is_old)
+			n_old++;
+		else if (is_new)
+			n_new++;
+		if (an.records_redone + an.records_undone > 0)
+			n_journal++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s 0x%08x %s\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a.mounts ? "yes" : "NO",
+		       a.val, is_old ? "old" : (is_new ? "new" : "MIX"));
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+					tag, cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+					tag, cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+					tag, cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+					tag, cut, (unsigned long long)bad_ino,
+					(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!a.mounts) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: the "
+					"volume no longer mounts after replay\n",
+					tag, cut);
+		}
+		checks++;
+		if (a.mounts && !is_old && !is_new) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: the flags "
+					"are 0x%08x after replay — neither "
+					"all-old (0x%08x) nor all-new (0x%08x)\n",
+					tag, cut, a.val, old_val, new_val);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+					tag, cut, err_rep2, an2.records_redone,
+					an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+	printf("  %d cut points: %d inconsistent before replay, %d still bad "
+	       "after it; %d with replay work; flags all-old %d times, all-new %d times\n",
+	       (int)((total + step - 1) / step), n_pre_bad, n_post_bad,
+	       n_journal, n_old, n_new);
+
+	/*
+	 * The sweep has to bite, or it proved nothing. For a flags-only
+	 * op ntfsck cannot see the torn state — the only inconsistency
+	 * a cut can leave is $SI vs the parent dup, which ntfsck does
+	 * not cross-check, and no clusters move — so the raw crash
+	 * state is always clean and n_pre_bad is 0 by construction.
+	 * The bite here is the journal itself: some cut must have
+	 * made replay do redo/undo work, and the outcome must split
+	 * between all-old (cut before the commit) and all-new (after
+	 * it). After replay nothing may remain bad — that is the
+	 * per-cut verdict above, counted here so the summary names it.
+	 */
+	checks++;
+	if (!n_journal || !n_old || !n_new) {
+		failures++;
+		fprintf(stderr, "FAIL: the sweep did not exercise the journal "
+				"— %d cuts with replay work, all-old %d times, "
+				"all-new %d times\n",
+			n_journal, n_old, n_new);
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d cut points are still bad after replay\n",
+			n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	printf("test_journaled_%s_cut_points\n", tag);
+}
+
+static void test_journaled_flags_file_cut_points(void)
+{
+	sweep_flags_cut_points(FLAGS_FILE);
+}
+
+static void test_journaled_flags_dir_cut_points(void)
+{
+	sweep_flags_cut_points(FLAGS_DIR);
+}
+
+static void test_journaled_flags_sparse_cut_points(void)
+{
+	sweep_flags_cut_points(FLAGS_SPARSE);
+}
+
+static void test_journaled_flags_dos_cut_points(void)
+{
+	sweep_flags_cut_points(FLAGS_DOS);
+}
+
 /* ---- symlink ------------------------------------------------------------ */
 
 enum symlink_op {
@@ -7059,6 +7525,10 @@ int main(void)
 	test_journaled_xattr_replace_res_cut_points();
 	test_journaled_xattr_replace_big_cut_points();
 	test_journaled_xattr_remove_big_cut_points();
+	test_journaled_flags_file_cut_points();
+	test_journaled_flags_dir_cut_points();
+	test_journaled_flags_sparse_cut_points();
+	test_journaled_flags_dos_cut_points();
 	test_journaled_symlink_win_cut_points();
 	test_journaled_symlink_wsl_cut_points();
 	test_journaled_symlink_dir_cut_points();
