@@ -100,7 +100,10 @@ into a truncation when it can prove a valid truncation point.
   records ending at the new record. Negative control: the unfixed tree
   fails the walk, `last_lsn`, replay and `needs_chkdsk` checks (4
   failures, confirmed 2026-12-01).
-- Spanning-record variant (same test file): the page before the torn
+- Spanning-record variant (same test file):
+  `test_reader_wart_first_page_torn_spanning` — the page before the torn
   page carries no record end, so the truncation steps back two pages.
-  (Added with the fix if the backward walk supports it cleanly;
-  otherwise recorded here as a follow-up.)
+  Negative control on the unfixed tree: 6 failures across the two B7
+  tests (walk `-EINVAL`, wrong `last_lsn`, replay `-EINVAL`,
+  `needs_chkdsk` in the basic test; walk `-EINVAL`, wrong `last_lsn`
+  in the spanning test).
