@@ -607,7 +607,7 @@ static void check_runs(const char *tag, const struct outcome *o, const uint8_t *
 }
 
 /*
- * Four requests, each on a fresh mount of an 8 MB volume (2047 clusters, MFT
+ * Five requests, each on a fresh mount of an 8 MB volume (2047 clusters, MFT
  * zone [0, 259), data zone [259, 2047)), each over a $Bitmap that leaves free
  * only what the case needs. On the pinned mkntfs, clusters 259-360 (the root
  * folder's security descriptor, $Bitmap, $Secure, $UpCase) and 1023-1535
@@ -623,8 +623,13 @@ static void check_runs(const char *tag, const struct outcome *o, const uint8_t *
  *      free in the middle: -ENOSPC / 8 / 8
  *   D  not contiguous, 8 clusters, hint far past the end of the bitmap, 50
  *      clusters free before the zone position: -ENOSPC / 8 / 8
+ *   E  not contiguous, 8 clusters, no hint, 16 clusters free in eight
+ *      2-cluster holes. Before the round-57 fix the request collected one
+ *      run per bitmap page and failed -ENOSPC; with it, 8 clusters in
+ *      4 runs.
  *
- * A, C and D need 18d4d2a3ce75; B needs b05a67615b98.
+ * A, C and D need 18d4d2a3ce75; B needs b05a67615b98; E needs the round-57
+ * page-skip fix (docs/ALLOCATOR-PAGE-SKIP-DESIGN.md).
  */
 static void test_alloc_cases(void)
 {
@@ -730,6 +735,28 @@ static void test_alloc_cases(void)
 		  "(18d4d2a3ce75)", o.err, (long long)o.free_seen);
 	if (!o.err)
 		check_runs("D", &o, a, 8, false);
+
+	/*
+	 * E. The page skip on a fragmented volume. Sixteen clusters are free
+	 * in eight 2-cluster holes spread across the data zone; a
+	 * non-contiguous request for 8 clusters, no hint. Before the
+	 * round-57 fix the request collected one run per bitmap page per
+	 * zone pass -- the first hole -- and failed -ENOSPC with 16
+	 * clusters free. With the fix it collects the holes in the same
+	 * page and comes back with 8 clusters in 4 runs.
+	 */
+	memcpy(a, orig, bmp.len);
+	mark_used(a, 0, NR);
+	if (!mark_free(a, orig, 400, 402) || !mark_free(a, orig, 420, 422) ||
+	    !mark_free(a, orig, 440, 442) || !mark_free(a, orig, 600, 602) ||
+	    !mark_free(a, orig, 620, 622) || !mark_free(a, orig, 640, 642) ||
+	    !mark_free(a, orig, 660, 662) || !mark_free(a, orig, 700, 702))
+		goto out;
+	request(a, 0, false, 8, -1, false, &o);
+	CHECK_MSG(o.err == 0, "E: failed with %d while %lld clusters were free "
+		  "(round 57)", o.err, (long long)o.free_seen);
+	if (!o.err)
+		check_runs("E", &o, a, 8, false);
 
 out:
 	/* Put mkntfs's bitmap back: nothing else on the volume was touched. */
@@ -2093,12 +2120,52 @@ static int mft_list_is_nonresident(void)
 }
 
 /*
- * Build the repack fixture: a 32 MB volume whose $MFT $ATTRIBUTE_LIST
- * is non-resident, then split into 2 runs by raw surgery. Leaves the
- * image unmounted. Returns 0 on success and fills *out_lcn (the
- * list's first-run LCN) and *out_size (its data size).
+ * $MFT's $ATTRIBUTE_LIST allocated size on the unmounted image, or -1.
+ * Reads record 0 raw: the non-resident $ATTRIBUTE_LIST record's allocated
+ * size is at +40. The reserve's expand is silent (a failed reserve is
+ * optional), so this is the only observable of whether the organic
+ * reserve fired.
  */
-static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
+static int64_t mft_list_alloc_size(void)
+{
+	uint8_t *rec;
+	int64_t at;
+	uint32_t a;
+	int64_t ret = -1;
+
+	if (read_boot() != 0)
+		return -1;
+	rec = malloc(bmp.rec_size);
+	if (!rec)
+		return -1;
+	at = read_record(0, rec);
+	a = at < 0 ? 0 : find_attr(rec, 0x20);
+	if (a && rec[a + 8])
+		ret = (int64_t)le_at(rec + a + 40, 8);
+	free(rec);
+	return ret;
+}
+
+/*
+ * A fragmented 32 MiB fixture without the repack surgery: the volume
+ * filled with @ndata files of @ksize_kb KiB, every other deleted, then
+ * $MFT grown with empty files until its $ATTRIBUTE_LIST is non-resident.
+ * Leaves the image built and the volume unmounted.
+ *
+ * Two shapes use it. The repack test's (3000 x 8 KiB) leaves 2-cluster
+ * holes; the list stays 1 run of 1 cluster (4 KiB) there, and the repack
+ * test splits it. The organic-reserve test's (700 x 32 KiB) leaves
+ * 8-cluster holes; the list's reserve can fire through the non-contiguous
+ * expand there (8 runs of 8 clusters, pairs fit in record 0), which is
+ * what the round-57 allocator fix unblocks. The 2-cluster shape cannot
+ * serve the organic test: 32 runs of 2 clusters need ~112 bytes of
+ * mapping pairs, but record 0 holds only the list, $STANDARD_INFORMATION
+ * and $MFT's $DATA -- none movable -- with 80 bytes free, so the expand
+ * to 256 KiB fails on pairs space even with a perfect allocator (round
+ * 57 probe: the list grows to 128 KiB in 16 runs, then stops).
+ */
+static int build_fragmented_fixture_params(const char *tag, unsigned ndata,
+		unsigned ksize_kb)
 {
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
@@ -2108,21 +2175,21 @@ static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
 	uint8_t *wbuf;
 	char name[32];
 
-	if (make_image("repack", 32) != 0)
+	if (make_image(tag, 32) != 0)
 		return -1;
 	if ((err = mount_rw(&dev, &vol)) != 0)
 		return -1;
 	if (ntfs_volume_root(vol, &root) != 0)
 		goto fail_umount;
-	wbuf = malloc(8192);
+	wbuf = malloc(ksize_kb * 1024);
 	if (!wbuf)
 		goto fail_umount;
-	memset(wbuf, 0xAB, 8192);
-	for (i = 0; i < 3000; i++) {
+	memset(wbuf, 0xAB, ksize_kb * 1024);
+	for (i = 0; i < (int)ndata; i++) {
 		snprintf(name, sizeof(name), "d%05d", i);
 		if (ntfs_create(root, name, 0100644, &f) != 0)
 			break;
-		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+		if (ntfs_write(f, wbuf, ksize_kb * 1024, 0) != (int)(ksize_kb * 1024)) {
 			ntfs_inode_put(f);
 			f = NULL;
 			break;
@@ -2131,7 +2198,7 @@ static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
 		f = NULL;
 		nfiles++;
 	}
-	for (i = 0; i < 3000; i += 2) {
+	for (i = 0; i < (int)ndata; i += 2) {
 		snprintf(name, sizeof(name), "d%05d", i);
 		ntfs_unlink(root, name);
 	}
@@ -2203,8 +2270,6 @@ static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
 	}
 	if (mft_list_is_nonresident() != 1)
 		return -1;
-	if (split_attrlist_run(out_lcn, out_size) != 0)
-		return -1;
 	return 0;
 fail_umount:
 	if (f)
@@ -2215,6 +2280,31 @@ fail_umount:
 		ntfs_inode_put(mft);
 	umount_vol(dev, vol);
 	return -1;
+}
+
+static int build_fragmented_fixture(void)
+{
+	return build_fragmented_fixture_params("repack", 3000, 8);
+}
+
+static int build_organic_reserve_fixture(void)
+{
+	return build_fragmented_fixture_params("reserve-organic", 700, 32);
+}
+
+/*
+ * Build the repack fixture: the fragmented fixture above, then split the
+ * list into 2 runs by raw surgery. Leaves the image unmounted. Returns 0
+ * on success and fills *out_lcn (the list's first-run LCN) and *out_size
+ * (its data size).
+ */
+static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
+{
+	if (build_fragmented_fixture() != 0)
+		return -1;
+	if (split_attrlist_run(out_lcn, out_size) != 0)
+		return -1;
+	return 0;
 }
 
 /*
@@ -2291,6 +2381,89 @@ out_umount:
 out:
 	drop_image();
 	printf("test_attrlist_repack\n");
+}
+
+/*
+ * Round 57 (sweep A3): the repack's organic reserve trigger. The fixture
+ * is built entirely by creating files (700 x 32 KiB, every other deleted,
+ * then $MFT grown with empties until the list is non-resident); every
+ * list update along the way tries the reserve step
+ * (ntfs_attrlist_update_locked: expand the list to 256 KiB, repack on
+ * -ENOSPC). The free space is 8-cluster holes with no run of 64 anywhere,
+ * so the expand's contiguous attempt returns a short run and is discarded,
+ * and the reserve can only fire through the non-contiguous retry -- the
+ * path the allocator page-skip broke (it collected one run per bitmap
+ * page and failed -ENOSPC). The list must reach 256 KiB, in more than
+ * one run (a single run would mean the contiguous path did it, which
+ * cannot happen here). Before the fix it stays 4 KiB -- the reserve fails
+ * silently both ways -- so the test fails. Files stay lookup-able and
+ * ntfsck is clean.
+ *
+ * The 2-cluster-hole fixture cannot serve here: 32 runs of 2 clusters
+ * need ~112 bytes of mapping pairs, but record 0 holds only the list,
+ * $STANDARD_INFORMATION and $MFT's $DATA -- none movable -- with 80
+ * bytes free, so the expand to 256 KiB fails on pairs space even with a
+ * perfect allocator (the list grows to 128 KiB in 16 runs, then stops).
+ * That pairs budget is a separate follow-up, not the allocator defect.
+ */
+static void test_attrlist_reserve_organic(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int64_t alloc;
+	int err, runs;
+
+	if (build_organic_reserve_fixture() != 0) {
+		CHECK_MSG(false, "reserve-organic fixture build failed");
+		goto out;
+	}
+	alloc = mft_list_alloc_size();
+	CHECK_MSG(alloc == 256 * 1024,
+		  "list allocated %lld after organic growth, want 262144",
+		  (long long)alloc);
+	if (alloc != 256 * 1024)
+		goto out;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(runs > 1, "list runs %d, want > 1 (non-contiguous reserve)",
+		  runs);
+	ntfs_inode_put(mft);
+	mft = NULL;
+	/* The list data must be intact: files stay lookup-able. */
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	CHECK(ntfs_lookup(root, "d00001", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "e03000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	check_image("reserve-organic");
+out:
+	drop_image();
+	printf("test_attrlist_reserve_organic\n");
 }
 
 /* A device whose writes of one exact buffer fail while armed. */
@@ -3067,6 +3240,7 @@ int main(void)
 	test_mft_extent_stays_writable();
 	test_attrlist_repack();
 	test_attrlist_repack_write_fail();
+	test_attrlist_reserve_organic();
 	test_map_resident_attr();
 	test_mft_tail_reserve();
 	test_mft_reserve_consume();

@@ -375,8 +375,22 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 					if (is_contig == true && prev_run_len > 0)
 						goto done;
 
+					/*
+					 * A non-contiguous request (or a
+					 * contiguous one with no run yet)
+					 * must keep scanning this bitmap page:
+					 * breaking out here makes the outer
+					 * loop skip the rest of the page, so
+					 * the request collects at most one run
+					 * per page per zone pass and fails
+					 * -ENOSPC on a fragmented volume while
+					 * clusters are free (round 57: 64
+					 * clusters, 2554 free, longest run 2).
+					 * Clear the guess and look for the next
+					 * longest free run in the same buffer.
+					 */
 					has_guess = 0;
-					break;
+					continue;
 				}
 			} else {
 				lcn = max_empty_bit_range(buf, buf_size >> 3);

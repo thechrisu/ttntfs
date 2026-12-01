@@ -99,6 +99,20 @@ Why this shape, and not a forward-only bounded re-scan:
 
 ## 4. What the fix does not cover (follow-up, not this round)
 
+* **Record-0 mapping-pairs budget (found while testing the fix).** On
+  the round-51 fixture (2-cluster holes) the reserve to 256 KiB is
+  unreachable even with a perfect allocator: 32 runs need ~112 bytes of
+  mapping pairs, but the pairs of `$ATTRIBUTE_LIST` must fit in the base
+  MFT record (NTFS invariant; `__ntfs_attr_update_mapping_pairs`
+  refuses to spill them to extension records and instead tries
+  `ntfs_inode_free_space`), and record 0 holds only the list,
+  `$STANDARD_INFORMATION` and `$MFT`'s `$DATA` -- none movable -- with
+  80 bytes free. Measured: the list grows to 128 KiB in 16 runs, then
+  the 256 KiB expand fails `-ENOSPC` on pairs space (expand to 8 KiB
+  works). So the organic e2e test uses 8-cluster holes instead (§6).
+  The reserve has no incremental fallback (it tries 256 KiB or nothing);
+  whether it should grow in steps, or the pairs budget should be
+  surfaced instead of failing silently, is a follow-up.
 * **Shrink-path zone-end flaw.** After all zones are searched the MFT zone
   is halved and the released strip `[new_mft_end, old_mft_end)` is
   re-scanned — but `max_empty_bit_range()` scans the whole buffer, which
@@ -127,10 +141,14 @@ repack/expand crash windows (round 51 W1–W5).
   volume, 16 clusters free in eight 2-cluster holes spread across the
   data zone; non-contiguous request for 8 clusters, no hint. Pre-fix:
   `-ENOSPC` (one run collected). Post-fix: 8 clusters in 4 runs.
-* **End-to-end (`test_attrlist_reserve_organic`):** the round-51 fixture
-  grown organically (empty creates in batches); the `$ATTRIBUTE_LIST`
-  allocated size must reach 256 KiB. Pre-fix it stays 4 KiB (the reserve
-  attempt fails silently both ways); post-fix the expand succeeds.
-  Files stay lookup-able and ntfsck is clean.
+* **End-to-end (`test_attrlist_reserve_organic`):** a 32 MiB fixture
+  built entirely by creating files (700 x 32 KiB, every other deleted,
+  then `$MFT` grown with empties until the list is non-resident). The
+  free space is 8-cluster holes with no run of 64 anywhere, so the
+  reserve can only fire through the non-contiguous expand; the list
+  must reach 256 KiB in more than one run. Pre-fix it stays 4 KiB
+  (the reserve fails silently both ways); post-fix the expand succeeds.
+  The 2-cluster-hole fixture cannot serve here, for the pairs-budget
+  reason in §4. Files stay lookup-able and ntfsck is clean.
 * Negative control for both: run against the pre-fix allocator and
   confirm they fail.
