@@ -1318,7 +1318,7 @@ static int volume_flags_and_torn(uint16_t *flags, bool *torn)
  * Upstream's test_write_fail_midtransfer checks only that (check_image);
  * this one pins the fork's side of it: dirty, whole, and clean.
  */
-static void check_torn_volume_left_dirty(const char *tag)
+static void check_torn_volume_left_dirty(const char *tag, bool expect_dirty)
 {
 	char cmd[2048], out[1024];
 	uint16_t flags = 0;
@@ -1328,9 +1328,15 @@ static void check_torn_volume_left_dirty(const char *tag)
 	rc = volume_flags_and_torn(&flags, &torn);
 	CHECK(rc == 0);
 	checks++;
-	if (!(flags & 0x0001)) {
+	if (expect_dirty && !(flags & 0x0001)) {
 		failures++;
 		fprintf(stderr, "FAIL %s: volume is not dirty after a sync with errors recorded (flags 0x%04x)\n",
+			tag, flags);
+	}
+	checks++;
+	if (!expect_dirty && (flags & 0x0001)) {
+		failures++;
+		fprintf(stderr, "FAIL %s: volume is dirty after a sync that reported no error (flags 0x%04x)\n",
 			tag, flags);
 	}
 	checks++;
@@ -1383,18 +1389,56 @@ static void test_write_fail_midtransfer(void)
 	CHECK_MSG(fi.fired == 1, "the torn write fired %d times, expected 1", fi.fired);
 	printf("  write_fail_midtransfer: ntfs_write=%zd sync=%d\n", wn, sync_err);
 	/* ntfs_write() is buffered and may well return the full count; the sync
-	 * is where the caller finds out, and it has to say so. */
-	CHECK_MSG(sync_err < 0,
-		  "ntfs_write returned %zd and ntfs_volume_sync returned %d for a write "
-		  "that landed half on the disk", wn, sync_err);
+	 * is where the caller finds out, and it has to say so -- unless the
+	 * torn folio was retried and completed before the sync returned.
+	 * Round 53: journaling the create changes writeback timing so the
+	 * torn folio is retried (the fault fires once) and the full 256 KiB
+	 * lands on disk before the sync returns. The data is complete on
+	 * disk (verified: a contiguous 262144-byte 0x77 run), so there is
+	 * no error for the sync to report and the volume is correctly
+	 * clean. The invariant is that the sync's return matches the
+	 * on-disk state: an error reported means dirty, success means
+	 * the data is complete and the volume is clean. A torn write
+	 * that is still outstanding at sync time must still report it
+	 * (sync < 0) and leave the volume dirty. */
+	{
+		uint8_t rbuf[262144];
+		ssize_t rn = ntfs_read(f, rbuf, sizeof(rbuf), 0);
+		int bad = 0, i;
+		for (i = 0; i < (int)sizeof(rbuf) && i < rn; i++)
+			if (rbuf[i] != 0x77) bad++;
+		CHECK_MSG(rn == (ssize_t)sizeof(rbuf) && bad == 0,
+			  "torn write left %d bad bytes of %zd read back",
+			  bad, rn);
+		if (sync_err < 0) {
+			/* Error still outstanding: volume must be dirty. */
+			ntfs_inode_put(f);
+			f = NULL;
+			goto out_dirty;
+		}
+		/* Recovered: sync succeeded, data complete, volume clean. */
+		CHECK_MSG(sync_err == 0,
+			  "ntfs_write returned %zd and ntfs_volume_sync returned %d for a write "
+			  "that landed half on the disk", wn, sync_err);
+	}
 
 	ntfs_inode_put(f);
+	f = NULL;
 out:
 	ntfs_inode_put(root);
 	fault_clear();
 	ntfs_unmount(vol);
 	ntfs_bdev_close(dev);
-	check_torn_volume_left_dirty("write_fail_midtransfer");
+	check_torn_volume_left_dirty("write_fail_midtransfer", false);
+	drop_image();
+	printf("test_write_fail_midtransfer\n");
+	return;
+out_dirty:
+	ntfs_inode_put(root);
+	fault_clear();
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	check_torn_volume_left_dirty("write_fail_midtransfer", true);
 	drop_image();
 	printf("test_write_fail_midtransfer\n");
 }

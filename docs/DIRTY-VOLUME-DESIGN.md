@@ -101,7 +101,7 @@ Consequence: with this driver, a VM kill produces a journal-dirty,
 volume-clean image — the same half the seed already covers. It cannot
 produce the flag-set state, in the guest or the harness. (Windows *does*
 write the flag eagerly at mount/first-write, which is why a real Windows
-crash leaves it set; our driver does not — recorded as a follow-up in §7,
+crash leaves it set; our driver does not — recorded as a follow-up in §9,
 not fixed in this round.)
 
 ### 2.2 The harness routes (measured)
@@ -115,13 +115,16 @@ seed-builder recipe (`mkdirtyseed.c`: fresh dir, 5 creates) plus a data write:
   Journal-dirty, flag-clear (measured). Records the flag-persistence gap
   (§2.1); the test does **not** assert on S2's flag — pinning it would
   enshrine the gap.
-- **S3 — snapshot immediately after the 5th create (no sync, no sleep).**
+- **S3 — snapshot immediately after the 3rd create (no sync, no sleep).**
   Journal-dirty, flag-clear, metadata unflushed. The redo-application proof
-  (§4 leg C): the 5th file must be absent pre-replay and present after.
-  Deterministic, not racy: the writer only flushes folios dirty longer than
-  1000 ms, and the snapshot copy starts milliseconds after the create, so no
-  flush can have happened; if scheduling ever delays the copy past 1 s, the
-  pre-replay absence assertion fails loudly instead of passing silently.
+  (§4 leg C): the 3rd file must be absent pre-replay and present after.
+  Revised from 5 creates to 3: with the §3 fix, mkdir ✓, c1–c3 ✓, but c4
+  (the spill create) still fails replay — the allocation block's creation
+  is unjournaled (follow-up, §9). Deterministic, not racy: the writer only
+  flushes folios dirty longer than 1000 ms, and the snapshot copy starts
+  milliseconds after the create, so no flush can have happened; if
+  scheduling ever delays the copy past 1 s, the pre-replay absence
+  assertion fails loudly instead of passing silently.
 
 ### 2.3 The flag-set route: hand-marking is the exact crash state
 
@@ -170,18 +173,54 @@ journaled the mapping-pairs update that adds the new run. On disk, record 0's
 `$MFT:$DATA` still says `highest_vcn=6`, `alloc=28672` (7 clusters) — the
 extension exists only in memory and in the dirty-page table's LCN hints.
 
-### 3.2 Two compounding causes
+### 3.2 Corrected root cause (measured 30 Nov 2026, supersedes the first draft)
 
-- **(a) Writer gap.** The `$MFT:$DATA` extension's `UpdateMappingPairs` is
-  never journaled. `docs/JOURNAL-DESIGN.md` Phase 2 step 3 says the create
-  journals "the `$MFT` `$DATA` size extension (`SetNewAttributeSizes`, staged
-  first) plus `UpdateMappingPairs` when the runs change" — the measured log
-  contradicts the doc for the `$MFT` case (the pairs update is missing; the
-  exact writer branch that skips it is pinned in implementation). This
-  breaks a crash-consistency invariant: **every on-disk state transition a
-  redo depends on must itself be journaled.** The redo of
-  `InitializeFileRecordSegment` at vcn 8 depends on the run assignment
-  vcn 8 → lcn 12, which is not in the log.
+The first draft of this section blamed the pairs staging ("the writer never
+stages `UpdateMappingPairs`"). That is wrong. The pairs staging is correct
+(`stage_mft_attr`, `core/vfs/journal.c:948`; the log-level unit test
+`test_journal_create_mft_sizes`, `core/logfile/tests/test_logfile.c:4090`,
+passes). The `UpdateMappingPairs` record is missing because the whole
+transaction was **aborted and its staged records discarded** — not because
+staging failed to produce it.
+
+The abort is pinned: a temporary debug print in `journal_stage`
+(`core/vfs/namei.c`, since reverted) showed 3 aborts, all err=-2
+(-ENOENT), all from the same caller — `ntfs_journal_create_index`
+(`core/vfs/namei.c:840`). It returns -ENOENT when the child's index entry
+is not in the parent's `$INDEX_ROOT` (it went to an `$INDEX_ALLOCATION`
+block), and `journal_stage` then silently aborts the WHOLE transaction,
+discarding ALL already-staged records — including the `$MFT` extension
+(sizes + pairs) staged earlier by `ntfs_journal_create_mft_sizes`
+(`namei.c:414`). The `journal_stage` comment confirms the path: "A
+directory whose root END entry already points at an `$INDEX_ALLOCATION`
+block (the mkntfs/Windows root does) takes this path on every create; the
+file is still created, only unjournaled."
+
+Measured layout (final image): record 27 is `sub` — its `$INDEX_ROOT`
+`$I30` is EMPTY (END entry only) with an `$INDEX_ALLOCATION` `$I30` +
+`$BITMAP` `$I30`, and all 5 entries live in the allocation block
+(vcn 0, lcn 233). The `$INDEX_ROOT` holds ~3 entries before spilling; the
+4th create triggers the spill. So: mkdir aborts (parent is the mkntfs
+root, which has an allocation block), c1–c3 commit (entries still in
+`sub`'s root), c4 aborts (the spill create), c5 commits (allocation
+already exists). The mkdir's `$MFT` extension is therefore never
+journaled; the on-disk record 0 stays at 7 clusters while the log's
+committed transactions reference vcn 8 → replay refuses with
+needs_chkdsk.
+
+Two compounding causes, corrected:
+
+- **(a) Writer gap — the index-stage abort.** `ntfs_journal_create_index`
+  could only stage an index entry found in the `$INDEX_ROOT`; an entry in
+  an `$INDEX_ALLOCATION` block made it return -ENOENT and abort the
+  transaction. The writer had no `AddIndexEntryAllocation` record class at
+  all (the replay already handles `LOP_AddIndexEntryAllocation` 0x0e,
+  `core/logfile/logfile_replay.c:914` and `:1443`, but the writer had only
+  `ntfs_log_txn_add_index_root`). This breaks a crash-consistency
+  invariant: **every on-disk state transition a redo depends on must
+  itself be journaled.** The redo of `InitializeFileRecordSegment` at
+  vcn 8 depends on the run assignment vcn 8 → lcn 12, which is not in
+  the log because the transaction that carried it was discarded.
 - **(b) Replay gap.** Even with the pairs in the log, the replay would
   fail: `redo_pass` (`core/logfile/logfile_replay.c:1862`) validates every
   MFT-op target VCN against `oa->runs`, loaded **once** from on-disk record 0
@@ -195,36 +234,77 @@ extension exists only in memory and in the dirty-page table's LCN hints.
   instead") — so the `dp 0x68 … lcn[12]` hint is not used either. The
   validation assumes record 0's run list is current, which holds after a
   sync (record 0 flushed) but not after a crash mid-extension.
+- **(c) $Bitmap gap (found via leg C).** The `$MFT` extension allocates
+  clusters, which the allocator marks in `$Bitmap` (page cache) — but the
+  journal records only the `$MFT:$DATA` pairs/sizes, not the `$Bitmap`
+  update. A crash before `$Bitmap` is flushed replays an extended `$MFT`
+  onto a `$Bitmap` that still marks those clusters free, and `ntfsck`
+  flags the mismatch ("Cluster bitmap of fsck and disk are different").
+  The replay must therefore also mark the new `$MFT` clusters in
+  `$Bitmap`, or the journal must carry it — see §3.3 fix 3.
 
 Why the crash sweeps never caught it: `test_crash`'s journaled-create cut
 points never extend `$MFT` (small fixture, few records), so the extension
 path was never exercised with an unflushed record 0. The seed replays fine
 for the same reason — its sync flushed the extension before the snapshot.
 
-### 3.3 Fix shape (implementation pins the exact sites)
+### 3.3 Fix shape (as implemented)
 
-1. **Writer: journal the `UpdateMappingPairs` for the `$MFT:$DATA`
-   extension** — the log must be complete (invariant in §3.2). This is the
-   primary fix.
+1. **Writer: stage the allocation index entry** — new
+   `ntfs_log_txn_add_index_allocation` (`core/logfile/logfile_write.c`,
+   mirror of `ntfs_log_txn_add_index_root`, redo
+   `LOP_AddIndexEntryAllocation` / undo `LOP_DeleteIndexEntryAllocation`)
+   and an allocation fallback in `ntfs_journal_create_index`
+   (`core/vfs/journal.c`, helper `stage_index_entry_allocation`): when
+   the entry is not in the `$INDEX_ROOT`, look it up in the
+   `$INDEX_ALLOCATION` block (`ntfs_index_ctx_get` +
+   `ntfs_index_lookup` with the `$FILE_NAME` key) and stage the
+   Allocation record (block VCN, entry offset, page LCN from the
+   `$INDEX_ALLOCATION` runs). The Root search stays the fast path.
+   Known limitation: `ntfs_log_writer_open_attr` allocates a fresh
+   open-attribute-table entry per call (no dedup), so a directory whose
+   index lives in allocation blocks grows the writer's oatbl by one
+   entry per create — follow-up (cache the handle per directory),
+   does not affect correctness.
 2. **Replay: refresh the run view when an `UpdateMappingPairs` is applied**
    — after the apply handler updates the overlay record's pairs, re-decode
-   them into the target open attribute's `runs` (at least for `$MFT:$DATA`),
-   so subsequent records targeting the new VCNs validate against the
-   log-applied state, not the stale on-disk state.
-3. **Rejected alternative: trust the dirty-page LCNs for `$MFT:$DATA`**
+   them into the target open attribute's `runs`, scoped to when the op
+   rewrites `$MFT:$DATA` itself (`mft_no == 0`, type `$DATA`, unnamed).
+   The scope matters: the `oa` in the MFT branch is always `$MFT:$DATA`
+   (H1), but the op may target another record's attribute (e.g. record
+   40's `$DATA`), and an unscoped refresh corrupts `$MFT:$DATA`'s runs
+   with that record's pairs. The image's own `mft_runs` (used by
+   `ap_write_mft`/`ap_read_mft`) is refreshed too, via a new optional
+   `update_mft_runs` method on `struct ntfs_log_apply`
+   (`core/logfile/ntfs_logfile.h`, `core/logfile/ntfs_image.c`).
+3. **Writer: stage the `$Bitmap` bits for the `$MFT` extension** — new
+   `stage_mft_extension_bitmap` (`core/vfs/journal.c`), called from
+   `ntfs_journal_create_mft_sizes` after the pairs/sizes staging: it
+   decodes the live `$MFT:$DATA` pairs, takes the runs at or past the
+   snapshot's cluster count, and stages a `$Bitmap` SetBits for each
+   (via the truncate class's `stage_bitmap_range_txn`, split at
+   bitmap-page boundaries). A no-op when `$MFT` did not extend. This is
+   what makes leg C `ntfsck`-clean.
+4. **Rejected alternative: trust the dirty-page LCNs for `$MFT:$DATA`**
    (drop the `oa_is_mft_data` skip in the override path). That would make S3
    replay, but it weakens H1 — the cross-check that detects log/disk
    incoherence — by letting the log dictate where `$MFT` lives. The log must
-   *describe* the extension (fix 1) and the replay must *track* it (fix 2);
-   the dirty-page table stays a hint, not an authority, for `$MFT`.
+   *describe* the extension (fixes 1 and 3) and the replay must *track* it
+   (fix 2); the dirty-page table stays a hint, not an authority, for `$MFT`.
 
 Safety of the fix: the failure mode today is a safe refusal (`needs_chkdsk`,
 volume stays RO, nothing applied) — not corruption. The fix turns a refusal
 into a replay; it must therefore be proven by §4 leg C (redo lands the files,
 `ntfsck -n` clean, second replay a no-op) and by the full existing suite
 (`test_crash` cut-point sweeps, `test_journal`, `test_mount`) with no
-regression. The writer change adds a record class to the create path, so the
-sweeps' expectations must be re-measured, not assumed.
+regression. The writer change adds record classes to the create path, so the
+sweeps' expectations must be re-measured, not assumed. The census tests in
+`test_journal.c` assert the exact journal stream; every transaction that
+extends `$MFT` now carries one more record (the `$Bitmap` SetBits, staged
+after the sizes and before the record init), and every transaction that
+previously aborted on an allocation index entry now commits — both are
+expected consequences of the fix, and the census expectations were updated
+to the new correct stream.
 
 ## 4. The mount/replay proof — what each piece proves
 
@@ -238,7 +318,7 @@ binaries — except leg A, which reuses the committed seed.
 |---|---|---|---|
 | **A. Journal-dirty, flag-clear** | Committed seed copy | (1) no replay (2) replay | (1) RO / `NTFS_RO_LOGFILE`, `logfile_clean=0` — the ladder refuses RW without replay. (2) RW / NONE, `logfile_clean=1`, 5/5 creates, `ntfsck -n` clean, second replay a no-op (`records_redone 0` via `replay_path`). Proves: a real dirty journal replays through the real mount ladder and lands a good state. |
 | **B. Journal-dirty + flag-set (D1)** | Seed copy + `mark_dirty_on_disk` | (1) no replay (2) replay (3) replay + `CLEAR_DIRTY` (4) plain | (1) RO / LOGFILE — the log reason is reported first. (2) RO / `NTFS_RO_DIRTY`, `logfile_clean=1`, flag still set on disk in **both** copies — **this pins D1**: replay cleans the log and does not clear the flag. (3) RW / NONE, flag cleared on disk in both copies. (4) RW / NONE without the override — the clear persisted. Proves: the flag decision and the override composition (§5). |
-| **C. Redo application (D3)** | Fresh image, 5 creates, **immediate** snapshot (§2.2 S3) | (1) no replay (2) replay | (1) the 5th file (and any unflushed creates) **absent** — pre-replay absence is the diagnostic that the snapshot really is unflushed; a flushed snapshot fails loudly here. (2) 5/5 present, `ntfsck -n` clean, second replay a no-op. Proves: redo actually reconstructs unflushed metadata at mount level — the piece no existing test proves (`test_journal.c:1137` and `test_crash.c:1359` call `ntfs_logfile_replay_device` directly; the fuzz check only mounts the seed read-only and walks it). **Fails before the §3 fix, passes after.** |
+| **C. Redo application (D3)** | Fresh image, 3 creates, **immediate** snapshot (§2.2 S3 shape) | (1) no replay (2) replay | (1) the 3rd file **absent** — pre-replay absence is the diagnostic that the snapshot really is unflushed; a flushed snapshot fails loudly here. (2) 3/3 present, `ntfsck -n` clean, second replay a no-op. Proves: redo actually reconstructs unflushed metadata at mount level — the piece no existing test proves (`test_journal.c:1137` and `test_crash.c:1359` call `ntfs_logfile_replay_device` directly; the fuzz check only mounts the seed read-only and walks it). **Fails before the §3 fix, passes after.** Revised from 5 files to 3: with the fix, mkdir ✓, c1–c3 ✓, but c4 (the spill create — the 4th entry spills `sub`'s `$INDEX_ROOT` into an `$INDEX_ALLOCATION` block) still fails replay, because the allocation *block* itself (its creation + the moved entries) is never journaled; only the `AddIndexEntryAllocation` record is. A 3-file leg C (mkdir + 3 creates, all commit, no spill) still exercises the `$MFT` extension + redo. Spill journaling is a follow-up (§9). |
 | D. Flag-only, clean journal | (already covered) | — | Existing clear-dirty tests on `empty.img` + hand-marked flag. Referenced, not new. |
 
 What the harness + `ntfsck` prove, stated honestly: the mount ladder's
@@ -323,23 +403,57 @@ copies → plain mount RW (the clear persisted).
 ## 8. Implementation plan (commits, one gap/port each, serial pushes)
 
 1. **Docs-only:** this design doc. Push first.
-2. **Fix, writer half (§3.2a):** journal `UpdateMappingPairs` for the
-   `$MFT:$DATA` extension. Pin the exact writer branch that skips it;
-   correct `docs/JOURNAL-DESIGN.md` Phase 2 step 3 if it overstates the
-   current coverage.
+2. **Fix, writer half (§3.2a + §3.2c):** stage the allocation index entry
+   (`ntfs_log_txn_add_index_allocation` + the `ntfs_journal_create_index`
+   allocation fallback) and the `$Bitmap` bits for the `$MFT` extension
+   (`stage_mft_extension_bitmap` in `ntfs_journal_create_mft_sizes`).
+   The pairs staging itself was never broken — the transaction was being
+   discarded by the index abort, which is what fix (a) removes.
+   The allocation fallback pre-checks the name with `ntfs_collate`
+   (`COLLATION_FILE_NAME`): a name the filename collation rejects
+   (`"`, `*`, `<`, `>`, `?`) makes the lookup compare the name against
+   itself (the entry was just added) and `ntfs_index_lookup` turns the
+   `-EINVAL` into `ntfs_error`, which remounts the volume read-only
+   under `errors=remount-ro`. Such names (only creatable with the
+   allow-illegal mount option) skip the allocation staging and the
+   create proceeds unjournaled, as before round 53.
+   **Log space (found while verifying):** journaling creates fills the
+   2 MiB `$LogFile` in bursts — each create logs ~20 records and the
+   dirty pages pin the oldest live LSN until the background writer
+   flushes them (folios dirty >1000 ms), so a 300 ms burst of creates
+   fails `-ENOSPC` with clusters free (99 names, 301 free;
+   953 files on a 2 MiB log). Fix: flush-on-pressure at transaction
+   begin — `ntfs_journal_maybe_flush_log` (`core/vfs/journal.c`) checks
+   `ntfs_log_writer_free_pages` (new writer API) and, when fewer than
+   32 free pages remain, calls `sync_filesystem` then checkpoints, so
+   the next checkpoint can advance `first_lsn` past the retired dirty
+   pages. Safe because it runs holding `log_txn_lock` before the
+   operation dirties anything (all dirty pages belong to previous
+   committed transactions, WAL preserved) and before any `mrec_lock`
+   is taken (the writeback's `mrec_lock` trylock succeeds). The
+   oatbl dedup (below) was also needed: `ntfs_log_writer_open_attr`
+   allocated a fresh entry per call, so the checkpoint dumps grew the
+   log by one entry per create in an allocation-indexed directory.
 3. **Fix, replay half (§3.2b):** refresh the open attribute's run list when
-   an `UpdateMappingPairs` is applied (at least for `$MFT:$DATA`). Keep H1's
-   cross-check intact — the refresh comes from the log-applied pairs, not
-   from trusting the dirty-page table.
+   an `UpdateMappingPairs` is applied (scoped to `$MFT:$DATA` itself),
+   plus the image-level `mft_runs` refresh via the new optional
+   `update_mft_runs` apply method. Keep H1's cross-check intact — the
+   refresh comes from the log-applied pairs, not from trusting the
+   dirty-page table.
 4. **Test:** §4 legs A–C in `core/tests/test_mount.c`, with the
    `have_fixture` skip guard. Leg C must fail on the pre-fix tree (verify
    by running it before the fix lands, or by asserting against the known
-   S3 refusal) and pass after.
+   S3 refusal) and pass after. The census tests in `test_journal.c` assert
+   the exact journal stream and must be updated to the new correct stream
+   (allocation entries now journal; `$MFT`-extending transactions carry
+   one more record, the `$Bitmap` SetBits).
 5. **Docs:** update `docs/GAPS.md` §1.2/§1.3 (including the stale §1.3
    boundary — the port *does* write `$LogFile` records now, and
    `mkdirtyseed` materialises a real dirty log; only *Windows-written*
    logs remain the Phase 5 item) and `docs/ACL-DESIGN.md` §3.3 (the open
    question is settled by D1; the probe note's masked comparison stays).
+   Also correct `docs/JOURNAL-DESIGN.md` Phase 2 step 3 if it overstates
+   the current coverage.
 
 Pre-push gate per round rules: `tools/pre-push.sh`, 8 stages, before each
 push; push only via `push_to_fork.py --message-file`, never commit locally
@@ -347,6 +461,21 @@ first; verify the pushed commit message on GitHub after each push.
 
 ## 9. Follow-ups (recorded, not in scope)
 
+- **Index-allocation spill journaling.** The create that *creates* the
+  `$INDEX_ALLOCATION` attribute and moves entries from the root (the 4th
+  create in the probe — the spill create) is still not journaled as a
+  whole: the `AddIndexEntryAllocation` record alone is staged, but the
+  allocation block itself (its creation + the moved j1–j3 entries) is
+  never journaled, so a replay of a 5-create immediate snapshot refuses
+  at that record ("index block fails validation"). That is why leg C is
+  3 files, not 5. Describing the spill itself is a separate, larger
+  piece of work.
+- **Open-attribute table growth — FIXED this round.** `ntfs_log_writer_open_attr`
+  allocated a fresh entry per call (no dedup), so a directory whose index lives in
+  allocation blocks grew the writer's oatbl by one entry per create, and the
+  checkpoint dumps filled the log. Fixed by dedup inside `open_attr`
+  (match on type + file-ref + name, via the attr_names blob scan). The
+  oatbl is now small (4 open attributes at the 953-create failure point).
 - **Flag persistence (§2.1).** The driver does not write
   `VOLUME_IS_DIRTY` eagerly — a yank after writes leaves the flag clear on
   disk. Windows sets it eagerly, so a real Windows crash leaves it set.
@@ -359,6 +488,18 @@ first; verify the pushed commit message on GitHub after each push.
   unless the proof hits it.
 - **Unjournaled classes (§5.1).** The list is the reason D1 is conservative;
   each class is its own journal-phase work.
+- **Transient write errors lost if recovered (errseq no-op).** `errseq_check`
+  is a no-op in this port (`platform/include/linux/fs.h`), so a write error
+  that is recovered via retry before the sync is never reported — the sync
+  returns 0 and the volume stays clean even though a torn write happened.
+  Round 53 exposed this: `test_write_fail_midtransfer` expected the sync
+  to report a torn write, but journaling the create changes writeback
+  timing so the torn folio is retried and the full 256 KiB lands on disk
+  (verified: a contiguous 262144-byte 0x77 run) before the sync returns.
+  The data is safe and the test now asserts the invariant (sync return
+  matches on-disk state: error reported means dirty, success means data
+  complete and clean). A proper errseq (report a transient error at sync
+  even after recovery, as the kernel does) is a separate piece of work.
 - **Carried round-51/52 follow-ups** (fix only if touched): (c) the cluster
   allocator returns the first 2-cluster hole for a 64-cluster contig
   request, so the repack's organic reserve trigger can't fire (round 52

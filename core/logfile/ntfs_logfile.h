@@ -198,6 +198,18 @@ int ntfs_logfile_tables(ntfs_logfile_t *log, const struct ntfs_log_table_cbs *cb
  * (protected), and must be written back protected. The module handles the
  * fixups. This keeps the in-memory test volume a flat byte array.
  */
+/*
+ * A mapping-pairs run, as passed to update_mft_runs below. Layout-identical
+ * to the replay engine's struct run (logfile_replay.c) and the image's
+ * struct ntfs_img_run (ntfs_image.h): {vcn, lcn, len}, lcn == (uint64_t)-1
+ * for a hole. The engine passes its refreshed $MFT:$DATA runs; the image
+ * adopts them so MFT records beyond the on-disk $MFT size become
+ * addressable (round 53).
+ */
+struct ntfs_log_run {
+	uint64_t vcn, lcn, len;
+};
+
 struct ntfs_log_apply {
 	void *ctx;
 	int (*read_mft_record)(void *ctx, uint64_t mft_no, void *buf);
@@ -206,6 +218,14 @@ struct ntfs_log_apply {
 	int (*write_clusters)(void *ctx, uint64_t lcn, uint32_t count, const void *buf);
 	/* Optional: called once after all writes. */
 	int (*sync)(void *ctx);
+	/* Optional: called when replay applies an UpdateMappingPairs to
+	 * $MFT:$DATA (real run only, never the dry run), so the image can
+	 * re-map MFT records beyond the on-disk $MFT size. Without it a
+	 * replay that extends $MFT cannot write the new records: the
+	 * image's run list still describes the old size and the write
+	 * fails -ENOENT. @runs is @nruns ntfs_log_run triples. */
+	int (*update_mft_runs)(void *ctx, const struct ntfs_log_run *runs,
+			       uint32_t nruns);
 };
 
 enum ntfs_log_plan_kind {
@@ -326,6 +346,12 @@ int ntfs_log_writer_open_attr(ntfs_log_writer_t *w, uint32_t type,
 			      const uint16_t *name, uint16_t name_len,
 			      uint32_t *attr_id_out);
 int ntfs_log_writer_checkpoint(ntfs_log_writer_t *w, uint64_t *lsn_out);
+/* Free log pages (round 53): how many record pages the writer may
+ * still use before it would overwrite the oldest live page. The VFS
+ * uses it to decide whether to flush dirty pages (freeing log space
+ * via the flush notification + a checkpoint) before starting a
+ * transaction that must append. Takes the writer lock. */
+uint32_t ntfs_log_writer_free_pages(ntfs_log_writer_t *w);
 /* Phase 4 step 3: the default checkpoint policy — 128 commits between
  * checkpoints (docs/JOURNAL-DESIGN.md §4.3). The first commit always
  * checkpoints regardless, so a log never has no checkpoint to walk
@@ -412,6 +438,11 @@ int ntfs_log_txn_add_index_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				uint64_t page_lcn, uint16_t record_off,
 				uint16_t attr_off, const void *entry,
 				uint32_t entry_len);
+int ntfs_log_txn_add_index_allocation(ntfs_log_txn_t *t, uint32_t mft_attr,
+				      uint64_t target_vcn, uint16_t cluster_off,
+				      uint64_t page_lcn, uint16_t record_off,
+				      uint16_t attr_off, const void *entry,
+				      uint32_t entry_len);
 /*
  * DeleteAttribute: the attribute at @record_off in the MFT record at
  * @target_vcn is removed on redo; the undo is CreateAttribute with the

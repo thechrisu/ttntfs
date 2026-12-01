@@ -214,11 +214,11 @@ static int write_restart_pages(const char *img_path, bool closed, uint16_t flags
 
 /* ---- mount and report the read-only decision ------------------------- */
 
-struct mount_outcome { int err; bool read_only; int ro_reason; bool logfile_clean; };
+struct mount_outcome { int err; bool read_only; int ro_reason; bool logfile_clean; bool dirty; };
 
-static struct mount_outcome mount_it(const char *path)
+static struct mount_outcome mount_flags(const char *path, uint32_t flags)
 {
-	struct ntfs_mount_options o = { .flags = NTFS_MOUNT_RDONLY_FALLBACK,
+	struct ntfs_mount_options o = { .flags = flags,
 					.uid = 0, .gid = 0, .fmask = 022, .dmask = 022 };
 	struct mount_outcome r = { .err = 0 };
 	struct ntfs_volume_info info;
@@ -233,8 +233,14 @@ static struct mount_outcome mount_it(const char *path)
 	r.read_only = info.read_only;
 	r.ro_reason = info.ro_reason;
 	r.logfile_clean = info.logfile_clean;
+	r.dirty = info.dirty;
 	ntfs_unmount(vol);
 	return r;
+}
+
+static struct mount_outcome mount_it(const char *path)
+{
+	return mount_flags(path, NTFS_MOUNT_RDONLY_FALLBACK);
 }
 
 /* Read-only mount, no journal replay and no fallback: exercises
@@ -1929,6 +1935,325 @@ static void test_clear_dirty_mounts_read_write(void)
 	printf("test_clear_dirty_mounts_read_write\n");
 }
 
+/* ---- dirty-volume proof (docs/DIRTY-VOLUME-DESIGN.md, round 53) ------ */
+/*
+ * Leg A reuses the committed dirty-$LogFile seed
+ * (tools/fuzz/corpus/seed-dirty-log.img, built by tools/fuzz/mkdirtyseed.c:
+ * 5 journaled creates in a fresh directory, synced, snapshotted while
+ * still mounted). It is journal-dirty but NOT volume-dirty: the $LogFile
+ * needs replay, VOLUME_IS_DIRTY is clear. Leg B adds the flag by hand
+ * (mark_dirty_on_disk, both copies) to the same seed. Leg C builds its
+ * own image in-test from a fresh mkntfs volume, so the redo it proves
+ * is produced by the current driver, not a committed binary.
+ */
+
+/* Copy the committed seed to scratch. The seed lives beside the fixture
+ * directory (tools/fuzz/corpus/), not in it. */
+static int copy_seed(void)
+{
+	char src[1024];
+
+	snprintf(src, sizeof(src), "%s/../fuzz/corpus/seed-dirty-log.img", images_dir());
+	snprintf(scratch, sizeof(scratch), "%s/ttntfs-test-%d-seed-dirty-log.img",
+		 scratch_dir(), (int)getpid());
+	return copy_file(src, scratch);
+}
+
+static bool have_seed(void)
+{
+	char src[1024];
+
+	snprintf(src, sizeof(src), "%s/../fuzz/corpus/seed-dirty-log.img", images_dir());
+	return access(src, R_OK) == 0;
+}
+
+/* Fresh 4 MiB image, the seed-builder size, via mkntfs. */
+static int make_image_4m(const char *path)
+{
+	const char *m = getenv("NTFS_MKNTFS");
+	char cmd[2600];
+	int rc;
+
+	if (!m || !*m || access(m, X_OK) != 0)
+		return -1;
+	snprintf(cmd, sizeof(cmd),
+		 "dd if=/dev/zero of='%s' bs=1048576 count=4 >/dev/null 2>&1 && "
+		 "'%s' -Q -F -L JOURNAL '%s' >/dev/null 2>&1",
+		 path, m, path);
+	rc = system(cmd);
+	return (rc == 0) ? 0 : -EIO;
+}
+
+/*
+ * Mount @path with @flags and report, for each of @names[0..n), whether it
+ * exists in the "sub" directory. Returns the mount error (0 on success);
+ * on mount failure @found is untouched.
+ */
+static int files_in_sub(const char *path, uint32_t flags, const char *const *names,
+			int n, bool *found)
+{
+	struct ntfs_mount_options o = { .flags = flags, .uid = 0, .gid = 0,
+					.fmask = 022, .dmask = 022 };
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *sub = NULL;
+	int err, i;
+
+	for (i = 0; i < n; i++)
+		found[i] = false;
+	dev = ntfs_bdev_open_path(path, false);
+	if (!dev)
+		return -ENOENT;
+	err = ntfs_mount(dev, &o, &vol);
+	if (err) { ntfs_bdev_close(dev); return err; }
+	if (ntfs_volume_root(vol, &root) == 0 && root) {
+		if (ntfs_lookup(root, "sub", &sub) == 0 && sub) {
+			for (i = 0; i < n; i++) {
+				ntfs_inode_t *f = NULL;
+
+				if (ntfs_lookup(sub, names[i], &f) == 0) {
+					found[i] = true;
+					ntfs_inode_put(f);
+				}
+			}
+			ntfs_inode_put(sub);
+		}
+		ntfs_inode_put(root);
+	}
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return 0;
+}
+
+/*
+ * Leg A: a journal-dirty, volume-clean volume. Without replay the mount
+ * is read-only for the $LogFile; with replay it mounts read-write, the
+ * log is clean, and all five creates are visible.
+ */
+static void test_dirty_volume_replay_proof(void)
+{
+	static const char *const names[] = { "j1.txt", "j2.txt", "j3.txt", "j4.txt", "j5.txt" };
+	struct mount_outcome m;
+	bool found[5];
+	int i, nfound;
+
+	printf("test_dirty_volume_replay_proof\n");
+	if (!have_seed()) {
+		fprintf(stderr, "SKIP dirty_volume_replay_proof: no seed\n");
+		return;
+	}
+	if (copy_seed() != 0) {
+		fprintf(stderr, "SKIP dirty_volume_replay_proof: cannot copy seed\n");
+		return;
+	}
+
+	/* No replay: read-only for the $LogFile, log still dirty. */
+	m = mount_it(scratch);
+	CHECK(m.err == 0);
+	CHECK(m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_LOGFILE);
+	CHECK(!m.logfile_clean);
+	CHECK(!m.dirty);
+
+	/* Replay: read-write, log clean, all five creates visible. */
+	m = mount_flags(scratch, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_NONE);
+	CHECK(m.logfile_clean);
+	CHECK(!m.dirty);
+	CHECK(files_in_sub(scratch, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK,
+			   names, 5, found) == 0);
+	nfound = 0;
+	for (i = 0; i < 5; i++)
+		nfound += found[i] ? 1 : 0;
+	CHECK(nfound == 5);
+	if (nfound != 5)
+		fprintf(stderr, "FAIL dirty_volume_replay_proof: %d/5 creates visible after replay\n",
+			nfound);
+
+	/* The replay retired the journal: a plain mount now needs no
+	 * replay, and a second replay is a no-op. */
+	m = mount_it(scratch);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_NONE);
+	CHECK(m.logfile_clean);
+	m = mount_flags(scratch, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.logfile_clean);
+
+	fsck_image(scratch, "dirty_volume_replay_proof");
+	unlink(scratch);
+}
+
+/*
+ * Leg B: the same seed with VOLUME_IS_DIRTY set by hand (both copies).
+ * Replay does NOT clear the flag (decision D1): after a successful
+ * replay the volume stays read-only for the dirty flag, and the flag is
+ * still set on disk in both copies. Only chkdsk or the explicit
+ * CLEAR_DIRTY instruction (Mount R/W Anyway) clears it.
+ */
+static void test_dirty_volume_flag_survives_replay(void)
+{
+	struct mount_outcome m;
+	struct vol_rec v;
+	int err;
+
+	printf("test_dirty_volume_flag_survives_replay\n");
+	if (!have_seed()) {
+		fprintf(stderr, "SKIP dirty_volume_flag_survives_replay: no seed\n");
+		return;
+	}
+	if (copy_seed() != 0 || locate_vol_rec(scratch, &v) != 0) {
+		fprintf(stderr, "SKIP dirty_volume_flag_survives_replay: cannot prepare seed\n");
+		unlink(scratch);
+		return;
+	}
+	if (mark_dirty_on_disk(scratch, &v) != 0) {
+		fprintf(stderr, "SKIP dirty_volume_flag_survives_replay: cannot mark dirty\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(dirty_in_both(&v));
+
+	/* No replay: read-only for the $LogFile (the log reason wins over
+	 * the flag), log still dirty. */
+	m = mount_it(scratch);
+	CHECK(m.err == 0);
+	CHECK(m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_LOGFILE);
+	CHECK(!m.logfile_clean);
+	CHECK(m.dirty);
+
+	/* Replay: the log is clean, but the volume stays read-only for
+	 * the dirty flag — and the flag is still set on disk in both
+	 * copies. This pins D1. */
+	m = mount_flags(scratch, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_DIRTY);
+	CHECK(m.logfile_clean);
+	CHECK(m.dirty);
+	CHECK(dirty_in_both(&v));
+
+	/* Replay + CLEAR_DIRTY: read-write, flag cleared on disk in both
+	 * copies. */
+	m = mount_flags(scratch, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_CLEAR_DIRTY |
+				 NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_NONE);
+	CHECK(m.logfile_clean);
+	CHECK(!m.dirty);
+	CHECK(clean_in_both(&v));
+
+	/* A plain mount now needs no instruction. */
+	m = mount_flags(scratch, 0);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_NONE);
+
+	fsck_image(scratch, "dirty_volume_flag_survives_replay");
+	unlink(scratch);
+	(void)err;
+}
+
+/*
+ * Leg C: redo application, with the current driver. A fresh 4 MiB image,
+ * mkdir "sub", three creates (all commit; a fourth would spill the
+ * $INDEX_ROOT into an $INDEX_ALLOCATION block, whose creation is not
+ * journaled yet — a recorded follow-up), snapshotted with NO sync and NO
+ * unmount, so the creates live only in the $LogFile. The third file is
+ * absent before replay (the snapshot is genuinely unflushed) and all
+ * three are present after it.
+ */
+static void test_dirty_volume_redo_applies(void)
+{
+	static const char *const names[] = { "j1.txt", "j2.txt", "j3.txt" };
+	struct ntfs_mount_options o = { .flags = 0, .uid = 0, .gid = 0,
+					.fmask = 022, .dmask = 022 };
+	char orig[1024], snap[1100];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	struct mount_outcome m;
+	bool found[3];
+	int err, i, nfound;
+
+	printf("test_dirty_volume_redo_applies\n");
+	snprintf(orig, sizeof(orig), "%s/ttntfs-test-%d-redo-orig.img",
+		 scratch_dir(), (int)getpid());
+	snprintf(snap, sizeof(snap), "%s-redo-snap", orig);
+	if (make_image_4m(orig) != 0) {
+		fprintf(stderr, "SKIP dirty_volume_redo_applies: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &o, &vol);
+	CHECK(err == 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &sub);
+	CHECK(err == 0);
+	if (err) goto out;
+	for (i = 0; i < 3; i++) {
+		err = ntfs_create(sub, names[i], 0100644, &f);
+		CHECK(err == 0);
+		if (err) goto out;
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* No sync, no unmount: snapshot the on-disk bytes as a crash
+	 * would leave them. The writer only flushes folios dirty for
+	 * over a second, and the copy starts milliseconds after the
+	 * last create, so the creates are in the log only. */
+	CHECK(copy_file(orig, snap) == 0);
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (sub) { ntfs_inode_put(sub); sub = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* Before replay the third file is absent: the snapshot is
+	 * genuinely unflushed, so the replay below is the only thing
+	 * that can produce it. If the snapshot had been flushed this
+	 * fails loudly instead of proving nothing. */
+	CHECK(files_in_sub(snap, NTFS_MOUNT_RDONLY_FALLBACK, names, 3, found) == 0);
+	CHECK(!found[2]);
+	if (found[2])
+		fprintf(stderr, "FAIL dirty_volume_redo_applies: j3.txt already visible "
+			"before replay (snapshot flushed)\n");
+
+	/* Replay: read-write, log clean, all three creates visible. */
+	m = mount_flags(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(!m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_NONE);
+	CHECK(m.logfile_clean);
+	CHECK(!m.dirty);
+	CHECK(files_in_sub(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK,
+			   names, 3, found) == 0);
+	nfound = 0;
+	for (i = 0; i < 3; i++)
+		nfound += found[i] ? 1 : 0;
+	CHECK(nfound == 3);
+	if (nfound != 3)
+		fprintf(stderr, "FAIL dirty_volume_redo_applies: %d/3 creates visible after replay\n",
+			nfound);
+
+	fsck_image(snap, "dirty_volume_redo_applies");
+	unlink(orig);
+	unlink(snap);
+}
+
 /* Each of these keeps the volume read-only whatever its dirty flag says. */
 struct clear_refusal {
 	const char *what;
@@ -2159,6 +2484,9 @@ int main(void)
 	test_errors_rw_unmount();
 	test_failed_discard_stays_read_only();
 	test_clear_dirty_mounts_read_write();
+	test_dirty_volume_replay_proof();
+	test_dirty_volume_flag_survives_replay();
+	test_dirty_volume_redo_applies();
 	test_clear_dirty_refused();
 	test_clear_dirty_switch_refused();
 	test_clear_dirty_write_fails();

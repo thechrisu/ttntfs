@@ -73,14 +73,19 @@ int ntfs_journal_create_ea(struct ntfs_journal_txn *t,
 
 /* Stage the AddIndexEntryRoot record for the entry just inserted into
  * the parent directory @dir_ni's $INDEX_ROOT: scans the root for the
- * entry whose indexed_file is @child_mref and stages it. Returns
- * -ENOENT when the entry did not land in the root (directory root
- * full — the entry went to an $INDEX_ALLOCATION block, which Phase 2
- * cannot describe); the caller then aborts and proceeds unjournaled. */
+ * entry whose indexed_file is @child_mref and stages it. When the
+ * entry did not land in the root (directory root full — the entry
+ * went to an $INDEX_ALLOCATION block), it is looked up by its
+ * $FILE_NAME key @fn/@fn_len and staged as an
+ * AddIndexEntryAllocation record (round 53). Returns -ENOENT when
+ * the entry is found nowhere; the caller then aborts and proceeds
+ * unjournaled. */
 int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 			      struct ntfs_inode *dir_ni,
 			      const struct mft_record *dir_mrec,
-			      u64 child_mref);
+			      u64 child_mref,
+			      const struct file_name_attr *fn,
+			      u32 fn_len);
 
 /* Stage the two records a reparse create adds on top of a plain
  * create, in live order: a CreateAttribute for the $REPARSE_POINT

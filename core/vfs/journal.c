@@ -41,6 +41,8 @@
 #include "ntfs.h"
 #include "attrib.h"
 #include "dir.h"
+#include "index.h"
+#include "collate.h"
 #include "mft.h"
 #include "reparse.h"
 #include "security.h"
@@ -230,6 +232,50 @@ int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol, uint32_t n)
 	return ntfs_log_writer_set_checkpoint_every(vol->log_writer, n);
 }
 
+/*
+ * Flush dirty pages when the log is nearly full, so the next
+ * checkpoint can advance first_lsn past them and free log space
+ * (round 53). A burst of journaled creates fills the log: each
+ * transaction logs ~20 records, and the dirty pages they touch
+ * ($MFT, $INDEX_ALLOCATION, $Bitmap) pin the oldest live LSN
+ * until the background writer flushes them (folios dirty >1000
+ * ms) — in a 300 ms burst nothing flushes, the log fills, and
+ * creates fail -ENOSPC with clusters still free (test_names_wall:
+ * 99 names, 301 clusters free; the timing probe: 953 files on a
+ * 2 MiB log, ~99% of the log live).
+ *
+ * Called at transaction begin, holding log_txn_lock and before the
+ * operation dirties anything: every dirty page belongs to a
+ * previous committed transaction whose log records are already
+ * durable, so flushing them preserves WAL ordering. The checkpoint
+ * after the flush recomputes first_lsn; without it the retired
+ * entries would not move the log's oldest live page. Best-effort:
+ * if the flush or the checkpoint fails, the commit may still fail
+ * with -ENOSPC (the pre-existing behaviour). The threshold leaves
+ * room for the checkpoint itself and a few transactions; the flush
+ * only runs when the log is nearly full, so it costs nothing on
+ * ordinary operations.
+ */
+#define NTFS_LOG_FLUSH_THRESHOLD_PAGES 32
+
+static void ntfs_journal_maybe_flush_log(struct ntfs_volume *vol)
+{
+	uint32_t free_pages;
+
+	if (!vol || !vol->log_writer)
+		return;
+	free_pages = ntfs_log_writer_free_pages(vol->log_writer);
+	if (free_pages >= NTFS_LOG_FLUSH_THRESHOLD_PAGES)
+		return;
+	/* sync_filesystem (not ntfs_volume_sync, which takes the
+	 * public ntfs_volume_t handle): the internal volume's sb
+	 * is the same superblock. Skip on a read-only mount, where
+	 * nothing is dirty. */
+	if (!sb_rdonly(vol->sb))
+		(void)sync_filesystem(vol->sb);
+	(void)ntfs_log_writer_checkpoint(vol->log_writer, NULL);
+}
+
 /* ---- record scanning ---------------------------------------------------- */
 
 /*
@@ -366,6 +412,12 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 		kfree(jt);
 		return err;
 	}
+	/* Flush-on-pressure (round 53): if the log is nearly full,
+	 * flush the dirty pages of previous committed transactions
+	 * and checkpoint, so this transaction has room to append.
+	 * No pages of this transaction exist yet and no mrec_lock
+	 * is held, so the flush is WAL-safe. */
+	ntfs_journal_maybe_flush_log(vol);
 	/*
 	 * Snapshot record 0's $DATA and $BITMAP before the allocation:
 	 * ntfs_mft_record_alloc extends $MFT (sizes, and the runs when
@@ -619,10 +671,151 @@ int ntfs_journal_create_ea(struct ntfs_journal_txn *t,
 	return ntfs_journal_create_attr(t, ni, mrec, AT_EA, NULL, 0);
 }
 
+/*
+ * Stage the index entry for (fn) when the $INDEX_ROOT search by mref
+ * missed it: the entry lives in an $INDEX_ALLOCATION block (round 53).
+ * Looks the entry up by its $FILE_NAME key through the index context
+ * (which reads the allocation blocks through the page cache, so it
+ * sees the entry ntfs_index_add_filename just added), then stages an
+ * AddIndexEntryAllocation record for it. Returns 0 on success,
+ * -ENOENT when the entry is not found anywhere (the caller aborts
+ * the transaction, as before), or another error.
+ *
+ * The $INDEX_ALLOCATION attribute is opened in the writer (one
+ * OpenNonresidentAttribute record per transaction that touches it;
+ * the writer emits it automatically from the staged record's
+ * target). open_attr dedups by (type, file ref, name) — see
+ * logfile_write.c — so repeated creates in the same directory share
+ * one table entry instead of growing the table per create.
+ */
+static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
+					struct ntfs_inode *dir_ni,
+					const struct mft_record *dir_mrec,
+					const struct file_name_attr *fn,
+					u32 fn_len)
+{
+	struct ntfs_index_context *icx;
+	const struct attr_record *a;
+	u64 block_vcn, vcn, page_lcn;
+	u16 cluster_off, entry_off, attr_off = 0;
+	u32 attr_id, len;
+	u8 *copy;
+	int err;
+
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+	/*
+	 * The entry was just added to the index (ntfs_index_add_filename
+	 * runs before this staging), so the lookup compares the name
+	 * against itself. A name the filename collation rejects ('"',
+	 * '*', '<', '>', '?' — legal_ansi_char_array bit 8 in
+	 * unistr.c) makes ntfs_collate return -EINVAL, and
+	 * ntfs_index_lookup turns that into ntfs_error, which
+	 * remounts the volume read-only under the default
+	 * errors=remount-ro policy. Such names are only creatable
+	 * with the allow-illegal mount option; skip the allocation
+	 * staging for them (the create proceeds unjournaled, as
+	 * before round 53) instead of taking the whole volume
+	 * read-only. ntfs_collate only returns the error code and
+	 * never calls ntfs_error, so this pre-check is side-effect
+	 * free. Pass COLLATION_FILE_NAME directly: icx->cr is only
+	 * set inside ntfs_index_lookup (from the index root's
+	 * collation rule there); ctx_get leaves it 0
+	 * (COLLATION_BINARY), which never rejects a name. $I30
+	 * always collates file names.
+	 */
+	if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+			 fn, fn_len, fn, fn_len) == -EINVAL) {
+		ntfs_index_ctx_put(icx);
+		return -ENOENT;
+	}
+	err = ntfs_index_lookup(fn, fn_len, icx);
+	if (err) {
+		ntfs_index_ctx_put(icx);
+		return err;
+	}
+	if (icx->is_in_root) {
+		/* The mref search missed an entry that is in the root
+		 * (the stored mref differs, e.g. a stale sequence
+		 * number). Stage it through the root path, using the
+		 * looked-up entry. The entry points into dir_mrec's
+		 * $INDEX_ROOT, which stays mapped for the whole
+		 * create, so it is valid after ctx_put. */
+		a = find_attr(dir_mrec, AT_INDEX_ROOT, I30, 4, &attr_off);
+		if (!a || a->non_resident) {
+			ntfs_index_ctx_put(icx);
+			return -ENOENT;
+		}
+		len = le16_to_cpu(icx->entry->length);
+		copy = kmalloc(len, GFP_NOFS);
+		if (!copy) {
+			ntfs_index_ctx_put(icx);
+			return -ENOMEM;
+		}
+		memcpy(copy, icx->entry, len);
+		entry_off = (u16)((const u8 *)icx->entry - (const u8 *)a);
+		ntfs_index_ctx_put(icx);
+		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_add_index_root(t->t,
+					t->vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					attr_off, entry_off,
+					copy, len);
+		kfree(copy);
+		return err;
+	}
+	/* Allocation block. */
+	if (!icx->ib || !icx->ia_ni) {
+		ntfs_index_ctx_put(icx);
+		return -ENOENT;
+	}
+	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	len = le16_to_cpu(icx->entry->length);
+	entry_off = (u16)((const u8 *)icx->entry - (const u8 *)icx->ib);
+	copy = kmalloc(len, GFP_NOFS);
+	if (!copy) {
+		ntfs_index_ctx_put(icx);
+		return -ENOMEM;
+	}
+	memcpy(copy, icx->entry, len);
+	/* The block's disk location, via the $INDEX_ALLOCATION runs. */
+	err = attr_coords(t->vol, icx->ia_ni,
+			  block_vcn * (u64)icx->block_size,
+			  &vcn, &cluster_off, &page_lcn);
+	if (err) {
+		ntfs_index_ctx_put(icx);
+		kfree(copy);
+		return err;
+	}
+	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
+	 * staged record has a target the replay can resolve. */
+	err = ntfs_log_writer_open_attr(t->vol->log_writer,
+					AT_INDEX_ALLOCATION,
+					dir_ni->mft_no,
+					le16_to_cpu(dir_mrec->sequence_number),
+					I30, 4, &attr_id);
+	ntfs_index_ctx_put(icx);
+	if (err) {
+		kfree(copy);
+		return err;
+	}
+	err = ntfs_log_txn_add_index_allocation(t->t, attr_id,
+						vcn, cluster_off, page_lcn,
+						0, entry_off,
+						copy, len);
+	kfree(copy);
+	return err;
+}
+
 int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 			      struct ntfs_inode *dir_ni,
 			      const struct mft_record *dir_mrec,
-			      u64 child_mref)
+			      u64 child_mref,
+			      const struct file_name_attr *fn,
+			      u32 fn_len)
 {
 	const struct attr_record *a;
 	const struct index_root *ir;
@@ -669,9 +862,11 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 		}
 		e = (const struct index_entry *)((const u8 *)e + elen);
 	}
-	/* Not in the root: the entry went to an $INDEX_ALLOCATION block,
-	 * which Phase 2 cannot describe. */
-	return -ENOENT;
+	/* Not in the root: the entry went to an $INDEX_ALLOCATION block.
+	 * Look it up there by its $FILE_NAME key and stage the
+	 * allocation record (round 53). If the lookup cannot find it,
+	 * the transaction aborts as before. */
+	return stage_index_entry_allocation(t, dir_ni, dir_mrec, fn, fn_len);
 
 found:
 	copy = kmalloc(len, GFP_NOFS);
@@ -1008,6 +1203,65 @@ static int stage_mft_attr(struct ntfs_journal_txn *t,
 	return 0;
 }
 
+/*
+ * Stage one $Bitmap range as SetBits (set = true) or ClearBits
+ * (set = false) records, split at bitmap-page boundaries (defined
+ * below, used by the truncate class and by the $MFT-extension
+ * bitmap staging in ntfs_journal_create_mft_sizes).
+ */
+static int stage_bitmap_range_txn(struct ntfs_volume *vol,
+				  ntfs_log_txn_t *txn,
+				  u64 bit, u64 nbits, bool set);
+
+/*
+ * Stage $Bitmap SetBits for the clusters $MFT:$DATA gained since the
+ * snapshot. The $MFT extension allocates clusters — the allocator
+ * marks them in $Bitmap, in the page cache — but the journal records
+ * only the $MFT:$DATA pairs/sizes, so a crash before $Bitmap is
+ * flushed replays an extended $MFT onto a $Bitmap that still marks
+ * those clusters free, and ntfsck flags the mismatch (round 53,
+ * leg C). Staging the SetBits here makes the replay apply it with
+ * the transaction, so $MFT and $Bitmap agree whatever instant the
+ * crash hits. A no-op when $MFT did not extend (no run reaches
+ * past the snapshot's cluster count). The extension is an append
+ * by allocation, never a hole, so the new clusters are exactly
+ * the runs at or past the snapshot's cluster count.
+ */
+static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t,
+				      const struct mft_record *m0)
+{
+	const struct attr_record *a;
+	struct runlist_element *rl = NULL;
+	size_t count = 0, i;
+	u64 old_clusters;
+	u16 off = 0;
+	int err = 0;
+
+	a = find_attr(m0, AT_DATA, NULL, 0, &off);
+	if (!a || !a->non_resident)
+		return -ENOENT;
+	old_clusters = t->snap_data.alloc >> t->vol->cluster_size_bits;
+	rl = ntfs_mapping_pairs_decompress(t->vol, a, NULL, &count);
+	if (IS_ERR(rl))
+		return PTR_ERR(rl);
+	for (i = 0; i < count && !err; i++) {
+		s64 vcn = rl[i].vcn, lcn = rl[i].lcn, len = rl[i].length;
+		s64 new_start, new_len;
+
+		if (lcn < 0 || len <= 0)
+			continue;	/* hole or terminator */
+		if (vcn + len <= (s64)old_clusters)
+			continue;	/* entirely pre-extension */
+		new_start = vcn < (s64)old_clusters ? (s64)old_clusters : vcn;
+		new_len = vcn + len - new_start;
+		err = stage_bitmap_range_txn(t->vol, t->t,
+					     (u64)(lcn + (new_start - vcn)),
+					     (u64)new_len, true);
+	}
+	kfree(rl);
+	return err;
+}
+
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 {
 	struct mft_record *m0;
@@ -1041,6 +1295,8 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	if (!err)
 		err = stage_mft_attr(t, m0, AT_BITMAP, &t->snap_bmp,
 				     vcn, cluster_off, page_lcn);
+	if (!err)
+		err = stage_mft_extension_bitmap(t, m0);
 	unmap_mft_record(NTFS_I(t->vol->mft_ino));
 	return err;
 }
@@ -2162,8 +2418,9 @@ static int lcn_ranges_sub(const struct runlist_element *a,
  * record addresses one page, and a range crossing into the next
  * page would stage bits the replay applies to the wrong page.
  * A bitmap page holds cluster_size * 8 bits. The txn-taking form
- * is shared by the truncate class and the xattr class (which
- * stages the clusters a named $DATA stream allocates or frees).
+ * is shared by the truncate class, the xattr class (which stages
+ * the clusters a named $DATA stream allocates or frees), and the
+ * $MFT-extension bitmap staging in ntfs_journal_create_mft_sizes.
  */
 static int stage_bitmap_range_txn(struct ntfs_volume *vol,
 				  ntfs_log_txn_t *txn,

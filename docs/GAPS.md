@@ -1390,6 +1390,40 @@ aborted transactions' leaked dirty-page entries and dead-attribute
 entries, compressed-data flush hook, mkdir `$SI` flags, truncate
 sparse flags, xattr `$SI` snapshot, EA flags path, reader wart,
 live-driver `$FILE_NAME` times).
+Round 53 (2026-12-01, docs/DIRTY-VOLUME-DESIGN.md): dirty volumes,
+real proof — the mount-level proof §1.3's boundary said was missing.
+Probing found a real replay defect: a post-extension crash refused
+with needs_chkdsk because the mkdir's transaction was aborted by
+`ntfs_journal_create_index` (an index entry in an
+`$INDEX_ALLOCATION` block returned -ENOENT and discarded the whole
+transaction, including the `$MFT` extension), and the replay never
+refreshed its run view on `UpdateMappingPairs`. Fixed: the writer
+stages `AddIndexEntryAllocation` (new `ntfs_log_txn_add_index_allocation`
++ allocation fallback in `ntfs_journal_create_index`), the replay
+refreshes `oa->runs` on `UpdateMappingPairs` (scoped to `$MFT:$DATA`
+itself, plus the image-level `mft_runs` via a new optional
+`update_mft_runs` apply method), and the writer stages the `$Bitmap`
+bits for the `$MFT` extension clusters (new
+`stage_mft_extension_bitmap`, without which leg C is `ntfsck`-dirty:
+the replayed `$MFT` is 11 clusters but `$Bitmap` still marks only 7
+used). Proof legs A–C in `core/tests/test_mount.c` (seed replay,
+flag survives replay = D1, 3-file immediate-snapshot redo, all
+`ntfsck`-clean; leg C is 3 files not 5 because the spill create's
+allocation-block creation is still unjournaled — follow-up). The
+census tests in `test_journal.c` were updated to the new correct
+stream (allocation entries now journal; `$MFT`-extending
+transactions carry one more record, the `$Bitmap` SetBits).
+Two more fixes landed while verifying: flush-on-pressure at
+transaction begin (`ntfs_journal_maybe_flush_log`, new
+`ntfs_log_writer_free_pages` API — journaling creates filled the
+2 MiB `$LogFile` in bursts, failing `-ENOSPC` with clusters free)
+plus oatbl dedup in `ntfs_log_writer_open_attr` (was one fresh entry
+per create in allocation-indexed directories); and a collation
+pre-check in the allocation fallback (illegal-name creates skip the
+staging instead of remounting the volume read-only). `test_faults`
+`test_write_fail_midtransfer` now asserts the invariant that the
+sync's return matches the on-disk state (a torn write recovered
+via retry before sync is not an error at sync time).
 Next: Phase 5 (Windows round trip, blocked — needs a Windows
 machine); §2.2 ACL merge when the journal line is quiet; §4.4;
 §5.2 follow-ups; §5.3 pin move.
@@ -1412,10 +1446,20 @@ refusal through the apply callbacks, which are the device writes
 the same on-disk state, only the reporting differs.
 Boundary, stated honestly: this proves the replay ENGINE is
 atomic on synthetic logs. It does not prove a real dirty volume
-mounts — that needs a real $LogFile with a dirty journal, which
-only Windows can produce (the port never writes $LogFile records;
-no tool materializes a synthetic log into a real image). The
-mount-level proof belongs to §1.2 Phase 5 (Windows round trip).
+mounts — that needs a real $LogFile with a dirty journal. The
+boundary as first written (2026-11-26) said only Windows can produce
+one, "the port never writes $LogFile records; no tool materializes a
+synthetic log into a real image" — that is stale. The journal writer
+has since landed (Phases 1–4), so the port does write $LogFile
+records, and `tools/fuzz/mkdirtyseed.c` materialises a real dirty log
+into a real image. Round 53 (docs/DIRTY-VOLUME-DESIGN.md) proves a
+real dirty volume mounts at the mount level for driver-written logs:
+legs A–C in `core/tests/test_mount.c` (journal-dirty seed replays
+through the real mount ladder; the flag survives replay, D1; an
+immediate snapshot's unflushed creates are redone at mount and the
+volume is `ntfsck`-clean). What remains unproven is a
+*Windows-written* dirty log mounting — that is the §1.2 Phase 5
+(Windows round trip) item, queue item 4, which needs Windows.
 Replay stays opt-in per volume until then.
 
 ### 1.4 Hibernated volumes untested — blocked (needs Windows)

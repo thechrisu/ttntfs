@@ -594,12 +594,34 @@ static int ap_sync(void *ctx)
 	return fsync(img->fd) ? -errno : 0;
 }
 
+static int ap_update_mft_runs(void *ctx, const struct ntfs_log_run *runs,
+			      uint32_t nruns)
+{
+	struct ntfs_image *img = ctx;
+	struct ntfs_img_run *nr;
+	uint32_t i;
+
+	nr = malloc(nruns * sizeof(*nr));
+	if (!nr)
+		return -ENOMEM;
+	for (i = 0; i < nruns; i++) {
+		nr[i].vcn = runs[i].vcn;
+		nr[i].lcn = runs[i].lcn;
+		nr[i].len = runs[i].len;
+	}
+	free(img->mft_runs);
+	img->mft_runs = nr;
+	img->n_mft_runs = nruns;
+	return 0;
+}
+
 void ntfs_image_apply(struct ntfs_image *img, struct ntfs_log_apply *ap)
 {
 	memset(ap, 0, sizeof(*ap));
 	ap->ctx = img;
 	ap->read_mft_record = ap_read_mft;
 	ap->read_clusters = ap_read_clusters;
+	ap->update_mft_runs = ap_update_mft_runs;
 	if (img->writable) {
 		ap->write_mft_record = ap_write_mft;
 		ap->write_clusters = ap_write_clusters;

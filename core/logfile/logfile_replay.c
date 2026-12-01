@@ -1193,10 +1193,24 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			lf_put32(rec + MR_BYTES_IN_USE, used + nsize - asize);
 			lf_put32(attr + AT_LENGTH, nsize);
 			memmove(attr + poff, pairs, pairs_len);
-			/* Recompute highest_vcn from the new mapping pairs. */
+			/* Recompute highest_vcn from the new mapping pairs.
+			 * Then refresh the cached runs — but only when this
+			 * op rewrites $MFT:$DATA itself (record 0's unnamed
+			 * $DATA). The oa in this branch is always $MFT:$DATA
+			 * (H1), yet the op may target another record's
+			 * attribute (e.g. record 40's $DATA, logged against
+			 * the $MFT:$DATA handle because MFT ops are); those
+			 * pairs must never touch $MFT:$DATA's runs. Without
+			 * the refresh, a $MFT extension staged by an earlier
+			 * record in the same transaction is invisible to the
+			 * records that follow it, and the replay refuses the
+			 * volume (round 53). */
 			{
 				struct open_attr tmp;
 				uint16_t mpo = lf_get16(attr + AT_MAPPING_PAIRS_OFFSET);
+				bool is_mft_data = (mft_no == 0 &&
+						    lf_get32(attr + AT_TYPE) == ATTR_TYPE_DATA &&
+						    !attr[AT_NAME_LENGTH]);
 				memset(&tmp, 0, sizeof(tmp));
 				if (decode_mapping_pairs(&tmp, attr + mpo, nsize - mpo, lf_get64(attr + AT_LOWEST_VCN))) {
 					free(tmp.runs);
@@ -1205,7 +1219,29 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				if (tmp.nruns)
 					lf_put64(attr + AT_HIGHEST_VCN,
 						 tmp.runs[tmp.nruns - 1].vcn + tmp.runs[tmp.nruns - 1].len - 1);
-				free(tmp.runs);
+				if (!is_mft_data) {
+					free(tmp.runs);
+					break;
+				}
+				free(oa->runs);
+				oa->runs = tmp.runs;
+				oa->nruns = tmp.nruns;
+				oa->cap_runs = tmp.cap_runs;
+				/* The image's own run list must follow: it is
+				 * what maps MFT record numbers to disk offsets
+				 * for the write-back, and it still describes
+				 * the on-disk $MFT size. Without this the
+				 * write-back of a record in the extension
+				 * fails -ENOENT (round 53). Real run only:
+				 * the dry run writes nothing. */
+				if (!r->dry_run && r->ap->update_mft_runs) {
+					int urc = r->ap->update_mft_runs(
+						r->ap->ctx,
+						(const struct ntfs_log_run *)oa->runs,
+						oa->nruns);
+					if (urc)
+						return INCOHERENT(r, "UpdateMappingPairs: cannot refresh $MFT runs");
+				}
 			}
 			break;
 		}

@@ -1601,11 +1601,12 @@ static void test_create_journaled(void)
 	/*
 	 * The file goes in a directory this driver just made, not the
 	 * volume root: the mkntfs root already has an $INDEX_ALLOCATION
-	 * block and its END entry points down at it, so a create there
-	 * lands in the allocation block — which Phase 2 cannot describe
-	 * and correctly leaves unjournaled (see test 3). A fresh
-	 * directory has no allocation block, so the entry lands in its
-	 * $INDEX_ROOT and the create journals.
+	 * block, so a create there lands in the allocation block (round
+	 * 53 stages it as AddIndexEntryAllocation, so it journals too).
+	 * A fresh directory has no allocation block, so the entry lands
+	 * in its $INDEX_ROOT and the create journals as
+	 * AddIndexEntryRoot; the mkdir itself journals as
+	 * AddIndexEntryAllocation against the root.
 	 */
 	err = ntfs_mkdir(root, "sub", 0100755, &d);
 	CHECK_EQ(err, 0);
@@ -1640,56 +1641,95 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: exactly one transaction, 2 open + 9 data + Commit +
-	 * 3 dumps + Forget, in the order the create staged them. The
-	 * ninth data record is the $MFT $DATA size extension, staged
+	/* The walk: two transactions, the mkdir's then the create's.
+	 * Round 53: the mkdir now commits (its entry lands in the
+	 * root's $INDEX_ALLOCATION, staged as AddIndexEntryAllocation),
+	 * so the walk holds both. The mkdir's transaction is 21
+	 * records: 4 opens ($MFT:$DATA, $Bitmap:$DATA for the
+	 * $MFT-extension bitmap record, the root's $INDEX_ALLOCATION,
+	 * $MFT:$BITMAP), the $MFT $DATA size extension plus the
+	 * UpdateMappingPairs that extends $MFT 7 -> 11 clusters (staged
 	 * first so the redo extends $MFT before it initialises the new
-	 * record. The sync then flushes the $MFT folios and the bitmap
-	 * folio, and the flush notification (Phase 4 step 2) appends
-	 * three DeleteDirtyClusters records after the Forget — one per
-	 * flushed cluster (record 0's cluster, the new record + parent
-	 * cluster, the $MFT:$BITMAP cluster). */
+	 * record), the $Bitmap SetBits marking the new $MFT clusters
+	 * allocated, the new record + 5 attributes, the allocation index
+	 * entry, the bitmap SetBits, Commit, 4 dumps (the names dump
+	 * appears because the $INDEX_ALLOCATION is named $I30) and
+	 * Forget. The create's transaction is 13 records: 2 opens, the
+	 * size extension, the new record + 5 attributes, the root index
+	 * entry, the bitmap SetBits, Commit and Forget (no checkpoint
+	 * of its own — the mkdir's already wrote one). The sync then
+	 * flushes the $MFT folios and the bitmap folio, and the flush
+	 * notification (Phase 4 step 2) appends six
+	 * DeleteDirtyClusters records after the Forget — one per
+	 * flushed cluster. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 20);
-	if (s.n == 20) {
-		static const uint16_t want_op[9] = {
+	CHECK_EQ(s.n, 40);
+	if (s.n == 40) {
+		static const uint16_t want_create_op[9] = {
 			LOP_SetNewAttributeSizes,
 			LOP_InitializeFileRecordSegment, LOP_CreateAttribute,
 			LOP_CreateAttribute, LOP_CreateAttribute,
 			LOP_CreateAttribute, LOP_CreateAttribute,
 			LOP_AddIndexEntryRoot, LOP_SetBitsInNonresidentBitMap,
 		};
-		/* The two open records come first, one per attribute the
+		/* The mkdir's opens come first, one per attribute the
 		 * transaction touches, in first-use order. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		for (i = 0; i < 4; i++)
+			CHECK_EQ(s.redo_op[i], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[14], 0x40u);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's two opens, then its nine data records. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
 		for (i = 0; i < 9; i++) {
-			CHECK_EQ(s.redo_op[i + 2], want_op[i]);
+			CHECK_EQ(s.redo_op[i + 23], want_create_op[i]);
 			/* First eight target $MFT:$DATA (0x18); the
 			 * SetBits targets $MFT:$BITMAP (0x40). */
-			CHECK_EQ(s.target_attr[i + 2], i < 8 ? 0x18u : 0x40u);
+			CHECK_EQ(s.target_attr[i + 23], i < 8 ? 0x18u : 0x40u);
 		}
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		/* The sync's flush notification: three
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		/* The sync's flush notification: six
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0 (the record names no
 		 * transaction). */
-		for (i = 16; i < 19; i++) {
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The $FILE_NAME create is the last CreateAttribute, the
 		 * record right before the index entry. */
-		lsn_fn = s.lsn[8];
-		lsn_index = s.lsn[9];
-		CHECK_EQ(s.redo_op[8], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
+		lsn_fn = s.lsn[29];
+		lsn_index = s.lsn[30];
+		CHECK_EQ(s.redo_op[29], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
 	}
 	/* The name appears in exactly one CreateAttribute's redo: the
 	 * $FILE_NAME one, and it is the record before the index entry. */
@@ -1698,20 +1738,22 @@ out:
 	/* The SetBits names the new record number, one bit. */
 	CHECK_EQ(s.bits_bit, (uint32_t)ino);
 	CHECK_EQ(s.bits_count, 1u);
-	CHECK_EQ(s.bits_lsn, s.lsn[10]);
+	CHECK_EQ(s.bits_lsn, s.lsn[31]);
 	/* The SetBits targets the bitmap's first cluster. */
-	CHECK_EQ(s.target_vcn[10], 0u);
-	/* The $MFT $DATA size extension: exactly one record, staged
-	 * first, its redo the live size, its undo one record less. */
+	CHECK_EQ(s.target_vcn[31], 0u);
+	/* The $MFT $DATA size extension: two records now (the mkdir's
+	 * and the create's); the walk keeps the last (the create's),
+	 * staged first in its transaction, its redo the live size, its
+	 * undo one record less. */
 	{
 		uint16_t data_off = 0;
 		uint64_t alloc = 0, data = 0;
 		uint32_t rec_size = 0;
 		CHECK_EQ(read_mft0_data_attr(snap, &data_off, &alloc, &data, &rec_size), 0);
-		CHECK_EQ(s.sizes_count, 1);
-		CHECK_EQ(s.sizes_lsn, s.lsn[2]);
-		CHECK_EQ(s.record_off[2], data_off);
-		CHECK_EQ(s.target_vcn[2], 0u);
+		CHECK_EQ(s.sizes_count, 2);
+		CHECK_EQ(s.sizes_lsn, s.lsn[23]);
+		CHECK_EQ(s.record_off[23], data_off);
+		CHECK_EQ(s.target_vcn[23], 0u);
 		CHECK_EQ(s.sizes_redo_data, data);
 		CHECK_EQ(s.sizes_undo_data, data - rec_size);
 		/* Short-form $DATA: no compressed_size field, so the
@@ -1851,18 +1893,25 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); unlink(snap0); return; }
 
-	/* The walk holds only k.txt's 16 records plus the sync's
-	 * three DeleteDirtyClusters records. */
+	/* The walk holds only k.txt's 17 records (2 opens + 9 data +
+	 * Commit + 4 dumps + Forget — the names dump appears because
+	 * the open-attribute table now holds the named $INDEX_ALLOCATION
+	 * $I30 from the mkdir's transaction) plus the sync's four
+	 * DeleteDirtyClusters records. */
 	set_fn_name("k.txt");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 20);
-	if (s.n == 20) {
+	CHECK_EQ(s.n, 21);
+	if (s.n == 21) {
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.redo_op[8], LOP_CreateAttribute);
 		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 19; i++) {
+		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[14], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[15], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[16], LOP_ForgetTransaction);
+		for (i = 17; i < 21; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
@@ -1950,30 +1999,34 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds j.txt's 14 still-live records (its opens
+	/* The walk holds the mkdir's 17 still-live records (its opens
 	 * precede oldest_lsn — oldest sits at its first data record,
-	 * the SetNewAttributeSizes), then k.txt's full 16, then the
-	 * sync's DeleteDirtyClusters records. */
+	 * the UpdateMappingPairs), then j.txt's full 17, then k.txt's
+	 * full 17, then the sync's six DeleteDirtyClusters records.
+	 * Round 53: the mkdir now commits, so its records lead the
+	 * walk. */
 	set_fn_name("j.txt");
 	CHECK_EQ(walk_log(snap, &s), 0);
 	CHECK(s.n >= 30);
 	if (s.n >= 30) {
-		CHECK_EQ(s.redo_op[0], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[13], LOP_ForgetTransaction);
-		CHECK_EQ(s.redo_op[14], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.redo_op[29], LOP_ForgetTransaction);
-		for (i = 30; i < s.n; i++) {
+		CHECK_EQ(s.redo_op[0], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.redo_op[16], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[17], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[50], LOP_ForgetTransaction);
+		for (i = 51; i < s.n; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 	}
-	/* j.txt's $FILE_NAME is still in the walk. Its records start
-	 * at the first data record (the opens precede oldest_lsn),
-	 * so the $FILE_NAME is at index 6, not 8. */
+	/* j.txt's $FILE_NAME is still in the walk. The mkdir's records
+	 * now lead it, so j.txt's $FILE_NAME (the last CreateAttribute
+	 * of j.txt's transaction) is at index 25. */
 	CHECK_EQ(s.fn_name_hits, 1);
-	CHECK_EQ(s.fn_lsn, s.lsn[6]);
-	/* oldest_lsn is still j.txt's first data record — it did
-	 * not advance past the unretired transaction. */
+	CHECK_EQ(s.fn_lsn, s.lsn[25]);
+	/* oldest_lsn is still the mkdir's first data record — it did
+	 * not advance past the unretired transactions. */
 	CHECK_EQ(log_oldest_lsn(snap, &oldest), 0);
 	CHECK_EQ(oldest, s.lsn[0]);
 
@@ -1987,20 +2040,20 @@ out:
 
 /* ---- 2. a mkdir writes no transaction records ------------------------ */
 
-static void test_mkdir_unjournaled(void)
+static void test_mkdir_in_root_journaled(void)
 {
 	char orig[1024], snap[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *d = NULL;
 	struct rec_seen s;
-	int err;
+	int err, i;
 
-	printf("test_mkdir_unjournaled\n");
+	printf("test_mkdir_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "morig");
 	scratch_path(snap, sizeof(snap), "msnap");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_mkdir_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_mkdir_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -2025,26 +2078,57 @@ static void test_mkdir_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Phase 2 journals regular-file creates only: the log holds no
-	 * transaction records at all after a mkdir. The flush
-	 * notification (Phase 4 step 2) still appends two
-	 * DeleteDirtyClusters records: the aborted mkdir staged
-	 * dirty-page entries for the $MFT folio and the bitmap folio
-	 * before it aborted, and the sync's writeback notifies them
-	 * away (the abort-leak note in JOURNAL-DESIGN.md §4.3). The
-	 * records are log-client bookkeeping, not transaction
-	 * records, and the reader skips them. */
+	/* Round 53: a mkdir in the root now journals. The root's
+	 * $INDEX_ROOT is full, so the new directory's entry lands in
+	 * the root's $INDEX_ALLOCATION block, staged as
+	 * AddIndexEntryAllocation (previously Phase 2 could not
+	 * describe it and the transaction aborted). The walk holds the
+	 * mkdir's 19 transaction records (3 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the new record + 5
+	 * attributes, the allocation index entry, the bitmap SetBits,
+	 * Commit, 4 dumps and Forget) plus the sync's four
+	 * DeleteDirtyClusters records. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* The directory itself is still there after a remount, and the
-	 * volume is clean: unjournaled does not mean lost. */
+	 * volume is clean. */
 	CHECK_EQ(lookup_after_mount(snap, "d"), 0);
 	CHECK_EQ(run_ntfsck_clean(snap), 0);
 
@@ -2122,19 +2206,28 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: exactly one transaction, 2 open + 9 data + Commit +
-	 * 3 dumps + Forget, in the order the create staged them. The
-	 * five CreateAttributes are $SECURITY_DESCRIPTOR, $INDEX_ROOT,
-	 * $EA_INFORMATION, $EA and $FILE_NAME — the $INDEX_ROOT in the
-	 * slot the file's $DATA occupies. The sync then flushes the
-	 * $MFT folios and the bitmap folio, and the flush notification
-	 * (Phase 4 step 2) appends three DeleteDirtyClusters records
-	 * after the Forget. */
+	/* The walk: two transactions, the "sub" mkdir's then the
+	 * "jdir" mkdir's. Round 53: "sub" goes in the root, so it now
+	 * journals too (its entry lands in the root's
+	 * $INDEX_ALLOCATION, staged as AddIndexEntryAllocation). The
+	 * "sub" transaction is 21 records (4 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the $Bitmap SetBits marking
+	 * the new $MFT clusters allocated, the new record + 5
+	 * attributes, the allocation index entry, the bitmap SetBits,
+	 * Commit, 4 dumps and Forget); the "jdir" transaction is 13
+	 * records (2 opens, the size extension, the new record + 5
+	 * attributes — the five CreateAttributes are
+	 * $SECURITY_DESCRIPTOR, $INDEX_ROOT, $EA_INFORMATION, $EA and
+	 * $FILE_NAME, the $INDEX_ROOT in the slot the file's $DATA
+	 * occupies — the root index entry, the bitmap SetBits, Commit
+	 * and Forget). The sync then flushes the $MFT folios and the
+	 * bitmap folio, and the flush notification (Phase 4 step 2)
+	 * appends six DeleteDirtyClusters records after the Forget. */
 	/* The $FILE_NAME scan looks for the created name. */
 	set_fn_name("jdir");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 20);
-	if (s.n == 20) {
+	CHECK_EQ(s.n, 40);
+	if (s.n == 40) {
 		static const uint16_t want_op[9] = {
 			LOP_SetNewAttributeSizes,
 			LOP_InitializeFileRecordSegment, LOP_CreateAttribute,
@@ -2142,32 +2235,62 @@ out:
 			LOP_CreateAttribute, LOP_CreateAttribute,
 			LOP_AddIndexEntryRoot, LOP_SetBitsInNonresidentBitMap,
 		};
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		/* The "sub" mkdir's opens: $MFT:$DATA, $Bitmap:$DATA for
+		 * the $MFT-extension bitmap record, the root's
+		 * $INDEX_ALLOCATION, $MFT:$BITMAP. */
+		for (i = 0; i < 4; i++)
+			CHECK_EQ(s.redo_op[i], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		for (i = 0; i < 9; i++) {
-			CHECK_EQ(s.redo_op[i + 2], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 2], i < 8 ? 0x18u : 0x40u);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
 		}
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		/* The sync's flush notification: three
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[14], 0x40u);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The "jdir" mkdir's two opens, then its nine data records. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		for (i = 0; i < 9; i++) {
+			CHECK_EQ(s.redo_op[i + 23], want_op[i]);
+			CHECK_EQ(s.target_attr[i + 23], i < 8 ? 0x18u : 0x40u);
+		}
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		/* The sync's flush notification: six
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		for (i = 16; i < 19; i++) {
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The $FILE_NAME create is the last CreateAttribute, the
 		 * record right before the index entry. */
-		lsn_fn = s.lsn[8];
-		lsn_index = s.lsn[9];
-		CHECK_EQ(s.redo_op[8], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
+		lsn_fn = s.lsn[29];
+		lsn_index = s.lsn[30];
+		CHECK_EQ(s.redo_op[29], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
 	}
 	/* The name appears in exactly one CreateAttribute's redo: the
 	 * $FILE_NAME one, and it is the record before the index entry. */
@@ -2176,19 +2299,21 @@ out:
 	/* The SetBits names the new record number, one bit. */
 	CHECK_EQ(s.bits_bit, (uint32_t)ino);
 	CHECK_EQ(s.bits_count, 1u);
-	CHECK_EQ(s.bits_lsn, s.lsn[10]);
+	CHECK_EQ(s.bits_lsn, s.lsn[31]);
 	/* The SetBits targets the bitmap's first cluster. */
-	CHECK_EQ(s.target_vcn[10], 0u);
-	/* The $MFT $DATA size extension: exactly one record, staged
-	 * first, its redo the live size, its undo one record less. */
+	CHECK_EQ(s.target_vcn[31], 0u);
+	/* The $MFT $DATA size extension: two records now (the "sub"
+	 * mkdir's and the "jdir" mkdir's); the walk keeps the last
+	 * (the "jdir" one), staged first in its transaction, its redo
+	 * the live size, its undo one record less. */
 	{
 		uint16_t data_off = 0;
 		uint64_t alloc = 0, data = 0;
 		uint32_t rec_size = 0;
 		CHECK_EQ(read_mft0_data_attr(snap, &data_off, &alloc, &data, &rec_size), 0);
-		CHECK_EQ(s.sizes_count, 1);
-		CHECK_EQ(s.sizes_lsn, s.lsn[2]);
-		CHECK_EQ(s.record_off[2], data_off);
+		CHECK_EQ(s.sizes_count, 2);
+		CHECK_EQ(s.sizes_lsn, s.lsn[23]);
+		CHECK_EQ(s.record_off[23], data_off);
 		CHECK_EQ(s.target_vcn[2], 0u);
 		CHECK_EQ(s.sizes_redo_data, data);
 		CHECK_EQ(s.sizes_undo_data, data - rec_size);
@@ -2274,24 +2399,22 @@ out:
 	unlink(snap2);
 }
 
-/* ---- 3. a create in the volume root writes no transaction records -- */
+/* ---- 3. a create in the volume root journals (round 53) ------------- */
 
-/* ---- 4. a create in the root falls back to unjournaled -------------- */
-
-static void test_create_in_root_unjournaled(void)
+static void test_create_in_root_journaled(void)
 {
 	char orig[1024], snap[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *f = NULL;
 	struct rec_seen s;
-	int err;
+	int err, i;
 
-	printf("test_create_in_root_unjournaled\n");
+	printf("test_create_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "rorig");
 	scratch_path(snap, sizeof(snap), "rsnap");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_create_in_root_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_create_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -2305,9 +2428,10 @@ static void test_create_in_root_unjournaled(void)
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
 	/* The create itself must succeed: the entry goes to the root's
-	 * $INDEX_ALLOCATION block, which the journal cannot describe,
-	 * so the transaction aborts and the create proceeds unjournaled
-	 * instead of failing with -ENOENT. */
+	 * $INDEX_ALLOCATION block, which round 53 stages as
+	 * AddIndexEntryAllocation — previously the journal could not
+	 * describe it and the transaction aborted, so the create
+	 * proceeded unjournaled. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (!err) {
@@ -2320,18 +2444,49 @@ static void test_create_in_root_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The create proceeds unjournaled, so the log holds no
-	 * transaction records — but the flush notification (Phase 4
-	 * step 2) appends two DeleteDirtyClusters records for the
-	 * stale dirty-page entries the aborted transaction staged
-	 * (the abort-leak note in JOURNAL-DESIGN.md §4.3). */
+	/* Round 53: the create now journals. The walk holds its 19
+	 * transaction records (3 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the new record + 5
+	 * attributes, the allocation index entry, the bitmap SetBits,
+	 * Commit, 4 dumps and Forget) plus the sync's four
+	 * DeleteDirtyClusters records. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	CHECK_EQ(lookup_after_mount(snap, "r.txt"), 0);
@@ -2405,89 +2560,123 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk from the oldest LSN holds 29 records: the create's
-	 * 19 (2 open + 9 data + Commit + 3 dumps + Forget, then the
-	 * sync's three DeleteDirtyClusters records) plus the unlink's
-	 * 10 (2 open + 4 data + Commit + Forget, then the sync's two
-	 * DeleteDirtyClusters records). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create flushed
-	 * the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's dirty
-	 * pages, but retirement alone does not move oldest_lsn — only
-	 * a checkpoint does, and at the 128 default the unlink's
-	 * commit does not checkpoint, so oldest_lsn stays at the
-	 * create's first open (its first-commit checkpoint). The
-	 * unlink transaction is 2 open + 4 data + Commit + Forget,
-	 * with no dumps: it touches two attributes, so it opens both
-	 * ($MFT:$DATA for the index, the $FILE_NAME and the
+	/* The walk from the oldest LSN holds 51 records: the "sub"
+	 * mkdir's 21 (4 opens, the $MFT extension UpdateMappingPairs
+	 * + size record, the $Bitmap SetBits marking the new $MFT
+	 * clusters allocated, the new record + 5 attributes, the
+	 * allocation index entry, the bitmap SetBits, Commit, 4 dumps
+	 * and Forget), then the create's 13 (2 opens + 9 data + Commit
+	 * + Forget — no dumps: the mkdir's commit already
+	 * checkpointed), then the sync's six DeleteDirtyClusters
+	 * records, then the unlink's 8 (2 opens + 4 data + Commit +
+	 * Forget, with no dumps: it touches two attributes, so it
+	 * opens both ($MFT:$DATA for the index, the $FILE_NAME and the
 	 * Deallocate; $MFT:$BITMAP for the ClearBits), and its data
 	 * records are DeleteIndexEntryRoot, DeleteAttribute,
 	 * DeallocateFileRecordSegment and ClearBitsInNonresidentBitMap
 	 * — the free is part of the unlink transaction, not a
-	 * separate evict one. */
+	 * separate evict one), then the sync's three
+	 * DeleteDirtyClusters records. The create's records are NOT
+	 * gone: the sync after the create flushed the $MFT folios
+	 * and the bitmap folio and the flush notification (Phase 4
+	 * step 2) retired the create's dirty pages, but retirement
+	 * alone does not move oldest_lsn — only a checkpoint does,
+	 * and at the 128 default the unlink's commit does not
+	 * checkpoint, so oldest_lsn stays at the mkdir's first open
+	 * (its first-commit checkpoint). */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 31);
-	if (s.n == 31) {
-		/* The create's 20, exactly as in test_create_journaled. */
+	CHECK_EQ(s.n, 51);
+	if (s.n == 51) {
+		/* The "sub" mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13, exactly as in test_create_journaled
+		 * (minus the dumps, which the mkdir's commit already
+		 * wrote). */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		for (i = 25; i < 30; i++)
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The unlink's 11: no dumps — its commit does not
+		/* The unlink's 8: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[21], 0x40u);
-		CHECK_EQ(s.redo_op[22], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[23], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[24], LOP_DeallocateFileRecordSegment);
-		CHECK_EQ(s.redo_op[25], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[26], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[27], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x40u);
+		CHECK_EQ(s.redo_op[42], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[43], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[44], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.redo_op[45], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[28], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[28], 0u);
-		CHECK_EQ(s.redo_op[29], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[29], 0u);
-		CHECK_EQ(s.redo_op[30], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[30], 0u);
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
+		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[49], 0u);
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[50], 0u);
 		/* The index, $FILE_NAME and Deallocate records target
 		 * $MFT:$DATA (0x18): the index entry lives in the
 		 * parent's record, the $FILE_NAME and the free in the
 		 * file's own. The ClearBits targets $MFT:$BITMAP
 		 * (0x40). */
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.target_attr[24], 0x18u);
-		CHECK_EQ(s.target_attr[25], 0x40u);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.target_attr[45], 0x40u);
 		/* The file's record is at vcn ino/4 (1024-byte records
 		 * in 4096-byte clusters), the parent's at sub_ino/4;
 		 * the bitmap bit for the file's record is in cluster
 		 * (ino/8)/4096 of $MFT:$BITMAP. */
-		CHECK_EQ(s.target_vcn[22], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[23], ino / 4);
-		CHECK_EQ(s.target_vcn[24], ino / 4);
-		CHECK_EQ(s.target_vcn[25], (ino / 8) / 4096);
-		lsn_del_idx = s.lsn[22];
-		lsn_del_attr = s.lsn[23];
+		CHECK_EQ(s.target_vcn[42], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[43], ino / 4);
+		CHECK_EQ(s.target_vcn[44], ino / 4);
+		CHECK_EQ(s.target_vcn[45], (ino / 8) / 4096);
+		lsn_del_idx = s.lsn[42];
+		lsn_del_attr = s.lsn[43];
 	}
 
 	/* Both touched records carry an MR_LSN at or past the record
@@ -2542,7 +2731,7 @@ static void test_unlink_in_root_unjournaled(void)
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *f = NULL;
 	struct rec_seen s;
-	int err;
+	int err, i;
 
 	printf("test_unlink_in_root_unjournaled\n");
 	scratch_path(orig, sizeof(orig), "ruorig");
@@ -2561,10 +2750,11 @@ static void test_unlink_in_root_unjournaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* Create in the root (unjournaled — see test 3), then unlink
-	 * it: the entry lives in the root's $INDEX_ALLOCATION block,
-	 * which the unlink transaction cannot describe, so it aborts
-	 * and the unlink proceeds unjournaled instead of failing. */
+	/* Create in the root (journaled since round 53 — see test 3),
+	 * then unlink it: the entry lives in the root's
+	 * $INDEX_ALLOCATION block, which the unlink transaction cannot
+	 * describe, so it aborts and the unlink proceeds unjournaled
+	 * instead of failing. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err) { goto out; }
@@ -2582,19 +2772,54 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The create and the unlink both proceed unjournaled, so the
-	 * log holds no transaction records — but the flush
-	 * notification (Phase 4 step 2) appends two
-	 * DeleteDirtyClusters records for the stale dirty-page
-	 * entries the aborted transactions staged (the abort-leak
-	 * note in JOURNAL-DESIGN.md §4.3). */
+	/* Round 53: the create in the root now journals (its entry
+	 * lands in the root's $INDEX_ALLOCATION block, staged as
+	 * AddIndexEntryAllocation), so the walk holds the create's 19
+	 * transaction records (3 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the new record + 5
+	 * attributes, the allocation index entry, the bitmap SetBits,
+	 * Commit, 4 dumps and Forget) plus the sync's four
+	 * DeleteDirtyClusters records. The unlink itself still
+	 * proceeds unjournaled: its entry lives in the root's
+	 * $INDEX_ALLOCATION block, which the unlink transaction cannot
+	 * describe, so it aborts and writes no records. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	CHECK_EQ(lookup_after_mount(snap, "r.txt"), -ENOENT);
@@ -2663,69 +2888,111 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds 29 records: the setup mkdir's 19 (2 open + 9
-	 * data + Commit + 3 dumps + Forget, then the sync's three
-	 * DeleteDirtyClusters records) plus the rmdir's 10 (2 open +
-	 * 4 data + Commit + Forget, then the sync's two
-	 * DeleteDirtyClusters records). The setup mkdir's records
-	 * are NOT gone, unlike at every=1: the sync after the mkdir
-	 * flushed the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the mkdir's dirty
-	 * pages, but retirement alone does not move oldest_lsn — only
-	 * a checkpoint does, and at the 128 default the rmdir's
-	 * commit does not checkpoint, so oldest_lsn stays at the
-	 * mkdir's first open (its first-commit checkpoint). Before
-	 * the mkdir class the setup mkdir was unjournaled and the
-	 * walk held only the rmdir's 11. */
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 48 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the "sub2"
+	 * mkdir's 13 (2 opens, the size extension, the new record +
+	 * 5 attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the "sub" mkdir's already wrote one), the
+	 * sync's five DeleteDirtyClusters records, and the rmdir's
+	 * 11 (2 opens + 4 data + Commit + Forget, then the sync's
+	 * three DeleteDirtyClusters records). The setup mkdirs'
+	 * records are NOT gone, unlike at every=1: the sync after
+	 * the mkdirs flushed the $MFT folios and the bitmap folio
+	 * and the flush notification (Phase 4 step 2) retired the
+	 * mkdirs' dirty pages, but retirement alone does not move
+	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * default the rmdir's commit does not checkpoint, so
+	 * oldest_lsn stays at the "sub" mkdir's first open (its
+	 * first-commit checkpoint). */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 31);
-	if (s.n == 31) {
-		/* The setup mkdir's 20, exactly as in
-		 * test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 51);
+	if (s.n == 51) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The "sub2" mkdir's 13: same 9 data records, no
+		 * dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The rmdir's 11: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[21], 0x40u);
-		CHECK_EQ(s.redo_op[22], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[23], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[24], LOP_DeallocateFileRecordSegment);
-		CHECK_EQ(s.redo_op[25], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[26], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[27], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x40u);
+		CHECK_EQ(s.redo_op[42], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[43], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[44], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.redo_op[45], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[28], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[28], 0u);
-		CHECK_EQ(s.redo_op[29], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[29], 0u);
-		CHECK_EQ(s.redo_op[30], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[30], 0u);
-		CHECK_EQ(s.target_vcn[22], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[23], sub2_ino / 4);
-		CHECK_EQ(s.target_vcn[24], sub2_ino / 4);
-		CHECK_EQ(s.target_vcn[25], (sub2_ino / 8) / 4096);
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
+		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[49], 0u);
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[50], 0u);
+		CHECK_EQ(s.target_vcn[42], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[43], sub2_ino / 4);
+		CHECK_EQ(s.target_vcn[44], sub2_ino / 4);
+		CHECK_EQ(s.target_vcn[45], (sub2_ino / 8) / 4096);
 	}
 
 	memset(&an, 0, sizeof(an));
@@ -2806,80 +3073,124 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds 27 records: the create's 19 (2 open + 9 data
-	 * + Commit + 3 dumps + Forget, then the sync's three
-	 * DeleteDirtyClusters records) plus the rename's 7 (1 open +
-	 * 4 data + Commit + Forget, then the sync's one
-	 * DeleteDirtyClusters record). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create flushed
-	 * the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's dirty
-	 * pages, but retirement alone does not move oldest_lsn — only
-	 * a checkpoint does, and at the 128 default the rename's
-	 * commit does not checkpoint, so oldest_lsn stays at the
-	 * create's first open (its first-commit checkpoint). The
-	 * rename is 1 open ($MFT:$DATA: the rename allocates and
-	 * frees nothing, so no $MFT:$BITMAP open record) + 4 data +
-	 * Commit + Forget, with no dumps. The rename's data records
-	 * are the link half first (CreateAttribute for the new
-	 * $FILE_NAME, AddIndexEntryRoot for the new entry) then the
-	 * old name's removal (DeleteIndexEntryRoot,
-	 * DeleteAttribute), in live order. */
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 46 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and the rename's 9 (1
+	 * open + 4 data + Commit + Forget, then the sync's two
+	 * DeleteDirtyClusters records). The mkdir's and the create's
+	 * records are NOT gone, unlike at every=1: the sync after
+	 * the create flushed the $MFT folios and the bitmap folio
+	 * and the flush notification (Phase 4 step 2) retired the
+	 * create's dirty pages, but retirement alone does not move
+	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * default the rename's commit does not checkpoint, so
+	 * oldest_lsn stays at the mkdir's first open (its
+	 * first-commit checkpoint). The rename is 1 open ($MFT:$DATA:
+	 * the rename allocates and frees nothing, so no $MFT:$BITMAP
+	 * open record) + 4 data + Commit + Forget, with no dumps.
+	 * The rename's data records are the link half first
+	 * (CreateAttribute for the new $FILE_NAME,
+	 * AddIndexEntryRoot for the new entry) then the old name's
+	 * removal (DeleteIndexEntryRoot, DeleteAttribute), in live
+	 * order. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 29);
-	if (s.n == 29) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 49);
+	if (s.n == 49) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The rename's 8: no dumps — its commit does not
+		/* The rename's 9: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[22], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[23], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[24], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[25], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[26], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[42], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[43], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[44], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
 		/* The sync's flush notification: two
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * with target attribute 0. */
-		CHECK_EQ(s.redo_op[27], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[27], 0u);
-		CHECK_EQ(s.redo_op[28], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[28], 0u);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.target_attr[24], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[47], 0u);
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.target_attr[44], 0x18u);
 		/* The new $FILE_NAME and the old one's removal target
 		 * the file's record; both index records target the
 		 * parent's. */
-		CHECK_EQ(s.target_vcn[21], ino / 4);
-		CHECK_EQ(s.target_vcn[22], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[23], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[24], ino / 4);
-		lsn_create_attr = s.lsn[21];
-		lsn_add_idx = s.lsn[22];
-		lsn_del_idx = s.lsn[23];
-		lsn_del_attr = s.lsn[24];
+		CHECK_EQ(s.target_vcn[41], ino / 4);
+		CHECK_EQ(s.target_vcn[42], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[43], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[44], ino / 4);
+		lsn_create_attr = s.lsn[41];
+		lsn_add_idx = s.lsn[42];
+		lsn_del_idx = s.lsn[43];
+		lsn_del_attr = s.lsn[44];
 	}
 
 	/* Both touched records carry an MR_LSN at or past the record
@@ -2931,7 +3242,7 @@ static void test_rename_in_root_unjournaled(void)
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *f = NULL;
 	struct rec_seen s;
-	int err;
+	int err, i;
 
 	printf("test_rename_in_root_unjournaled\n");
 	scratch_path(orig, sizeof(orig), "rrorig");
@@ -2950,11 +3261,11 @@ static void test_rename_in_root_unjournaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* Create in the root (unjournaled — see test 3), then rename
-	 * it in the root: both entries live in the root's
-	 * $INDEX_ALLOCATION block, which the rename transaction
-	 * cannot describe, so it aborts and the rename proceeds
-	 * unjournaled instead of failing. */
+	/* Create in the root (journaled since round 53 — see test 3),
+	 * then rename it in the root: both entries live in the
+	 * root's $INDEX_ALLOCATION block, which the rename
+	 * transaction cannot describe, so it aborts and the rename
+	 * proceeds unjournaled instead of failing. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err) { goto out; }
@@ -2972,21 +3283,54 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The create and the rename both proceed unjournaled, so the
-	 * log holds no transaction records — but the flush
-	 * notification (Phase 4 step 2) appends three
-	 * DeleteDirtyClusters records for the stale dirty-page
-	 * entries the aborted transactions staged (the abort-leak
-	 * note in JOURNAL-DESIGN.md §4.3). */
+	/* Round 53: the create in the root now journals (its entry
+	 * lands in the root's $INDEX_ALLOCATION block, staged as
+	 * AddIndexEntryAllocation), so the walk holds the create's 19
+	 * transaction records (3 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the new record + 5
+	 * attributes, the allocation index entry, the bitmap SetBits,
+	 * Commit, 4 dumps and Forget) plus the sync's five
+	 * DeleteDirtyClusters records. The rename itself still
+	 * proceeds unjournaled: both entries live in the root's
+	 * $INDEX_ALLOCATION block, which the rename transaction
+	 * cannot describe, so it aborts and writes no records. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 3);
-	if (s.n == 3) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
-		CHECK_EQ(s.redo_op[2], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[2], 0u);
+	CHECK_EQ(s.n, 27);
+	if (s.n == 27) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 27; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	CHECK_EQ(lookup_after_mount(snap, "s.txt"), 0);
@@ -3063,21 +3407,24 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds 46 records: the two creates' 32 (16 for the
-	 * first — 2 open + 9 data + Commit + 3 dumps + Forget — and
-	 * 13 for the second — 2 open + 9 data + Commit + Forget,
-	 * with no dumps), then the sync's three
-	 * DeleteDirtyClusters records, then the rename's 12 (2 open
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 65 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the two
+	 * creates' 26 (13 each — 2 opens + 9 data + Commit +
+	 * Forget, with no dumps), then the sync's five
+	 * DeleteDirtyClusters records, then the rename's 15 (2 opens
 	 * + 8 data + Commit + Forget, with no dumps) and the final
-	 * sync's two DeleteDirtyClusters records. Both creates'
-	 * records are NOT gone, unlike at every=1: the sync after
-	 * the creates flushed the $MFT folios and the bitmap folio
-	 * and the flush notification (Phase 4 step 2) retired the
-	 * creates' dirty pages, but retirement alone does not move
-	 * oldest_lsn — only a checkpoint does, and at the 128
-	 * default neither the second create's nor the rename's
-	 * commit checkpoints, so oldest_lsn stays at the first
-	 * create's first open (its first-commit checkpoint). The
+	 * sync's three DeleteDirtyClusters records. The mkdir's and
+	 * both creates' records are NOT gone, unlike at every=1:
+	 * the sync after the creates flushed the $MFT folios and
+	 * the bitmap folio and the flush notification (Phase 4 step
+	 * 2) retired the creates' dirty pages, but retirement alone
+	 * does not move oldest_lsn — only a checkpoint does, and at
+	 * the 128 default neither the second create's nor the
+	 * rename's commit checkpoints, so oldest_lsn stays at the
+	 * mkdir's first open (its first-commit checkpoint). The
 	 * rename is 2 open ($MFT:$DATA and $MFT:$BITMAP: the
 	 * target's free touches the bitmap) + 8 data + Commit +
 	 * Forget. The rename's data records are the target's
@@ -3087,76 +3434,119 @@ out:
 	 * (CreateAttribute, AddIndexEntryRoot), then the old name's
 	 * removal (DeleteIndexEntryRoot, DeleteAttribute). */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 48);
-	if (s.n == 48) {
-		/* The first create's 16, exactly as in
-		 * test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 68);
+	if (s.n == 68) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The first create's 13: same 9 data records, no
+		 * dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		/* The second create's 13: same 9 data records, no
 		 * dumps. */
-		CHECK_EQ(s.redo_op[16], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[16], 0x18u);
-		CHECK_EQ(s.redo_op[17], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[17], 0x40u);
-		CHECK_EQ(s.redo_op[18], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[19], LOP_InitializeFileRecordSegment);
-		for (i = 20; i < 25; i++)
+		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[34], 0x18u);
+		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[35], 0x40u);
+		CHECK_EQ(s.redo_op[36], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[37], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[37], 8u);
+		for (i = 38; i < 43; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[25], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[26], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[27], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[28], LOP_ForgetTransaction);
-		for (i = 29; i < 33; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[43], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.target_vcn[43], 6u);
+		CHECK_EQ(s.redo_op[44], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[44], 0x40u);
+		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
+		for (i = 47; i < 53; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The rename's 12: no dumps — its commit does not
+		/* The rename's 15: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[33], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[33], 0x18u);
-		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[34], 0x40u);
-		CHECK_EQ(s.redo_op[35], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[36], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[37], LOP_DeallocateFileRecordSegment);
-		CHECK_EQ(s.redo_op[38], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[39], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[40], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[41], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[42], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[43], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[44], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[53], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[53], 0x18u);
+		CHECK_EQ(s.redo_op[54], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[54], 0x40u);
+		CHECK_EQ(s.redo_op[55], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[56], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[57], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.redo_op[58], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[59], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[60], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[61], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[62], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[63], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[64], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[45], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[45], 0u);
-		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[46], 0u);
-		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[47], 0u);
-		CHECK_EQ(s.target_vcn[35], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[36], k_ino / 4);
-		CHECK_EQ(s.target_vcn[37], k_ino / 4);
-		CHECK_EQ(s.target_vcn[38], (k_ino / 8) / 4096);
-		CHECK_EQ(s.target_vcn[39], j_ino / 4);
-		CHECK_EQ(s.target_vcn[40], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[41], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[42], j_ino / 4);
+		CHECK_EQ(s.redo_op[65], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[65], 0u);
+		CHECK_EQ(s.redo_op[66], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[66], 0u);
+		CHECK_EQ(s.redo_op[67], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[67], 0u);
+		CHECK_EQ(s.target_vcn[55], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[56], k_ino / 4);
+		CHECK_EQ(s.target_vcn[57], k_ino / 4);
+		CHECK_EQ(s.target_vcn[58], (k_ino / 8) / 4096);
+		CHECK_EQ(s.target_vcn[59], j_ino / 4);
+		CHECK_EQ(s.target_vcn[60], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[61], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[62], j_ino / 4);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -3252,69 +3642,144 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds 27 records: the create's 19 (2 open + 9 data
-	 * + Commit + 3 dumps + Forget, then the sync's three
-	 * DeleteDirtyClusters records) plus the rename's 7 (1 open +
-	 * 4 data + Commit + Forget, then the sync's one
-	 * DeleteDirtyClusters record). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create flushed
-	 * the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's dirty
-	 * pages, but retirement alone does not move oldest_lsn — only
-	 * a checkpoint does, and at the 128 default the rename's
-	 * commit does not checkpoint, so oldest_lsn stays at the
-	 * create's first open (its first-commit checkpoint). The
-	 * rename's 7 are the same four data records as a
-	 * same-directory rename, split across the two parents: the
-	 * link half targets d2, the old name's removal targets d1. */
+	/* Round 53: both mkdirs in the root now journal, so the walk
+	 * holds 60 records: the "d1" mkdir's 19 (3 opens, the $MFT
+	 * extension UpdateMappingPairs + size record, the new record
+	 * + 5 attributes, the allocation index entry, the bitmap
+	 * SetBits, Commit, 4 dumps and Forget), the "d2" mkdir's 14
+	 * (3 opens, the size extension, the new record + 5
+	 * attributes, the allocation index entry, the bitmap
+	 * SetBits, Commit and Forget — no UpdateMappingPairs, the
+	 * $MFT extension from "d1" has room, and no dumps: its
+	 * commit does not checkpoint, "d1"'s already wrote one),
+	 * the create's 13 (2 opens, the size extension, the new
+	 * record + 5 attributes, the root index entry, the bitmap
+	 * SetBits, Commit and Forget — no dumps), the sync's five
+	 * DeleteDirtyClusters records, and the rename's 9 (1 open +
+	 * 4 data + Commit + Forget, then the sync's two
+	 * DeleteDirtyClusters records). The mkdirs' and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create flushed the $MFT folios and the
+	 * bitmap folio and the flush notification (Phase 4 step 2)
+	 * retired the create's dirty pages, but retirement alone
+	 * does not move oldest_lsn — only a checkpoint does, and
+	 * at the 128 default the rename's commit does not
+	 * checkpoint, so oldest_lsn stays at the "d1" mkdir's
+	 * first open (its first-commit checkpoint). The rename's 9
+	 * are the same four data records as a same-directory
+	 * rename, split across the two parents: the link half
+	 * targets d2, the old name's removal targets d1. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 29);
-	if (s.n == 29) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 63);
+	if (s.n == 63) {
+		/* The "d1" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The "d2" mkdir's 14: same shape minus the $MFT
+		 * extension, no dumps. Its $INDEX_ALLOCATION open
+		 * reuses the first mkdir's entry at table offset 0x90
+		 * (same parent, so the same $INDEX_ALLOCATION; the
+		 * oatbl dedup in round 53 shares the handle instead
+		 * of allocating a fresh one at 0xb8). */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x90u);
+		CHECK_EQ(s.redo_op[23], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[23], 0x40u);
+		CHECK_EQ(s.redo_op[24], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[25], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[25], 8u);
+		for (i = 26; i < 31; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[31], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[31], 0x90u);
+		CHECK_EQ(s.target_vcn[31], 0u);
+		CHECK_EQ(s.redo_op[32], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[32], 0x40u);
+		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[35], 0x18u);
+		CHECK_EQ(s.redo_op[36], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[36], 0x40u);
+		CHECK_EQ(s.redo_op[37], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[38], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[38], 8u);
+		for (i = 39; i < 44; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[44], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.target_vcn[44], 6u);
+		CHECK_EQ(s.redo_op[45], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[45], 0x40u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
+		for (i = 48; i < 54; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The rename's 8: no dumps — its commit does not
+		/* The rename's 9: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[22], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[23], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[24], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[25], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[26], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[54], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[54], 0x18u);
+		CHECK_EQ(s.redo_op[55], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[56], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[57], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[58], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[59], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[60], LOP_ForgetTransaction);
 		/* The sync's flush notification: two
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * with target attribute 0. */
-		CHECK_EQ(s.redo_op[27], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[27], 0u);
-		CHECK_EQ(s.redo_op[28], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[28], 0u);
-		CHECK_EQ(s.target_vcn[21], ino / 4);
-		CHECK_EQ(s.target_vcn[22], d2_ino / 4);
-		CHECK_EQ(s.target_vcn[23], d1_ino / 4);
-		CHECK_EQ(s.target_vcn[24], ino / 4);
-		lsn_create_attr = s.lsn[21];
-		lsn_add_idx = s.lsn[22];
-		lsn_del_idx = s.lsn[23];
-		lsn_del_attr = s.lsn[24];
+		CHECK_EQ(s.redo_op[61], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[61], 0u);
+		CHECK_EQ(s.redo_op[62], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[62], 0u);
+		CHECK_EQ(s.target_vcn[55], ino / 4);
+		CHECK_EQ(s.target_vcn[56], d2_ino / 4);
+		CHECK_EQ(s.target_vcn[57], d1_ino / 4);
+		CHECK_EQ(s.target_vcn[58], ino / 4);
+		lsn_create_attr = s.lsn[55];
+		lsn_add_idx = s.lsn[56];
+		lsn_del_idx = s.lsn[57];
+		lsn_del_attr = s.lsn[58];
 	}
 
 	/* All three touched records carry an MR_LSN at or past the
@@ -3460,18 +3925,26 @@ static void test_truncate_shrink_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 19 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's three
-	 * DeleteDirtyClusters records) plus the shrink's 10 (2 open
-	 * + 6 data + Commit + Forget, then the sync's two
-	 * DeleteDirtyClusters records). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create flushed
-	 * the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's dirty
-	 * pages, but retirement alone does not move oldest_lsn — only
-	 * a checkpoint does, and at the 128 default the shrink's
-	 * commit does not checkpoint, so oldest_lsn stays at the
-	 * create's first open (its first-commit checkpoint).
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 50 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and the shrink's 10 (2
+	 * opens + 6 data + Commit + Forget, then the sync's three
+	 * DeleteDirtyClusters records). The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create flushed the $MFT folios and the
+	 * bitmap folio and the flush notification (Phase 4 step 2)
+	 * retired the create's dirty pages, but retirement alone
+	 * does not move oldest_lsn — only a checkpoint does, and
+	 * at the 128 default the shrink's commit does not
+	 * checkpoint, so oldest_lsn stays at the mkdir's first
+	 * open (its first-commit checkpoint).
 	 * ntfs_truncate routes through ntfs_setattr, so the resize
 	 * joins the setattr transaction: the truncate's 6 (2 open +
 	 * 4 data) plus the setattr's 2 (the $SI 36 bytes, then a
@@ -3486,32 +3959,68 @@ static void test_truncate_shrink_journaled(void)
 	 * order: clusters first, then the pairs that name them,
 	 * then the sizes, then the parent's duplicated sizes. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 33);
-	if (s.n != 31) {
+	CHECK_EQ(s.n, 53);
+	if (s.n != 53) {
 		int k;
 		for (k = 0; k < s.n; k++)
 			fprintf(stderr, "DBG ow op[%d]=%u attr=0x%x lsn=%llu\n",
 				k, s.redo_op[k], s.target_attr[k],
 				(unsigned long long)s.lsn[k]);
 	}
-	if (s.n == 31) {
-		/* The create's 19, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	if (s.n == 53) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 19; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
@@ -3522,39 +4031,41 @@ static void test_truncate_shrink_journaled(void)
 		 * the attribute the truncate opened first, and that
 		 * attribute is NOT the one the create's SetBits used
 		 * ($MFT:$BITMAP, MFT-record bits). */
-		CHECK_EQ(s.redo_op[19], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[19], s.clear_bits_target_attr);
-		CHECK(s.target_attr[19] != s.bits_target_attr);
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[21], s.clear_bits_target_attr);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], s.clear_bits_target_attr);
+		CHECK(s.target_attr[40] != s.bits_target_attr);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[42], s.clear_bits_target_attr);
 		CHECK(s.clear_bits_target_attr != s.bits_target_attr);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[24], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
 		/* The setattr's two records, staged at finish after
 		 * the truncate's: the $SI 36 bytes (mtime/ctime moved
 		 * by the resize) and a second UpdateFileNameRoot —
 		 * same dup as [24], staged from the setattr's begin
 		 * snapshot. Both address the file's record through
 		 * $MFT:$DATA (0x18). */
-		CHECK_EQ(s.redo_op[25], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[25], 0x18u);
-		CHECK_EQ(s.redo_op[26], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[28], LOP_ForgetTransaction);
-		/* The sync's flush notification: two
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
+		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[29], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[29], 0u);
-		CHECK_EQ(s.redo_op[30], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[30], 0u);
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[50], 0u);
+		CHECK_EQ(s.redo_op[51], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[51], 0u);
+		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[52], 0u);
 		/* The $FILE_NAME record names the new sizes (64 KiB)
 		 * and undoes to the old ones (256 KiB); the parent's
 		 * record is addressed through $MFT:$DATA, like the
@@ -3564,14 +4075,14 @@ static void test_truncate_shrink_journaled(void)
 		CHECK_EQ(s.fn_redo_alloc, 64u * 1024u);
 		CHECK_EQ(s.fn_undo_alloc, 256u * 1024u);
 		/* The collector keeps the LAST $FILE_NAME record: the
-		 * setattr's dup at [26], identical to the truncate's
-		 * at [24]. */
-		CHECK_EQ(s.fnupd_lsn, s.lsn[26]);
+		 * setattr's dup at [44], identical to the truncate's
+		 * at [42]. */
+		CHECK_EQ(s.fnupd_lsn, s.lsn[47]);
 		/* The ClearBits frees 48 clusters, one run. (The
 		 * SetBits fields still hold the create's 1-bit record;
 		 * the clear has its own capture.) */
 		CHECK_EQ(s.clear_bits_count, 48u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[21]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[42]);
 		/* The ClearBits targets the VOLUME $Bitmap
 		 * ($Bitmap:$DATA, record 6) — not $MFT:$BITMAP
 		 * (record 0, type 0xB0), which holds MFT-record
@@ -3589,10 +4100,10 @@ static void test_truncate_shrink_journaled(void)
 		/* The sizes record names the new data size. */
 		CHECK_EQ(s.sizes_redo_data, 64u * 1024u);
 		CHECK_EQ(s.sizes_undo_data, 256u * 1024u);
-		CHECK_EQ(s.sizes_lsn, s.lsn[23]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[44]);
 		/* The pairs record is the $DATA attribute, at the
 		 * same record offset as the sizes record. */
-		CHECK_EQ(s.record_off[22], s.record_off[23]);
+		CHECK_EQ(s.record_off[43], s.record_off[44]);
 	}
 	(void)i;
 
@@ -3640,7 +4151,7 @@ static void test_truncate_extend_journaled(void)
 	struct rec_seen s;
 	struct ntfs_logfile_analysis an;
 	uint64_t ino = 0, size = 0;
-	int err;
+	int err, i;
 
 	printf("test_truncate_extend_journaled\n");
 	scratch_path(orig, sizeof(orig), "teorig");
@@ -3657,8 +4168,11 @@ static void test_truncate_extend_journaled(void)
 	CHECK(ino > 16);
 
 	/* Shrink journaled, then extend back to 256 KiB journaled: the
-	 * walk then holds the create (14) + shrink transaction (13)
-	 * + extend transaction (12) = 39. Each ntfs_truncate routes
+	 * walk then holds the "sub" mkdir (19) + create (13) + the
+	 * sync's five DeleteDirtyClusters records + the shrink
+	 * transaction (10) + the extend transaction (9) + the final
+	 * sync's three DeleteDirtyClusters records = 59. Each
+	 * ntfs_truncate routes
 	 * through ntfs_setattr, so each resize joins its setattr
 	 * transaction and adds the setattr's two records (the $SI
 	 * 36 bytes, then a second UpdateFileNameRoot with the same
@@ -3697,73 +4211,127 @@ out:
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 42);
-	if (s.n == 42) {
-		/* The create's 20 records sit at [0..19], exactly as in
-		 * test_create_journaled. The shrink's records sit at
-		 * [20..29] — its two opens included (no checkpoint after
-		 * the create's moved oldest_lsn past them), its
-		 * $FILE_NAME at [25], its setattr's $SI at [26] and
-		 * second $FILE_NAME at [27], as in the shrink test.
-		 * The extend's records sit at [30..38]: one open
-		 * ($DATA — no $Bitmap record, so $BITMAP never opens),
-		 * then pairs, sizes, the $SI flags, the parent's
-		 * $FILE_NAME, then the setattr's $SI and second
-		 * $FILE_NAME, Commit, Forget — with no dumps, since
-		 * neither the shrink's nor the extend's commit
-		 * checkpoints at the 128 default. The create's records
-		 * are NOT gone, unlike at every=1: the sync after the
-		 * create flushed the $MFT folios and the bitmap folio
-		 * and the flush notification (Phase 4 step 2) retired
-		 * the create's dirty pages, but retirement alone does
-		 * not move oldest_lsn — only a checkpoint does, and
-		 * oldest_lsn stays at the create's first open (its
-		 * first-commit checkpoint). */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], s.clear_bits_target_attr);
+	CHECK_EQ(s.n, 62);
+	if (s.n == 62) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
 		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[22], s.clear_bits_target_attr);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[24], 0x18u);
-		CHECK_EQ(s.redo_op[25], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[25], 0x18u);
-		CHECK_EQ(s.redo_op[26], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[29], LOP_ForgetTransaction);
-		CHECK_EQ(s.redo_op[30], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
 		CHECK_EQ(s.target_attr[30], 0x18u);
-		CHECK_EQ(s.redo_op[31], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[31], 0x18u);
-		CHECK_EQ(s.redo_op[32], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[32], 0x18u);
-		CHECK_EQ(s.redo_op[33], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[33], 0x18u);
-		CHECK_EQ(s.redo_op[34], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[34], 0x18u);
-		CHECK_EQ(s.redo_op[35], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[35], 0x18u);
-		CHECK_EQ(s.redo_op[36], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[36], 0x18u);
-		CHECK_EQ(s.redo_op[37], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[38], LOP_ForgetTransaction);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
+		/* The shrink's records sit at [37..46] — its two
+		 * opens included, its $FILE_NAME at [42], its
+		 * setattr's $SI at [43] and second $FILE_NAME at
+		 * [44], as in the shrink test. The extend's records
+		 * sit at [47..55]: one open ($DATA — no $Bitmap
+		 * record, so $BITMAP never opens), then pairs,
+		 * sizes, the $SI flags, the parent's $FILE_NAME,
+		 * then the setattr's $SI and second $FILE_NAME,
+		 * Commit, Forget — with no dumps, since neither the
+		 * shrink's nor the extend's commit checkpoints at
+		 * the 128 default. The mkdir's and the create's
+		 * records are NOT gone, unlike at every=1: the sync
+		 * after the create flushed the $MFT folios and the
+		 * bitmap folio and the flush notification (Phase 4
+		 * step 2) retired the create's dirty pages, but
+		 * retirement alone does not move oldest_lsn — only
+		 * a checkpoint does, and oldest_lsn stays at the
+		 * mkdir's first open (its first-commit checkpoint). */
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], s.clear_bits_target_attr);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[42], s.clear_bits_target_attr);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[50], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.redo_op[51], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[51], 0x18u);
+		CHECK_EQ(s.redo_op[52], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[52], 0x18u);
+		CHECK_EQ(s.redo_op[53], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[53], 0x18u);
+		CHECK_EQ(s.redo_op[54], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[54], 0x18u);
+		CHECK_EQ(s.redo_op[55], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[55], 0x18u);
+		CHECK_EQ(s.redo_op[56], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[56], 0x18u);
+		CHECK_EQ(s.redo_op[57], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[58], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[39], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[39], 0u);
-		CHECK_EQ(s.redo_op[40], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[40], 0u);
-		CHECK_EQ(s.redo_op[41], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[41], 0u);
+		CHECK_EQ(s.redo_op[59], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[59], 0u);
+		CHECK_EQ(s.redo_op[60], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[60], 0u);
+		CHECK_EQ(s.redo_op[61], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[61], 0u);
 		/* The extend's $FILE_NAME record (the last one the
-		 * collector saw — the setattr's second dup at [36])
+		 * collector saw — the setattr's second dup at [53])
 		 * names the new sizes (256 KiB) and undoes to the old
 		 * ones (64 KiB); the sparse flag flips with it (0x200
 		 * set, 0x0 undone). */
@@ -3777,27 +4345,27 @@ out:
 		 * carry only the sparse bit. */
 		CHECK_EQ(s.fn_redo_flags, 0x200u);
 		CHECK_EQ(s.fn_undo_flags, 0u);
-		CHECK_EQ(s.fnupd_lsn, s.lsn[36]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[56]);
 		/* The $SI record sets the sparse bit (0x200) and
 		 * undoes to clear (0x0) — the $DATA flag flips in
 		 * step, so the two agree after replay either way. The
 		 * 4-byte capture ignores the setattr's 36-byte $SI
-		 * record at [35], so this is still the truncate's
-		 * flags record at [33]. */
+		 * record at [52], so this is still the truncate's
+		 * flags record at [50]. */
 		CHECK_EQ(s.res_redo, 0x200u);
 		CHECK_EQ(s.res_undo, 0u);
-		CHECK_EQ(s.res_lsn, s.lsn[33]);
+		CHECK_EQ(s.res_lsn, s.lsn[53]);
 		/* No bitmap record in the extend: the ClearBits
 		 * fields still hold the shrink's 48-cluster free. */
 		CHECK_EQ(s.clear_bits_count, 48u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[22]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[42]);
 		/* The sizes record names the new data size. */
 		CHECK_EQ(s.sizes_redo_data, 256u * 1024u);
 		CHECK_EQ(s.sizes_undo_data, 64u * 1024u);
-		CHECK_EQ(s.sizes_lsn, s.lsn[32]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[52]);
 		/* The pairs record is the $DATA attribute, at the
 		 * same record offset as the sizes record. */
-		CHECK_EQ(s.record_off[31], s.record_off[32]);
+		CHECK_EQ(s.record_off[51], s.record_off[52]);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -3831,7 +4399,7 @@ static void test_truncate_resident_unjournaled(void)
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
 	struct rec_seen s;
-	int err;
+	int err, i;
 
 	printf("test_truncate_resident_unjournaled\n");
 	scratch_path(orig, sizeof(orig), "trorig");
@@ -3851,10 +4419,11 @@ static void test_truncate_resident_unjournaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* A small file, never written: its $DATA is resident. The
-	 * create journals (16 records); the truncate must add
-	 * none — walk before and after and compare. The sync's
-	 * flush notification (Phase 4 step 2) appends three
+	/* A small file, never written: its $DATA is resident. Round
+	 * 53: the "sub" mkdir in the root now journals (19 records)
+	 * and the create journals (13 records); the truncate must
+	 * add none — walk before and after and compare. The sync's
+	 * flush notification (Phase 4 step 2) appends five
 	 * DeleteDirtyClusters records after the create's Forget. */
 	err = ntfs_mkdir(root, "sub", 0100755, &d);
 	CHECK_EQ(err, 0);
@@ -3874,14 +4443,64 @@ static void test_truncate_resident_unjournaled(void)
 	 * still mounted. */
 	CHECK_EQ(copy_file(orig, snap0), 0);
 	CHECK_EQ(walk_log(snap0, &s), 0);
-	CHECK_EQ(s.n, 20);
-	if (s.n == 20) {
-		CHECK_EQ(s.redo_op[16], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[16], 0u);
-		CHECK_EQ(s.redo_op[17], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[17], 0u);
-		CHECK_EQ(s.redo_op[18], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[18], 0u);
+	CHECK_EQ(s.n, 40);
+	if (s.n == 40) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* Truncate the resident file to 2 bytes. */
@@ -3900,17 +4519,67 @@ static void test_truncate_resident_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Still 19: the truncate added no transaction records — the
-	 * three DeleteDirtyClusters records are the create's. */
+	/* Still 37: the truncate added no transaction records — the
+	 * five DeleteDirtyClusters records are the create's. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 20);
-	if (s.n == 20) {
-		CHECK_EQ(s.redo_op[16], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[16], 0u);
-		CHECK_EQ(s.redo_op[17], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[17], 0u);
-		CHECK_EQ(s.redo_op[18], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[18], 0u);
+	CHECK_EQ(s.n, 40);
+	if (s.n == 40) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	{
@@ -3996,68 +4665,112 @@ static void test_setattr_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records) plus the setattr's 8 (one
-	 * open + 3 data + Commit + Forget, then the sync's two
-	 * DeleteDirtyClusters records). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create (in
-	 * truncate_setup) flushed the $MFT folios and the bitmap
-	 * folio and the flush notification (Phase 4 step 2) retired
-	 * the create's dirty pages, but retirement alone does not
-	 * move oldest_lsn — only a checkpoint does, and at the 128
-	 * default the setattr's commit does not checkpoint, so
-	 * oldest_lsn stays at the create's first open (its
-	 * first-commit checkpoint). The setattr is one open + $SI +
-	 * $EA + $FILE_NAME + Commit + Forget, with no dumps. No
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 45 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and the setattr's 8
+	 * (one open + 3 data + Commit + Forget, then the sync's
+	 * two DeleteDirtyClusters records). The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create (in truncate_setup) flushed the
+	 * $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default the
+	 * setattr's commit does not checkpoint, so oldest_lsn
+	 * stays at the mkdir's first open (its first-commit
+	 * checkpoint). The setattr is one open + $SI + $EA +
+	 * $FILE_NAME + Commit + Forget, with no dumps. No
 	 * $EA_INFORMATION record: the $LXMOD value changes but the
 	 * entry count does not, so its 8 bytes are unchanged. No
 	 * $Bitmap record and no second open: everything the setattr
 	 * stages lives in the file's own record, addressed through
 	 * $MFT:$DATA. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 28);
-	if (s.n == 28) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 48);
+	if (s.n == 48) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The setattr's 8: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[25], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_ForgetTransaction);
 		/* The sync's flush notification: two
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * with target attribute 0. */
-		CHECK_EQ(s.redo_op[26], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[26], 0u);
-		CHECK_EQ(s.redo_op[27], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[27], 0u);
-		/* The $SI record (the 36-byte one, at [21]) names the
+		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[46], 0u);
+		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[47], 0u);
+		/* The $SI record (the 36-byte one, at [38]) names the
 		 * new mtime/atime and the READONLY flag, and undoes to
 		 * the create's times and flags. crtime and ctime are
 		 * untouched by this call, so redo and undo agree. */
@@ -4071,19 +4784,19 @@ static void test_setattr_journaled(void)
 		CHECK_EQ(s.si_undo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.si_undo_flags, old.file_attributes);
-		CHECK_EQ(s.si_lsn, s.lsn[21]);
-		/* The $EA record (at [22]) carries the new $LXMOD. */
+		CHECK_EQ(s.si_lsn, s.lsn[41]);
+		/* The $EA record (at [39]) carries the new $LXMOD. */
 		CHECK_EQ(s.ea_lxmod_redo, 0100444u);
 		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
-		CHECK_EQ(s.ea_lsn, s.lsn[22]);
-		/* The $FILE_NAME record (at [23]) carries the READONLY
+		CHECK_EQ(s.ea_lsn, s.lsn[42]);
+		/* The $FILE_NAME record (at [40]) carries the READONLY
 		 * flag and undoes to the create's flags; the sizes do
 		 * not move. */
 		CHECK_EQ(s.fn_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.fn_undo_flags, old.file_attributes);
 		CHECK_EQ(s.fn_redo_data, 256u * 1024u);
 		CHECK_EQ(s.fn_undo_data, 256u * 1024u);
-		CHECK_EQ(s.fnupd_lsn, s.lsn[23]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[43]);
 	}
 	(void)i;
 
@@ -4490,100 +5203,144 @@ static void test_setattr_size_joins(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records) plus one 11-record
-	 * transaction (2 open + 7 data + Commit + Forget, then the
-	 * sync's three DeleteDirtyClusters records). The create's
-	 * records are NOT gone, unlike at every=1: the sync after
-	 * the create (in truncate_setup) flushed the $MFT folios
-	 * and the bitmap folio and the flush notification (Phase 4
-	 * step 2) retired the create's dirty pages, but retirement
-	 * alone does not move oldest_lsn — only a checkpoint does,
-	 * and at the 128 default this transaction's commit does not
-	 * checkpoint, so oldest_lsn stays at the create's first
-	 * open (its first-commit checkpoint). The transaction is
-	 * the truncate's 6 (2 open + ClearBits + pairs + sizes +
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 51 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and one 11-record
+	 * transaction (2 opens + 7 data + Commit + Forget, then
+	 * the sync's three DeleteDirtyClusters records). The
+	 * mkdir's and the create's records are NOT gone, unlike at
+	 * every=1: the sync after the create (in truncate_setup)
+	 * flushed the $MFT folios and the bitmap folio and the
+	 * flush notification (Phase 4 step 2) retired the create's
+	 * dirty pages, but retirement alone does not move
+	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * default this transaction's commit does not checkpoint,
+	 * so oldest_lsn stays at the mkdir's first open (its
+	 * first-commit checkpoint). The transaction is the
+	 * truncate's 6 (2 opens + ClearBits + pairs + sizes +
 	 * $FILE_NAME), the setattr's 3 ($SI + $EA + a second
 	 * $FILE_NAME with the same dup), and one Commit + Forget —
 	 * not two transactions. The $SI here carries the resize's
 	 * mtime/ctime (current_time) as well as the READONLY flag. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 34);
-	if (s.n == 34) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 54);
+	if (s.n == 54) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The joined transaction's 11: no dumps — its commit
 		 * does not checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[24], 0x18u);
-		CHECK_EQ(s.redo_op[25], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[25], 0x18u);
-		CHECK_EQ(s.redo_op[26], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[28], 0x18u);
-		CHECK_EQ(s.redo_op[29], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[30], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[50], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[31], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[31], 0u);
-		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[32], 0u);
-		CHECK_EQ(s.redo_op[33], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[33], 0u);
-		/* Exactly two commits in the walk: the create's and
-		 * this transaction's. A separate resize transaction
-		 * would show up as a third commit here — the resize
-		 * and the setattr joined one transaction. */
+		CHECK_EQ(s.redo_op[51], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[51], 0u);
+		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[52], 0u);
+		CHECK_EQ(s.redo_op[53], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[53], 0u);
+		/* Exactly three commits in the walk: the mkdir's, the
+		 * create's and this transaction's. A separate resize
+		 * transaction would show up as a fourth commit here —
+		 * the resize and the setattr joined one transaction. */
 		for (i = 0; i < s.n; i++)
 			if (s.redo_op[i] == LOP_CommitTransaction)
 				commits++;
-		CHECK_EQ(commits, 2);
-		/* The setattr's $SI (at [26], the last 36-byte one)
+		CHECK_EQ(commits, 3);
+		/* The setattr's $SI (at [43], the last 36-byte one)
 		 * carries the READONLY flag; the resize moved the
 		 * times, so redo and undo differ there too. */
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.si_undo_flags, old.file_attributes);
 		CHECK(s.si_redo_mtime != s.si_undo_mtime);
-		CHECK_EQ(s.si_lsn, s.lsn[26]);
-		/* The $EA record (at [27]) carries the new $LXMOD. */
+		CHECK_EQ(s.si_lsn, s.lsn[46]);
+		/* The $EA record (at [44]) carries the new $LXMOD. */
 		CHECK_EQ(s.ea_lxmod_redo, 0100444u);
 		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
-		CHECK_EQ(s.ea_lsn, s.lsn[27]);
+		CHECK_EQ(s.ea_lsn, s.lsn[47]);
 		/* The last $FILE_NAME record (the setattr's dup at
-		 * [28]) names the new sizes. */
+		 * [45]) names the new sizes. */
 		CHECK_EQ(s.fn_redo_data, 64u * 1024u);
 		CHECK_EQ(s.fn_undo_data, 256u * 1024u);
-		CHECK_EQ(s.fnupd_lsn, s.lsn[28]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[48]);
 	}
 	(void)i;
 
@@ -4622,7 +5379,7 @@ static void test_setattr_in_root_unjournaled(void)
 	struct rec_seen s;
 	struct ntfs_attr at;
 	struct ntfs_attr sa;
-	int err;
+	int err, i;
 
 	printf("test_setattr_in_root_unjournaled\n");
 	scratch_path(orig, sizeof(orig), "sruorig");
@@ -4641,10 +5398,12 @@ static void test_setattr_in_root_unjournaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* The create in root is itself unjournaled (the root's index
-	 * lives in $INDEX_ALLOCATION), so the walk holds only the
-	 * create's two DeleteDirtyClusters records before the
-	 * setattr — the same baseline the root-create test pins. */
+	/* Round 53: the create in root now journals (its entry lands
+	 * in the root's $INDEX_ALLOCATION block, staged as
+	 * AddIndexEntryAllocation), so the walk holds the create's
+	 * 19 transaction records plus the sync's four
+	 * DeleteDirtyClusters records before the setattr — the same
+	 * baseline the root-create test pins. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err)
@@ -4652,12 +5411,42 @@ static void test_setattr_in_root_unjournaled(void)
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	CHECK_EQ(copy_file(orig, snap), 0);
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* chmod + utimens on the root file: the $FILE_NAME stage cannot
@@ -4681,18 +5470,47 @@ static void test_setattr_in_root_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Still no transaction records: the setattr added one more
-	 * DeleteDirtyClusters record (three total) for the stale
-	 * dirty-page entry its aborted transaction staged. */
+	/* Still only the create's transaction records: the setattr
+	 * added one more DeleteDirtyClusters record (five total)
+	 * for the stale dirty-page entry its aborted transaction
+	 * staged. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 3);
-	if (s.n == 3) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
-		CHECK_EQ(s.redo_op[2], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[2], 0u);
+	CHECK_EQ(s.n, 27);
+	if (s.n == 27) {
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 27; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* The op still landed: mode and mtime are the new ones after a
@@ -4761,76 +5579,120 @@ static void test_xattr_create_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records) plus the xattr's 5 (one open
-	 * + 2 data + Commit + Forget, then the sync's one
-	 * DeleteDirtyClusters record). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create (in
-	 * truncate_setup) flushed the $MFT folios and the bitmap
-	 * folio and the flush notification (Phase 4 step 2) retired
-	 * the create's dirty pages, but retirement alone does not
-	 * move oldest_lsn — only a checkpoint does, and at the 128
-	 * default the xattr's commit does not checkpoint, so
-	 * oldest_lsn stays at the create's first open (its
-	 * first-commit checkpoint). The xattr is one open —
-	 * $MFT:$DATA — the $SI ctime record, the ADS
-	 * CreateAttribute, Commit, Forget, with no dumps. No
-	 * $Bitmap record and no second open: a resident create
-	 * allocates no clusters. No $FILE_NAME record in the xattr
-	 * transaction: ADS sizes are not in the parent's dup. */
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 43 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and the xattr's 6 (one
+	 * open + 2 data + Commit + Forget, then the sync's one
+	 * DeleteDirtyClusters record). The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create (in truncate_setup) flushed the
+	 * $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default the
+	 * xattr's commit does not checkpoint, so oldest_lsn stays
+	 * at the mkdir's first open (its first-commit checkpoint).
+	 * The xattr is one open — $MFT:$DATA — the $SI ctime
+	 * record, the ADS CreateAttribute, Commit, Forget, with
+	 * no dumps. No $Bitmap record and no second open: a
+	 * resident create allocates no clusters. No $FILE_NAME
+	 * record in the xattr transaction: ADS sizes are not in
+	 * the parent's dup. */
 	set_ads_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 26);
-	if (s.n == 26) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 46);
+	if (s.n == 46) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The xattr's 5: no dumps — its commit does not
+		/* The xattr's 6: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_CreateAttribute);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[24], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[44], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[25], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[25], 0u);
-		/* The $SI record (at [21]) names a later ctime than
+		CHECK_EQ(s.redo_op[45], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[45], 0u);
+		/* The $SI record (at [38]) names a later ctime than
 		 * the create's — the setxattr success path only bumps
 		 * ctime — and undoes to the create's ctime. */
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
-		CHECK_EQ(s.si_lsn, s.lsn[21]);
+		CHECK_EQ(s.si_lsn, s.lsn[41]);
 		/* The ADS create is the only CreateAttribute carrying
 		 * "user.a". The create's $FILE_NAME record is still in
-		 * the walk (its CreateAttribute at [8] carries
+		 * the walk (its CreateAttribute at [29] carries
 		 * "j.txt"), so fn_name_hits is 1, not 0 as at
 		 * every=1. */
 		CHECK_EQ(s.ads_create_hits, 1);
-		CHECK_EQ(s.ads_create_lsn, s.lsn[22]);
+		CHECK_EQ(s.ads_create_lsn, s.lsn[42]);
 		CHECK_EQ(s.fn_name_hits, 1);
-		CHECK_EQ(s.fn_lsn, s.lsn[8]);
+		CHECK_EQ(s.fn_lsn, s.lsn[29]);
 	}
 
 	/* Replay copy 1: nothing redoes — the sync flushed the $MFT
@@ -4915,82 +5777,126 @@ static void test_xattr_replace_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records), then the create-xattr's 5
-	 * (one open, the $SI record, the ADS CreateAttribute,
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 48 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, then the create-xattr's
+	 * 5 (one open, the $SI record, the ADS CreateAttribute,
 	 * Commit, Forget, with no dumps), then the replace
 	 * transaction's 5 (one open, the $SI record, the value
 	 * record, Commit, Forget, with no dumps), plus the sync's
-	 * one DeleteDirtyClusters record. The create's records are
-	 * NOT gone, unlike at every=1: the sync after the create
-	 * (in truncate_setup) flushed the $MFT folios and the
-	 * bitmap folio and the flush notification (Phase 4 step 2)
-	 * retired the create's dirty pages, but retirement alone
-	 * does not move oldest_lsn — only a checkpoint does, and at
-	 * the 128 default neither xattr commit checkpoints, so
-	 * oldest_lsn stays at the create's first open (its
-	 * first-commit checkpoint). No sync runs between the two
-	 * setxattr calls, so the create-xattr's records stay live. */
+	 * one DeleteDirtyClusters record. The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create (in truncate_setup) flushed the
+	 * $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default neither
+	 * xattr commit checkpoints, so oldest_lsn stays at the
+	 * mkdir's first open (its first-commit checkpoint). No sync
+	 * runs between the two setxattr calls, so the
+	 * create-xattr's records stay live. */
 	set_ads_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 31);
-	if (s.n == 31) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 51);
+	if (s.n == 51) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The create-xattr's 5: the $SI record at [21], the
-		 * ADS CreateAttribute at [22]. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_CreateAttribute);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[24], LOP_ForgetTransaction);
+		/* The create-xattr's 5: the $SI record at [38], the
+		 * ADS CreateAttribute at [39]. */
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[44], LOP_ForgetTransaction);
 		/* The replace's 5: one open, the $SI record, the
 		 * value record, Commit, Forget. */
-		CHECK_EQ(s.redo_op[25], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[25], 0x18u);
-		CHECK_EQ(s.redo_op[26], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[29], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[30], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[30], 0u);
-		/* The value record (at [27]) carries the new value
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[50], 0u);
+		/* The value record (at [44]) carries the new value
 		 * whole and undoes to the old value whole. */
 		CHECK_EQ(s.ads_value_redo_len, 6u);
 		CHECK_EQ(memcmp(s.ads_value_redo, "abcdef", 6), 0);
 		CHECK_EQ(s.ads_value_undo_len, 3u);
 		CHECK_EQ(memcmp(s.ads_value_undo, "abc", 3), 0);
-		CHECK_EQ(s.ads_value_lsn, s.lsn[27]);
+		CHECK_EQ(s.ads_value_lsn, s.lsn[47]);
 		/* The ADS was created once, in the first xattr
 		 * transaction. */
 		CHECK_EQ(s.ads_create_hits, 1);
-		CHECK_EQ(s.ads_create_lsn, s.lsn[22]);
+		CHECK_EQ(s.ads_create_lsn, s.lsn[42]);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -5060,74 +5966,118 @@ static void test_xattr_big_create_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records) plus the xattr's 7 (two opens
-	 * + 3 data + Commit + Forget, then the sync's two
-	 * DeleteDirtyClusters records). The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create (in
-	 * truncate_setup) flushed the $MFT folios and the bitmap
-	 * folio and the flush notification (Phase 4 step 2) retired
-	 * the create's dirty pages, but retirement alone does not
-	 * move oldest_lsn — only a checkpoint does, and at the 128
-	 * default the xattr's commit does not checkpoint, so
-	 * oldest_lsn stays at the create's first open (its
-	 * first-commit checkpoint). The xattr is two opens —
-	 * $MFT:$DATA then $MFT:$BITMAP, in first-use order — the
-	 * $SI record, the ADS CreateAttribute, the SetBits for its
-	 * two clusters, Commit, Forget, with no dumps. */
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 46 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, and the xattr's 7 (two
+	 * opens + 3 data + Commit + Forget, then the sync's two
+	 * DeleteDirtyClusters records). The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create (in truncate_setup) flushed the
+	 * $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default the
+	 * xattr's commit does not checkpoint, so oldest_lsn stays
+	 * at the mkdir's first open (its first-commit checkpoint).
+	 * The xattr is two opens — $MFT:$DATA then $MFT:$BITMAP,
+	 * in first-use order — the $SI record, the ADS
+	 * CreateAttribute, the SetBits for its two clusters,
+	 * Commit, Forget, with no dumps. */
 	set_ads_name("user.big");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 29);
-	if (s.n == 29) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 49);
+	if (s.n == 49) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The xattr's 7: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[21], 0x68u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_CreateAttribute);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[24], 0x68u);
-		CHECK_EQ(s.redo_op[25], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[26], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x68u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[44], 0x68u);
+		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
 		/* The sync's flush notification: two
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[27], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[27], 0u);
-		CHECK_EQ(s.redo_op[28], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[28], 0u);
+		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[47], 0u);
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
 		/* The SetBits names two clusters: 8 KiB at 4 KiB per
 		 * cluster. */
 		CHECK_EQ(s.bits_target_attr, 0x68u);
 		CHECK_EQ(s.bits_count, 2u);
-		CHECK_EQ(s.bits_lsn, s.lsn[24]);
+		CHECK_EQ(s.bits_lsn, s.lsn[44]);
 		CHECK_EQ(s.ads_create_hits, 1);
-		CHECK_EQ(s.ads_create_lsn, s.lsn[23]);
+		CHECK_EQ(s.ads_create_lsn, s.lsn[43]);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -5207,114 +6157,159 @@ static void test_xattr_big_replace_remove_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records), the create-xattr's 7 (two
-	 * opens, the $SI record, the ADS CreateAttribute, the SetBits
-	 * for its two clusters, Commit, Forget, with no dumps), the
-	 * replace transaction's 8 (two opens, the $SI record, sizes,
-	 * pairs, SetBits, Commit, Forget, with no dumps), then the
-	 * remove transaction's 7 (two opens, the $SI record,
-	 * DeleteAttribute, ClearBits, Commit, Forget, with no
-	 * dumps), plus the sync's two DeleteDirtyClusters records.
-	 * The create's records are NOT gone, unlike at every=1: the
-	 * sync after the create (in truncate_setup) flushed the $MFT
-	 * folios and the bitmap folio and the flush notification
-	 * (Phase 4 step 2) retired the create's dirty pages, but
-	 * retirement alone does not move oldest_lsn — only a
-	 * checkpoint does, and at the 128 default none of the xattr
-	 * commits checkpoint, so oldest_lsn stays at the create's
-	 * first open (its first-commit checkpoint). No sync runs
-	 * between the three xattr calls, so the create-xattr's and
-	 * the replace's records stay live. */
+	/* Round 53: the "sub" mkdir in the root now journals, so the
+	 * walk holds 61 records: the "sub" mkdir's 19 (3 opens, the
+	 * $MFT extension UpdateMappingPairs + size record, the new
+	 * record + 5 attributes, the allocation index entry, the
+	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
+	 * 13 (2 opens, the size extension, the new record + 5
+	 * attributes, the root index entry, the bitmap SetBits,
+	 * Commit and Forget — no dumps: its commit does not
+	 * checkpoint, the mkdir's already wrote one), the sync's
+	 * five DeleteDirtyClusters records, the create-xattr's 7
+	 * (two opens, the $SI record, the ADS CreateAttribute,
+	 * the SetBits for its two clusters, Commit, Forget, with
+	 * no dumps), the replace transaction's 8 (two opens, the
+	 * $SI record, sizes, pairs, SetBits, Commit, Forget, with
+	 * no dumps), then the remove transaction's 7 (two opens,
+	 * the $SI record, DeleteAttribute, ClearBits, Commit,
+	 * Forget, with no dumps), plus the sync's two
+	 * DeleteDirtyClusters records. The mkdir's and the
+	 * create's records are NOT gone, unlike at every=1: the
+	 * sync after the create (in truncate_setup) flushed the
+	 * $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's
+	 * dirty pages, but retirement alone does not move
+	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * default none of the xattr commits checkpoint, so
+	 * oldest_lsn stays at the mkdir's first open (its
+	 * first-commit checkpoint). No sync runs between the three
+	 * xattr calls, so the create-xattr's and the replace's
+	 * records stay live. */
 	set_ads_name("user.big");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 44);
-	if (s.n == 44) {
-		/* The create's 20, exactly as in test_create_journaled. */
-		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s.n, 64);
+	if (s.n == 64) {
+		/* The "sub" mkdir's 19, exactly as in
+		 * test_mkdir_in_root_journaled. */
+				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* Create-xattr transaction: opens, $SI, ADS create,
 		 * SetBits. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[21], 0x68u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_CreateAttribute);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[24], 0x68u);
-		CHECK_EQ(s.redo_op[25], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[26], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x68u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[44], 0x68u);
+		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
 		/* Replace transaction: opens, $SI, sizes, pairs. */
-		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[28], 0x68u);
-		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[29], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[48], 0x68u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
 		/* The mapping pairs come before the sizes that name them
 		 * (the truncate class stages the same way). */
-		CHECK_EQ(s.redo_op[30], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[30], 0x18u);
-		CHECK_EQ(s.redo_op[31], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[31], 0x18u);
-		CHECK_EQ(s.redo_op[32], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[32], 0x68u);
-		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[50], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.redo_op[51], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[51], 0x18u);
+		CHECK_EQ(s.redo_op[52], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[52], 0x68u);
+		CHECK_EQ(s.redo_op[53], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[54], LOP_ForgetTransaction);
 		/* The sizes record names the 8 KiB -> 16 KiB growth. */
-		/* Two sizes records in the walk: the create's $MFT
-		 * $DATA extension and the replace's (8 KiB -> 16 KiB)
-		 * — the captures hold the last. */
-		CHECK_EQ(s.sizes_count, 2);
+		/* Three sizes records in the walk: the mkdir's and the
+		 * create's $MFT $DATA extensions and the replace's
+		 * (8 KiB -> 16 KiB) — the captures hold the last. */
+		CHECK_EQ(s.sizes_count, 3);
 		CHECK_EQ(s.sizes_redo_data, 16u * 1024u);
 		CHECK_EQ(s.sizes_undo_data, 8u * 1024u);
-		CHECK_EQ(s.sizes_lsn, s.lsn[31]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[51]);
 		/* Remove transaction: opens, $SI, DeleteAttribute,
 		 * ClearBits. */
-		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[35], 0x18u);
-		CHECK_EQ(s.redo_op[36], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[36], 0x68u);
-		CHECK_EQ(s.redo_op[37], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[37], 0x18u);
-		CHECK_EQ(s.redo_op[38], LOP_DeleteAttribute);
-		CHECK_EQ(s.target_attr[38], 0x18u);
-		CHECK_EQ(s.redo_op[39], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[39], 0x68u);
-		CHECK_EQ(s.redo_op[40], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[41], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[55], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[55], 0x18u);
+		CHECK_EQ(s.redo_op[56], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[56], 0x68u);
+		CHECK_EQ(s.redo_op[57], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[57], 0x18u);
+		CHECK_EQ(s.redo_op[58], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[58], 0x18u);
+		CHECK_EQ(s.redo_op[59], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[59], 0x68u);
+		CHECK_EQ(s.redo_op[60], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[61], LOP_ForgetTransaction);
 		/* The sync's flush notification: two
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[42], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[42], 0u);
-		CHECK_EQ(s.redo_op[43], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[43], 0u);
+		CHECK_EQ(s.redo_op[62], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[62], 0u);
+		CHECK_EQ(s.redo_op[63], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[63], 0u);
 		/* The ClearBits frees the four 16 KiB clusters. */
 		CHECK_EQ(s.clear_bits_target_attr, 0x68u);
 		CHECK_EQ(s.clear_bits_count, 4u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[39]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[59]);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -5353,7 +6348,7 @@ static void test_xattr_in_root_journaled(void)
 	struct ntfs_logfile_analysis an;
 	char buf[64];
 	size_t len = 0;
-	int err;
+	int err, i;
 
 	printf("test_xattr_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "xirorig");
@@ -5373,10 +6368,12 @@ static void test_xattr_in_root_journaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* The create in root is itself unjournaled (the root's index
-	 * lives in $INDEX_ALLOCATION), so the walk holds only the
-	 * create's two DeleteDirtyClusters records before the xattr
-	 * — the same baseline the root-create test pins. */
+	/* The create in root journals (round 53: its entry lands in
+	 * the root's $INDEX_ALLOCATION, staged as
+	 * AddIndexEntryAllocation), so the walk holds the create's
+	 * 21-record transaction plus the sync's five
+	 * DeleteDirtyClusters records — the same baseline the
+	 * root-create test pins. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err)
@@ -5384,12 +6381,43 @@ static void test_xattr_in_root_journaled(void)
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	CHECK_EQ(copy_file(orig, snap), 0);
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+		/* The root create's 21. */
+		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* An xattr on the root file journals: only its own record
@@ -5407,32 +6435,66 @@ static void test_xattr_in_root_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds the xattr transaction's 8 records, plus the
-	 * sync's one DeleteDirtyClusters record. The create's two
-	 * notifies are gone: the xattr's commit checkpoint advanced
-	 * oldest_lsn past them, since the notifies had already
-	 * retired the entries they named. */
+	/* The walk holds the root create's 21 records, the sync's
+	 * five DeleteDirtyClusters records, the xattr transaction's
+	 * 5 records (no dumps — its commit does not checkpoint at
+	 * the 128 default, the create's already wrote one), plus
+	 * the sync's one DeleteDirtyClusters record. */
 	set_ads_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 9);
-	if (s.n == 9) {
+	CHECK_EQ(s.n, 32);
+	if (s.n == 32) {
+		/* The root create's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.redo_op[1], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[1], 0x18u);
-		CHECK_EQ(s.redo_op[2], LOP_CreateAttribute);
-		CHECK_EQ(s.target_attr[2], 0x18u);
-		CHECK_EQ(s.redo_op[3], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[4], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[5], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[6], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[7], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
+		/* The xattr's 5: no dumps — its commit does not
+		 * checkpoint at the 128 default. */
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[27], 0x18u);
+		CHECK_EQ(s.redo_op[28], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[28], 0x18u);
+		CHECK_EQ(s.redo_op[29], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[30], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record after the Forget. */
-		CHECK_EQ(s.redo_op[8], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[8], 0u);
+		CHECK_EQ(s.redo_op[31], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[31], 0u);
 		CHECK_EQ(s.ads_create_hits, 1);
-		CHECK_EQ(s.ads_create_lsn, s.lsn[2]);
+		CHECK_EQ(s.ads_create_lsn, s.lsn[28]);
 	}
 
 	/* Replay: nothing redoes — every record targets the file's
@@ -5719,17 +6781,85 @@ out_dev:
  * for a dir-link — the $SI staging runs after the $FILE_NAME is
  * built, so it carries the final ni->flags, not the reparse set's
  * half-built one. */
+/* The walk for a symlink create in a driver-made directory, round
+ * 53: the root mkdir's 21 records lead (it journals now, via
+ * AddIndexEntryAllocation), then the symlink transaction's 14
+ * (2 opens + 10 data + Commit + Forget, no dumps — the mkdir's
+ * commit already checkpointed), then the sync's six
+ * DeleteDirtyClusters records. @base is the symlink
+ * transaction's first index: 21 for a link straight in "sub",
+ * 35 for the dir-link case, whose "realdir" mkdir (14 records,
+ * no $MFT extension) sits between the root mkdir and the link. */
 static void check_symlink_walk(struct rec_seen *s, const char *snap,
 			       uint64_t ino, uint64_t sub_ino,
-			       uint64_t rp_ino, uint32_t si_redo)
+			       uint64_t rp_ino, uint32_t si_redo, int base)
 {
 	uint64_t mrlsn_file = 0, mrlsn_dir = 0, mrlsn_rp = 0,
 		 lsn_fn = 0, lsn_index = 0, lsn_r = 0;
 	int i;
 
-	CHECK_EQ(s->n, 21);
-	if (s->n != 21)
+	CHECK_EQ(s->n, base + 20);
+	if (s->n != base + 20)
 		return;
+	/* The root mkdir's 21. */
+	CHECK_EQ(s->redo_op[0], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s->target_attr[0], 0x18u);
+	CHECK_EQ(s->redo_op[1], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s->target_attr[1], 0x68u);
+	CHECK_EQ(s->redo_op[2], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s->target_attr[2], 0x90u);
+	CHECK_EQ(s->redo_op[3], LOP_OpenNonresidentAttribute);
+	CHECK_EQ(s->target_attr[3], 0x40u);
+	CHECK_EQ(s->redo_op[4], LOP_UpdateMappingPairs);
+	CHECK_EQ(s->target_attr[4], 0x18u);
+	CHECK_EQ(s->redo_op[5], LOP_SetNewAttributeSizes);
+	CHECK_EQ(s->redo_op[6], LOP_SetBitsInNonresidentBitMap);
+	CHECK_EQ(s->target_attr[6], 0x68u);
+	CHECK_EQ(s->redo_op[7], LOP_InitializeFileRecordSegment);
+	CHECK_EQ(s->target_vcn[7], 6u);
+	for (i = 8; i < 13; i++) {
+		CHECK_EQ(s->redo_op[i], LOP_CreateAttribute);
+		CHECK_EQ(s->target_attr[i], 0x18u);
+		CHECK_EQ(s->target_vcn[i], 6u);
+	}
+	CHECK_EQ(s->redo_op[13], LOP_AddIndexEntryAllocation);
+	CHECK_EQ(s->target_attr[13], 0x90u);
+	CHECK_EQ(s->target_vcn[13], 0u);
+	CHECK_EQ(s->redo_op[14], LOP_SetBitsInNonresidentBitMap);
+	CHECK_EQ(s->redo_op[15], LOP_CommitTransaction);
+	CHECK_EQ(s->redo_op[16], LOP_TransactionTableDump);
+	CHECK_EQ(s->redo_op[17], LOP_DirtyPageTableDump);
+	CHECK_EQ(s->redo_op[18], LOP_AttributeNamesDump);
+	CHECK_EQ(s->redo_op[19], LOP_OpenAttributeTableDump);
+	CHECK_EQ(s->redo_op[20], LOP_ForgetTransaction);
+	if (base == 35) {
+		/* The "realdir" mkdir's 14: no $MFT extension (the
+		 * root mkdir already extended it), so no
+		 * UpdateMappingPairs and no $Bitmap SetBits; its
+		 * $INDEX_ALLOCATION open reuses the first mkdir's
+		 * entry at table offset 0x90 (same parent; oatbl
+		 * dedup in round 53). */
+		CHECK_EQ(s->redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s->target_attr[21], 0x18u);
+		CHECK_EQ(s->redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s->target_attr[22], 0x90u);
+		CHECK_EQ(s->redo_op[23], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s->target_attr[23], 0x40u);
+		CHECK_EQ(s->redo_op[24], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s->redo_op[25], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s->target_vcn[25], 8u);
+		for (i = 26; i < 31; i++) {
+			CHECK_EQ(s->redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s->target_attr[i], 0x18u);
+			CHECK_EQ(s->target_vcn[i], 8u);
+		}
+		CHECK_EQ(s->redo_op[31], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s->target_attr[31], 0x90u);
+		CHECK_EQ(s->target_vcn[31], 0u);
+		CHECK_EQ(s->redo_op[32], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s->redo_op[33], LOP_CommitTransaction);
+		CHECK_EQ(s->redo_op[34], LOP_ForgetTransaction);
+	}
 	{
 		static const uint16_t want_op[10] = {
 			LOP_SetNewAttributeSizes,
@@ -5739,27 +6869,23 @@ static void check_symlink_walk(struct rec_seen *s, const char *snap,
 			LOP_UpdateResidentValue, LOP_AddIndexEntryRoot,
 			LOP_SetBitsInNonresidentBitMap,
 		};
-		CHECK_EQ(s->redo_op[0], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s->target_attr[0], 0x18u);
-		CHECK_EQ(s->redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s->target_attr[1], 0x40u);
+		CHECK_EQ(s->redo_op[base], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s->target_attr[base], 0x18u);
+		CHECK_EQ(s->redo_op[base + 1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s->target_attr[base + 1], 0x40u);
 		for (i = 0; i < 10; i++) {
-			CHECK_EQ(s->redo_op[i + 2], want_op[i]);
+			CHECK_EQ(s->redo_op[base + 2 + i], want_op[i]);
 			/* First nine target $MFT:$DATA (0x18); the
 			 * SetBits targets $MFT:$BITMAP (0x40). */
-			CHECK_EQ(s->target_attr[i + 2], i < 9 ? 0x18u : 0x40u);
+			CHECK_EQ(s->target_attr[base + 2 + i], i < 9 ? 0x18u : 0x40u);
 		}
 	}
-	CHECK_EQ(s->redo_op[12], LOP_CommitTransaction);
-	CHECK_EQ(s->redo_op[13], LOP_TransactionTableDump);
-	CHECK_EQ(s->redo_op[14], LOP_DirtyPageTableDump);
-	CHECK_EQ(s->redo_op[15], LOP_OpenAttributeTableDump);
-	CHECK_EQ(s->redo_op[16], LOP_ForgetTransaction);
-	/* The sync's flush notification (Phase 4 step 2): four
+	CHECK_EQ(s->redo_op[base + 12], LOP_CommitTransaction);
+	CHECK_EQ(s->redo_op[base + 13], LOP_ForgetTransaction);
+	/* The sync's flush notification (Phase 4 step 2): six
 	 * DeleteDirtyClusters records after the Forget — the $MFT
-	 * folio for record 0's cluster, the folio for the new record
-	 * + parent, the $MFT:$BITMAP folio, and the $Reparse folio. */
-	for (i = 17; i < 21; i++) {
+	 * folios, the $Bitmap folio and the $Reparse folio. */
+	for (i = base + 14; i < base + 20; i++) {
 		CHECK_EQ(s->redo_op[i], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s->target_attr[i], 0u);
 	}
@@ -5768,12 +6894,12 @@ static void check_symlink_walk(struct rec_seen *s, const char *snap,
 	 * between the $REPARSE_POINT create and the $FILE_NAME one,
 	 * and the $SI flags sit between the $FILE_NAME create and the
 	 * parent index entry. */
-	lsn_r = s->lsn[7];
-	lsn_fn = s->lsn[8];
-	lsn_index = s->lsn[10];
-	CHECK_EQ(s->redo_op[8], LOP_CreateAttribute);
-	CHECK_EQ(s->redo_op[9], LOP_UpdateResidentValue);
-	CHECK_EQ(s->redo_op[10], LOP_AddIndexEntryRoot);
+	lsn_r = s->lsn[base + 7];
+	lsn_fn = s->lsn[base + 8];
+	lsn_index = s->lsn[base + 10];
+	CHECK_EQ(s->redo_op[base + 8], LOP_CreateAttribute);
+	CHECK_EQ(s->redo_op[base + 9], LOP_UpdateResidentValue);
+	CHECK_EQ(s->redo_op[base + 10], LOP_AddIndexEntryRoot);
 	/* The name appears in exactly one CreateAttribute's redo: the
 	 * $FILE_NAME one. */
 	CHECK_EQ(s->fn_name_hits, 1);
@@ -5781,8 +6907,8 @@ static void check_symlink_walk(struct rec_seen *s, const char *snap,
 	/* The SetBits names the new record number, one bit. */
 	CHECK_EQ(s->bits_bit, (uint32_t)ino);
 	CHECK_EQ(s->bits_count, 1u);
-	CHECK_EQ(s->bits_lsn, s->lsn[11]);
-	CHECK_EQ(s->target_vcn[11], 0u);
+	CHECK_EQ(s->bits_lsn, s->lsn[base + 11]);
+	CHECK_EQ(s->target_vcn[base + 11], 0u);
 	/* The $SI flags record: the final ni->flags, staged after the
 	 * $FILE_NAME is built — FILE_ATTR_REPARSE_POINT (0x400) for a
 	 * plain or WSL link, plus FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT
@@ -5790,9 +6916,12 @@ static void check_symlink_walk(struct rec_seen *s, const char *snap,
 	 * at all. */
 	CHECK_EQ(s->res_redo, si_redo);
 	CHECK_EQ(s->res_undo, 0u);
-	CHECK_EQ(s->res_lsn, s->lsn[9]);
-	/* The $MFT $DATA size extension: exactly one record, staged
-	 * first, its redo the live size, its undo one record less. */
+	CHECK_EQ(s->res_lsn, s->lsn[base + 9]);
+	/* The $MFT $DATA size extension: one per $MFT-extending
+	 * transaction in the walk (the root mkdir, the "realdir"
+	 * mkdir when present, and the link's own) — the walk keeps
+	 * the last (the link's), staged first in its transaction,
+	 * its redo the live size, its undo one record less. */
 	{
 		uint16_t data_off = 0;
 		uint64_t alloc = 0, data = 0;
@@ -5800,10 +6929,10 @@ static void check_symlink_walk(struct rec_seen *s, const char *snap,
 
 		CHECK_EQ(read_mft0_data_attr(snap, &data_off, &alloc, &data,
 					     &rec_size), 0);
-		CHECK_EQ(s->sizes_count, 1);
-		CHECK_EQ(s->sizes_lsn, s->lsn[2]);
-		CHECK_EQ(s->record_off[2], data_off);
-		CHECK_EQ(s->target_vcn[2], 0u);
+		CHECK_EQ(s->sizes_count, base == 35 ? 3 : 2);
+		CHECK_EQ(s->sizes_lsn, s->lsn[base + 2]);
+		CHECK_EQ(s->record_off[base + 2], data_off);
+		CHECK_EQ(s->target_vcn[base + 2], 0u);
 		CHECK_EQ(s->sizes_redo_data, data);
 		CHECK_EQ(s->sizes_undo_data, data - rec_size);
 		CHECK_EQ(s->sizes_redo_total, 0u);
@@ -5908,11 +7037,13 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: exactly one transaction, 2 open + 10 data + Commit +
-	 * 3 dumps + Forget. */
+	/* The walk: the root mkdir's 21 records, then the link's 14
+	 * (2 opens + 10 data + Commit + Forget — no dumps, the
+	 * mkdir's commit already checkpointed), then the sync's six
+	 * DeleteDirtyClusters records. */
 	set_fn_name(lname);
 	CHECK_EQ(walk_log(snap, &s), 0);
-	check_symlink_walk(&s, snap, ino, sub_ino, rp_ino, 0x400u);
+	check_symlink_walk(&s, snap, ino, sub_ino, rp_ino, 0x400u, 21);
 
 	/* Replay copy 1: the MFT records were already flushed, so only
 	 * the two records that carry no LSN to skip on redo — the $MFT
@@ -5960,17 +7091,16 @@ out:
  * ($LXUID/$LXGID/$LXMOD, 60-byte stream), so setting a user EA on
  * it is a replace: the $EA_INFORMATION and $EA values are staged
  * whole, the $EA value growing (the xattr-proven length-change
- * path). The walk: the EA transaction's 9 records (one open —
- * $MFT:$DATA — the $SI ctime record, the $EA_INFORMATION record,
- * the $EA record, Commit, three table dumps, Forget), plus the
- * sync's one DeleteDirtyClusters record. The create's records
- * are gone: the sync after the create (in truncate_setup)
- * flushed the $MFT folios and the bitmap folio, the flush
- * notification (Phase 4 step 2) retired the create's dirty
- * pages, and the EA's commit checkpoint advanced oldest_lsn
- * past them. No $Bitmap record: a resident $EA allocates no
- * clusters. No $FILE_NAME record: EA sizes are not in the parent's
- * dup. */
+ * path). The walk: the root mkdir's 21 records, the create's 13,
+ * the sync's six DeleteDirtyClusters records, the EA
+ * transaction's 6 records (one open — $MFT:$DATA — the $SI ctime
+ * record, the $EA_INFORMATION record, the $EA record, Commit,
+ * Forget, with no dumps), plus the sync's one
+ * DeleteDirtyClusters record. The create's records are NOT gone:
+ * the mkdir's commit checkpointed, but oldest_lsn stays at the
+ * mkdir's first open. No $Bitmap record: a resident $EA allocates
+ * no clusters. No $FILE_NAME record: EA sizes are not in the
+ * parent's dup. */
 
 static void test_ea_replace_journaled(void)
 {
@@ -6018,58 +7148,93 @@ static void test_ea_replace_journaled(void)
 
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 27);
-	if (s.n == 27) {
-		/* The create's 20, exactly as in test_create_journaled. */
+	CHECK_EQ(s.n, 47);
+	if (s.n == 47) {
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The EA replace's 6: one open + three
 		 * UpdateResidentValue records ($SI, $EA_INFORMATION,
 		 * $EA value) + Commit + Forget, with no dumps. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[25], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[26], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[26], 0u);
-		/* The $SI record (at [21]) names a later ctime than
+		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[46], 0u);
+		/* The $SI record (at [41]) names a later ctime than
 		 * the create's — the handler's success path only bumps
 		 * ctime — and undoes to the create's ctime. */
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
-		CHECK_EQ(s.si_lsn, s.lsn[21]);
-		/* The $EA_INFORMATION record (at [22]) carries the
+		CHECK_EQ(s.si_lsn, s.lsn[41]);
+		/* The $EA_INFORMATION record (at [42]) carries the
 		 * new stream length as its ea_query_length and undoes
 		 * to the $LX*-only length; both agree with the $EA
-		 * value record's lengths (at [23]). */
-		CHECK_EQ(s.ea_info_lsn, s.lsn[22]);
+		 * value record's lengths (at [43]). */
+		CHECK_EQ(s.ea_info_lsn, s.lsn[42]);
 		CHECK_EQ(s.ea_info_redo_query, 80u);
 		CHECK_EQ(s.ea_info_undo_query, 60u);
-		CHECK_EQ(s.ea_value_lsn, s.lsn[23]);
+		CHECK_EQ(s.ea_value_lsn, s.lsn[43]);
 		CHECK_EQ(s.ea_value_redo_len, 80u);
 		CHECK_EQ(s.ea_value_undo_len, 60u);
 		CHECK_EQ(s.ea_info_redo_query, (uint32_t)s.ea_value_redo_len);
@@ -6180,78 +7345,113 @@ static void test_ea_replace_grow_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records), then the set's 6 (one open +
-	 * three UpdateResidentValue records + Commit + Forget, with
-	 * no dumps), then the replace transaction's 6 (one open +
-	 * three UpdateResidentValue records + Commit + Forget, with
-	 * no dumps), plus the sync's one DeleteDirtyClusters record.
-	 * The create's records are NOT gone, unlike at every=1: the
-	 * sync after the create (in truncate_setup) flushed the $MFT
-	 * folios and the bitmap folio and the flush notification
-	 * (Phase 4 step 2) retired the create's dirty pages, but
-	 * retirement alone does not move oldest_lsn — only a
-	 * checkpoint does, and at the 128 default neither EA commit
-	 * checkpoints, so oldest_lsn stays at the create's first
-	 * open (its first-commit checkpoint). No sync runs between
-	 * the two ea_set calls, so the set's records stay live. */
+	/* The walk: the root mkdir's 21 records, the create's 13,
+	 * the sync's six DeleteDirtyClusters records, then the set's
+	 * 6 (one open + three UpdateResidentValue records + Commit +
+	 * Forget, with no dumps), then the replace transaction's 6
+	 * (one open + three UpdateResidentValue records + Commit +
+	 * Forget, with no dumps), plus the sync's one
+	 * DeleteDirtyClusters record. The create's records are NOT
+	 * gone: the sync after the create (in truncate_setup)
+	 * flushed the $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default neither EA
+	 * commit checkpoints, so oldest_lsn stays at the mkdir's
+	 * first open (its first-commit checkpoint). No sync runs
+	 * between the two ea_set calls, so the set's records stay
+	 * live. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 33);
-	if (s.n == 33) {
-		/* The create's 20, exactly as in test_create_journaled. */
+	CHECK_EQ(s.n, 53);
+	if (s.n == 53) {
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The set's 6: one open + $SI + $EA_INFORMATION +
 		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[25], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_ForgetTransaction);
 		/* The replace's 6: one open + $SI + $EA_INFORMATION +
 		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[28], 0x18u);
-		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[29], 0x18u);
-		CHECK_EQ(s.redo_op[30], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[31], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[32], 0u);
-		/* The value record (at [29]) carries the new stream
+		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[52], 0u);
+		/* The value record (at [49]) carries the new stream
 		 * whole ("abcdef") and undoes to the old stream whole
 		 * ("abc"); the lengths differ, the length-change path. */
-		CHECK_EQ(s.ea_value_lsn, s.lsn[29]);
+		CHECK_EQ(s.ea_value_lsn, s.lsn[49]);
 		CHECK_EQ(s.ea_value_redo_len, 84u);
 		CHECK_EQ(s.ea_value_undo_len, 80u);
 		{
@@ -6278,7 +7478,7 @@ static void test_ea_replace_grow_journaled(void)
 			CHECK(!undo_has_new);
 			CHECK(undo_has_old);
 		}
-		CHECK_EQ(s.ea_info_lsn, s.lsn[28]);
+		CHECK_EQ(s.ea_info_lsn, s.lsn[48]);
 		CHECK_EQ(s.ea_info_redo_query, 84u);
 		CHECK_EQ(s.ea_info_undo_query, 80u);
 	}
@@ -6352,79 +7552,114 @@ static void test_ea_remove_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records), then the set's 6 (one open +
-	 * three UpdateResidentValue records + Commit + Forget, with
-	 * no dumps), then the remove transaction's 6 (one open +
-	 * three UpdateResidentValue records + Commit + Forget, with
-	 * no dumps), plus the sync's one DeleteDirtyClusters record.
-	 * The create's records are NOT gone, unlike at every=1: the
-	 * sync after the create (in truncate_setup) flushed the $MFT
-	 * folios and the bitmap folio and the flush notification
-	 * (Phase 4 step 2) retired the create's dirty pages, but
-	 * retirement alone does not move oldest_lsn — only a
-	 * checkpoint does, and at the 128 default neither EA commit
-	 * checkpoints, so oldest_lsn stays at the create's first
-	 * open (its first-commit checkpoint). No sync runs between
-	 * the two EA calls, so the set's records stay live. */
+	/* The walk: the root mkdir's 21 records, the create's 13,
+	 * the sync's six DeleteDirtyClusters records, then the set's
+	 * 6 (one open + three UpdateResidentValue records + Commit +
+	 * Forget, with no dumps), then the remove transaction's 6
+	 * (one open + three UpdateResidentValue records + Commit +
+	 * Forget, with no dumps), plus the sync's one
+	 * DeleteDirtyClusters record. The create's records are NOT
+	 * gone: the sync after the create (in truncate_setup)
+	 * flushed the $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default neither EA
+	 * commit checkpoints, so oldest_lsn stays at the mkdir's
+	 * first open (its first-commit checkpoint). No sync runs
+	 * between the two EA calls, so the set's records stay
+	 * live. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 33);
-	if (s.n == 33) {
-		/* The create's 20, exactly as in test_create_journaled. */
+	CHECK_EQ(s.n, 53);
+	if (s.n == 53) {
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The set's 6: one open + $SI + $EA_INFORMATION +
 		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[25], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_ForgetTransaction);
 		/* The remove's 6: one open + $SI + $EA_INFORMATION +
 		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[27], 0x18u);
-		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[28], 0x18u);
-		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[29], 0x18u);
-		CHECK_EQ(s.redo_op[30], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[31], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[32], 0u);
-		/* The value record (at [29]) carries the $LX*-only
+		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[52], 0u);
+		/* The value record (at [49]) carries the $LX*-only
 		 * stream (no "user.a") and undoes to the stream with
 		 * "user.a"; the remove's record matches because its
 		 * undo carries the name. */
-		CHECK_EQ(s.ea_value_lsn, s.lsn[29]);
+		CHECK_EQ(s.ea_value_lsn, s.lsn[49]);
 		CHECK_EQ(s.ea_value_redo_len, 60u);
 		CHECK_EQ(s.ea_value_undo_len, 80u);
 		{
@@ -6442,7 +7677,7 @@ static void test_ea_remove_journaled(void)
 			CHECK(!redo_has);
 			CHECK(undo_has);
 		}
-		CHECK_EQ(s.ea_info_lsn, s.lsn[28]);
+		CHECK_EQ(s.ea_info_lsn, s.lsn[48]);
 		CHECK_EQ(s.ea_info_redo_query, 60u);
 		CHECK_EQ(s.ea_info_undo_query, 80u);
 	}
@@ -6698,7 +7933,7 @@ static void test_ea_in_root_journaled(void)
 	struct ntfs_logfile_analysis an;
 	char buf[64];
 	size_t len = 0;
-	int err;
+	int err, i;
 
 	printf("test_ea_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "eaiorig");
@@ -6718,10 +7953,12 @@ static void test_ea_in_root_journaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* The create in root is itself unjournaled (the root's index
-	 * lives in $INDEX_ALLOCATION), so the walk holds only the
-	 * create's two DeleteDirtyClusters records before the EA set
-	 * — the same baseline the root-xattr test pins. */
+	/* The create in root journals (round 53: its entry lands in
+	 * the root's $INDEX_ALLOCATION, staged as
+	 * AddIndexEntryAllocation), so the walk holds the create's
+	 * 21-record transaction plus the sync's five
+	 * DeleteDirtyClusters records — the same baseline the
+	 * root-xattr test pins. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err)
@@ -6729,12 +7966,43 @@ static void test_ea_in_root_journaled(void)
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	CHECK_EQ(copy_file(orig, snap), 0);
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
+		/* The root create's 21. */
+		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	/* An EA on the root file journals: only its own record is
@@ -6752,32 +8020,67 @@ static void test_ea_in_root_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds the EA transaction's 9 records, plus the
-	 * sync's one DeleteDirtyClusters record. The create's two
-	 * notifies are gone: the EA's commit checkpoint advanced
-	 * oldest_lsn past them, since the notifies had already
-	 * retired the entries they named. */
+	/* The walk holds the root create's 21 records, the sync's
+	 * five DeleteDirtyClusters records, the EA transaction's 6
+	 * records (no dumps — its commit does not checkpoint at the
+	 * 128 default, the create's already wrote one), plus the
+	 * sync's one DeleteDirtyClusters record. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 10);
-	if (s.n == 10) {
+	CHECK_EQ(s.n, 33);
+	if (s.n == 33) {
+		/* The root create's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.redo_op[1], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[1], 0x18u);
-		CHECK_EQ(s.redo_op[2], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[2], 0x18u);
-		CHECK_EQ(s.redo_op[3], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[3], 0x18u);
-		CHECK_EQ(s.redo_op[4], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[5], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[6], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[7], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[8], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		for (i = 21; i < 26; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
+		/* The EA's 6: one open + three UpdateResidentValue
+		 * records ($SI, $EA_INFORMATION, $EA value) + Commit
+		 * + Forget, with no dumps. */
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[27], 0x18u);
+		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[28], 0x18u);
+		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[29], 0x18u);
+		CHECK_EQ(s.redo_op[30], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[31], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record after the Forget. */
-		CHECK_EQ(s.redo_op[9], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[9], 0u);
+		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[32], 0u);
 		CHECK_EQ(s.ea_value_redo_len, 80u);
 		CHECK_EQ(s.ea_value_undo_len, 60u);
 		CHECK_EQ(s.ea_info_redo_query, 80u);
@@ -6862,60 +8165,94 @@ static void test_ea_failed_set_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err != -EEXIST) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 20 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget, then the sync's four
-	 * DeleteDirtyClusters records), then the one successful
-	 * set's 6 (one open + three UpdateResidentValue records +
-	 * Commit + Forget, with no dumps), plus the sync's one
-	 * DeleteDirtyClusters record. The create's records are NOT
-	 * gone, unlike at every=1: the sync after the create (in
-	 * truncate_setup) flushed the $MFT folios and the bitmap
-	 * folio and the flush notification (Phase 4 step 2) retired
-	 * the create's dirty pages, but retirement alone does not
-	 * move oldest_lsn — only a checkpoint does, and at the 128
-	 * default the set's commit does not checkpoint, so
-	 * oldest_lsn stays at the create's first open (its
-	 * first-commit checkpoint). The failed set added nothing. */
+	/* The walk: the root mkdir's 21 records, the create's 13,
+	 * the sync's six DeleteDirtyClusters records, then the one
+	 * successful set's 6 (one open + three UpdateResidentValue
+	 * records + Commit + Forget, with no dumps), plus the sync's
+	 * one DeleteDirtyClusters record. The create's records are
+	 * NOT gone: the sync after the create (in truncate_setup)
+	 * flushed the $MFT folios and the bitmap folio and the flush
+	 * notification (Phase 4 step 2) retired the create's dirty
+	 * pages, but retirement alone does not move oldest_lsn —
+	 * only a checkpoint does, and at the 128 default the set's
+	 * commit does not checkpoint, so oldest_lsn stays at the
+	 * mkdir's first open (its first-commit checkpoint). The
+	 * failed set added nothing. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 27);
-	if (s.n == 27) {
-		/* The create's 20, exactly as in test_create_journaled. */
+	CHECK_EQ(s.n, 47);
+	if (s.n == 47) {
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
-		for (i = 16; i < 20; i++) {
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13: same 9 data records, no dumps. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[24], 8u);
+		for (i = 25; i < 30; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 8u);
+		}
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[31], 0x40u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		for (i = 34; i < 40; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
 		/* The set's 6: one open + $SI + $EA_INFORMATION +
 		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[20], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[20], 0x18u);
-		CHECK_EQ(s.redo_op[21], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[21], 0x18u);
-		CHECK_EQ(s.redo_op[22], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[22], 0x18u);
-		CHECK_EQ(s.redo_op[23], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.redo_op[24], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[25], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[40], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.redo_op[44], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[45], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[26], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[26], 0u);
+		CHECK_EQ(s.redo_op[46], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[46], 0u);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -7033,11 +8370,12 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk is the same 17-record shape as a file link: the
-	 * $INDEX_ROOT create is still one CreateAttribute. */
+	/* The walk is the root mkdir's 21, the "realdir" mkdir's 14,
+	 * and the link's 14 — the $INDEX_ROOT create is still one
+	 * CreateAttribute. */
 	set_fn_name("dlink");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	check_symlink_walk(&s, snap, ino, sub_ino, rp_ino, 0x10000400u);
+	check_symlink_walk(&s, snap, ino, sub_ino, rp_ino, 0x10000400u, 35);
 
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
@@ -7069,7 +8407,7 @@ out:
 	unlink(snap1);
 }
 
-static void test_symlink_in_root_unjournaled(void)
+static void test_symlink_in_root_journaled(void)
 {
 	char orig[1024], snap[1024];
 	struct ntfs_bdev *dev;
@@ -7078,13 +8416,13 @@ static void test_symlink_in_root_unjournaled(void)
 	struct rec_seen s;
 	char buf[64];
 	size_t len = 0;
-	int err;
+	int err, i;
 
-	printf("test_symlink_in_root_unjournaled\n");
+	printf("test_symlink_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "srorig");
 	scratch_path(snap, sizeof(snap), "srsnap");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_symlink_in_root_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_symlink_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -7097,11 +8435,11 @@ static void test_symlink_in_root_unjournaled(void)
 	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 
-	/* The create itself must succeed: the entry goes to the root's
-	 * $INDEX_ALLOCATION block, which the journal cannot describe,
-	 * so the transaction aborts — discarding the $REPARSE_POINT,
-	 * $R entry and $SI flags records already staged — and the
-	 * create proceeds unjournaled instead of failing. */
+	/* Round 53: the create journals — its entry lands in the
+	 * root's $INDEX_ALLOCATION block, staged as
+	 * AddIndexEntryAllocation instead of aborting the
+	 * transaction, so the $REPARSE_POINT, $R entry and $SI
+	 * flags records are all in the log. */
 	err = ntfs_symlink(root, "rl.txt", "t.txt", &l);
 	CHECK_EQ(err, 0);
 	if (!err) {
@@ -7114,22 +8452,60 @@ static void test_symlink_in_root_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The create proceeds unjournaled, so the log holds no
-	 * transaction records — but the flush notification (Phase 4
-	 * step 2) appends two DeleteDirtyClusters records for the
-	 * stale dirty-page entries the aborted transaction staged
-	 * (the abort-leak note in JOURNAL-DESIGN.md §4.3). Two,
-	 * not three as before: the new file takes record 27, which
-	 * shares $MFT:$DATA VCN 6 with $Reparse's record 26 (whose
-	 * $R index the symlink create touches), where the old
-	 * allocator took 64 in VCN 16 — one page, not two. */
+	/* The walk holds the symlink transaction's 22 records: 4
+	 * opens, the $MFT extension UpdateMappingPairs + size
+	 * record, the $Bitmap SetBits marking the new $MFT clusters
+	 * allocated, the new record + 3 attributes, the root index
+	 * entry, the $REPARSE_POINT create, the $SI flags update,
+	 * the allocation index entry, the bitmap SetBits, Commit, 4
+	 * dumps and Forget — then the sync's five
+	 * DeleteDirtyClusters records. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 2);
-	if (s.n == 2) {
-		CHECK_EQ(s.redo_op[0], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[0], 0u);
-		CHECK_EQ(s.redo_op[1], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[1], 0u);
+	CHECK_EQ(s.n, 27);
+	if (s.n == 27) {
+		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 11; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[11], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.target_attr[11], 0x18u);
+		CHECK_EQ(s.target_vcn[11], 6u);
+		CHECK_EQ(s.redo_op[12], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[12], 0x18u);
+		CHECK_EQ(s.target_vcn[12], 6u);
+		CHECK_EQ(s.redo_op[13], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[13], 0x18u);
+		CHECK_EQ(s.target_vcn[13], 6u);
+		CHECK_EQ(s.redo_op[14], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[14], 0x90u);
+		CHECK_EQ(s.target_vcn[14], 0u);
+		CHECK_EQ(s.redo_op[15], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[16], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[17], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[19], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[20], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[21], LOP_ForgetTransaction);
+		for (i = 22; i < 27; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	CHECK_EQ(readlink_after_mount(snap, NULL, "rl.txt",
@@ -7153,8 +8529,8 @@ static void test_symlink_in_root_unjournaled(void)
  * removes the entry, and the commit stamps MR_LSN into $Reparse's
  * record too. Before this class the unlink refused reparse points
  * outright and proceeded unjournaled. The walk below holds the
- * symlink create's 15 still-live records (its 2 opens are already
- * dispensable, as in test_unlink_journaled) plus the unlink's 12.
+ * root mkdir's 21, the symlink create's 14, the setup sync's
+ * six DeleteDirtyClusters records, plus the unlink's 12.
  */
 static void test_unlink_reparse_journaled(void)
 {
@@ -7237,98 +8613,127 @@ out:
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 33);
-	if (s.n != 33) {
+	CHECK_EQ(s.n, 53);
+	if (s.n != 53) {
 		int k;
 		for (k = 0; k < s.n; k++)
 			fprintf(stderr, "DBG ow op[%d]=%u attr=0x%x lsn=%llu\n",
 				k, s.redo_op[k], s.target_attr[k],
 				(unsigned long long)s.lsn[k]);
 	}
-	if (s.n == 33) {
-		/* The symlink create's 17 records: 2 opens, sizes,
-		 * Init, three CreateAttributes, the $R AddIndexEntry,
-		 * a fourth CreateAttribute, the $SI record, the $I30
-		 * AddIndexEntry, SetBits, Commit, three dumps, Forget
-		 * — then the setup sync's four DeleteDirtyClusters
-		 * records. The create's records are NOT gone, unlike
-		 * at every=1: the setup sync flushed the $MFT folios
-		 * and the bitmap folio and the flush notification
-		 * (Phase 4 step 2) retired the create's dirty pages,
-		 * but retirement alone does not move oldest_lsn —
-		 * only a checkpoint does, and at the 128 default the
-		 * unlink's commit does not checkpoint, so oldest_lsn
-		 * stays at the create's first open (its first-commit
-		 * checkpoint). */
+	if (s.n == 53) {
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.target_attr[2], 0x18u);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		CHECK_EQ(s.redo_op[4], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[5], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[6], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[7], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[8], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_UpdateResidentValue);
-		CHECK_EQ(s.redo_op[10], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[11], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[11], 0x40u);
-		CHECK_EQ(s.redo_op[12], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[13], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[16], LOP_ForgetTransaction);
-		for (i = 17; i < 21; i++) {
-			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
-			CHECK_EQ(s.target_attr[i], 0u);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
 		}
-		/* The unlink's 9 records: 2 opens, the $I30
-		 * DeleteIndexEntry, DeleteAttribute, the $R
-		 * DeleteIndexEntry, Deallocate, ClearBits, Commit,
-		 * Forget, with no dumps. */
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The symlink create's 14 records: 2 opens, sizes,
+		 * Init, three CreateAttributes, the $R AddIndexEntry,
+		 * a fourth CreateAttribute, the $SI record, the $I30
+		 * AddIndexEntry, SetBits, Commit, Forget — no dumps,
+		 * the mkdir's commit already checkpointed — then the
+		 * setup sync's six DeleteDirtyClusters records. The
+		 * create's records are NOT gone: the setup sync
+		 * flushed the $MFT folios and the bitmap folio and
+		 * the flush notification (Phase 4 step 2) retired
+		 * the create's dirty pages, but retirement alone
+		 * does not move oldest_lsn — only a checkpoint does,
+		 * and at the 128 default the unlink's commit does
+		 * not checkpoint, so oldest_lsn stays at the mkdir's
+		 * first open (its first-commit checkpoint). */
 		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[21], 0x18u);
 		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[22], 0x40u);
-		CHECK_EQ(s.redo_op[23], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[24], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[25], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[26], LOP_DeallocateFileRecordSegment);
-		CHECK_EQ(s.redo_op[27], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[28], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[29], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[23], 0x18u);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.redo_op[25], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[26], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[27], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[28], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[29], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[31], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[32], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[32], 0x40u);
+		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		for (i = 35; i < 41; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
+		/* The unlink's 12 records: 2 opens, the $I30
+		 * DeleteIndexEntry, DeleteAttribute, the $R
+		 * DeleteIndexEntry, Deallocate, ClearBits, Commit,
+		 * Forget, with no dumps, then the sync's three
+		 * DeleteDirtyClusters records. */
+		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.redo_op[42], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[42], 0x40u);
+		CHECK_EQ(s.redo_op[43], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[44], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[45], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[46], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.redo_op[47], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[48], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0 — the $MFT folio for the
 		 * link's record, the $Reparse folio, and the bitmap
 		 * folio. */
-		CHECK_EQ(s.redo_op[30], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[30], 0u);
-		CHECK_EQ(s.redo_op[31], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[31], 0u);
-		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[32], 0u);
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[50], 0u);
+		CHECK_EQ(s.redo_op[51], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[51], 0u);
+		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[52], 0u);
 		/* Every record targets $MFT:$DATA (0x18) except the
 		 * ClearBits, which targets $MFT:$BITMAP (0x40). */
-		CHECK_EQ(s.target_attr[23], 0x18u);
-		CHECK_EQ(s.target_attr[24], 0x18u);
-		CHECK_EQ(s.target_attr[25], 0x18u);
-		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.target_attr[27], 0x40u);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.target_attr[47], 0x40u);
 		/* The $I30 entry lives in the parent's record, the
 		 * $FILE_NAME and the free in the file's own, the $R
 		 * entry in $Reparse's record (vcn = record/4). */
-		CHECK_EQ(s.target_vcn[23], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[24], ino / 4);
-		CHECK_EQ(s.target_vcn[25], rp_ino / 4);
-		CHECK_EQ(s.target_vcn[26], ino / 4);
-		CHECK_EQ(s.target_vcn[27], (ino / 8) / 4096);
-		lsn_del_idx = s.lsn[23];
-		lsn_del_attr = s.lsn[24];
-		lsn_del_r = s.lsn[25];
+		CHECK_EQ(s.target_vcn[43], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[44], ino / 4);
+		CHECK_EQ(s.target_vcn[45], rp_ino / 4);
+		CHECK_EQ(s.target_vcn[46], ino / 4);
+		CHECK_EQ(s.target_vcn[47], (ino / 8) / 4096);
+		lsn_del_idx = s.lsn[43];
+		lsn_del_attr = s.lsn[44];
+		lsn_del_r = s.lsn[45];
 	}
 	/* All three touched records carry an MR_LSN at or past the
 	 * record that touched them — even though the file's record
@@ -7379,8 +8784,9 @@ out:
  * "dev" (S_IFCHR|0644), tag IO_REPARSE_TAG_LX_CHR (0x80000025).
  * The device branch of __ntfs_create stages the same three reparse
  * records as the symlink branch — $REPARSE_POINT, $R entry, $SI
- * flags — plus the $EA pair a symlink skips, so the walk is the
- * file create's 16 records plus the three reparse ones. */
+ * flags — plus the $EA pair a symlink skips, so the mknod
+ * transaction is 16 records; with the root mkdir's 21 and the
+ * sync's six DeleteDirtyClusters records the walk is 43. */
 static void test_mknod_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024], snap2[1024];
@@ -7459,10 +8865,12 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: exactly one transaction, 2 open + 12 data + Commit +
-	 * 3 dumps + Forget, plus the sync's four DeleteDirtyClusters
-	 * records (the flush notification, Phase 4 step 2). The data
-	 * records, in staging order: the $MFT $DATA size extension,
+	/* The walk: the root mkdir's 21 records, then the mknod
+	 * transaction's 16 (2 opens + 12 data + Commit + Forget,
+	 * no dumps — the mkdir's commit already checkpointed),
+	 * then the sync's six DeleteDirtyClusters records (the
+	 * flush notification, Phase 4 step 2). The data records,
+	 * in staging order: the $MFT $DATA size extension,
 	 * Initialize, $SD, $DATA, $REPARSE_POINT, $R entry,
 	 * $EA_INFORMATION, $EA, $FILE_NAME, $SI flags, $I30 entry,
 	 * SetBits. The $SI flags sit after the $FILE_NAME: they are
@@ -7471,36 +8879,67 @@ out:
 	 */
 	set_fn_name("dev");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 23);
-	if (s.n == 23) {
-		static const uint16_t want_op[12] = {
-			LOP_SetNewAttributeSizes,
-			LOP_InitializeFileRecordSegment, LOP_CreateAttribute,
-			LOP_CreateAttribute, LOP_CreateAttribute,
-			LOP_AddIndexEntryRoot, LOP_CreateAttribute,
-			LOP_CreateAttribute, LOP_CreateAttribute,
-			LOP_UpdateResidentValue, LOP_AddIndexEntryRoot,
-			LOP_SetBitsInNonresidentBitMap,
-		};
+	CHECK_EQ(s.n, 43);
+	if (s.n == 43) {
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		for (i = 0; i < 12; i++) {
-			CHECK_EQ(s.redo_op[i + 2], want_op[i]);
-			/* First eleven target $MFT:$DATA (0x18); the
-			 * SetBits targets $MFT:$BITMAP (0x40). */
-			CHECK_EQ(s.target_attr[i + 2], i < 11 ? 0x18u : 0x40u);
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
 		}
-		CHECK_EQ(s.redo_op[14], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[15], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[16], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[17], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[18], LOP_ForgetTransaction);
-		/* The sync's flush notification: four
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		{
+			static const uint16_t want_op[12] = {
+				LOP_SetNewAttributeSizes,
+				LOP_InitializeFileRecordSegment, LOP_CreateAttribute,
+				LOP_CreateAttribute, LOP_CreateAttribute,
+				LOP_AddIndexEntryRoot, LOP_CreateAttribute,
+				LOP_CreateAttribute, LOP_CreateAttribute,
+				LOP_UpdateResidentValue, LOP_AddIndexEntryRoot,
+				LOP_SetBitsInNonresidentBitMap,
+			};
+			CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+			CHECK_EQ(s.target_attr[21], 0x18u);
+			CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+			CHECK_EQ(s.target_attr[22], 0x40u);
+			for (i = 0; i < 12; i++) {
+				CHECK_EQ(s.redo_op[21 + 2 + i], want_op[i]);
+				/* First eleven target $MFT:$DATA (0x18);
+				 * the SetBits targets $MFT:$BITMAP
+				 * (0x40). */
+				CHECK_EQ(s.target_attr[21 + 2 + i],
+					 i < 11 ? 0x18u : 0x40u);
+			}
+		}
+		CHECK_EQ(s.redo_op[35], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[36], LOP_ForgetTransaction);
+		/* The sync's flush notification: six
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		for (i = 19; i < 23; i++) {
+		for (i = 37; i < 43; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
@@ -7508,12 +8947,12 @@ out:
 		 * and the $EA ones; the $FILE_NAME create is the last
 		 * CreateAttribute but one — the $SI flags update follows
 		 * it, and the parent index entry follows that. */
-		lsn_r = s.lsn[7];
-		lsn_fn = s.lsn[10];
-		lsn_index = s.lsn[12];
-		CHECK_EQ(s.redo_op[10], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[11], LOP_UpdateResidentValue);
-		CHECK_EQ(s.redo_op[12], LOP_AddIndexEntryRoot);
+		lsn_r = s.lsn[28];
+		lsn_fn = s.lsn[31];
+		lsn_index = s.lsn[33];
+		CHECK_EQ(s.redo_op[31], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[32], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[33], LOP_AddIndexEntryRoot);
 	}
 	/* The name appears in exactly one CreateAttribute's redo: the
 	 * $FILE_NAME one. */
@@ -7522,8 +8961,8 @@ out:
 	/* The SetBits names the new record number, one bit. */
 	CHECK_EQ(s.bits_bit, (uint32_t)ino);
 	CHECK_EQ(s.bits_count, 1u);
-	CHECK_EQ(s.bits_lsn, s.lsn[13]);
-	CHECK_EQ(s.target_vcn[13], 0u);
+	CHECK_EQ(s.bits_lsn, s.lsn[34]);
+	CHECK_EQ(s.target_vcn[34], 0u);
 	/* The $SI flags record: the final ni->flags, staged after the
 	 * $FILE_NAME is built — FILE_ATTRIBUTE_RECALL_ON_OPEN (0x40000)
 	 * and FILE_ATTR_REPARSE_POINT (0x400) over the as-added $SI,
@@ -7533,9 +8972,12 @@ out:
 	 * (no SYSTEM); the live driver lands 0x40404. */
 	CHECK_EQ(s.res_redo, 0x40404u);
 	CHECK_EQ(s.res_undo, 0x4u);
-	CHECK_EQ(s.res_lsn, s.lsn[11]);
-	/* The $MFT $DATA size extension: exactly one record, staged
-	 * first, its redo the live size, its undo one record less. */
+	CHECK_EQ(s.res_lsn, s.lsn[32]);
+	/* The $MFT $DATA size extension: one per $MFT-extending
+	 * transaction in the walk (the root mkdir and the mknod) —
+	 * the walk keeps the last (the mknod's), staged first in
+	 * its transaction, its redo the live size, its undo one
+	 * record less. */
 	{
 		uint16_t data_off = 0;
 		uint64_t alloc = 0, data = 0;
@@ -7543,10 +8985,10 @@ out:
 
 		CHECK_EQ(read_mft0_data_attr(snap, &data_off, &alloc, &data,
 					     &rec_size), 0);
-		CHECK_EQ(s.sizes_count, 1);
-		CHECK_EQ(s.sizes_lsn, s.lsn[2]);
-		CHECK_EQ(s.record_off[2], data_off);
-		CHECK_EQ(s.target_vcn[2], 0u);
+		CHECK_EQ(s.sizes_count, 2);
+		CHECK_EQ(s.sizes_lsn, s.lsn[23]);
+		CHECK_EQ(s.record_off[23], data_off);
+		CHECK_EQ(s.target_vcn[23], 0u);
 		CHECK_EQ(s.sizes_redo_data, data);
 		CHECK_EQ(s.sizes_undo_data, data - rec_size);
 		CHECK_EQ(s.sizes_redo_total, 0u);
@@ -7776,12 +9218,12 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 16 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget — its two opens included, unlike at
-	 * every=1, where they preceded oldest_lsn), then the setup
-	 * write's 9 — 2 open + 5 data + Commit + Forget, with no
-	 * dumps — then the compressed write's 10 — 2 open + 6 data +
-	 * Commit + Forget, with no dumps. The data records, in
+	/* The walk: the root mkdir's 21 records, then the create's
+	 * 13 (2 opens + 9 data + Commit + Forget — no dumps, the
+	 * mkdir's commit already checkpointed), then the setup
+	 * write's 9 — 2 opens + 5 data + Commit + Forget, with no
+	 * dumps — then the compressed write's 10 — 2 opens + 6 data
+	 * + Commit + Forget, with no dumps. The data records, in
 	 * staging order: the $Bitmap delta (ClearBits for the freed
 	 * old block, SetBits for the new cluster),
 	 * UpdateMappingPairs, SetNewAttributeSizes, the $SI 36
@@ -7789,14 +9231,14 @@ out:
 	 * and the pairs before the sizes, the truncate class's
 	 * order: the pairs must name the runs before the sizes that
 	 * count them, and the bitmap must agree with both. The sync's
-	 * flush notification (Phase 4 step 2) appends four
+	 * flush notification (Phase 4 step 2) appends six
 	 * DeleteDirtyClusters records after the overwrite's Forget.
 	 * Only the first commit checkpoints at the 128 default, so
-	 * oldest_lsn stays at the create's first open and every
+	 * oldest_lsn stays at the mkdir's first open and every
 	 * later transaction's records are in the walk. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 40);
-	if (s.n == 40) {
+	CHECK_EQ(s.n, 59);
+	if (s.n == 59) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -7812,38 +9254,66 @@ out:
 			LOP_UpdateResidentValue,
 			LOP_UpdateFileNameRoot,
 		};
-		/* The create's 16 records come first, exactly as in
-		 * test_create_journaled. */
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13 records, exactly as in
+		 * test_create_journaled. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		for (i = 25; i < 30; i++)
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		/* The setup write's 9: 2 opens + SetBits for the
 		 * fresh clusters + pairs + sizes (0 -> 200 KiB) +
 		 * $SI + $FILE_NAME + Commit + Forget. No
 		 * ClearBits: the file had no clusters to free. */
-		CHECK_EQ(s.redo_op[16], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[16], 0x68u);
-		CHECK_EQ(s.redo_op[17], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[17], 0x18u);
+		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[34], 0x68u);
+		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[35], 0x18u);
 		for (i = 0; i < 5; i++) {
-			CHECK_EQ(s.redo_op[i + 18], want_setup[i]);
-			CHECK_EQ(s.target_attr[i + 18],
+			CHECK_EQ(s.redo_op[i + 36], want_setup[i]);
+			CHECK_EQ(s.target_attr[i + 36],
 				 i < 1 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[23], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[24], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[41], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[42], LOP_ForgetTransaction);
 		/* The overwrite's 10: 2 opens + the $Bitmap delta
 		 * (ClearBits for the freed old block, SetBits for
 		 * the new cluster) + pairs + sizes + $SI +
@@ -7852,40 +9322,41 @@ out:
 		 * sizes, the truncate class's order: the pairs
 		 * must name the runs before the sizes that count
 		 * them, and the bitmap must agree with both. */
-		CHECK_EQ(s.redo_op[25], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[25], 0x68u);
-		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[43], 0x68u);
+		CHECK_EQ(s.redo_op[44], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[44], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 27], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 27],
+			CHECK_EQ(s.redo_op[i + 45], want_op[i]);
+			CHECK_EQ(s.target_attr[i + 45],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
-		 * four DeleteDirtyClusters records after the Forget,
+		 * six DeleteDirtyClusters records after the Forget,
 		 * one per flushed cluster, all with target attribute
 		 * 0. No intermediate sync runs between the create and
 		 * the writes, so the create's records stay live. */
-		for (i = 35; i < 39; i++) {
+		for (i = 53; i < 59; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[32];
+		lsn_fn = s.lsn[50];
 		/* The freed run is the old raw block, 16 clusters;
 		 * the new block is one cluster. */
 		CHECK_EQ(s.clear_bits_count, 16u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[27]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[45]);
 		CHECK_EQ(s.bits_count, 1u);
-		CHECK_EQ(s.bits_lsn, s.lsn[28]);
+		CHECK_EQ(s.bits_lsn, s.lsn[46]);
 		/* The sizes: data_size is unchanged (an overwrite
 		 * within the file), the compressed total drops.
-		 * Three sizes records in the walk: the create's
-		 * $MFT $DATA extension, the setup write's, and
-		 * this overwrite's — the captures hold the last. */
-		CHECK_EQ(s.sizes_count, 3);
-		CHECK_EQ(s.sizes_lsn, s.lsn[30]);
+		 * Four sizes records in the walk: the mkdir's
+		 * $MFT $DATA extension, the create's, the setup
+		 * write's, and this overwrite's — the captures
+		 * hold the last. */
+		CHECK_EQ(s.sizes_count, 4);
+		CHECK_EQ(s.sizes_lsn, s.lsn[48]);
 		CHECK_EQ(s.sizes_redo_data, 200u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
@@ -7895,7 +9366,7 @@ out:
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[31]);
+		CHECK_EQ(s.si_lsn, s.lsn[49]);
 		/* The parent's dup: the data size is unchanged, the
 		 * allocated size drops with the compressed total.
 		 * Both flags are COMPRESSED (0x800): the old dup
@@ -8059,24 +9530,24 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: the create's 16 records (2 open + 9 data + Commit
-	 * + 3 dumps + Forget — its two opens included, unlike at
-	 * every=1, where they preceded oldest_lsn), the setup
-	 * write's 9 (2 open + 5 data + Commit + Forget, with no
-	 * dumps), then the append's 10 — 2 open + 6 data + Commit +
+	/* The walk: the root mkdir's 21 records, then the create's
+	 * 13 (2 opens + 9 data + Commit + Forget — no dumps, the
+	 * mkdir's commit already checkpointed), the setup
+	 * write's 9 (2 opens + 5 data + Commit + Forget, with no
+	 * dumps), then the append's 10 — 2 opens + 6 data + Commit +
 	 * Forget, with no dumps. The append DOES free a run: it
 	 * starts at 200 KiB, inside block 3, which still holds the
 	 * setup's 8 KiB tail (stored raw, 2 clusters), so the append
 	 * rewrites that block — allocating fresh clusters for it and
 	 * punching the old tail — and writes block 4 fresh. The
-	 * sync's flush notification (Phase 4 step 2) appends four
+	 * sync's flush notification (Phase 4 step 2) appends six
 	 * DeleteDirtyClusters records after the append's Forget.
 	 * Only the first commit checkpoints at the 128 default, so
-	 * oldest_lsn stays at the create's first open and every
+	 * oldest_lsn stays at the mkdir's first open and every
 	 * later transaction's records are in the walk. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 40);
-	if (s.n == 40) {
+	CHECK_EQ(s.n, 59);
+	if (s.n == 59) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -8092,58 +9563,86 @@ out:
 			LOP_UpdateResidentValue,
 			LOP_UpdateFileNameRoot,
 		};
-		/* The create's 16 records come first, exactly as in
-		 * test_create_journaled. */
+		/* The root mkdir's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x40u);
-		CHECK_EQ(s.redo_op[2], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[3], LOP_InitializeFileRecordSegment);
-		for (i = 4; i < 9; i++)
+		CHECK_EQ(s.target_attr[1], 0x68u);
+		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[2], 0x90u);
+		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[3], 0x40u);
+		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[4], 0x18u);
+		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[6], 0x68u);
+		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
+		CHECK_EQ(s.target_vcn[7], 6u);
+		for (i = 8; i < 13; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[9], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[10], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[11], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[12], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[13], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[14], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[15], LOP_ForgetTransaction);
+			CHECK_EQ(s.target_attr[i], 0x18u);
+			CHECK_EQ(s.target_vcn[i], 6u);
+		}
+		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[13], 0x90u);
+		CHECK_EQ(s.target_vcn[13], 0u);
+		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
+		/* The create's 13 records, exactly as in
+		 * test_create_journaled. */
+		CHECK_EQ(s.redo_op[21], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[21], 0x18u);
+		CHECK_EQ(s.redo_op[22], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[22], 0x40u);
+		CHECK_EQ(s.redo_op[23], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[24], LOP_InitializeFileRecordSegment);
+		for (i = 25; i < 30; i++)
+			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[30], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[31], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		/* The setup write's 9, as in the overwrite test. */
-		CHECK_EQ(s.redo_op[16], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[16], 0x68u);
-		CHECK_EQ(s.redo_op[17], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[17], 0x18u);
+		CHECK_EQ(s.redo_op[34], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[34], 0x68u);
+		CHECK_EQ(s.redo_op[35], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[35], 0x18u);
 		for (i = 0; i < 5; i++) {
-			CHECK_EQ(s.redo_op[i + 18], want_setup[i]);
-			CHECK_EQ(s.target_attr[i + 18],
+			CHECK_EQ(s.redo_op[i + 36], want_setup[i]);
+			CHECK_EQ(s.target_attr[i + 36],
 				 i < 1 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[23], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[24], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[41], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[42], LOP_ForgetTransaction);
 		/* The append's 10, in the same staging order as the
 		 * overwrite's. */
-		CHECK_EQ(s.redo_op[25], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[25], 0x68u);
-		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[43], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[43], 0x68u);
+		CHECK_EQ(s.redo_op[44], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[44], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 27], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 27],
+			CHECK_EQ(s.redo_op[i + 45], want_op[i]);
+			CHECK_EQ(s.target_attr[i + 45],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
-		 * four DeleteDirtyClusters records after the Forget,
+		 * six DeleteDirtyClusters records after the Forget,
 		 * one per flushed cluster, all with target attribute
 		 * 0. No intermediate sync runs between the create and
 		 * the writes, so the create's records stay live. */
-		for (i = 35; i < 39; i++) {
+		for (i = 53; i < 59; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[32];
+		lsn_fn = s.lsn[50];
 		/* The freed run is the old tail block, 3 clusters:
 		 * the 8 KiB of incompressible tail is stored raw
 		 * with the unit's sub-block framing. The new
@@ -8151,21 +9650,21 @@ out:
 		 * incompressible tail plus 56 KiB of 'B's) and the
 		 * fresh block 4. */
 		CHECK_EQ(s.clear_bits_count, 3u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[27]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[45]);
 		CHECK_EQ(s.bits_count, 4u);
-		CHECK_EQ(s.bits_lsn, s.lsn[28]);
-		/* The sizes: data grows 200 KiB to 264 KiB. Three
-		 * sizes records in the walk: the create's, the
-		 * setup write's, and this append's. */
-		CHECK_EQ(s.sizes_count, 3);
-		CHECK_EQ(s.sizes_lsn, s.lsn[30]);
+		CHECK_EQ(s.bits_lsn, s.lsn[46]);
+		/* The sizes: data grows 200 KiB to 264 KiB. Four
+		 * sizes records in the walk: the mkdir's, the
+		 * create's, the setup write's, and this append's. */
+		CHECK_EQ(s.sizes_count, 4);
+		CHECK_EQ(s.sizes_lsn, s.lsn[48]);
 		CHECK_EQ(s.sizes_redo_data, 264u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
 		/* The $SI times move, the flags do not. */
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[31]);
+		CHECK_EQ(s.si_lsn, s.lsn[49]);
 		/* The parent's dup: both sizes grow. */
 		CHECK_EQ(s.fn_redo_data, 264u * 1024);
 		CHECK_EQ(s.fn_undo_data, 200u * 1024);
@@ -8421,9 +9920,9 @@ int main(void)
 	test_create_journaled();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
-	test_mkdir_unjournaled();
+	test_mkdir_in_root_journaled();
 	test_mkdir_journaled();
-	test_create_in_root_unjournaled();
+	test_create_in_root_journaled();
 	test_unlink_journaled();
 	test_unlink_in_root_unjournaled();
 	test_rmdir_journaled();
@@ -8456,7 +9955,7 @@ int main(void)
 	test_symlink_journaled();
 	test_symlink_wsl_journaled();
 	test_symlink_dir_journaled();
-	test_symlink_in_root_unjournaled();
+	test_symlink_in_root_journaled();
 	test_unlink_reparse_journaled();
 	test_mknod_journaled();
 	printf("test_journal: %d checks, %d failures\n", checks, failures);

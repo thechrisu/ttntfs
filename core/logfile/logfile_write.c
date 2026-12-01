@@ -849,6 +849,34 @@ int ntfs_log_writer_append(ntfs_log_writer_t *w, uint32_t record_type, uint32_t 
  * entry's table offset, which is how the reader pairs names to
  * entries. Returns the entry's table offset in *attr_id_out.
  */
+/*
+ * Find the name for an open-attribute table entry, if it has one.
+ * The names blob is a sequence of (entry offset, byte length, UTF-16LE
+ * bytes) records, terminated by a zero entry — the same scan
+ * txn_append_open_records uses. Returns the name pointer (into the
+ * blob) and its byte length, or NULL/0 when the entry is unnamed.
+ */
+static const uint16_t *oatbl_name_for(ntfs_log_writer_t *w, uint32_t off,
+				      uint16_t *name_bytes_out)
+{
+	uint32_t p = 0;
+
+	while (p + AN_NAME <= w->attr_names_len) {
+		uint16_t eo = lf_get16(w->attr_names + p + AN_OFFSET);
+		uint16_t nb = lf_get16(w->attr_names + p + AN_NAME_BYTES);
+
+		if (!eo || p + AN_NAME + nb > w->attr_names_len)
+			break;
+		if (eo == off) {
+			*name_bytes_out = nb;
+			return (const uint16_t *)(w->attr_names + p + AN_NAME);
+		}
+		p += AN_NAME + nb;
+	}
+	*name_bytes_out = 0;
+	return NULL;
+}
+
 int ntfs_log_writer_open_attr(ntfs_log_writer_t *w, uint32_t type,
 			      uint64_t mft_no, uint16_t mft_seq,
 			      const uint16_t *name, uint16_t name_len,
@@ -873,6 +901,44 @@ int ntfs_log_writer_open_attr(ntfs_log_writer_t *w, uint32_t type,
 		err = lfs_table_init(&w->oatbl, OA1_SIZE, 16);
 		if (err)
 			goto out;
+	}
+	/* Dedup (round 53): return the existing entry when the same
+	 * attribute is already open, instead of allocating a fresh
+	 * one. Without this, every create in an allocation-indexed
+	 * directory opened the same $INDEX_ALLOCATION again, and the
+	 * table grew one entry per create; the checkpoint dumps the
+	 * whole table, so the log filled up and creates started
+	 * failing -ENOSPC with clusters still free (test_names_wall:
+	 * 99 names, 301 clusters free). The entry carries only type,
+	 * file ref and name — the runs are resolved by replay from
+	 * the on-disk record — so sharing it across transactions is
+	 * safe, and OPEN_RECORD_LSN is informational only. */
+	{
+		uint64_t want_ref = (mft_no & 0xffffffffffffull) |
+				    ((uint64_t)mft_seq << 48);
+		uint8_t *e2 = NULL;
+
+		while ((e2 = lfs_table_next(&w->oatbl, e2))) {
+			const uint16_t *en;
+			uint16_t enb;
+
+			if (lf_get32(e2 + OA1_TYPE) != type)
+				continue;
+			if (lf_get64(e2 + OA1_FILE_REF) != want_ref)
+				continue;
+			en = oatbl_name_for(w, lfs_table_off(&w->oatbl, e2),
+					    &enb);
+			if (name_len) {
+				if (!en || enb != (uint16_t)(name_len * 2) ||
+				    memcmp(en, name, (size_t)name_len * 2) != 0)
+					continue;
+			} else if (en) {
+				continue;
+			}
+			if (attr_id_out)
+				*attr_id_out = lfs_table_off(&w->oatbl, e2);
+			goto out;
+		}
 	}
 	e = lfs_table_alloc(&w->oatbl);
 	if (!e) {
@@ -1091,6 +1157,22 @@ int ntfs_log_writer_checkpoint(ntfs_log_writer_t *w, uint64_t *lsn_out)
 		w->commits_since_checkpoint = 0;
 	pthread_mutex_unlock(&w->lock);
 	return err;
+}
+
+uint32_t ntfs_log_writer_free_pages(ntfs_log_writer_t *w)
+{
+	uint32_t n;
+
+	if (!w)
+		return 0;
+	pthread_mutex_lock(&w->lock);
+	if (w->failed || w->closed || !w->log) {
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	n = lw_pages_free(w, w->cur_page);
+	pthread_mutex_unlock(&w->lock);
+	return n;
 }
 
 /* Phase 4 step 1: how often a commit carries a checkpoint. The default
@@ -1598,6 +1680,35 @@ int ntfs_log_txn_add_index_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 	if (!entry || !entry_len || entry_len > 0xffff)
 		return -EINVAL;
 	return txn_add(t, LOP_AddIndexEntryRoot, LOP_DeleteIndexEntryRoot,
+		       mft_attr, 1, record_off, attr_off, cluster_off,
+		       target_vcn, &page_lcn, entry, (uint16_t)entry_len,
+		       NULL, 0);
+}
+
+/*
+ * AddIndexEntryAllocation: the entry at @attr_off bytes into the index
+ * block at @target_vcn in the $INDEX_ALLOCATION attribute @mft_attr.
+ * @record_off is the block's offset in the read buffer (0: the block
+ * starts the buffer); @cluster_off the entry's cluster offset (0: the
+ * block is cluster-aligned). The redo inserts the entry, the undo
+ * deletes it at the same offset; both carry the entry bytes as the
+ * redo payload (the undo derives the entry length from the entry
+ * itself, as the Root variant does). The replay already applies this
+ * op (logfile_replay.c); the writer is what was missing (round 53:
+ * without it every create whose entry lands in an $INDEX_ALLOCATION
+ * block aborted its transaction, discarding the $MFT extension the
+ * create had staged, and the replay then refused the volume).
+ */
+int ntfs_log_txn_add_index_allocation(ntfs_log_txn_t *t, uint32_t mft_attr,
+				      uint64_t target_vcn, uint16_t cluster_off,
+				      uint64_t page_lcn, uint16_t record_off,
+				      uint16_t attr_off, const void *entry,
+				      uint32_t entry_len)
+{
+	if (!entry || !entry_len || entry_len > 0xffff)
+		return -EINVAL;
+	return txn_add(t, LOP_AddIndexEntryAllocation,
+		       LOP_DeleteIndexEntryAllocation,
 		       mft_attr, 1, record_off, attr_off, cluster_off,
 		       target_vcn, &page_lcn, entry, (uint16_t)entry_len,
 		       NULL, 0);

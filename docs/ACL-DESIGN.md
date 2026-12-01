@@ -498,9 +498,14 @@ write bits on the cuts where the unmount's flag-clear write had not
 yet landed. The sweep compares the mode with the write bits masked
 out (0444 old, 0400 new), which still discriminates exactly. Whether
 the replay (or the mount, after a successful replay) should clear
-`VOLUME_IS_DIRTY` is a pre-existing mount/recovery question, not a
-§2.2 one — a crashed volume staying read-only until chkdsk is the
-conservative behavior, and changing it belongs to the journal line.
+`VOLUME_IS_DIRTY` was a pre-existing mount/recovery question — it is
+settled by round 53, decision D1 (docs/DIRTY-VOLUME-DESIGN.md §5):
+replay does NOT clear the flag. A crashed volume stays read-only
+until chkdsk or the explicit Mount R/W Anyway override (`CLEAR_DIRTY`),
+because the flag can mean more than an unclean log (an unclean
+unmount, a torn write the journal does not cover) and clearing it on
+replay would silently paper over exactly the damage the flag exists
+to report. The masked-mode comparison in the sweep stays as-is.
 
 ACL-sets note: `CONFIG_NTFS_FS_POSIX_ACL` is not defined in this
 port, so `ntfs_set_acl_ex` is compiled out and there is no live

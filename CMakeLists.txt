@@ -171,7 +171,7 @@ if(NTFS_BUILD_TESTS)
   # used to be evicted after put_super had freed the volume. Freed memory
   # filled with 0x55 makes such a use crash instead of passing unseen.
   set_tests_properties(mount PROPERTIES
-    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_PATCH_ATTRDEF_SIZE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_attrdef_size.py;NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;MallocScribble=1")
+    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_PATCH_ATTRDEF_SIZE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_attrdef_size.py;NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;MallocScribble=1")
 
   # SD -> Unix mode mapping (docs/ACL-DESIGN.md §2). The parser is pure,
   # so this runs on synthetic SDs only: typical Windows DACLs, NULL and

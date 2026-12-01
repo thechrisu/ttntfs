@@ -839,7 +839,8 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 		}
 		err = journal_stage(ntfs_journal_create_index(jt, dir_ni,
 							       dni_mrec,
-							       child_mft_ref),
+							       child_mft_ref,
+						       fn, fn_len),
 				    &jt);
 		if (!err && jt)
 			err = journal_stage(ntfs_journal_create_bitmap(jt, vol,
