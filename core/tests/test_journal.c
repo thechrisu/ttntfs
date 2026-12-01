@@ -2524,6 +2524,337 @@ out:
 	unlink(snap);
 }
 
+/* ---- sweep B4: checkpoint dirty-page dump inspection ------------------ */
+
+struct dp_entry_seen {
+	uint32_t target_attr;
+	uint64_t vcn;
+	uint64_t oldest_lsn;
+};
+
+struct dp_seen {
+	struct dp_entry_seen e[64];
+	int n;
+};
+
+static int collect_dp(const struct ntfs_log_dirty_page *d, void *ctx)
+{
+	struct dp_seen *s = ctx;
+
+	if (s->n < 64) {
+		s->e[s->n].target_attr = d->target_attr;
+		s->e[s->n].vcn = d->vcn;
+		s->e[s->n].oldest_lsn = d->oldest_lsn;
+	}
+	s->n++;
+	return 0;
+}
+
+/* The checkpoint's dirty-page table for the image at @path — the
+ * entries a checkpoint would dump, with their oldest LSNs. A probe
+ * uses it to name exactly which entries still pin the log after a
+ * sync, instead of guessing from oldest_lsn alone. */
+static int dump_dirty_pages(const char *path, struct dp_seen *s)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_io log_io;
+	struct ntfs_log_geometry geom;
+	ntfs_logfile_t *log = NULL;
+	struct ntfs_log_table_cbs cbs;
+	int err;
+
+	memset(s, 0, sizeof(*s));
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_log_io(&img, &log_io);
+	ntfs_image_geometry(&img, &geom);
+	err = ntfs_logfile_open(&log_io, &geom, &log);
+	if (err)
+		goto out_img;
+	err = ntfs_logfile_load_checkpoint(log);
+	if (err)
+		goto out_log;
+	memset(&cbs, 0, sizeof(cbs));
+	cbs.dirty_page = collect_dp;
+	err = ntfs_logfile_tables(log, &cbs, s);
+out_log:
+	ntfs_logfile_close(log);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Sweep B4 (part 2, probe): entries for attributes that no longer
+ * exist are never flushed again, so they are never notified and
+ * linger, pinning first_lsn. A directory big enough to grow an
+ * $INDEX_ALLOCATION, then deleted wholesale, leaves exactly such an
+ * entry — but only if the delete does not flush the allocation blocks
+ * itself: the creates are synced first (so the create-era entries
+ * retire and the pin is purely from the delete era), then the files
+ * are deleted and the directory removed with NO sync in between, so
+ * the rmdir frees the allocation blocks while their folios are still
+ * dirty and they are invalidated, never written back, never
+ * notified. The reaper must drop the dead entries at the next
+ * checkpoint, so the walk after the delete holds no
+ * DeleteIndexEntryAllocation record. */
+static void test_reaper_drops_dead_index_allocation(void)
+{
+	char orig[1024], snap[1024], snap2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct dp_seen dp;
+	uint64_t first_lsn_big = 0, oldest = 0;
+	int err, i, found_alloc = 0, found_del_alloc = 0;
+	char name[16];
+
+	printf("test_reaper_drops_dead_index_allocation\n");
+	scratch_path(orig, sizeof(orig), "rdorig");
+	scratch_path(snap, sizeof(snap), "rdsnap");
+	scratch_path(snap2, sizeof(snap2), "rdsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_reaper_drops_dead_index_allocation: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Pin per-commit checkpoints: the pin is only observable at
+	 * the checkpoint after the delete. */
+	CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* Twelve files: the root index overflows and the directory
+	 * grows an $INDEX_ALLOCATION. */
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (i = 0; i < 12; i++) {
+		snprintf(name, sizeof(name), "f%02d.txt", i);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+	/* Non-vacuity: the directory really grew an $INDEX_ALLOCATION,
+	 * and the walk's first record is the earliest surviving record
+	 * of the big-dir era. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	for (i = 0; i < s.n; i++) {
+		if (s.redo_op[i] == LOP_AddIndexEntryAllocation)
+			found_alloc = 1;
+	}
+	CHECK(found_alloc);
+	CHECK(s.n >= 1);
+	if (s.n >= 1)
+		first_lsn_big = s.lsn[0];
+	CHECK(first_lsn_big != 0);
+
+	/* Delete every file and remove the directory with NO sync in
+	 * between, so the allocation blocks are freed while their
+	 * folios are still dirty. Two later creates, each synced,
+	 * checkpoint past the delete. */
+	for (i = 0; i < 12; i++) {
+		snprintf(name, sizeof(name), "f%02d.txt", i);
+		err = ntfs_unlink(d, name);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	err = ntfs_rmdir(root, "big");
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(d);
+	d = NULL;
+	err = ntfs_create(root, "after.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ntfs_create(root, "after2.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap2), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap2); return; }
+
+	/* The dead directory's $INDEX_ALLOCATION entries pinned
+	 * oldest_lsn in the delete era; the reaper must have dropped
+	 * them, so the walk after the delete holds no
+	 * DeleteIndexEntryAllocation record and the oldest LSN is past
+	 * the big-dir era. */
+	CHECK_EQ(walk_log(snap2, &s), 0);
+	for (i = 0; i < s.n; i++) {
+		if (s.redo_op[i] == LOP_DeleteIndexEntryAllocation)
+			found_del_alloc = 1;
+	}
+	CHECK_EQ(log_oldest_lsn(snap2, &oldest), 0);
+	fprintf(stderr, "  dead-alloc: first_lsn_big %llu oldest_after %llu del_alloc_in_walk %d\n",
+		(unsigned long long)first_lsn_big,
+		(unsigned long long)oldest, found_del_alloc);
+	CHECK_EQ(dump_dirty_pages(snap2, &dp), 0);
+	for (i = 0; i < dp.n; i++)
+		fprintf(stderr, "  dead-alloc dp: attr 0x%x vcn %llu oldest %llu\n",
+			dp.e[i].target_attr,
+			(unsigned long long)dp.e[i].vcn,
+			(unsigned long long)dp.e[i].oldest_lsn);
+	CHECK(!found_del_alloc);
+	CHECK(oldest > first_lsn_big);
+	CHECK_EQ(lookup_after_mount(snap2, "after2.txt"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap2);
+}
+
+/* Forward: defined with the compressed-write tests below. */
+static int cwrite_setup(ntfs_volume_t *vol, ntfs_inode_t *root,
+			ntfs_inode_t **d_out, ntfs_inode_t **f_out,
+			uint64_t *ino_out, uint64_t *sub_ino_out);
+
+/* Sweep B4 (part 3, probe): the compressed-data flush hook. A
+ * compressed write's data clusters are written by compress.c, not by
+ * the pagecache writeback the flush notification hooks — so the
+ * question this probe answers is whether anything from the overwrite
+ * still pins the log after the sync. It follows the flush test's
+ * shape exactly: the walk's first record after the overwrite's sync
+ * is the earliest surviving record of the overwrite era, and two
+ * later creates, each synced, must advance oldest_lsn past it. If
+ * the $MFT/$Bitmap flush notifies already retire the compressed
+ * write's entries, no hook is built; the dump print names exactly
+ * what lingers if they do not. */
+static void test_compressed_write_retires_dirty_pages(void)
+{
+	char orig[1024], snap[1024], snap2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct dp_seen dp;
+	uint64_t ino, sub_ino;
+	uint64_t first_lsn_w = 0, oldest = 0;
+	unsigned char *bbuf;
+	int err, i;
+
+	printf("test_compressed_write_retires_dirty_pages\n");
+	scratch_path(orig, sizeof(orig), "cworig");
+	scratch_path(snap, sizeof(snap), "cwsnap");
+	scratch_path(snap2, sizeof(snap2), "cwsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_compressed_write_retires_dirty_pages: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	err = cwrite_setup(vol, root, &d, &f, &ino, &sub_ino);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	/* Overwrite the first 64 KiB block with incompressible bytes:
+	 * the block is stored raw, the bitmap moves, and the write is
+	 * a cwrite transaction of its own. */
+	bbuf = malloc(64 * 1024);
+	CHECK(bbuf != NULL);
+	if (!bbuf) { err = -ENOMEM; goto out; }
+	memset(bbuf, 'B', 64 * 1024);
+	{
+		ssize_t w = ntfs_write(f, bbuf, 64 * 1024, 0);
+
+		CHECK_EQ(w, 64 * 1024);
+		if (w != 64 * 1024) { err = -EIO; goto out; }
+	}
+	free(bbuf);
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The overwrite era's earliest surviving record. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK(s.n >= 1);
+	if (s.n >= 1)
+		first_lsn_w = s.lsn[0];
+	CHECK(first_lsn_w != 0);
+	/* Two later creates, each synced, to checkpoint past it. */
+	err = ntfs_create(root, "after.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ntfs_create(root, "after2.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap2), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap2); return; }
+
+	CHECK_EQ(log_oldest_lsn(snap2, &oldest), 0);
+	fprintf(stderr, "  cwrite: first_lsn_w %llu oldest_after %llu\n",
+		(unsigned long long)first_lsn_w,
+		(unsigned long long)oldest);
+	CHECK_EQ(dump_dirty_pages(snap2, &dp), 0);
+	for (i = 0; i < dp.n; i++)
+		fprintf(stderr, "  cwrite dp: attr 0x%x vcn %llu oldest %llu\n",
+			dp.e[i].target_attr,
+			(unsigned long long)dp.e[i].vcn,
+			(unsigned long long)dp.e[i].oldest_lsn);
+	CHECK(oldest > first_lsn_w);
+	CHECK_EQ(lookup_after_mount(snap2, "after2.txt"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap2);
+}
+
 /* ---- 2. a mkdir writes no transaction records ------------------------ */
 
 static void test_mkdir_in_root_journaled(void)
@@ -3771,18 +4102,22 @@ out:
 
 	/* Round 53: the create in the root now journals (its entry
 	 * lands in the root's $INDEX_ALLOCATION block, staged as
-	 * AddIndexEntryAllocation), so the walk holds the create's 19
-	 * transaction records (3 opens, the $MFT extension
+	 * AddIndexEntryAllocation), so the walk holds the create's 21
+	 * transaction records (4 opens, the $MFT extension
 	 * UpdateMappingPairs + size record, the new record + 5
 	 * attributes, the allocation index entry, the bitmap SetBits,
-	 * Commit, 4 dumps and Forget) plus the sync's five
+	 * Commit, 4 dumps and Forget) plus the create's sync's five
 	 * DeleteDirtyClusters records. The rename itself still
 	 * proceeds unjournaled: both entries live in the root's
 	 * $INDEX_ALLOCATION block, which the rename transaction
-	 * cannot describe, so it aborts and writes no records. */
+	 * cannot describe, so it aborts and writes no records.
+	 * Round 58: the rename's aborted transaction used to stage a
+	 * dirty-page entry the second sync then notified away as a
+	 * sixth DeleteDirtyClusters record; the abort now drops the
+	 * entry, so the walk holds five, not six. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 27);
-	if (s.n == 27) {
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
@@ -3813,7 +4148,7 @@ out:
 		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
 		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
 		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
-		for (i = 21; i < 27; i++) {
+		for (i = 21; i < 26; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
@@ -5956,13 +6291,15 @@ static void test_setattr_in_root_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Still only the create's transaction records: the setattr
-	 * added one more DeleteDirtyClusters record (five total)
-	 * for the stale dirty-page entry its aborted transaction
-	 * staged. */
+	/* Still only the create's transaction records plus the
+	 * create's sync's five DeleteDirtyClusters records. Round 58:
+	 * the setattr's aborted transaction used to stage a
+	 * dirty-page entry the second sync then notified away as a
+	 * sixth DeleteDirtyClusters record; the abort now drops the
+	 * entry, so no sixth record appears. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 27);
-	if (s.n == 27) {
+	CHECK_EQ(s.n, 26);
+	if (s.n == 26) {
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
@@ -5993,7 +6330,7 @@ static void test_setattr_in_root_unjournaled(void)
 		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
 		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
 		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
-		for (i = 21; i < 27; i++) {
+		for (i = 21; i < 26; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
@@ -10407,6 +10744,8 @@ int main(void)
 	test_create_journaled_past_mft_extent();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
+	test_reaper_drops_dead_index_allocation();
+	test_compressed_write_retires_dirty_pages();
 	test_mkdir_in_root_journaled();
 	test_mkdir_journaled();
 	test_create_in_root_journaled();

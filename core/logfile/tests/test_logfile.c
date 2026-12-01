@@ -3940,6 +3940,195 @@ static void test_writer_delete_dirty_clusters(void)
 	CHECK(!in_use);
 }
 
+/* Sweep B4 (part 1, probe): an aborted transaction must not leak its
+ * staged dirty-page entries into the next checkpoint. ntfs_log_txn_abort
+ * frees only the transaction-table entry; the three dirty-page entries
+ * the create staged (the new record's $MFT:$DATA page, the parent's,
+ * the $Bitmap page) all carry oldest_lsn == 0 — nothing was ever
+ * appended for them — and are dumped at every checkpoint until a flush
+ * notifies them away, which nothing ever does for an aborted
+ * transaction. The checkpoint after the abort must carry no entry at
+ * all from the aborted transaction, and a replay from it must see no
+ * dirty pages and redo nothing. */
+static void test_writer_abort_drops_dirty_pages(void)
+{
+	uint8_t *buf = malloc(LSIZE);
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	ntfs_log_txn_t *t;
+	struct ntfs_logfile_info info;
+	struct ddc_seen s;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint32_t esize, nslots, stale = 0, total = 0, k;
+
+	printf("test_writer_abort_drops_dirty_pages\n");
+	m.buf = buf;
+	CHECK_EQ(journal_setup(&m, &io, &log, &w), 0);
+	CHECK_EQ(ntfs_log_txn_begin(w, &t), 0);
+	CHECK_EQ(stage_create(t, 0x18, 0x40, NEW_REC, "t.txt", DIR_REC,
+			      (uint64_t)-1), 0);
+	CHECK_EQ(ntfs_log_txn_abort(t), 0);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+	log = open_log(&m, &io);
+	ntfs_logfile_get_info(log, &info);
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, info.oldest_lsn, collect_ddc, &s), 0);
+	ntfs_logfile_close(log);
+	{
+		/* Same layout as test_writer_delete_dirty_clusters: the
+		 * test log is 4K clusters / 4K pages, so a dirty-page
+		 * entry covers one cluster (per_page = 1) and is
+		 * DP1_SIZE + 8 bytes. */
+		esize = DP1_SIZE + 8;
+		if (s.dp_dump_len > RT_HEADER_SIZE) {
+			nslots = (s.dp_dump_len - RT_HEADER_SIZE) / esize;
+			for (k = 0; k < nslots; k++) {
+				const uint8_t *e = s.dp_dump + RT_HEADER_SIZE + k * esize;
+
+				if (lf_get32(e) != RT_ENTRY_ALLOCATED)
+					continue;
+				total++;
+				if (!lf_get64(e + DP1_OLDEST_LSN))
+					stale++;
+			}
+		}
+	}
+	fprintf(stderr, "  abort dump: %u entries, %u unstamped\n", total, stale);
+	CHECK_EQ(stale, 0u);
+	CHECK_EQ(total, 0u);
+
+	/* Crash after the abort + checkpoint: nothing to redo, no
+	 * ACTIVE transaction, and no dirty pages survive in the
+	 * analysis tables. */
+	vol_init(&v);
+	vol_apply(&v, &ap);
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, 0);
+	CHECK_EQ(res.transactions_active, 0);
+	CHECK_EQ(res.dirty_pages, 0);
+	CHECK(!res.needs_chkdsk);
+	ntfs_logfile_close(log);
+	free(v.disk);
+	free(buf);
+}
+
+/* Sweep B4 (shared-key guard): two concurrent transactions staging
+ * creates in the same parent share the parent $MFT:$DATA page
+ * (vcn 8) and the $Bitmap page (vcn 0), but have distinct
+ * new-record pages (vcn 10 vs 11). Aborting the first must drop
+ * only its own new-record page: the parent and bitmap pages are
+ * still claimed by the second, which then commits. A naive fix
+ * that dropped every unstamped entry at abort would drop the
+ * shared pages too, and the second transaction's commit would
+ * append records with no dirty-page entry — replay's redo gating
+ * would skip them (4 redone, not 7) and the parent entry and
+ * bitmap bit would never land. */
+static void test_writer_abort_shared_key_survives(void)
+{
+	uint8_t *buf = malloc(LSIZE);
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	ntfs_log_txn_t *t1, *t2;
+	struct ntfs_logfile_info info;
+	struct ddc_seen s;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint64_t first_lsn;
+	uint8_t got[VRS];
+	int new_in_use = 0, new1_in_use = 0;
+
+	printf("test_writer_abort_shared_key_survives\n");
+	m.buf = buf;
+	CHECK_EQ(journal_setup(&m, &io, &log, &w), 0);
+	CHECK_EQ(ntfs_log_txn_begin(w, &t1), 0);
+	CHECK_EQ(stage_create(t1, 0x18, 0x40, NEW_REC, "a.txt", DIR_REC,
+			      (uint64_t)-1), 0);
+	CHECK_EQ(ntfs_log_txn_begin(w, &t2), 0);
+	CHECK_EQ(stage_create(t2, 0x18, 0x40, NEW_REC + 4, "b.txt", DIR_REC,
+			      (uint64_t)-1), 0);
+	CHECK_EQ(ntfs_log_txn_abort(t1), 0);
+	CHECK_EQ(ntfs_log_txn_commit(t2, &first_lsn, NULL), 0);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+	log = open_log(&m, &io);
+	ntfs_logfile_get_info(log, &info);
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, info.oldest_lsn, collect_ddc, &s), 0);
+	ntfs_logfile_close(log);
+	{
+		/* Same layout as test_writer_delete_dirty_clusters. */
+		uint32_t esize = DP1_SIZE + 8;
+		uint32_t nslots, k;
+		bool seen_parent = false, seen_bitmap = false;
+		bool seen_t2 = false, seen_t1 = false;
+
+		if (s.dp_dump_len > RT_HEADER_SIZE) {
+			nslots = (s.dp_dump_len - RT_HEADER_SIZE) / esize;
+			for (k = 0; k < nslots; k++) {
+				const uint8_t *e = s.dp_dump + RT_HEADER_SIZE + k * esize;
+
+				if (lf_get32(e) != RT_ENTRY_ALLOCATED)
+					continue;
+				if (lf_get32(e + DP1_TARGET_ATTR) == 0x18u &&
+				    lf_get64(e + DP1_VCN) == 8) {
+					seen_parent = true;
+					CHECK(lf_get64(e + DP1_OLDEST_LSN) != 0);
+				}
+				if (lf_get32(e + DP1_TARGET_ATTR) == 0x40u &&
+				    lf_get64(e + DP1_VCN) == 0) {
+					seen_bitmap = true;
+					CHECK(lf_get64(e + DP1_OLDEST_LSN) != 0);
+				}
+				if (lf_get32(e + DP1_TARGET_ATTR) == 0x18u &&
+				    lf_get64(e + DP1_VCN) == 11)
+					seen_t2 = true;
+				if (lf_get32(e + DP1_TARGET_ATTR) == 0x18u &&
+				    lf_get64(e + DP1_VCN) == 10)
+					seen_t1 = true;
+			}
+		}
+		CHECK(seen_parent);
+		CHECK(seen_bitmap);
+		CHECK(seen_t2);
+		CHECK(!seen_t1);
+	}
+
+	/* Replay: the surviving transaction redoes all 7 records. */
+	vol_init(&v);
+	vol_apply(&v, &ap);
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, 7);
+	CHECK_EQ(res.transactions_active, 0);
+	CHECK(!res.needs_chkdsk);
+	ntfs_logfile_close(log);
+	CHECK_EQ(v_read_mft(&v, NEW_REC + 4, got), 0);
+	if (memcmp(got, "FILE", 4) == 0) {
+		CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+		new_in_use = !!(lf_get16(got + MR_FLAGS) & MFT_RECORD_IN_USE);
+	}
+	CHECK(new_in_use);
+	CHECK_EQ(v_read_mft(&v, NEW_REC, got), 0);
+	if (memcmp(got, "FILE", 4) == 0) {
+		CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+		new1_in_use = !!(lf_get16(got + MR_FLAGS) & MFT_RECORD_IN_USE);
+	}
+	CHECK(!new1_in_use);
+	free(v.disk);
+	free(buf);
+}
+
 /* UpdateFileNameRoot: a committed transaction that only rewrites the
  * duplicated $FILE_NAME fields (alloc/data sizes, flags) of an entry
  * in the parent's $INDEX_ROOT replays to the new values, and an
@@ -5081,6 +5270,8 @@ int main(void)
 	test_writer_periodic_checkpoint();
 	test_checkpoint_policy_amplification();
 	test_writer_delete_dirty_clusters();
+	test_writer_abort_drops_dirty_pages();
+	test_writer_abort_shared_key_survives();
 	test_update_filename_root();
 	test_journal_create_mft_sizes();
 	test_journal_create_close_dumps_no_phantom();

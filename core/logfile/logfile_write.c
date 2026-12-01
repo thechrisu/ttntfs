@@ -87,6 +87,17 @@
 #define LW_PAGE_SIZE LFS_DEFAULT_PAGE_SIZE	/* 4096; v1.1 writer only */
 #define LW_TAIL_SLOTS 2			/* v1.x keeps two tail copies */
 
+/* Sweep B4: one staged key — a (target_attr, page-aligned vcn) a
+ * live transaction staged. The side table (ntfs_log_writer.skeys)
+ * is memory-only and never dumped: it exists so an abort (or a
+ * failed commit) can drop exactly the dirty-page entries that
+ * transaction staged and no other live transaction claimed. */
+struct log_staged_key {
+	uint32_t tid;
+	uint32_t target_attr;
+	uint64_t vcn;
+};
+
 struct ntfs_log_writer {
 	ntfs_logfile_t *log;
 	uint8_t *ra;			/* restart area copy, kept current */
@@ -130,6 +141,14 @@ struct ntfs_log_writer {
 	struct lfs_table trtbl, dptbl, oatbl;
 	uint8_t *attr_names;		/* attribute-names dump blob */
 	uint32_t attr_names_len, attr_names_cap;
+	/* Sweep B4: staged-keys side table (memory-only, never
+	 * dumped). One entry per distinct key a live transaction
+	 * staged; a tid is in it iff it has staged keys and has not
+	 * ended. Guarded by lock: staging (txn_add) and commit/abort
+	 * all hold it. The writer is calloc'd, so this starts
+	 * empty. */
+	struct log_staged_key *skeys;
+	uint32_t nskeys, skeys_cap;
 };
 
 /* ---- helpers ----------------------------------------------------------- */
@@ -501,6 +520,7 @@ void ntfs_log_writer_free(ntfs_log_writer_t *w)
 	lfs_table_free(&w->trtbl);
 	lfs_table_free(&w->dptbl);
 	lfs_table_free(&w->oatbl);
+	free(w->skeys);
 	free(w->attr_names);
 	free(w->ra);
 	free(w->page_buf);
@@ -1492,6 +1512,116 @@ static int txn_stage(ntfs_log_txn_t *t, const uint8_t *rec, uint32_t len)
  * (clst_per_page, the same value the reader uses); a record's vcn
  * lands at slot (target_vcn - entry vcn).
  */
+/* Sweep B4: record that @tid staged (@target_attr, @vcn). Deduped
+ * per (tid, attr, vcn): a transaction that stages the same page
+ * twice claims it once. On allocation failure returns -ENOMEM and
+ * the stage fails — the dirty-page entry then stays untracked and
+ * an abort leaves it behind, the pre-fix behaviour, in the OOM
+ * corner only; correctness is unaffected. */
+static int writer_note_staged(ntfs_log_writer_t *w, uint32_t tid,
+			      uint32_t target_attr, uint64_t vcn)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->nskeys; i++) {
+		if (w->skeys[i].tid == tid &&
+		    w->skeys[i].target_attr == target_attr &&
+		    w->skeys[i].vcn == vcn)
+			return 0;
+	}
+	if (w->nskeys == w->skeys_cap) {
+		uint32_t ncap = w->skeys_cap ? w->skeys_cap * 2 : 16;
+		struct log_staged_key *n;
+
+		n = realloc(w->skeys, (size_t)ncap * sizeof(*n));
+		if (!n)
+			return -ENOMEM;
+		w->skeys = n;
+		w->skeys_cap = ncap;
+	}
+	w->skeys[w->nskeys].tid = tid;
+	w->skeys[w->nskeys].target_attr = target_attr;
+	w->skeys[w->nskeys].vcn = vcn;
+	w->nskeys++;
+	return 0;
+}
+
+/* Drop @tid's staged keys from the side table (swap-remove). */
+static void writer_drop_staged_keys(ntfs_log_writer_t *w, uint32_t tid)
+{
+	uint32_t i = 0;
+
+	while (i < w->nskeys) {
+		if (w->skeys[i].tid == tid)
+			w->skeys[i] = w->skeys[--w->nskeys];
+		else
+			i++;
+	}
+}
+
+/* Does any live transaction other than @tid stage (@target_attr,
+ * @vcn)? The side table is the live-claims registry. */
+static bool writer_key_claimed(ntfs_log_writer_t *w, uint32_t tid,
+			       uint32_t target_attr, uint64_t vcn)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->nskeys; i++) {
+		if (w->skeys[i].tid != tid &&
+		    w->skeys[i].target_attr == target_attr &&
+		    w->skeys[i].vcn == vcn)
+			return true;
+	}
+	return false;
+}
+
+/* Sweep B4: drop the dirty-page entries @tid staged that no record
+ * ever referenced and no other live transaction staged, then drop
+ * @tid's staged keys. An entry qualifies only when its oldest_lsn
+ * is still 0 — oldest_lsn != 0 means another transaction appended
+ * a record for that page, so the entry is live and stays — and
+ * only when no other live transaction staged the same key, because
+ * the record-append path stamps the entry only if it exists: it
+ * does not create a missing entry, so removing one a live
+ * transaction staged would lose that transaction's committed redo
+ * (see docs/B4-ABORT-CLEANUP-DESIGN.md §3). The append path is
+ * deliberately not taught to create the entry — it does not know
+ * the page LCNs, and a zero-LCN entry would misdirect replay. */
+static void writer_drop_unclaimed_staged(ntfs_log_writer_t *w, uint32_t tid)
+{
+	uint32_t i = 0;
+
+	while (i < w->nskeys) {
+		uint32_t ta;
+		uint64_t vcn;
+		uint8_t *e;
+
+		if (w->skeys[i].tid != tid) {
+			i++;
+			continue;
+		}
+		ta = w->skeys[i].target_attr;
+		vcn = w->skeys[i].vcn;
+		/* Drop this tid's key first: the claim check below must
+		 * not see this tid's own entry. The swap-remove moves a
+		 * fresh entry into slot i, which the loop re-examines
+		 * without advancing. */
+		w->skeys[i] = w->skeys[--w->nskeys];
+		if (writer_key_claimed(w, tid, ta, vcn))
+			continue;
+		e = NULL;
+		while ((e = lfs_table_next(&w->dptbl, e))) {
+			if (lf_get32(e + DP1_TARGET_ATTR) == ta &&
+			    lf_get64(e + DP1_VCN) == vcn &&
+			    !lf_get64(e + DP1_OLDEST_LSN)) {
+				lfs_table_free_idx(&w->dptbl,
+						   lfs_table_off(&w->dptbl, e));
+				break;
+			}
+		}
+	}
+}
+
 static int txn_dirty_page(ntfs_log_txn_t *t, uint32_t target_attr,
 			  uint64_t target_vcn, const uint64_t *page_lcns,
 			  uint16_t lcns)
@@ -1533,7 +1663,10 @@ static int txn_dirty_page(ntfs_log_txn_t *t, uint32_t target_attr,
 		if (j < per_page)
 			lf_put64(e + DP1_PAGE_LCNS + 8 * j, page_lcns[i]);
 	}
-	return 0;
+	/* Sweep B4: note the staged key (page-aligned vcn, the
+	 * dirty-page table's key) so an abort can drop exactly this
+	 * transaction's entries. */
+	return writer_note_staged(w, t->tid, target_attr, vcn);
 }
 
 int ntfs_log_txn_begin(ntfs_log_writer_t *w, ntfs_log_txn_t **out)
@@ -2171,6 +2304,16 @@ int ntfs_log_txn_commit(ntfs_log_txn_t *t, uint64_t *first_lsn_out,
 	/* On failure with records appended, the transaction stays ACTIVE
 	 * in the writer's table: its records are on the log and the next
 	 * replay rolls them back. The handle is freed either way. */
+	if (err)
+		/* Sweep B4: the handle is freed either way, so a failed
+		 * commit never appends again — drop the dirty-page
+		 * entries it staged that no record referenced and no
+		 * other live transaction staged. On success the entries
+		 * stay (they are stamped and live); only the side-table
+		 * keys are dropped. */
+		writer_drop_unclaimed_staged(w, t->tid);
+	else
+		writer_drop_staged_keys(w, t->tid);
 	if (first_lsn_out)
 		*first_lsn_out = t->first_lsn;
 	if (last_lsn_out)
@@ -2190,6 +2333,10 @@ int ntfs_log_txn_abort(ntfs_log_txn_t *t)
 	t->done = true;
 	/* Nothing was ever appended: staging was in memory only. */
 	pthread_mutex_lock(&w->lock);
+	/* Sweep B4: drop the dirty-page entries this transaction
+	 * staged that no record ever referenced and no other live
+	 * transaction staged (see writer_drop_unclaimed_staged). */
+	writer_drop_unclaimed_staged(w, t->tid);
 	lfs_table_free_idx(&w->trtbl, t->tid);
 	pthread_mutex_unlock(&w->lock);
 	txn_free(t);
