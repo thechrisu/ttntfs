@@ -34,6 +34,7 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
             return
         }
         guard let dev = ntfs_bdev_fskit_create(block) else {
+            MountFailure.publishFailure(bsdName: block.bsdName, lastCoreError: nil, errno: ENOMEM)
             reply(nil, posixError(ENOMEM, "probe: bdev"))
             return
         }
@@ -44,6 +45,7 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
         // two seconds each. Nothing here needs free space, the hibernation state
         // or the journal state; the mount decides all three for itself.
         var info = ntfs_volume_info()
+        CoreErrorCapture.beginAttempt()
         let rc = ntfs_probe_light(dev, &info)
         if hostErrno(rc) == ENXIO && rc < 0 {
             log.info("probe \(block.bsdName, privacy: .public): not NTFS")
@@ -51,6 +53,12 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
             return
         }
         if rc < 0 {
+            // An error, not a verdict: the volume may be NTFS on a disk that
+            // refused a read. Declining it (notRecognized above) would hand
+            // it to another driver with no reason recorded anywhere.
+            MountFailure.publishFailure(bsdName: block.bsdName,
+                                        lastCoreError: CoreErrorCapture.takeLastError(),
+                                        errno: hostErrno(rc))
             reply(nil, posixError(rc, "probe \(block.bsdName)"))
             return
         }
@@ -81,15 +89,20 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
             return
         }
         guard let dev = ntfs_bdev_fskit_create(block) else {
+            MountFailure.publishFailure(bsdName: block.bsdName, lastCoreError: nil, errno: ENOMEM)
             reply(nil, posixError(ENOMEM, "load: bdev"))
             return
         }
         // Light again: this only needs the label and the serial. activate()
         // mounts the volume straight afterwards and learns the rest there.
         var info = ntfs_volume_info()
+        CoreErrorCapture.beginAttempt()
         let rc = ntfs_probe_light(dev, &info)
         if rc < 0 {
             ntfs_bdev_fskit_close(dev)
+            MountFailure.publishFailure(bsdName: block.bsdName,
+                                        lastCoreError: CoreErrorCapture.takeLastError(),
+                                        errno: hostErrno(rc))
             containerStatus = .notReady(status: posixError(rc, "load: probe"))
             reply(nil, posixError(rc, "load \(block.bsdName)"))
             return
@@ -179,8 +192,14 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                 return
             }
             var info = ntfs_volume_info()
+            CoreErrorCapture.beginAttempt()
             let rc = ntfs_probe(volume.device, &info)
             if rc < 0 {
+                // The system runs a check before mounting, so a check refusal
+                // is a mount refusal from the user's perspective.
+                MountFailure.publishFailure(bsdName: volume.bsdName,
+                                            lastCoreError: CoreErrorCapture.takeLastError(),
+                                            errno: hostErrno(rc))
                 task.logMessage("ttntfs: not a valid NTFS volume (errno \(hostErrno(rc)))")
                 task.didComplete(error: posixError(rc, "check"))
                 return

@@ -103,8 +103,10 @@ pointer (captures nothing), so the state has to be global — the same reason
 the existing `log` is a file-global. Wrap each core call that can fail a
 mount with a begin/take pair:
 
-- `NTFSVolume.activate`: reset before `ntfs_mount`, read after failure
-  (also covers the `ntfs_volume_root` failure, same window).
+- `NTFSVolume.activate`: reset before `ntfs_mount`, read after failure;
+  reset again before `ntfs_volume_root`, read after failure — a
+  successful mount can log non-fatal errors, so the root window must be
+  fresh, not inherited from the mount.
 - `NTFSFileSystem.loadResource`: reset before `ntfs_probe_light`, read
   after failure.
 - `NTFSFileSystem.probeResource`: same, on the error reply — but NOT on

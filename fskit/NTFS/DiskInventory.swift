@@ -275,7 +275,8 @@ final class DiskInventory: ObservableObject {
         note = nil
         defer { busy = false }
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem). It may not contain NTFS, or may need repair in Windows.")
+            setNote(partition, Self.mountNote(problem: problem,
+                                              failure: MountFailure.readAll()[partition.bsdName]))
         }
         refresh()
     }
@@ -326,7 +327,9 @@ final class DiskInventory: ObservableObject {
         busy = true
         _ = await unmountQuietly(partition)
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, Self.mountNote(problem: problem,
+                                              failure: MountFailure.readAll()[partition.bsdName],
+                                              fallbackSuffix: ""))
         }
         busy = false
         refresh()
@@ -365,7 +368,9 @@ final class DiskInventory: ObservableObject {
             return
         }
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, Self.mountNote(problem: problem,
+                                              failure: MountFailure.readAll()[partition.bsdName],
+                                              fallbackSuffix: ""))
         }
         withdraw()
         busy = false
@@ -405,7 +410,9 @@ final class DiskInventory: ObservableObject {
                 return
             }
             if let problem = await mountQuietly(partition) {
-                setNote(partition, "Could not be mounted: \(problem)")
+                setNote(partition, Self.mountNote(problem: problem,
+                                                  failure: MountFailure.readAll()[partition.bsdName],
+                                                  fallbackSuffix: ""))
                 await ensureMounted(partition)
                 return
             }
@@ -468,7 +475,9 @@ final class DiskInventory: ObservableObject {
 
         _ = await unmountQuietly(partition)
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, Self.mountNote(problem: problem,
+                                              failure: MountFailure.readAll()[partition.bsdName],
+                                              fallbackSuffix: ""))
         }
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }) {
@@ -564,6 +573,23 @@ final class DiskInventory: ObservableObject {
         private let c: CheckedContinuation<String?, Never>
         init(_ c: CheckedContinuation<String?, Never>) { self.c = c }
         func resume(_ v: String?) { c.resume(returning: v) }
+    }
+
+    /// The note for a failed mount. When the extension published a fresh
+    /// failure reason for this volume, the note says what actually failed
+    /// and the dissenter code is dropped — it is the thing users cannot act
+    /// on, and the code stays in the unified log. Otherwise the note is the
+    /// text this has always shown, `fallbackSuffix` included: the plain
+    /// mount action ends with the "may not contain NTFS" advice, the
+    /// remount actions (discard, R/W anyway, hand-over, replay) do not.
+    /// Pure and static so it can be tested without IOKit; see
+    /// MountFailureTests.
+    nonisolated static func mountNote(problem: String, failure: MountFailure?,
+                                      fallbackSuffix: String = ". It may not contain NTFS, or may need repair in Windows.") -> String {
+        if let failure, MountFailure.isFresh(failure), !failure.reason.isEmpty {
+            return "Could not be mounted: \(failure.reason)"
+        }
+        return "Could not be mounted: \(problem)\(fallbackSuffix)"
     }
 
     fileprivate static func describe(_ dissenter: DADissenter?) -> String? {
