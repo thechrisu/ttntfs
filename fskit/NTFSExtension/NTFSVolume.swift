@@ -216,8 +216,10 @@ extension NTFSVolume: FSVolume.Operations {
         if opts.kernelReadOnly { _ = ntfs_bdev_fskit_set_read_only(device, true) }
         var copts = opts.cOptions
         var v: OpaquePointer?
+        CoreErrorCapture.beginAttempt()
         let rc = ntfs_mount(device, &copts, &v)
         guard rc == 0, let v else {
+            publishMountFailure(errno: rc)
             reply(nil, posixError(rc, "mount \(bsdName)"))
             return
         }
@@ -230,9 +232,13 @@ extension NTFSVolume: FSVolume.Operations {
             roReason = opts.readOnly ? Int32(NTFS_RO_REQUESTED.rawValue) : 0
         }
         var r: OpaquePointer?
+        // A fresh window: the mount above can log non-fatal errors, and
+        // only a line from this call may explain a root failure.
+        CoreErrorCapture.beginAttempt()
         let rrc = ntfs_volume_root(v, &r)
         guard rrc == 0, let r else {
             _ = ntfs_unmount(v)
+            publishMountFailure(errno: rrc)
             reply(nil, posixError(rrc, "root \(bsdName)"))
             return
         }
@@ -245,8 +251,22 @@ extension NTFSVolume: FSVolume.Operations {
         } else {
             log.info("\(self.bsdName, privacy: .public): mounted read/write")
         }
+        // A mount that now succeeds clears any failure record an earlier
+        // attempt left behind, so a later failure is never explained by an
+        // old reason. (Freshness bounds it anyway; this is belt and braces.)
+        MountFailure.remove(bsdName: bsdName)
         publishStatus(info)
         reply(item, nil)
+    }
+
+    /// Record why this mount failed, for the app's dialog. The reason is the
+    /// core's own error line when one was captured during the failed call,
+    /// else a sentence for the errno — never a guess. See
+    /// docs/DIALOG-MOUNT-REASON-DESIGN.md.
+    private func publishMountFailure(errno rc: Int32) {
+        MountFailure.publishFailure(bsdName: bsdName,
+                                    lastCoreError: CoreErrorCapture.takeLastError(),
+                                    errno: hostErrno(rc))
     }
 
     /// Mount signal. The core is already mounted (activate); the only thing an

@@ -66,12 +66,46 @@ func invalidCookieError() -> Error {
     FSError(.invalidDirectoryCookie)
 }
 
+/// The last error-level line the core logged, for the mount-failure dialog
+/// (compatibility item 11; design in docs/DIALOG-MOUNT-REASON-DESIGN.md).
+/// The logger callback is a C function pointer, so the state is a module
+/// global guarded by a lock — the same reason `log` is a file-global.
+///
+/// The window is one core call: the caller resets it immediately before the
+/// call and reads it only if the call failed. A successful mount can log
+/// non-fatal errors ("Failed to load $UpCase... Using default."), so a stale
+/// line must never be read as the reason for a later failure.
+enum CoreErrorCapture {
+    private static let lock = NSLock()
+    private static var lastError: String?
+
+    static func beginAttempt() {
+        lock.withLock { lastError = nil }
+    }
+
+    /// The captured line, if any, and clear it: a line belongs to exactly
+    /// one attempt.
+    static func takeLastError() -> String? {
+        lock.withLock { defer { lastError = nil }; return lastError }
+    }
+
+    /// Called from the logger callback on error level only. Warnings and
+    /// info during a mount ("Volume is dirty and read-only") are not
+    /// failures and must not overwrite the line.
+    static func record(level: Int32, text: String) {
+        guard level == Int32(NTFS_LOG_ERROR) else { return }
+        lock.withLock { lastError = text }
+    }
+}
+
 /// Installs the core's logger so its messages land in the unified log.
 func installCoreLogger() {
     ntfs_set_logger({ level, msg, _ in
         let text = msg.map { String(cString: $0) } ?? ""
         switch level {
-        case Int32(NTFS_LOG_ERROR): log.error("core: \(text, privacy: .public)")
+        case Int32(NTFS_LOG_ERROR):
+            CoreErrorCapture.record(level: level, text: text)
+            log.error("core: \(text, privacy: .public)")
         case Int32(NTFS_LOG_WARN):  log.warning("core: \(text, privacy: .public)")
         case Int32(NTFS_LOG_INFO):  log.info("core: \(text, privacy: .public)")
         default:                    log.debug("core: \(text, privacy: .public)")
