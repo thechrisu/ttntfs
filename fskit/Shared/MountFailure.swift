@@ -86,6 +86,11 @@ struct MountFailure: Codable, Equatable {
         if s.hasPrefix("(device ") {
             if let close = s.firstIndex(of: ")") {
                 var rest = s.index(after: close)
+                // The device prefix ends ": " — "(device disk4s1): ...".
+                // Without the colon the function strip below sees the head
+                // ": ntfs_fill_super" (not a single identifier) and leaves
+                // the whole framing in the dialog.
+                if rest < s.endIndex && s[rest] == ":" { rest = s.index(after: rest) }
                 if rest < s.endIndex && s[rest] == " " { rest = s.index(after: rest) }
                 s = String(s[rest...])
             }

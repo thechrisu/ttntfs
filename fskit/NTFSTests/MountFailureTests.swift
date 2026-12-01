@@ -182,8 +182,11 @@ final class MountFailureTests: XCTestCase {
     }
 
     func testCorruptFilesReadAsEmpty() throws {
+        // Note: a record with only bsdName is NOT junk — the lenient
+        // decoder fills reason/errno/failedAt with defaults (see
+        // testAFileFromBeforeReasonExistedStillDecodes), so it decodes and
+        // reads as stale. It must not appear in this list.
         for junk in ["", "{", "not json at all", "[]", "null",
-                     #"{"disk4s1":{"bsdName":"disk4s1"}}"#,               // fields missing
                      #"{"disk4s1":{"bsdName":42}}"#,                      // wrong type
                      #"{"disk4s1":"a string"}"#] {
             XCTAssertTrue(MountFailure.readAll(from: try write(junk)).isEmpty,
