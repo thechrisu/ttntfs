@@ -3230,6 +3230,23 @@ int ntfs_attr_map_whole_runlist(struct ntfs_inode *ni)
 
 		a = ctx->attr;
 
+		/*
+		 * A resident attribute has no clusters, so there is no
+		 * runlist to map. Return success without touching the
+		 * runlist. (Round 56: without this, a resident
+		 * $ATTRIBUTE_LIST was handed to
+		 * ntfs_mapping_pairs_decompress(), which parsed the
+		 * record header as mapping pairs, reported corruption
+		 * and remounted a healthy volume read-only. Upstream
+		 * has no guard here and relies on callers never passing
+		 * a resident attribute; this fork maps resident
+		 * attributes defensively instead.)
+		 */
+		if (!a->non_resident) {
+			ntfs_attr_put_search_ctx(ctx);
+			return 0;
+		}
+
 		if (not_mapped) {
 			/* Decode the runlist. */
 			rl = ntfs_mapping_pairs_decompress(ni->vol, a, &ni->runlist,
@@ -4940,6 +4957,29 @@ int __ntfs_attr_truncate_vfs(struct ntfs_inode *ni, const s64 newsize,
 						NVolDisableSparse(ni->vol) ?
 						HOLES_NO : HOLES_OK);
 	ntfs_debug("Return status %d\n", err);
+	return err;
+}
+
+/*
+ * Test hook for the round-56 resident-map guard: map the whole
+ * runlist of the @type attribute of @vi. Returns 0 on success --
+ * including for a resident attribute, which has no runlist to map
+ * -- or -errno. The test TU cannot include inode.h, so the
+ * conversion happens here (cf. ntfs_attrlist_run_count_vfs in
+ * attrlist.c).
+ */
+int ntfs_attr_map_whole_runlist_vfs(struct inode *vi, u32 type)
+{
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	int err;
+
+	attr_vi = ntfs_attr_iget(vi, type, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	err = ntfs_attr_map_whole_runlist(attr_ni);
+	iput(attr_vi);
 	return err;
 }
 

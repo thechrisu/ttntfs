@@ -755,13 +755,18 @@ struct runlist_element *ntfs_mapping_pairs_decompress(const struct ntfs_volume *
 	u8 b;			/* Current byte offset in buf. */
 	u64 lowest_vcn;		/* Raw on-disk lowest_vcn. */
 
-#ifdef DEBUG
-	/* Make sure attr exists and is non-resident. */
+	/*
+	 * Make sure attr exists and is non-resident. This must hold in
+	 * non-DEBUG builds too: a resident record has no mapping pairs,
+	 * and parsing its header bytes as pairs reports false corruption
+	 * (round 56: a resident $ATTRIBUTE_LIST remounted a healthy
+	 * volume read-only). Fail closed instead of parsing garbage.
+	 * (Upstream guards this DEBUG-only; this fork checks always.)
+	 */
 	if (!attr || !attr->non_resident) {
 		ntfs_error(vol->sb, "Invalid arguments.");
 		return ERR_PTR(-EINVAL);
 	}
-#endif
 	lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
 	/* Validate lowest_vcn from on-disk metadata to ensure it is sane. */
 	if (overflows_type(lowest_vcn, vcn)) {

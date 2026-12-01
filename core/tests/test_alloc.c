@@ -1353,6 +1353,14 @@ int ntfs_attrlist_run_count_vfs(struct inode *vi);
 int ntfs_attrlist_repack_vfs(struct inode *vi, s64 min_alloc_size);
 
 /*
+ * Runlist-map hook: the test TU cannot convert the public handle to
+ * struct ntfs_inode * with NTFS_I(), so the conversion lives in
+ * core/ntfs/attrib.c (same pattern as the attrlist hooks above).
+ * Maps the whole runlist of the @type attribute of @vi.
+ */
+int ntfs_attr_map_whole_runlist_vfs(struct inode *vi, u32 type);
+
+/*
  * MFT tail-reserve hook: the test TU cannot convert the public
  * handle to struct ntfs_inode * with NTFS_I(), so the conversion
  * lives in core/ntfs/mft.c (same pattern as the attrlist hooks
@@ -2424,6 +2432,76 @@ out:
 	printf("test_attrlist_repack_write_fail\n");
 }
 
+/*
+ * Round 56 (sweep A2): mapping the whole runlist of a resident
+ * attribute must succeed. A resident attribute has no clusters and
+ * no mapping pairs; without the guard, ntfs_attr_map_whole_runlist()
+ * handed the resident record to ntfs_mapping_pairs_decompress(),
+ * which parsed the record header as pairs, reported "Missing length
+ * entry / Invalid length in mapping pairs array" and remounted a
+ * healthy volume read-only (128 MB repro: $MFT $DATA growth past
+ * ~69600 files, when the $ATTRIBUTE_LIST went resident in record 0).
+ * The tiny file's $DATA here is resident, so it exercises the same
+ * path deterministically.
+ *
+ * Negative control: without the fix the map call returns -EIO and
+ * the follow-up create fails -EROFS (the volume was remounted
+ * read-only by the false corruption report).
+ */
+static void test_map_resident_attr(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *f2 = NULL;
+	int err;
+
+	if (make_image("resmap", 16) != 0)
+		return;
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	/* Tiny file: $DATA stays resident. */
+	if ((err = ntfs_create(root, "tiny", 0100644, &f)) != 0) {
+		CHECK_MSG(false, "create tiny: %d", err);
+		goto out_umount;
+	}
+	if (ntfs_write(f, "resident", 8, 0) != 8) {
+		CHECK_MSG(false, "write tiny failed");
+		goto out_umount;
+	}
+	/* Mapping a resident attribute must succeed: no runlist to map. */
+	err = ntfs_attr_map_whole_runlist_vfs((struct inode *)f, AT_DATA);
+	CHECK_MSG(err == 0, "map resident $DATA returned %d", err);
+	if (err != 0)
+		goto out_umount;
+	ntfs_inode_put(f);
+	f = NULL;
+	/* The volume must still be read-write (no spurious remount). */
+	if ((err = ntfs_create(root, "tiny2", 0100644, &f2)) != 0) {
+		CHECK_MSG(false, "create tiny2 after resident map: %d", err);
+		goto out_umount;
+	}
+	ntfs_inode_put(f2);
+	f2 = NULL;
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (f2)
+		ntfs_inode_put(f2);
+	if (root)
+		ntfs_inode_put(root);
+	umount_vol(dev, vol);
+	check_image("resmap");
+out:
+	drop_image();
+	printf("test_map_resident_attr\n");
+}
+
 /* ====================================================================== */
 /* 7. Dynamic MFT tail reservation (round 52, upstream 6d8c197c9992)     */
 /* ====================================================================== */
@@ -2989,6 +3067,7 @@ int main(void)
 	test_mft_extent_stays_writable();
 	test_attrlist_repack();
 	test_attrlist_repack_write_fail();
+	test_map_resident_attr();
 	test_mft_tail_reserve();
 	test_mft_reserve_consume();
 	test_mft_first_normal_record_24();
