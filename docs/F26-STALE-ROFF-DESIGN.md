@@ -53,20 +53,32 @@ layout while the record carries the old one. The apply-side stamp only
 happens for records the replay successfully applies — a refused record
 is never applied, so its staleness is never healed.
 
-Reproduction (round-55 growth, minus the remount): grow to a
-non-resident list with syncs exactly as the round-55 test does, then
-snapshot immediately after the shift batch's sync — no remount, no
-further creates. No commit runs after the final sync, so no checkpoint
-advances past the last batch (a sync flushes dirty pages but does not
-itself checkpoint; checkpoints run at commit time, and during the
-batch no transaction can be checkpointed because every page it dirtied
-is still dirty until the batch-end sync). The log therefore still
-holds the batch's pre-shift sizes records, the on-disk record 0 is
-post-shift, and the replay refuses them pre-fix. The round-55 test's
-own comment records the sibling case: a crash *before* that flush
-leaves the replay unable to apply the extension records because the
-log's offsets are computed against the grown list while the on-disk
-record 0 still has the shorter one.
+Reproduction — corrected 2 Dec 2026 (the doc as first written was
+wrong here; see §6). The round-55 growth with per-batch syncs does
+NOT reproduce the refusal, even though the log still holds the
+pre-shift sizes records (the walk sees them: 101 sizes records in the
+retained log, first `roff` 0x130). A full sync retires every DPT
+entry — the flush notification appends `DeleteDirtyClusters` records,
+and the analysis walk applies them — so the rebuilt DPT+TRT are
+empty and `ntfs_logfile_replay` early-outs with nothing to redo
+(`analyzed 1163, redone 0` on the first negative control, which
+passed vacuously). The redo only visits records whose
+`(target attribute, vcn)` has a DPT entry with `oldest_lsn` at or
+below the record's LSN, and the redo starts at
+`rlsn = min(DPT oldest_lsn, TRT first_lsn)`; with an empty DPT it
+never starts. So the stale records are in the log but unreachable by
+the replay on a post-sync snapshot — the refusal is only reachable
+from a crash state where record 0 is flushed post-shift while other
+pages are still dirty from pre-shift (so their DPT entries survive
+and the redo's start LSN is pre-shift). That state cannot be built
+faithfully with a record-0-only writeback either (see §6): the
+single-record write bypasses the pairs refresh the folio writeback
+performs, and writes a torn record 0 whose sizes advance past its
+mapping pairs. The round-55 test's own comment records the sibling
+case: a crash *before* that flush leaves the replay unable to apply
+the extension records because the log's offsets are computed against
+the grown list while the on-disk record 0 still has the shorter
+one — that is F27, not F26.
 
 ## §2. The fix: stamp record 0's MR_LSN at commit time (chosen)
 
@@ -177,14 +189,55 @@ detected by the existing fixup/USA check.
 ## §6. Tests
 
 New test in `core/tests/test_journal.c`, after
-`test_create_journaled_past_mft_extent`: replicate the round-55 growth
+`test_create_journaled_past_mft_extent`:
+`test_create_journaled_stale_roff_after_shift`. It proves the stamp,
+not the refusal — a replay-refusal test is not deterministically
+constructible, for the two reasons measured in §1 and below.
+
+*Why no refusal test.* Two routes were tried and both fail to
+reproduce the refusal. (1) Post-sync snapshot (the round-55 growth
+with per-batch syncs): the walk sees the pre-shift sizes records
+(101 sizes records, first `roff` 0x130), but the sync retired every
+DPT entry, so the replay early-outs (`analyzed 1163, redone 0`) and
+the first negative control passed vacuously. (2) Record-0-only flush
+(per-batch `__ntfs_write_inode(vol->mft_ino, 1)` via a test hook in
+`super.c`, no sync): the log stays dirty and the replay runs, but it
+refuses an unrelated record — `replay refused: redo: lsn 0x285d7c
+targets $MFT vcn 805 outside its run list` — because the
+single-record writeback bypasses the pairs refresh the folio
+writeback performs: the flushed record 0's `$DATA` sizes advance
+(data 3363840) past its mapping pairs (which cover only to vcn 804),
+so the overlay's runs are short and the dependent `$MFT` vcn 805
+create cannot be applied. The pairs records that would extend the
+runs were skipped by the DPT filter (their DPT entry was retired by
+the selective flush's `DeleteDirtyClusters`). The vcn 805 refusal is
+a test artifact of the torn record 0, not the F26 refusal — the
+selective flush is not a faithful crash state, so the hook was
+removed and the route abandoned. The torn-record-0 observation is a
+follow-up, not part of F26: the normal sync path is consistent
+(`ntfsck` clean); only the synthetic single-record writeback exposes
+the sizes/pairs ordering.
+
+*What the test asserts instead.* Replicate the round-55 growth
 (round-51 fixture + growth loop with syncs), assert the list is
 non-resident on disk and `$DATA` is at its post-shift offset,
 snapshot immediately (no remount, no further creates), walk the log
 and assert a pre-shift record-0 sizes record is present — the walk
 harness gains the first record-0 `SetNewAttributeSizes` `roff`, and
 the test asserts it differs from the current on-disk `$DATA` offset,
-so the test is self-proving and cannot go vacuous — then replay (must
-succeed), the extending and post-shift files present, `ntfsck` clean.
-Negative control: the stamp reverted (helper made a no-op) with the
-test kept — the replay must fail with the `inconsistent` refusal.
+so the test is self-proving and cannot go vacuous — then read record
+0's on-disk MR_LSN and assert it covers every staged record-0
+sizes/pairs record (`MR_LSN >= max staged sizes LSN`, likewise for
+pairs when any are retained). That is the exact precondition the
+replay's skip depends on: `lsn_already_applied` is checked before
+`check_if_attr`, so a stamped MR_LSN covering the staged records
+means the replay skips them instead of refusing them. The replay
+(must succeed), the growth file present, and `ntfsck` clean are
+sanity checks at the end — the replay early-outs on the clean log,
+so they are not the proof; the stamp assertion is. Negative control:
+the stamp call commented out with the test kept — the test fails
+with exactly the two stamp assertions (`record 0 MR_LSN 0x0 does
+not cover the latest staged sizes record 0x288077`, `... pairs
+record 0x2820a5`), 5215 checks, 2 failures; pre-fix record 0's
+MR_LSN is 0, as the design claimed. With the fix: test_journal
+5215 checks, 0 failures.

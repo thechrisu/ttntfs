@@ -1241,6 +1241,58 @@ out_dev:
 	return err;
 }
 
+/* Read record 0's MR_LSN (bytes 0x08-0x0f) from the image at @path.
+ * Round 66 (F26): the on-disk stamp proof. Follows
+ * read_mft0_data_attr's pattern (apply path + USA fixup). */
+static int read_mft0_lsn(const char *path, uint64_t *lsn_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint8_t *buf;
+	int err;
+
+	*lsn_out = 0;
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	buf = malloc(img.mft_record_size);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_img;
+	}
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, 0, buf);
+	if (!err) {
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (!err) {
+		int i;
+
+		for (i = 0; i < 8; i++)
+			*lsn_out |= (uint64_t)buf[0x08 + i] << (8 * i);
+	}
+	free(buf);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
 /* Read record 0's $ATTRIBUTE_LIST from the image at @path: 1 when it
  * is non-resident (past the first $MFT extent), 0 when resident,
  * -ENOENT when record 0 has no $ATTRIBUTE_LIST yet (no extent), -EIO
@@ -1339,6 +1391,22 @@ struct ext_seen {
 	uint16_t sizes_extent_roff;
 	uint64_t pairs_extent_vcn;
 	uint16_t pairs_extent_roff;
+	/* First SetNewAttributeSizes / UpdateMappingPairs targeting
+	 * record 0 (target_vcn == 0), and whether one was seen. The
+	 * round-66 test uses the sizes one: the log's oldest record-0
+	 * sizes record predates a record-0 layout shift, so its roff
+	 * differs from the current on-disk $DATA offset — proving the
+	 * test actually exercises the stale-offset gap instead of
+	 * passing vacuously. The max-LSN fields are the round-66
+	 * stamp proof: record 0's on-disk MR_LSN must cover every
+	 * staged record-0 sizes/pairs record, so the replay skips
+	 * them via lsn_already_applied instead of refusing them. */
+	int sizes_r0_seen;
+	uint16_t sizes_r0_first_roff;
+	uint64_t sizes_r0_max_lsn;
+	int pairs_r0_seen;
+	uint16_t pairs_r0_first_roff;
+	uint64_t pairs_r0_max_lsn;
 };
 
 static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
@@ -1349,6 +1417,14 @@ static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		return 0;
 	if (r->redo_op == LOP_SetNewAttributeSizes) {
 		s->sizes_count++;
+		if (r->target_vcn == 0) {
+			if (!s->sizes_r0_seen) {
+				s->sizes_r0_seen = 1;
+				s->sizes_r0_first_roff = r->record_off;
+			}
+			if (r->lsn > s->sizes_r0_max_lsn)
+				s->sizes_r0_max_lsn = r->lsn;
+		}
 		if (r->target_vcn != 0 && !s->sizes_extent) {
 			s->sizes_extent = 1;
 			s->sizes_extent_vcn = r->target_vcn;
@@ -1357,6 +1433,14 @@ static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
 	}
 	if (r->redo_op == LOP_UpdateMappingPairs) {
 		s->pairs_count++;
+		if (r->target_vcn == 0) {
+			if (!s->pairs_r0_seen) {
+				s->pairs_r0_seen = 1;
+				s->pairs_r0_first_roff = r->record_off;
+			}
+			if (r->lsn > s->pairs_r0_max_lsn)
+				s->pairs_r0_max_lsn = r->lsn;
+		}
 		if (r->target_vcn != 0 && !s->pairs_extent) {
 			s->pairs_extent = 1;
 			s->pairs_extent_vcn = r->target_vcn;
@@ -2543,6 +2627,212 @@ out_umount:
 	CHECK(an.records_redone > 0u);
 	CHECK_EQ(lookup_nested_after_mount(snap1, ext_sub, "f.txt"), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, ext_sub, "g.txt"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* ---- 1d. record 0's MR_LSN is stamped across a layout shift -----------
+ * (round 66, sweep item F26)
+ *
+ * The growth phase staged $MFT $DATA sizes records while the list was
+ * still resident ($DATA at 0x130); the list going non-resident then
+ * moved $DATA to 0xe0, so those pre-shift records carry a stale
+ * record offset. A replay that reaches them refuses them
+ * (SetNewAttributeSizes: inconsistent) — unless record 0's MR_LSN
+ * covers them, in which case lsn_already_applied skips them before
+ * the offset check. Record 0's MR_LSN was never stamped (round 55):
+ * every other record gets its MR_LSN stamped at commit, but the
+ * stamp loop starts after record 0. Round 66 stamps it at commit
+ * time in ntfs_journal_create_commit, alongside the other stamps.
+ *
+ * This test proves the stamp, not the refusal. A replay-refusal
+ * test is not deterministically constructible, and the design doc
+ * (§6) records why: a full sync retires every DPT entry, so the
+ * replay early-outs with nothing to redo (the first negative
+ * control passed vacuously: analyzed 1163, redone 0); and a
+ * record-0-only flush — the only way to keep pre-shift DPT entries
+ * live while record 0 is post-shift on disk — writes a torn
+ * record 0 through __ntfs_write_inode, whose sizes advance past
+ * its mapping pairs (on the 9586 snapshot: $DATA data 3363840 but
+ * the pairs cover only to vcn 804, so the redo then refuses an
+ * unrelated $MFT vcn 805 create, "outside its run list"). The
+ * single-record writeback bypasses the pairs refresh the folio
+ * writeback performs, so the selective flush is not a faithful
+ * crash state and the vcn 805 refusal is a test artifact, not the
+ * F26 refusal. The stamp is the exact precondition the replay's
+ * skip depends on, so this test asserts it directly against the
+ * actual staged records: record 0's on-disk MR_LSN must be >= the
+ * largest LSN of any staged record-0 sizes record (and likewise
+ * for pairs, when any are retained). Pre-fix record 0's MR_LSN is
+ * 0, so the assertion fails without the fix and passes with it.
+ * The crash-during-list-growth case — no flush of record 0 at
+ * all, so the on-disk list is shorter than the log's record
+ * offsets — is NOT covered here: it needs the list growth itself
+ * journaled (F27). The replay + ntfsck checks at the end are
+ * sanity (they pass on the post-sync snapshot); the stamp
+ * assertion above is the proof.
+ */
+static void test_create_journaled_stale_roff_after_shift(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ext_seen es;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char name[32], last[32];
+	int err = 0, i, nfiles = 0, list_state = -1;
+	uint16_t off = 0;
+	uint64_t alloc = 0, data = 0, mft0_lsn = 0;
+	uint32_t rec_size = 0;
+
+	printf("test_create_journaled_stale_roff_after_shift\n");
+	scratch_path(orig, sizeof(orig), "xorig");
+	scratch_path(snap, sizeof(snap), "xsnap");
+	scratch_path(snap1, sizeof(snap1), "xsnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_create_journaled_stale_roff_after_shift: mkntfs unavailable\n");
+		return;
+	}
+	last[0] = '\0';
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* 3000 x 8 KiB data files, then delete every other one: the
+	 * holes fragment $MFT $DATA once the MFT zone is exhausted
+	 * (round-51 fixture, test_mft_extent_stays_writable). */
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nfiles++;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Grow $MFT with empty files until its $ATTRIBUTE_LIST is
+	 * non-resident (list_state == 1): past the first $MFT extent.
+	 * The list must not already be non-resident here: the shift
+	 * is the growth loop's job. After every batch, sync: the
+	 * folio writeback flushes record 0 consistently (sizes and
+	 * mapping pairs in step) and stamps its MR_LSN to disk. A
+	 * record-0-only writeback was tried and abandoned: it
+	 * bypasses the pairs refresh and writes a torn record 0
+	 * (see the header comment). */
+	list_state = mft_attrlist_nonresident(orig);
+	CHECK_MSG(list_state != 1, "list already non-resident before the growth loop (state %d)", list_state);
+	if (list_state == 1)
+		goto out_umount;
+	while (list_state != 1 && nfiles < 8000) {
+		for (i = 0; i < 100 && nfiles < 8000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		if (err != 0)
+			break;
+		snprintf(last, sizeof(last), "e%05d", nfiles - 1);
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		/* -ENOENT means no list yet (no extent): keep growing.
+		 * Any other error is a real failure. */
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	/* The on-disk $DATA offset is post-shift now (the sync
+	 * landed it). Snapshot immediately: no remount, no further
+	 * creates. */
+	CHECK_EQ(read_mft0_data_attr(orig, &off, &alloc, &data, &rec_size), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (list_state != 1) {
+		unlink(orig);
+		unlink(snap);
+		unlink(snap1);
+		return;
+	}
+
+	/* The log's oldest record-0 sizes record must be pre-shift: its
+	 * roff differs from the current on-disk $DATA offset. This is
+	 * the self-proving assertion — without a pre-shift record in
+	 * the log the stamp assertion below would pass vacuously. */
+	CHECK_EQ(walk_log_ext(snap, &es), 0);
+	CHECK(es.sizes_r0_seen);
+	CHECK_MSG(es.sizes_r0_first_roff != off,
+		  "no pre-shift sizes record in the log (first roff 0x%x, current $DATA 0x%x)",
+		  es.sizes_r0_first_roff, off);
+	if (es.pairs_r0_seen)
+		CHECK_MSG(es.pairs_r0_first_roff != off,
+			  "no pre-shift pairs record in the log (first roff 0x%x, current $DATA 0x%x)",
+			  es.pairs_r0_first_roff, off);
+
+	/* The stamp: record 0's on-disk MR_LSN must cover every
+	 * staged record-0 sizes/pairs record, so the replay's
+	 * lsn_already_applied skips them before the offset check.
+	 * Pre-fix the MR_LSN is 0 (never stamped) and this fails. */
+	CHECK_EQ(read_mft0_lsn(snap, &mft0_lsn), 0);
+	CHECK_MSG(mft0_lsn >= es.sizes_r0_max_lsn,
+		  "record 0 MR_LSN 0x%llx does not cover the latest staged sizes record 0x%llx",
+		  (unsigned long long)mft0_lsn,
+		  (unsigned long long)es.sizes_r0_max_lsn);
+	if (es.pairs_r0_seen)
+		CHECK_MSG(mft0_lsn >= es.pairs_r0_max_lsn,
+			  "record 0 MR_LSN 0x%llx does not cover the latest staged pairs record 0x%llx",
+			  (unsigned long long)mft0_lsn,
+			  (unsigned long long)es.pairs_r0_max_lsn);
+
+	/* Sanity: the post-sync snapshot replays cleanly and the
+	 * growth file is present. (The replay early-outs on the
+	 * clean log, so this is not the proof — the stamp assertion
+	 * above is.) */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_after_mount(snap1, last), 0);
 	CHECK_EQ(run_ntfsck_clean(snap1), 0);
 
 	unlink(orig);
@@ -11734,6 +12024,7 @@ int main(void)
 	test_create_journaled();
 	test_create_journaled_spill();
 	test_create_journaled_past_mft_extent();
+	test_create_journaled_stale_roff_after_shift();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_reaper_drops_dead_index_allocation();

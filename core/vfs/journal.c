@@ -738,6 +738,38 @@ static void stamp_reparse_mft_lsn(struct ntfs_volume *vol,
 	iput(rp_vi);
 }
 
+/* Stamp MR_LSN into record 0 ($MFT's own record). A transaction that
+ * staged $MFT $DATA/$BITMAP sizes or pairs records must stamp it, or
+ * a post-commit flush + crash replays the pre-shift records onto a
+ * record whose layout has already shifted: the $ATTRIBUTE_LIST going
+ * non-resident moves $DATA (0x130 -> 0xe0 in the round-55 fixture),
+ * so the staged roff is no longer an attribute boundary and the
+ * replay's check_if_attr refuses them as inconsistent — before
+ * idempotence can help. Best-effort, as for $Reparse above: the
+ * commit already succeeded, so a stamp failure here (a map failure
+ * on a record that exists) cannot fail the operation; it leaves the
+ * same pre-fix refusal risk. The stamp is unconditional: the commit
+ * cannot cheaply know whether this transaction staged record-0
+ * records, and the value (the transaction's own last_lsn) skips
+ * exactly its own records and nothing else. */
+static void stamp_mft0_mft_lsn(struct ntfs_volume *vol, u64 last_lsn)
+{
+	struct ntfs_inode *mft_ni;
+	struct mft_record *mrec;
+
+	if (!vol || !vol->mft_ino)
+		return;
+	mft_ni = NTFS_I(vol->mft_ino);
+	mutex_lock_nested(&mft_ni->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	mrec = map_mft_record(mft_ni);
+	if (!IS_ERR(mrec)) {
+		mrec->lsn = cpu_to_le64(last_lsn);
+		mark_mft_record_dirty(mft_ni);
+		unmap_mft_record(mft_ni);
+	}
+	mutex_unlock(&mft_ni->mrec_lock);
+}
+
 int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 			       struct mft_record *mrec,
 			       struct mft_record *parent_mrec)
@@ -770,6 +802,12 @@ int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 		 * AddIndexEntryRoot inserts unconditionally, and its
 		 * skip check is this record's MR_LSN. */
 		stamp_reparse_mft_lsn(t->vol, t->reparse_mft_no, last_lsn);
+		/* Record 0 too (round 66, F26): a post-commit flush +
+		 * crash replays this transaction's $MFT sizes/pairs
+		 * records, and if the $ATTRIBUTE_LIST went non-resident
+		 * since they were staged, their roff is stale — the
+		 * replay's skip check is this record's MR_LSN. */
+		stamp_mft0_mft_lsn(t->vol, last_lsn);
 	}
 	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
@@ -1848,8 +1886,12 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	if (!t || !t->snap_ok)
 		return -ENOENT;
 	/*
-	 * Record 0's MR_LSN is not stamped by the commit (only the new
-	 * record and the parent are): the sizes/pairs records are
+	 * Record 0's MR_LSN is stamped by the commit (round 66, F26):
+	 * without it the replay refuses the pre-shift sizes/pairs
+	 * records after a record-0 layout shift (the $ATTRIBUTE_LIST
+	 * going non-resident moves $DATA, so the staged roff is no
+	 * longer an attribute boundary and check_if_attr fails before
+	 * idempotence can help). The sizes/pairs records are
 	 * idempotent (absolute sizes, whole pairs), and the replay's
 	 * apply stamps each touched record's MR_LSN itself, so a
 	 * second replay skips them. A concurrent unjournaled operation
