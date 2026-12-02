@@ -1257,9 +1257,11 @@ sweeps, new alloc 147456 (overwrite), 212992 (append), 151552
 order holds even for the two-block rewrite, whose mixed blocks go
 to new clusters. This closes the compressed-write class and §1.2
 Phase 3.
-Follow-ups, not this class: the truncate class shares the
+Follow-ups, not this class: the truncate class shared the
 flags-source shape for handler-flagged sparse files (its mapped-`$SI`
-undo would clear SPARSE from the entry after a refresh); the mkdir
+undo would clear SPARSE from the entry after a refresh) — closed by
+round 71, sweep C10 (truncate_snapshot now sources si_flags_old from
+ni->flags, commit 24200e7e9936); the mkdir
 class never stages a `$SI` flags update (see above).
 Phase 4, step 1 — periodic checkpoints, landed 2026-11-28 (commit,
 this round): the mechanism, not the flip. `ntfs_log_writer_set_
