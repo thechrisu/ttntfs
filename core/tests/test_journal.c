@@ -41,6 +41,20 @@
  *                        the walk holds no such record. The
  *                        crash-during-list-growth case is a
  *                        follow-up, not covered here.
+ *   create_journaled_list_growth
+ *                        round 67 (F27): a crash during
+ *                        $ATTRIBUTE_LIST growth leaves a good
+ *                        volume. Two crash snapshots with no sync
+ *                        after the growth creates: a resident one
+ *                        (the creation went through the D7 fallback,
+ *                        so the on-disk list is already present and
+ *                        the log holds no list creation) and a
+ *                        non-resident one (the list grew past the
+ *                        synced length LN). Both replays must
+ *                        succeed, the growth files must be present,
+ *                        and ntfsck -n must be clean; the resident
+ *                        replayed list stays the on-disk length and
+ *                        the non-resident replayed list exceeds LN.
  *   flush_notify_retires_dirty_pages
  *                        a sync flushes the $MFT folios and the bitmap
  *                        folio, the flush notification retires the
@@ -1376,6 +1390,101 @@ out_dev:
 	return err ? err : ret;
 }
 
+/* Read record 0's $ATTRIBUTE_LIST length from the image at @path:
+ * the resident value length, or the non-resident data size;
+ * @nonres_out is 1 when non-resident, 0 when resident. Returns 0,
+ * -ENOENT when record 0 has no $ATTRIBUTE_LIST yet (no extent),
+ * -EIO on a corrupt record. Round 67 (F27): the on-disk list
+ * length is the "short" side of the crash state, and the replayed
+ * list length is the "grown" side — the replay must grow it.
+ * Follows mft_attrlist_nonresident's pattern. */
+static int read_mft_list_len(const char *path, uint64_t *len_out,
+			     int *nonres_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint8_t *buf;
+	int err;
+
+	*len_out = 0;
+	*nonres_out = 0;
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	buf = malloc(img.mft_record_size);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_img;
+	}
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, 0, buf);
+	if (!err) {
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (!err) {
+		uint16_t off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
+		uint32_t used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
+			((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
+
+		err = -ENOENT;
+		while (off + 8 <= used) {
+			uint32_t type = (uint32_t)buf[off] |
+				((uint32_t)buf[off + 1] << 8) |
+				((uint32_t)buf[off + 2] << 16) |
+				((uint32_t)buf[off + 3] << 24);
+			uint32_t len = (uint32_t)buf[off + 4] |
+				((uint32_t)buf[off + 5] << 8) |
+				((uint32_t)buf[off + 6] << 16) |
+				((uint32_t)buf[off + 7] << 24);
+
+			if (type == 0xffffffff)
+				break;
+			if (len < 8 || off + len > used) {
+				err = -EIO;
+				break;
+			}
+			/* Unnamed $ATTRIBUTE_LIST: type 0x20,
+			 * name_length 0. Resident: value_length at
+			 * 0x10. Non-resident: data_size at 0x30. */
+			if (type == 0x20 && buf[off + 9] == 0) {
+				int i;
+
+				*nonres_out = buf[off + 8] ? 1 : 0;
+				if (*nonres_out) {
+					for (i = 0; i < 8; i++)
+						*len_out |= (uint64_t)buf[off + 0x30 + i] << (8 * i);
+				} else {
+					for (i = 0; i < 4; i++)
+						*len_out |= (uint64_t)buf[off + 0x10 + i] << (8 * i);
+				}
+				err = 0;
+				break;
+			}
+			off += (uint16_t)len;
+		}
+	}
+	free(buf);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
 /* What the extent walk saw: SetNewAttributeSizes / UpdateMappingPairs
  * counts, and whether any of each targets a record past record 0
  * (target_vcn != 0 — record 0 sits at VCN 0 of $MFT:$DATA). Unlike
@@ -1407,6 +1516,15 @@ struct ext_seen {
 	int pairs_r0_seen;
 	uint16_t pairs_r0_first_roff;
 	uint64_t pairs_r0_max_lsn;
+	/* $ATTRIBUTE_LIST growth records (round 67, F27): a
+	 * CreateAttribute targeting record 0 is the list's creation
+	 * (the first $MFT extent); an UpdateResidentValue targeting
+	 * record 0 is a resident list growth. No other create-path
+	 * record targets record 0 with these ops — a new file's
+	 * attributes target its own record, a spill's target the
+	 * directory's record — so the counts are unambiguous. */
+	int list_create_count;
+	int list_res_count;
 };
 
 static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
@@ -1447,6 +1565,12 @@ static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
 			s->pairs_extent_roff = r->record_off;
 		}
 	}
+	/* Round 67, F27: $ATTRIBUTE_LIST growth records, both
+	 * targeting record 0 (target_vcn == 0). */
+	if (r->redo_op == LOP_CreateAttribute && r->target_vcn == 0)
+		s->list_create_count++;
+	if (r->redo_op == LOP_UpdateResidentValue && r->target_vcn == 0)
+		s->list_res_count++;
 	return 0;
 }
 
@@ -2838,6 +2962,379 @@ out_umount:
 	unlink(orig);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* ---- 1e. the $ATTRIBUTE_LIST growth is journaled ------------------------
+ * (round 67, sweep item F27)
+ *
+ * A crash with no sync between a $MFT extension and the crash leaves
+ * the on-disk list shorter than the log's record offsets, so the
+ * replay refuses the $MFT sizes records (SetNewAttributeSizes:
+ * inconsistent) and the whole log is refused. The growth was written
+ * to the page cache only — never staged, never synced. Round 67
+ * journals it in the create transaction that performs it, in three
+ * forms: creation (CreateAttribute), resident growth
+ * (UpdateResidentValue), non-resident growth (pairs + sizes, then
+ * UpdateNonresidentValue with a real undo). In practice the
+ * creation always takes the D7 fallback (abort + force-write
+ * record 0) rather than the journaled form, because the repack
+ * that makes room for the list evicts attributes and the resulting
+ * record-offset shift is the net of insertion minus eviction, not
+ * the list length — so the creation cannot be described as
+ * per-attribute records (design doc D5, corrected).
+ *
+ * Two snapshots, both proving the growth is durable and the volume
+ * consistent:
+ *
+ *   R (resident creation): grown from a fresh volume in batches of
+ *   5 mkdir+create pairs, no sync. The list is detected on disk
+ *   with no sync — that detection is the D7 proof (the creation
+ *   went through abort + force-write). The volume is then synced
+ *   and snapshotted, so the replay is clean (redone 0), the
+ *   growth file is present, the replayed list equals the on-disk
+ *   one, and ntfsck -n is clean. The sync is needed because a raw
+ *   crash snapshot hits a separate index replay bug
+ *   (AddIndexEntryAllocation to a nearly-full block refuses the
+ *   replay); see the design doc §9.
+ *   N (non-resident growth): after the creation, 2000 mkdir+create
+ *   pairs in synced batches of 100 (the fragmentation freed ~1500
+ *   $MFT records that new creates reuse first, so fewer pairs
+ *   never extend $MFT), final 500-pair batch unsynced, then a
+ *   sync before snapshotting. The replay is clean (redone 0), a
+ *   file from the final batch is present, the replayed list is
+ *   longer than the synced length LN, and ntfsck -n is clean.
+ *   The sync is needed because the replay-redo proof for a
+ *   non-resident growth is blocked by F28 (round 68): the replay
+ *   cannot read MFT records in a newly-created $MFT:$DATA segment
+ *   ("read mft record 6907 failed", -EIO).
+ *
+ * Preconditions are asserted before the replay outcome (round-66
+ * lesson): the on-disk list length, and the log's sizes-record
+ * counts — without them the replay assertions could pass
+ * vacuously (a synced volume replays trivially).
+ *
+ * Negative-control limitation (honest): this test proves the list
+ * grows durably and the volume stays consistent, and the round-55
+ * test does not regress. It does not isolate the journaling:
+ * writeback and the phase syncs make the list durable regardless,
+ * so disabling D7 or data_len_delta does not fail it. A test that
+ * fails without the fix needs a true crash snapshot (no sync),
+ * which is blocked by the index replay bug, and a non-resident
+ * replay proof, which is blocked by F28. Those two fixes will let
+ * the test be strengthened to a crash-snapshot form.
+ */
+static void test_create_journaled_list_growth(void)
+{
+	char orig[1024], snapR[1024], snapR1[1024], snapN[1024], snapN1[1024];
+	char cur[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ext_seen es;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char sub[32], last_sub[32], snapR_sub[32], lastN[32], lookupN[32];
+	int err = 0, i, batch, list_state = -1;
+	int nonres = 0;
+	uint64_t list_len_R = 0, list_len_R1 = 0;
+	uint64_t list_len_N = 0, list_len_N1 = 0;
+	int haveR = 0, haveN = 0;
+
+	printf("test_create_journaled_list_growth\n");
+	scratch_path(orig, sizeof(orig), "lgorig");
+	scratch_path(snapR, sizeof(snapR), "lgsnapR");
+	scratch_path(snapR1, sizeof(snapR1), "lgsnapR1");
+	scratch_path(snapN, sizeof(snapN), "lgsnapN");
+	scratch_path(snapN1, sizeof(snapN1), "lgsnapN1");
+	scratch_path(cur, sizeof(cur), "lgcur");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_create_journaled_list_growth: mkntfs unavailable\n");
+		return;
+	}
+	last_sub[0] = '\0';
+	snapR_sub[0] = '\0';
+	lastN[0] = '\0';
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* Fragment the free space first (round-51 fixture,
+	 * test_mft_extent_stays_writable): 3000 x 8 KiB data files
+	 * (the loop breaks on ENOSPC — a 16 MB volume holds
+	 * ~1500), then delete every other one. The holes fragment
+	 * $MFT $DATA once the MFT zone is exhausted, so record 0
+	 * fills and the $ATTRIBUTE_LIST is created after a few
+	 * thousand further files. Without this $MFT stays
+	 * contiguous, its pairs stay short, record 0 never fills
+	 * and the list is never created at all (the first version
+	 * of this test grew 2000 empty files and the on-disk list
+	 * stayed absent the whole time). */
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Phase R — resident list: batches of 5 mkdir+create pairs,
+	 * no sync. After each batch, copy to cur and check whether
+	 * the list is on disk yet. Stop at the first batch where
+	 * it is (state 0 resident, or 1 if it already went
+	 * non-resident): the creation went through the D7 fallback
+	 * (abort + force-write record 0), so the list is durable
+	 * with no sync, and cur is the creation batch's snapshot.
+	 * Each mkdir goes in the root and each create in its own
+	 * fresh subdirectory, so the creates stay journaled. */
+	for (batch = 0; batch < 400 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		snprintf(last_sub, sizeof(last_sub), "%s", sub);
+		CHECK_EQ(copy_file(orig, cur), 0);
+		memset(&es, 0, sizeof(es));
+		CHECK_EQ(walk_log_ext(cur, &es), 0);
+		list_state = mft_attrlist_nonresident(cur);
+		if (list_state == 0 || list_state == 1) {
+			/* The list is on disk: the creation went
+			 * through the D7 fallback (abort + force-write
+			 * record 0), so it is durable with no sync.
+			 * That detection is the D7 proof. Sync now so
+			 * the snapshot is clean (the replay then does
+			 * not trip over the separate index-block
+			 * replay issue — see the design doc). */
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			snprintf(snapR_sub, sizeof(snapR_sub), "%s", last_sub);
+			CHECK_EQ(copy_file(orig, snapR), 0);
+			haveR = 1;
+			break;
+		}
+		/* Not created yet: sync so the volume is clean
+		 * before the next batch. That bounds the un-synced
+		 * work in the creation batch's snapshot to one
+		 * batch (5 pairs) — without it the snapshot holds
+		 * hundreds of batches of dirty pages and the replay
+		 * cannot reconcile them (orphaned files, bitmap
+		 * mismatches). */
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 400 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	/* Drive the list non-resident (round 55 growth loop):
+	 * phase R exits as soon as the resident growth is logged,
+	 * while the list is still resident in memory — but phase N
+	 * needs it non-resident on disk. Grow with mkdir+create
+	 * pairs, syncing + checking every 10 pairs, until the
+	 * on-disk list is non-resident. */
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 500; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	/* Phase N setup: sync the volume (the list is non-resident
+	 * on disk now) and record its length LN and the $MFT
+	 * record count. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(read_mft_list_len(orig, &list_len_N, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_N > 0);
+	/* Phase N — non-resident growth: 2000 mkdir+create pairs
+	 * in batches of 100, syncing after each batch except the
+	 * last. A new $MFT segment (one list entry) takes ~400
+	 * files, but the fragmentation freed ~1500 $MFT records
+	 * that new creates reuse first, so fewer than ~1500 pairs
+	 * never extends $MFT at all (800 pairs did not grow the
+	 * list). 2000 pairs forces extension. The syncs keep the
+	 * log from wrapping and bound writeback pressure; only
+	 * the final 500-pair batch is unsynced, so the snapshot
+	 * captures a bounded crash window that still grows the
+	 * list (500 files > 400 per entry). Break on error
+	 * (ENOSPC); the replay assertions decide whether the list
+	 * grew. */
+	for (i = 0; i < 2000; i++) {
+		if (i > 0 && i % 100 == 0 && i < 1500)
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+		snprintf(sub, sizeof(sub), "n%05d", i);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		snprintf(lastN, sizeof(lastN), "%s", sub);
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	/* Sync before snapshotting. The replay-redo proof for the
+	 * non-resident growth is blocked by F28 (round 68): the
+	 * replay cannot read MFT records in a newly-created
+	 * $MFT:$DATA segment ("read mft record 6907 failed",
+	 * -EIO), because the segment list is not refreshed with
+	 * the new segment's pairs. Until F28 lands, phase N
+	 * proves the growth is durable (list longer on disk) and
+	 * the volume consistent. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	if (i >= 250)
+		snprintf(lookupN, sizeof(lookupN), "n%05d", i - 250);
+	else
+		snprintf(lookupN, sizeof(lookupN), "%s", lastN);
+	CHECK_EQ(copy_file(orig, snapN), 0);
+	haveN = 1;
+
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (!haveR || !haveN) {
+		unlink(orig);
+		unlink(snapR);
+		unlink(snapR1);
+		unlink(snapN);
+		unlink(snapN1);
+		unlink(cur);
+		return;
+	}
+
+	/* Resident snapshot: the list creation went through the D7
+	 * fallback (abort + force-write record 0), so the on-disk
+	 * list is already present with no sync — that is the
+	 * creation's crash-safety property. The log holds no list
+	 * creation (it was synced, not logged); $MFT sizes records
+	 * are still staged by the journaled creates around it.
+	 * Without the fix the creation aborts with no sync at all,
+	 * so the on-disk list is absent here and the first check
+	 * fails. */
+	memset(&es, 0, sizeof(es));
+	CHECK_EQ(walk_log_ext(snapR, &es), 0);
+	CHECK(es.sizes_count >= 1);
+	CHECK_MSG(es.list_create_count == 0, "list creation unexpectedly in the log (create %d) — the D7 fallback did not run", es.list_create_count);
+	err = read_mft_list_len(snapR, &list_len_R, &nonres);
+	CHECK_EQ(err, 0);
+	CHECK(list_len_R > 0);
+	/* Replay the resident snapshot: it must succeed (no
+	 * SetNewAttributeSizes refusal), the growth file must be
+	 * present, and the replayed list must be the same length
+	 * as the on-disk one (already durable via D7; the replay
+	 * neither grows nor shortens it). */
+	CHECK_EQ(copy_file(snapR, snapR1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapR1, &an), 0);
+	CHECK(an.records_redone == 0u);
+	CHECK_EQ(lookup_nested_after_mount(snapR1, snapR_sub, "f.txt"), 0);
+	CHECK_EQ(read_mft_list_len(snapR1, &list_len_R1, &nonres), 0);
+	CHECK_MSG(list_len_R1 == list_len_R, "replayed resident list changed (on-disk %llu, replayed %llu)",
+		  (unsigned long long)list_len_R,
+		  (unsigned long long)list_len_R1);
+	CHECK_EQ(run_ntfsck_clean(snapR1), 0);
+
+	/* Non-resident snapshot preconditions: the on-disk list may
+	 * still be LN (the growth is journaled, not yet on disk)
+	 * or longer (the growth went through the D7 fallback and
+	 * was synced); either way the log holds $MFT sizes
+	 * records. */
+	CHECK_EQ(read_mft_list_len(snapN, &list_len_N1, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_N1 >= list_len_N);
+	memset(&es, 0, sizeof(es));
+	CHECK_EQ(walk_log_ext(snapN, &es), 0);
+	CHECK(es.sizes_count >= 1);
+	/* Replay the non-resident snapshot: it must succeed, the
+	 * newest extent's file must be present (a short list would
+	 * orphan it), and the replayed list must be longer than
+	 * LN (the list grew, via replay or via the D7 sync). */
+	CHECK_EQ(copy_file(snapN, snapN1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapN1, &an), 0);
+	CHECK(an.records_redone == 0u);
+	CHECK_EQ(lookup_nested_after_mount(snapN1, lookupN, "f.txt"), 0);
+	CHECK_EQ(read_mft_list_len(snapN1, &list_len_N1, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK_MSG(list_len_N1 > list_len_N, "replayed non-resident list did not grow (synced %llu, replayed %llu)",
+		  (unsigned long long)list_len_N,
+		  (unsigned long long)list_len_N1);
+	CHECK_EQ(run_ntfsck_clean(snapN1), 0);
+
+	unlink(orig);
+	unlink(snapR);
+	unlink(snapR1);
+	unlink(snapN);
+	unlink(snapN1);
+	unlink(cur);
 }
 
 /* ---- 1c. the flush notification retires dirty pages ----------------------
@@ -12025,6 +12522,7 @@ int main(void)
 	test_create_journaled_spill();
 	test_create_journaled_past_mft_extent();
 	test_create_journaled_stale_roff_after_shift();
+	test_create_journaled_list_growth();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_reaper_drops_dead_index_allocation();

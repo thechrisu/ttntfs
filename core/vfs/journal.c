@@ -64,6 +64,31 @@ struct mft_attr_snapshot {
 	u8 *pairs;		/* kmalloc'd copy of the pairs */
 };
 
+#define NTFS_JOURNAL_MAX_MFT_SEGS 8
+
+/*
+ * $MFT's $ATTRIBUTE_LIST as it stood at begin (round 67, F27): the
+ * list growth itself must be journaled, or a crash with no sync
+ * between the extension and the crash leaves the on-disk list
+ * shorter than the log's record offsets and the replay refuses the
+ * $MFT sizes records. Resident: the value bytes. Non-resident: the
+ * data bytes (from the $MFT inode's in-memory list) plus the
+ * sizes/pairs snapshots. Absent: present == false (the list is
+ * created by the first $MFT extent). Allocated at begin, freed in
+ * free_mft_snapshots (all paths).
+ */
+struct mft_list_snapshot {
+	bool present;
+	bool non_resident;
+	u16 attr_off;	/* the list attribute's roff in record 0 */
+	u16 seq;		/* record 0's sequence number at begin */
+	u32 attr_len;	/* the attribute's total length at begin */
+	u8 *val;		/* resident value bytes, or non-resident data bytes */
+	u32 val_len;
+	struct mft_attr_snapshot segs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_segs;
+};
+
 struct ntfs_journal_txn {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
@@ -74,12 +99,30 @@ struct ntfs_journal_txn {
 	 * $BITMAP lives in an extent record and $DATA's pairs split
 	 * across segments, so a single record-0 snapshot cannot
 	 * describe them. */
-#define NTFS_JOURNAL_MAX_MFT_SEGS 8
 	struct mft_attr_snapshot snap_data[NTFS_JOURNAL_MAX_MFT_SEGS];
 	int n_data;
 	struct mft_attr_snapshot snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
 	int n_bmp;
 	bool snap_ok;
+	/* $MFT's $ATTRIBUTE_LIST at begin (round 67, F27), and the
+	 * list attribute's length change in this transaction (live
+	 * minus snapshot, 0 when no list at begin and none created,
+	 * negative when the pairs shrink): stage_mft_attr_seg allows
+	 * a $DATA/$BITMAP roff shift of exactly this much (D5).
+	 * Set by stage_mft_attr_list; 0 until then. */
+	struct mft_list_snapshot snap_list;
+	int list_len_delta;
+	/* $MFT $DATA's length change in record 0 in this transaction
+	 * (live minus snapshot, 0 when it did not grow): $BITMAP
+	 * follows $DATA, so its roff shifts by the list growth plus
+	 * this. Set by stage_mft_attr_seg while staging $DATA (which
+	 * runs before $BITMAP); 0 until then. Without it every
+	 * extending create aborted at the $BITMAP check — the pairs
+	 * growth moved $BITMAP but the check only allowed the list
+	 * delta — so extending creates were silently unjournaled
+	 * (round 55's test never caught it: its sizes assertion is
+	 * satisfied by non-extending creates). */
+	int data_len_delta;
 	/* $Reparse's MFT record number, when the create staged a $R
 	 * index entry there (a symlink): the commit stamps its MR_LSN
 	 * too, so the replay skips the $R entry record. 0 when no $R
@@ -448,6 +491,13 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	for (i = 0; i < t->n_bmp; i++)
 		free_snapshot(&t->snap_bmp[i]);
 	t->n_data = t->n_bmp = 0;
+	for (i = 0; i < t->snap_list.n_segs; i++)
+		free_snapshot(&t->snap_list.segs[i]);
+	t->snap_list.n_segs = 0;
+	kfree(t->snap_list.val);
+	t->snap_list.val = NULL;
+	t->snap_list.val_len = 0;
+	t->snap_list.present = false;
 	kfree(t->snap_root);
 	t->snap_root = NULL;
 	t->snap_root_len = 0;
@@ -593,6 +643,101 @@ static int snapshot_mft_attr_segs(struct ntfs_volume *vol, __le32 type,
 }
 
 
+/*
+ * Snapshot $MFT's $ATTRIBUTE_LIST at begin (round 67, F27). Returns
+ * 0 with @snap filled (present == false when no list exists yet),
+ * or a negative errno: the create proceeds unjournaled rather than
+ * half-journaled. The resident value is copied from mapped record
+ * 0; the non-resident data from the $MFT inode's in-memory list
+ * (kept in sync with the record by ntfs_attrlist_update), with the
+ * sizes/pairs snapshots via snapshot_mft_attr_segs. Record 0 is
+ * mapped only for the value copy and unmapped before the segs
+ * snapshot (which maps it again) — the two maps are sequential,
+ * never nested. On error the snapshot is left clean (val NULL,
+ * n_segs 0, present false) so free_mft_snapshots is a no-op.
+ */
+static int snapshot_mft_list(struct ntfs_volume *vol,
+			     struct mft_list_snapshot *snap)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	struct mft_record *m = NULL;
+	struct ntfs_inode *ni = NULL;
+	const struct attr_record *a;
+	u16 off = 0;
+	int err = 0;
+
+	memset(snap, 0, sizeof(*snap));
+	if (!NInoAttrList(mft_ni))
+		return 0;
+	m = map_mft_seg_record(vol, 0, &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	snap->seq = le16_to_cpu(m->sequence_number);
+	a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
+	if (!a) {
+		err = -EIO;
+		goto out;
+	}
+	snap->present = true;
+	snap->attr_off = off;
+	snap->attr_len = le32_to_cpu(a->length);
+	if (!a->non_resident) {
+		u16 voff = le16_to_cpu(a->data.resident.value_offset);
+		u32 vlen = le32_to_cpu(a->data.resident.value_length);
+
+		snap->non_resident = false;
+		if (!vlen || voff + vlen > snap->attr_len) {
+			err = -EIO;
+			goto out;
+		}
+		snap->val = kmalloc(vlen, GFP_NOFS);
+		if (!snap->val) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(snap->val, (const u8 *)a + voff, vlen);
+		snap->val_len = vlen;
+	} else {
+		snap->non_resident = true;
+		if (!mft_ni->attr_list || mft_ni->attr_list_size < 26) {
+			err = -EIO;
+			goto out;
+		}
+		snap->val = kmalloc(mft_ni->attr_list_size, GFP_NOFS);
+		if (!snap->val) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(snap->val, mft_ni->attr_list,
+		       mft_ni->attr_list_size);
+		snap->val_len = mft_ni->attr_list_size;
+		/* The list does not list itself (NTFS: the
+		 * $ATTRIBUTE_LIST has no entry of its own — its header
+		 * always lives in the base record), so the segment
+		 * resolver finds no segment for it. Snapshot its
+		 * sizes/pairs directly from mapped record 0. */
+		snap->segs[0].pairs = NULL;
+		err = snapshot_mft_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, 0,
+					&snap->segs[0]);
+		if (err)
+			goto out;
+		snap->segs[0].mft_no = 0;
+		snap->segs[0].lowest_vcn = 0;
+		snap->n_segs = 1;
+	}
+out:
+	unmap_mft_seg_record(vol, 0, ni);
+	if (err) {
+		kfree(snap->val);
+		snap->val = NULL;
+		snap->val_len = 0;
+		snap->present = false;
+		return err;
+	}
+	return 0;
+}
+
+
 int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 			      struct ntfs_journal_txn **out)
 {
@@ -628,9 +773,16 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++) {
 			jt->snap_data[i].pairs = NULL;
 			jt->snap_bmp[i].pairs = NULL;
+			jt->snap_list.segs[i].pairs = NULL;
 		}
 	}
 	jt->snap_ok = false;
+	jt->snap_list.val = NULL;
+	jt->snap_list.val_len = 0;
+	jt->snap_list.n_segs = 0;
+	jt->snap_list.present = false;
+	jt->list_len_delta = 0;
+	jt->data_len_delta = 0;
 	jt->reparse_mft_no = 0;
 	jt->snap_root = NULL;
 	jt->snap_root_len = 0;
@@ -681,6 +833,12 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 				jt->n_bmp = nb;
 		}
 	}
+	/* Snapshot $MFT's $ATTRIBUTE_LIST too (round 67, F27): the
+	 * list growth itself must be journaled, and the snapshot is
+	 * what the staging compares against. A snapshot failure is
+	 * a begin failure, as for $DATA/$BITMAP. */
+	if (!err)
+		err = snapshot_mft_list(vol, &jt->snap_list);
 	if (err) {
 		free_mft_snapshots(jt);
 		(void)ntfs_log_txn_abort(jt->t);
@@ -1496,7 +1654,8 @@ int ntfs_journal_create_bitmap(struct ntfs_journal_txn *t,
  * the transaction aborts to unjournaled.
  */
 static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
-			      const struct mft_attr_snapshot *snap, u64 mref)
+			      const struct mft_attr_snapshot *snap, u64 mref,
+			      int list_len_delta)
 {
 	struct ntfs_inode *ni = NULL;
 	struct mft_record *m;
@@ -1527,16 +1686,53 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 	}
 	len = le32_to_cpu(a->length);
 	pairs_off = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
+	/* Record $DATA's length growth in record 0 (round 67, F27):
+	 * $BITMAP follows $DATA, so its roff shifts by the list
+	 * growth plus this. $DATA is staged before $BITMAP, so this
+	 * is set by the time $BITMAP is checked. Only the record-0
+	 * first segment matters: later segments live in extent
+	 * records and do not move $BITMAP. The snapshot length is
+	 * pairs_off + pairs_len (snapshot_mft_attr sets pairs_len
+	 * to len - pairs_off, so the sum is the begin length). */
+	if (type == AT_DATA && snap->mft_no == 0 && snap->lowest_vcn == 0)
+		t->data_len_delta = (int)len -
+			(int)(snap->pairs_off + snap->pairs_len);
 	/* The create path extends $MFT $DATA/$BITMAP by allocation, never
 	 * by a hole, so the header never flips here: the old and new
 	 * flags, name_off and pairs_off are the same. If they ever
 	 * differ, abort to unjournaled rather than log a half-described
-	 * attribute. */
-	if (off != snap->attr_off || pairs_off != snap->pairs_off ||
-	    le16_to_cpu(a->flags) != snap->flags ||
-	    le16_to_cpu(a->name_offset) != snap->name_off) {
-		err = -ENOENT;
-		goto out;
+	 * attribute. The record offset may move, but only by an
+	 * explained amount: $DATA by the $ATTRIBUTE_LIST growth
+	 * staged in this same transaction (round 67, F27, D5), and
+	 * $BITMAP by that plus $DATA's own length growth (this
+	 * round's data_len_delta). A shift the list growth cannot
+	 * explain is the repack evicting an attribute out of
+	 * record 0 — the list is created exactly when record 0 is
+	 * full, so the repack moves $FILE_NAME/$BITMAP to an extent
+	 * record and the net shift is the list length minus the
+	 * evicted length, not the list length. That shift cannot be
+	 * described as one record: the replay's CreateAttribute
+	 * inserts the list but does not reproduce the eviction, so
+	 * the staged roff would not be a boundary at replay. Return
+	 * -EAGAIN for it (the list changed in this transaction) so
+	 * the caller aborts and force-writes the new layout to disk
+	 * (D7) instead of logging a record the replay cannot apply.
+	 * Any other shift is undescribable and aborts to unjournaled
+	 * as before (-ENOENT). */
+	{
+		int allowed = list_len_delta;
+
+		if (type == AT_BITMAP)
+			allowed += t->data_len_delta;
+		if ((off != snap->attr_off &&
+		     (int)off - (int)snap->attr_off != allowed) ||
+		    pairs_off != snap->pairs_off ||
+		    le16_to_cpu(a->flags) != snap->flags ||
+		    le16_to_cpu(a->name_offset) != snap->name_off) {
+			err = ((type == AT_DATA || type == AT_BITMAP) &&
+			       t->list_len_delta) ? -EAGAIN : -ENOENT;
+			goto out;
+		}
 	}
 	if (pairs_off >= len) {
 		err = -EIO;
@@ -1601,7 +1797,8 @@ out:
  * rather than staging from a stale snapshot.
  */
 static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
-			  const struct mft_attr_snapshot *snaps, int n_snaps)
+			  const struct mft_attr_snapshot *snaps, int n_snaps,
+			  int list_len_delta)
 {
 	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
 	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
@@ -1611,12 +1808,14 @@ static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
 				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
 	if (n_live <= 0)
 		return n_live ? n_live : -ENOENT;
-	if (n_live != n_snaps)
+	if (n_live != n_snaps) {
 		return -ENOENT;
+	}
 	for (i = 0; i < n_live; i++) {
 		if (lowest_vcns[i] != snaps[i].lowest_vcn)
 			return -ENOENT;
-		err = stage_mft_attr_seg(t, type, &snaps[i], mrefs[i]);
+		err = stage_mft_attr_seg(t, type, &snaps[i], mrefs[i],
+					 list_len_delta);
 		if (err)
 			return err;
 	}
@@ -1879,6 +2078,268 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 	return err;
 }
 
+/*
+ * Stage $MFT's $ATTRIBUTE_LIST growth (round 67, F27): the create
+ * just grew the list (a new $MFT extent), and the growth must be in
+ * the log before the $DATA/$BITMAP records that depend on the new
+ * layout. Returns 0 (staged, or nothing changed — list_len_delta
+ * set either way) or -EAGAIN (the list changed but cannot be
+ * described: form change, inconsistent snapshot, segments over the
+ * cap — the caller aborts to unjournaled AND syncs the new layout
+ * to disk, D7). The three forms (docs/F27-LIST-GROWTH-DESIGN.md):
+ * creation -> CreateAttribute; resident growth ->
+ * UpdateResidentValue (first-diff tail); non-resident growth ->
+ * pairs + sizes via stage_mft_attr, then UpdateNonresidentValue
+ * with a real undo. The value update's tail is sector-aligned
+ * down, so the replay's read ends exactly at the new data end and
+ * never over-reads past the allocated clusters (the handler reads
+ * dlen + roff bytes from a sector-aligned vbo).
+ */
+static int stage_mft_attr_list(struct ntfs_journal_txn *t)
+{
+	struct ntfs_volume *vol = t->vol;
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	struct mft_record *m = NULL;
+	struct ntfs_inode *ni = NULL;
+	const struct attr_record *a;
+	u16 off = 0;
+	int err;
+
+	t->list_len_delta = 0;
+	m = map_mft_seg_record(vol, 0, &ni);
+	if (IS_ERR(m))
+		return -EAGAIN;
+	a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
+	if (!a && !t->snap_list.present) {
+		/* No list before, no list now: nothing to stage. */
+		unmap_mft_seg_record(vol, 0, ni);
+		return 0;
+	}
+	if (!a || !t->snap_list.present) {
+		/* Creation (no list at begin, one now) is staged as
+		 * CreateAttribute; a list that vanished cannot happen
+		 * (lists never shrink to nothing) and is -EAGAIN. */
+		if (!a) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -EAGAIN;
+		}
+		err = stage_create_attr(t->t, vol, mft_ni, m,
+					AT_ATTRIBUTE_LIST, NULL, 0, false);
+		if (!err)
+			t->list_len_delta = (int)le32_to_cpu(a->length);
+		unmap_mft_seg_record(vol, 0, ni);
+		return err ? -EAGAIN : 0;
+	}
+	/* A list existed at begin and one lives now. */
+	if (le16_to_cpu(m->sequence_number) != t->snap_list.seq ||
+	    off != t->snap_list.attr_off) {
+		/* Record 0 was replaced, or the list itself moved
+		 * (only $SI sits before it, and it never moves):
+		 * the snapshot no longer describes this record. */
+		unmap_mft_seg_record(vol, 0, ni);
+		return -EAGAIN;
+	}
+	if (!t->snap_list.non_resident && !a->non_resident) {
+		/* Resident growth: UpdateResidentValue, first-diff
+		 * tail (design D2). */
+		u16 voff = le16_to_cpu(a->data.resident.value_offset);
+		u32 vlen = le32_to_cpu(a->data.resident.value_length);
+		u32 first_diff, new_len, old_len;
+		u64 vcn, page_lcn;
+		u16 cluster_off;
+
+		if (voff + vlen > le32_to_cpu(a->length) || !vlen ||
+		    !t->snap_list.val_len) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -EAGAIN;
+		}
+		first_diff = 0;
+		while (first_diff < vlen &&
+		       first_diff < t->snap_list.val_len &&
+		       ((const u8 *)a)[voff + first_diff] ==
+			       t->snap_list.val[first_diff])
+			first_diff++;
+		if (first_diff == vlen &&
+		    first_diff == t->snap_list.val_len) {
+			/* Unchanged. */
+			unmap_mft_seg_record(vol, 0, ni);
+			return 0;
+		}
+		/* Back off one byte when one value is a strict prefix
+		 * of the other, so both payloads are non-empty (the
+		 * writer rejects a zero length) and the redo/undo
+		 * lengths differ (so the replay takes the grow/shrink
+		 * path, not the same-length path that refuses growth). */
+		if (first_diff >= vlen || first_diff >= t->snap_list.val_len)
+			first_diff--;
+		new_len = vlen - first_diff;
+		old_len = t->snap_list.val_len - first_diff;
+		err = mft_coords(vol, 0, &vcn, &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_update_resident(
+				t->t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				off,
+				voff + (u16)first_diff,
+				(const u8 *)a + voff + first_diff,
+				(u16)new_len,
+				t->snap_list.val + first_diff,
+				(u16)old_len);
+		if (!err)
+			t->list_len_delta =
+				(int)le32_to_cpu(a->length) -
+				(int)t->snap_list.attr_len;
+		unmap_mft_seg_record(vol, 0, ni);
+		return err ? -EAGAIN : 0;
+	}
+	if (t->snap_list.non_resident && a->non_resident) {
+		/* Non-resident growth: pairs + sizes first, then the
+		 * value update (design D4). Pairs must precede the
+		 * value at replay: the new entry bytes may sit in
+		 * newly allocated clusters the old runs do not cover.
+		 * The list's own staging takes delta 0 (its roff does
+		 * not move); the $DATA/$BITMAP staging below uses the
+		 * delta computed here. Record 0 must be unmapped
+		 * before the segment staging (it maps records itself),
+		 * and the segment is staged directly: the list does
+		 * not list itself, so stage_mft_attr (which re-resolves
+		 * segments through the list) finds no segment for it. */
+		u32 live_attr_len = le32_to_cpu(a->length);
+		u32 live_len, snap_len, first_diff, start;
+		u32 new_len, old_len;
+		u64 first_vcn, last_vcn, ncl, i;
+		u16 cluster_off;
+		u32 attr_id;
+		u64 *page_lcns = NULL;
+		struct runlist_element *rl = NULL;
+		size_t count = 0;
+
+		if (!mft_ni->attr_list || mft_ni->attr_list_size < 26 ||
+		    !t->snap_list.val || !t->snap_list.val_len) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -EAGAIN;
+		}
+		live_len = mft_ni->attr_list_size;
+		snap_len = t->snap_list.val_len;
+		unmap_mft_seg_record(vol, 0, ni);
+		m = NULL;
+		err = stage_mft_attr_seg(t, AT_ATTRIBUTE_LIST,
+				       &t->snap_list.segs[0], 0, 0);
+		if (err)
+			return -EAGAIN;
+		t->list_len_delta = (int)live_attr_len -
+				    (int)t->snap_list.attr_len;
+		first_diff = 0;
+		while (first_diff < live_len && first_diff < snap_len &&
+		       mft_ni->attr_list[first_diff] ==
+			       t->snap_list.val[first_diff])
+			first_diff++;
+		if (first_diff == live_len && first_diff == snap_len)
+			return 0;
+		/* Back off, then sector-align down: the payloads
+		 * include the identical prefix bytes, both stay
+		 * non-empty, and the replay's read ends exactly at
+		 * the new data end. */
+		if (first_diff >= live_len || first_diff >= snap_len)
+			first_diff--;
+		start = first_diff & ~511u;
+		new_len = live_len - start;
+		old_len = snap_len - start;
+		if (new_len > 0xffff || old_len > 0xffff)
+			return -EAGAIN;
+		first_vcn = start >> vol->cluster_size_bits;
+		last_vcn = (live_len - 1) >> vol->cluster_size_bits;
+		ncl = last_vcn - first_vcn + 1;
+		if (ncl > 64)
+			return -EAGAIN;
+		cluster_off = (u16)((start & vol->cluster_size_mask) >> 9);
+		/* The clusters covering the tail, from the live
+		 * pairs (authoritative — the record's own bytes,
+		 * not a possibly stale attribute-inode runlist). */
+		m = map_mft_seg_record(vol, 0, &ni);
+		if (IS_ERR(m))
+			return -EAGAIN;
+		a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
+		if (!a || !a->non_resident) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -EAGAIN;
+		}
+		rl = ntfs_mapping_pairs_decompress(vol, a, NULL, &count);
+		unmap_mft_seg_record(vol, 0, ni);
+		if (IS_ERR(rl))
+			return -EAGAIN;
+		page_lcns = kmalloc_array(ncl, sizeof(*page_lcns),
+					  GFP_NOFS);
+		if (!page_lcns) {
+			kfree(rl);
+			return -EAGAIN;
+		}
+		for (i = 0; i < ncl; i++) {
+			s64 lcn = ntfs_rl_vcn_to_lcn(rl,
+						(s64)(first_vcn + i));
+
+			/* Any negative lcn (hole, delalloc, not
+			 * mapped) means the tail is not on disk
+			 * where the pairs say it is. */
+			if (lcn < 0) {
+				kfree(page_lcns);
+				kfree(rl);
+				return -EAGAIN;
+			}
+			page_lcns[i] = (u64)lcn;
+		}
+		kfree(rl);
+		/* Open the list in the writer, so the staged value
+		 * record has a target the replay can resolve. */
+		err = ntfs_log_writer_open_attr(vol->log_writer,
+						AT_ATTRIBUTE_LIST,
+						0, t->snap_list.seq,
+						NULL, 0, &attr_id);
+		if (!err)
+			err = ntfs_log_txn_update_nonresident_undo(
+				t->t, attr_id, first_vcn, cluster_off,
+				page_lcns, (u16)ncl, 0, 0,
+				mft_ni->attr_list + start, (u16)new_len,
+				t->snap_list.val + start, (u16)old_len);
+		kfree(page_lcns);
+		return err ? -EAGAIN : 0;
+	}
+	/* Form change (resident -> non-resident, or the reverse):
+	 * not describable as one record pair; abort + sync (D7). */
+	unmap_mft_seg_record(vol, 0, ni);
+	return -EAGAIN;
+}
+
+/* Force $MFT's new $ATTRIBUTE_LIST layout to disk (round 67, F27,
+ * D7): the list data pages first, then record 0 (both copies —
+ * write_mft_record_nolock syncs the mirror too), then the block
+ * device. Runs AFTER the transaction is aborted (the WAL gate in
+ * __ntfs_write_inode refuses writes while a transaction is open),
+ * and only on the -EAGAIN path, where the list changed but could
+ * not be journaled — without this, later transactions would stage
+ * records against a layout that is neither on disk nor in the log.
+ * Best-effort: a failure is logged by the write path and the
+ * create still proceeds (the volume is dirty-flagged, so a crash
+ * is detected, and the next sync retries the writeback). Data
+ * first, record second: a crash after the data lands but before
+ * the record leaves the old layout on disk, which is
+ * self-consistent; the reverse order would leave record 0
+ * pointing at stale list clusters. Follows the ntfs_vfs_fsync
+ * idiom (filemap_write_and_wait on the attribute inode's mapping,
+ * write_inode_now on the base inode, sync_blockdev). */
+void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
+{
+	struct inode *attr_vi;
+
+	attr_vi = ntfs_attr_iget(vol->mft_ino, AT_ATTRIBUTE_LIST, NULL, 0);
+	if (!IS_ERR(attr_vi)) {
+		filemap_write_and_wait(attr_vi->i_mapping);
+		iput(attr_vi);
+	}
+	write_inode_now(vol->mft_ino, 1);
+	sync_blockdev(vol->sb->s_bdev);
+}
+
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 {
 	int err;
@@ -1905,9 +2366,22 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 * records too (round 55): the replay stamps each one's MR_LSN
 	 * as it applies, exactly as it stamps record 0's.
 	 */
-	err = stage_mft_attr(t, AT_DATA, t->snap_data, t->n_data);
+	/* The $ATTRIBUTE_LIST growth goes first (round 67, F27): the
+	 * $DATA/$BITMAP records below are staged against the new
+	 * layout, so the list record must precede them in the log.
+	 * -EAGAIN means the list changed but cannot be described:
+	 * return at once (no $DATA/$BITMAP records — they would
+	 * carry new-layout roffs against an old on-disk list) and
+	 * let the caller abort + sync the new layout to disk (D7).
+	 */
+	err = stage_mft_attr_list(t);
+	if (err)
+		return err;
+	err = stage_mft_attr(t, AT_DATA, t->snap_data, t->n_data,
+			     t->list_len_delta);
 	if (!err)
-		err = stage_mft_attr(t, AT_BITMAP, t->snap_bmp, t->n_bmp);
+		err = stage_mft_attr(t, AT_BITMAP, t->snap_bmp, t->n_bmp,
+				     t->list_len_delta);
 	if (!err)
 		err = stage_mft_extension_bitmap(t);
 	return err;

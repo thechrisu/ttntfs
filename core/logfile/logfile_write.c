@@ -1514,7 +1514,6 @@ static int txn_build_crec(uint16_t redo_op, uint16_t undo_op,
 static int txn_stage(ntfs_log_txn_t *t, const uint8_t *rec, uint32_t len)
 {
 	size_t need = t->stage_len + 4 + len;
-
 	if (need > t->stage_cap) {
 		size_t cap = t->stage_cap ? t->stage_cap : 1024;
 		uint8_t *nb;
@@ -1944,6 +1943,41 @@ int ntfs_log_txn_update_nonresident(ntfs_log_txn_t *t, uint32_t mft_attr,
 	return txn_add(t, LOP_UpdateNonresidentValue, LOP_Noop,
 		       mft_attr, lcns, record_off, attr_off, cluster_off,
 		       target_vcn, page_lcns, new_val, new_len, NULL, 0);
+}
+
+/*
+ * UpdateNonresidentValue with a real undo (round 67, F27): @new_len
+ * bytes at @record_off/@attr_off in the non-resident attribute
+ * @mft_attr at @target_vcn take @new_val on redo and @old_val on
+ * undo. Unlike ntfs_log_txn_update_nonresident (whose LOP_Noop undo
+ * is correct only when the pre-image is already on disk, as in the
+ * round-63 spill), the pre-image here is NOT on disk — that is the
+ * defect: $MFT's $ATTRIBUTE_LIST grows in the page cache and a crash
+ * before writeback leaves the on-disk list short. The undo pass
+ * applies the undo op/payload through the same do_action path as the
+ * redo, so the old bytes are written back on abort/rollback; the
+ * caller stages the attribute's pairs first, so the redo reads the
+ * new clusters and the undo (applied after the pairs undo restores
+ * the old runs, undo records run in reverse staging order) reads
+ * the old ones. Both payloads must be non-empty (txn_add rejects
+ * a zero length); the caller backs the diff off by a byte when one
+ * value is a strict prefix of the other.
+ */
+int ntfs_log_txn_update_nonresident_undo(ntfs_log_txn_t *t, uint32_t mft_attr,
+				    uint64_t target_vcn, uint16_t cluster_off,
+				    const uint64_t *page_lcns, uint16_t lcns,
+				    uint16_t record_off, uint16_t attr_off,
+				    const void *new_val, uint16_t new_len,
+				    const void *old_val, uint16_t old_len)
+{
+	if (!new_val || !new_len || !old_val || !old_len ||
+	    !page_lcns || !lcns)
+		return -EINVAL;
+	return txn_add(t, LOP_UpdateNonresidentValue,
+		       LOP_UpdateNonresidentValue,
+		       mft_attr, lcns, record_off, attr_off, cluster_off,
+		       target_vcn, page_lcns, new_val, new_len,
+		       old_val, old_len);
 }
 
 /*

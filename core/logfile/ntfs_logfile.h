@@ -495,6 +495,19 @@ int ntfs_log_txn_update_nonresident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				    const uint64_t *page_lcns, uint16_t lcns,
 				    uint16_t record_off, uint16_t attr_off,
 				    const void *new_val, uint16_t new_len);
+/*
+ * UpdateNonresidentValue with a real undo (round 67, F27): the redo
+ * takes @new_val, the undo takes @old_val (same coordinates). The
+ * Noop-undo variant above is correct only when the pre-image is
+ * already on disk; this one is for a pre-image that exists only in
+ * the page cache ($MFT's $ATTRIBUTE_LIST growth).
+ */
+int ntfs_log_txn_update_nonresident_undo(ntfs_log_txn_t *t, uint32_t mft_attr,
+				    uint64_t target_vcn, uint16_t cluster_off,
+				    const uint64_t *page_lcns, uint16_t lcns,
+				    uint16_t record_off, uint16_t attr_off,
+				    const void *new_val, uint16_t new_len,
+				    const void *old_val, uint16_t old_len);
 int ntfs_log_txn_update_filename_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				      uint64_t target_vcn, uint16_t cluster_off,
 				      uint64_t page_lcn, uint16_t record_off,

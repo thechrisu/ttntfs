@@ -412,9 +412,26 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * initialise the new record. A -ENOENT here aborts the
 	 * transaction and the create proceeds unjournaled, exactly as
 	 * for an undescribable sub-mutation.
+	 *
+	 * PORT (round 67, F27): -EAGAIN means the $ATTRIBUTE_LIST
+	 * changed but could not be journaled (form change, or an
+	 * inconsistent snapshot). Abort, then force the new layout
+	 * to disk — list data pages, then record 0 — before the
+	 * create proceeds unjournaled, so later transactions'
+	 * record offsets are valid against disk (D7). The sync
+	 * runs after the abort: the WAL gate refuses writes while
+	 * a transaction is open. No mrec_lock is held here (the
+	 * ni/dir_ni locks are taken below), so the sync's own
+	 * locking is safe.
 	 */
-	err = journal_stage(jt ? ntfs_journal_create_mft_sizes(jt) : 0,
-			    &jt);
+	err = jt ? ntfs_journal_create_mft_sizes(jt) : 0;
+	if (err == -EAGAIN) {
+		ntfs_journal_create_abort(jt);
+		jt = NULL;
+		ntfs_journal_sync_mft_list_layout(vol);
+		err = 0;
+	}
+	err = journal_stage(err, &jt);
 	if (err)
 		goto err_out;
 

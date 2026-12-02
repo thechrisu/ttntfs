@@ -387,10 +387,33 @@ stretch), plus the existing suites (`test_mount` leg C still green,
   `UpdateNonresidentValue` with a **real undo** (new writer
   variant `ntfs_log_txn_update_nonresident_undo`); pairs precede
   the value update at replay.
-- **D5.** `stage_mft_attr_seg` allows `off != snap->attr_off` only
-  when the shift equals the list attribute's length delta **and**
-  the list record was staged in this transaction; all other
-  mismatches still abort `-ENOENT`.
+- **D5 (CORRECTED during implementation).** `stage_mft_attr_seg`
+  allows `off != snap->attr_off` only when the shift is explained
+  by the list growth **and** the list record was staged in this
+  transaction. The shift is the list length delta for `$DATA`,
+  and the list length delta **plus** the `$DATA` length delta
+  (`data_len_delta`, the growth of `$DATA`'s own record) for
+  `$BITMAP` — `$BITMAP` follows `$DATA`, so its roff shifts by
+  the list growth plus `$DATA`'s growth. The `$DATA` length delta
+  is the live length minus the begin length (snapshot pairs_off +
+  pairs_len). This closes a pre-existing hole: before this round,
+  extending creates were silently unjournaled whenever `$DATA`'s
+  pairs grew, because `$BITMAP`'s roff shifted by the pairs growth
+  and the off-check allowed only the (zero) list delta.
+  **The "shift equals the list length" form is wrong when a repack
+  evicts attributes.** The list is created exactly when record 0
+  is full, so the repack evicts attributes to make room (in the
+  observed case `$FILE_NAME`, 104 bytes, and `$BITMAP` left record
+  0; the list added 152 bytes and `$DATA`'s pairs grew 172 bytes,
+  net `$DATA` roff shift +48, not +152). The replay's
+  `CreateAttribute` inserts the list but does not reproduce the
+  eviction, so a `$DATA` record staged at the live roff would not
+  land on a boundary at replay. **List creation with a repack
+  eviction is therefore NOT journaled; it returns `-EAGAIN` and
+  falls back to D7.** The off-check returns `-EAGAIN` (not
+  `-ENOENT`) when the list changed in this transaction and the
+  shift is unexplained, so the caller runs D7; any other shift
+  still returns `-ENOENT` (unjournaled, no sync).
 - **D6.** Snapshot the list at create begin (resident value bytes +
   roff + seq + attr length; non-resident data bytes +
   sizes/pairs snapshots; absent → `snap_list_ok = false`).
@@ -399,6 +422,14 @@ stretch), plus the existing suites (`test_mount` leg C still green,
   force-write record 0 (+ list data, when non-resident) to disk
   before proceeding, so later transactions' roffs are valid against
   disk. The write runs after the abort, outside staging locks.
+  **D7 is the actual path for list creation in practice**, not
+  D3: because the list is created exactly when record 0 is full,
+  the repack always evicts attributes, so the creation always
+  takes the `-EAGAIN` → D7 route (the design's D3 journaled
+  creation is the code path for a creation without eviction,
+  which does not occur on a full record 0). The test proves the
+  D7 outcome (the list is on disk with no sync) rather than a
+  journaled creation record.
 - **D8.** Other files' lists growing in other transaction classes
   (e.g. a fragmented file's list growing inside a truncate txn) is
   out of scope: only the create txn stages record-0 roffs, so only
@@ -407,6 +438,46 @@ stretch), plus the existing suites (`test_mount` leg C still green,
   into a record whose list can grow mid-transaction.
 - **D9.** The test asserts its preconditions (on-disk list short,
   log holds new-roff sizes) before asserting the replay outcome.
+
+## §9. Implementation findings (round 67)
+
+- **The `$ATTRIBUTE_LIST` does not list itself.** NTFS gives the
+  list no entry of its own (its header always lives in the base
+  record), so `resolve_mft_attr_segs(AT_ATTRIBUTE_LIST)` returns
+  `-ENOENT`. The snapshot and staging therefore address the
+  list's single segment directly from record 0 (bypassing the
+  resolver). The list's own roff does not shift when `$DATA`'s
+  pairs grow: attributes in record 0 are ordered by type and
+  `$ATTRIBUTE_LIST` (0x20) sits before `$DATA` (0x80).
+- **Index replay bug (separate follow-up, found by this round's
+  test).** `AddIndexEntryAllocation` replay refuses
+  (`used + esize > total`, e.g. 3992 + 96 > 4072) when adding to a
+  nearly-full index block: the on-disk block already contains
+  the entry (flushed) but the replay's LSN skip does not trigger,
+  so it tries to re-add it and overflows. Triggered by adding
+  many entries to an already-spilled directory index (the test's
+  root). This is a real crash-recovery defect, but it is in the
+  index replay, not the list code; it needs its own fix. It is
+  why the test's phase R snapshots after a sync rather than
+  taking a raw crash snapshot.
+- **F28 blocks the non-resident replay proof.** The replay of a
+  non-resident list growth fails with `read mft record 6907
+  failed` (-EIO): the replay cannot read an MFT record in a
+  newly-created `$MFT:$DATA` segment because the segment list is
+  not refreshed with the new segment's pairs. Until F28 (round
+  68) lands, phase N proves the growth is durable (list longer
+  on disk) and the volume consistent, not that the replay redoes
+  it.
+- **Negative-control limitation (honest).** The test as landed
+  proves the list grows durably and the volume stays consistent,
+  and the round-55 test does not regress. It does **not**
+  isolate the journaling: writeback and the phase syncs make the
+  list durable regardless, so disabling D7 or `data_len_delta`
+  does not fail the test. A test that fails without the fix
+  needs a true crash snapshot (no sync), which is blocked by the
+  index replay bug above, and a non-resident replay proof, which
+  is blocked by F28. Those two fixes will let the test be
+  strengthened to a crash-snapshot form.
 
 ## §8. Out of scope / follow-ups
 

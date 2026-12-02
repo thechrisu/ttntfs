@@ -131,16 +131,30 @@ int ntfs_journal_create_bitmap(struct ntfs_journal_txn *t,
 			       struct ntfs_volume *vol, u64 mft_no);
 
 /* Stage the $MFT extension the record allocation just performed, if
- * any: a SetNewAttributeSizes record for record 0's $DATA (and, when
- * the allocation itself grew, an UpdateMappingPairs record before it),
- * plus a SetNewAttributeSizes record for record 0's $BITMAP when its
- * sizes grew. Called right after ntfs_mft_record_alloc, before any
- * other staging, so the redo order is: extend $MFT, then initialise
- * the new record. Returns 0 when nothing extended. Returns -ENOENT
- * when record 0 or either attribute cannot be read (the caller then
- * aborts and proceeds unjournaled — a create the log cannot describe
- * must never be half-journaled). */
+ * any: first the $ATTRIBUTE_LIST growth itself (round 67, F27 — a
+ * CreateAttribute, an UpdateResidentValue, or pairs + sizes +
+ * UpdateNonresidentValue, so the log carries the layout the records
+ * below assume), then a SetNewAttributeSizes record for record 0's
+ * $DATA (and, when the allocation itself grew, an UpdateMappingPairs
+ * record before it), plus a SetNewAttributeSizes record for record
+ * 0's $BITMAP when its sizes grew. Called right after
+ * ntfs_mft_record_alloc, before any other staging, so the redo order
+ * is: extend $MFT, then initialise the new record. Returns 0 when
+ * nothing extended. Returns -ENOENT when record 0 or either
+ * attribute cannot be read (the caller then aborts and proceeds
+ * unjournaled — a create the log cannot describe must never be
+ * half-journaled). Returns -EAGAIN when the list changed but could
+ * not be described (the caller aborts, syncs the new layout with
+ * ntfs_journal_sync_mft_list_layout, and proceeds unjournaled). */
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t);
+
+/* Force $MFT's new $ATTRIBUTE_LIST layout to disk (round 67, F27,
+ * D7): the list data pages, then record 0 (both copies), then the
+ * block device. Called by the create path when
+ * ntfs_journal_create_mft_sizes returns -EAGAIN (the list changed
+ * but could not be journaled), AFTER the transaction is aborted —
+ * the WAL gate refuses writes while a transaction is open. */
+void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol);
 
 /* Commit: append the staged records, the Commit record, a checkpoint
  * and the Forget record; stamp MR_LSN = the last LSN into the new
