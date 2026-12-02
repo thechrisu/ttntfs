@@ -2432,7 +2432,11 @@ static void test_dirty_volume_flag_survives_replay(void)
  * fifth commits against the allocation), snapshotted with NO sync and NO
  * unmount, so the creates live only in the $LogFile. The fourth and
  * fifth files are absent before replay (the snapshot is genuinely
- * unflushed) and all five are present after it.
+ * unflushed) and all five are present after it. The creates also set
+ * VOLUME_IS_DIRTY, and round 64 (F24) writes it eagerly, so the
+ * snapshot is flag-dirty on disk: the replay mount is RO/DIRTY (D1),
+ * not RW — the redo assertions below are about file visibility, which
+ * a read-only mount still proves.
  */
 static void test_dirty_volume_redo_applies(void)
 {
@@ -2498,13 +2502,16 @@ out:
 		fprintf(stderr, "FAIL dirty_volume_redo_applies: j4.txt/j5.txt already visible "
 			"before replay (snapshot flushed)\n");
 
-	/* Replay: read-write, log clean, all five creates visible. */
+	/* Replay: the log is clean and all five creates are visible, but
+	 * the volume stays read-only for the dirty flag — the creates set
+	 * it, and round 64 (F24) writes it eagerly, so the snapshot is
+	 * flag-dirty on disk (D1: replay does not clear it). */
 	m = mount_flags(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
 	CHECK(m.err == 0);
-	CHECK(!m.read_only);
-	CHECK(m.ro_reason == NTFS_RO_NONE);
+	CHECK(m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_DIRTY);
 	CHECK(m.logfile_clean);
-	CHECK(!m.dirty);
+	CHECK(m.dirty);
 	CHECK(files_in_sub(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK,
 			   names, 5, found) == 0);
 	nfound = 0;
@@ -2516,6 +2523,79 @@ out:
 			nfound);
 
 	fsck_image(snap, "dirty_volume_redo_applies");
+	unlink(orig);
+	unlink(snap);
+}
+
+/*
+ * F24: the flag is written eagerly. One create, NO sync, snapshot the
+ * image immediately: the $VOLUME_INFORMATION flags must already be set
+ * in both copies on disk (round 53 measured them clear after write +
+ * 3 s). A replay mount of the snapshot then reports RO/DIRTY — the
+ * ladder sees the eagerly-written flag (D1: replay does not clear it).
+ */
+static void test_dirty_flag_written_eagerly(void)
+{
+	struct ntfs_mount_options o = { .flags = 0, .uid = 0, .gid = 0,
+			.fmask = 022, .dmask = 022 };
+	char orig[1024], snap[1100];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct vol_rec v;
+	struct mount_outcome m;
+	int err, i;
+
+	printf("test_dirty_flag_written_eagerly\n");
+	snprintf(orig, sizeof(orig), "%s/ttntfs-test-%d-eager-orig.img",
+		 scratch_dir(), (int)getpid());
+	snprintf(snap, sizeof(snap), "%s-eager-snap", orig);
+	if (make_image_4m(orig) != 0) {
+		fprintf(stderr, "SKIP dirty_flag_written_eagerly: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &o, &vol);
+	CHECK(err == 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_create(root, "eager.txt", 0100644, &f);
+	CHECK(err == 0);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	/* No sync, no unmount: snapshot the on-disk bytes immediately.
+	 * The writer only flushes folios dirty for over a second, and the
+	 * copy starts milliseconds after the create, so only the eager
+	 * flag write can have put the flag on disk. */
+	CHECK(copy_file(orig, snap) == 0);
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The flag is set on disk in both copies already. */
+	CHECK(locate_vol_rec(snap, &v) == 0);
+	for (i = 0; i < 2; i++) {
+		int fl = vol_flags_on_disk(snap, &v, i);
+
+		CHECK(fl >= 0 && (fl & 0x0001));
+		if (fl < 0 || !(fl & 0x0001))
+			fprintf(stderr, "FAIL dirty_flag_written_eagerly: copy %d flags 0x%x\n",
+				i, fl);
+	}
+
+	/* The ladder sees it: replay mounts RO/DIRTY (D1). */
+	m = mount_flags(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
+	CHECK(m.err == 0);
+	CHECK(m.read_only);
+	CHECK(m.ro_reason == NTFS_RO_DIRTY);
+	CHECK(m.logfile_clean);
+	CHECK(m.dirty);
+
+	fsck_image(snap, "dirty_flag_written_eagerly");
 	unlink(orig);
 	unlink(snap);
 }
@@ -2756,6 +2836,7 @@ int main(void)
 	test_dirty_volume_replay_proof();
 	test_dirty_volume_flag_survives_replay();
 	test_dirty_volume_redo_applies();
+	test_dirty_flag_written_eagerly();
 	test_clear_dirty_refused();
 	test_clear_dirty_switch_refused();
 	test_clear_dirty_write_fails();

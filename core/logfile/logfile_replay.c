@@ -2113,91 +2113,36 @@ static int undo_pass(struct replay *r)
 
 /* ---- Flush ------------------------------------------------------------- */
 
-static int flush_overlay(struct replay *r)
+/*
+ * Heal $MFTMirr for records 0-3. A crash between a record 0-3 $MFT
+ * writeback and its mirror bio leaves the mirror stale by that write
+ * — the unmount's dirty-flag clear in record 3 is the routine case,
+ * and round 64's eager dirty-flag write (docs/F24-EAGER-DIRTY-DESIGN.md)
+ * is another: it is the first write of a mutating operation, before
+ * anything reaches the log, so the log is still clean and a torn
+ * mirror from its split pair has no replay to heal it unless this
+ * runs on a clean log too. No log record ever touches record 3, so
+ * the redo/undo passes never put it in the overlay. After replay
+ * $MFT is authoritative: bring the mirror into agreement for every
+ * record 0-3, re-checking the ones the flush loop synced (a record
+ * it synced compares equal and is skipped). The comparison and the
+ * copy use the raw on-disk bytes: protecting a copy would bump the
+ * USN (lfs_fixup_pre_write increments it on every call), so a
+ * freshly protected record never matches the bytes on disk and the
+ * "healed" mirror would then mismatch $MFT. A record that fails
+ * validation (on a deprotected copy) is left alone — the mirror
+ * stays the better copy and chkdsk owns it. A mirror write failure
+ * is not fatal — the volume is still consistent, only its backup is
+ * stale — so it is counted, not returned. Runs on every successful
+ * real (non-dry) replay, including a clean log: on a consistent
+ * volume the comparison finds nothing to do and nothing is written.
+ */
+static void heal_mirror(struct replay *r)
 {
-	uint32_t i;
-	int err;
-	uint8_t *mirr_rec = NULL;
 	struct open_attr mirr;
+	uint32_t i;
 
 	memset(&mirr, 0, sizeof(mirr));
-	for (i = 0; i < r->nmft; i++) {
-		struct ovl_mft *m = &r->mft[i];
-		uint8_t *copy;
-
-		if (!m->dirty)
-			continue;
-		copy = malloc(r->rs);
-		if (!copy)
-			return -ENOMEM;
-		memcpy(copy, m->rec, r->rs);
-		if (lf_get32(copy) == LFS_MAGIC_FILE && lfs_fixup_pre_write(copy, r->rs, LFS_SECTOR_SIZE)) {
-			free(copy);
-			return lfs_seterr(r->log, -EINVAL, "mft record %llu: cannot protect",
-					  (unsigned long long)m->mft_no);
-		}
-		err = r->ap->write_mft_record(r->ap->ctx, m->mft_no, copy);
-		if (err) {
-			free(copy);
-			return lfs_seterr(r->log, err < 0 ? err : -EIO, "write mft record %llu failed",
-					  (unsigned long long)m->mft_no);
-		}
-		r->res->mft_records_written++;
-		/* Keep $MFTMirr in sync for the first records. */
-		if (m->mft_no <= MFT_REC_VOL) {
-			if (!mirr_rec) {
-				struct ovl_mft *mm;
-				if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mm) && !mm->bad && check_file_record(r, mm->rec)) {
-					uint32_t o;
-					for (o = lf_get16(mm->rec + MR_ATTRS_OFFSET);
-					     lf_get32(mm->rec + o + AT_TYPE) != ATTR_TYPE_END;
-					     o += lf_get32(mm->rec + o + AT_LENGTH)) {
-						if (lf_get32(mm->rec + o + AT_TYPE) == ATTR_TYPE_DATA && !mm->rec[o + AT_NAME_LENGTH]) {
-							oa_load_extent(r, &mirr, mm->rec + o);
-							break;
-						}
-					}
-				}
-				mirr_rec = copy;
-			}
-			if (mirr.nruns && (uint64_t)(m->mft_no + 1) * r->rs <= mirr.data_size) {
-				uint64_t lcn;
-				uint64_t vbo = m->mft_no * (uint64_t)r->rs;
-				if (run_lookup(&mirr, vbo / r->cs, &lcn) && lcn != SPARSE_LCN) {
-					uint8_t *cl = malloc(r->cs);
-					if (cl && !r->ap->read_clusters(r->ap->ctx, lcn, 1, cl)) {
-						memcpy(cl + vbo % r->cs, copy, r->rs);
-						r->ap->write_clusters(r->ap->ctx, lcn, 1, cl);
-					}
-					free(cl);
-				}
-			}
-		}
-		if (mirr_rec != copy)
-			free(copy);
-		else
-			mirr_rec = NULL, free(copy);
-	}
-	/*
-	 * Heal $MFTMirr for records 0-3 the loop did not sync. A crash
-	 * between a record 0-3 $MFT writeback and its mirror bio leaves
-	 * the mirror stale by that write — the unmount's dirty-flag
-	 * clear in record 3 is the routine case — and no log record
-	 * ever touches record 3, so the redo/undo passes never put it
-	 * in the overlay. After replay $MFT is authoritative: bring
-	 * the mirror into agreement for every record 0-3, re-checking
-	 * the ones the loop synced (a record it synced compares equal
-	 * and is skipped). The comparison and the copy use the raw
-	 * on-disk bytes: protecting a copy would bump the USN
-	 * (lfs_fixup_pre_write increments it on every call), so a
-	 * freshly protected record never matches the bytes on disk
-	 * and the "healed" mirror would then mismatch $MFT. A record
-	 * that fails validation (on a deprotected copy) is left alone
-	 * — the mirror stays the better copy and chkdsk owns it. A
-	 * mirror write failure is not fatal — the volume is still
-	 * consistent, only its backup is stale — so it is counted,
-	 * not returned.
-	 */
 	for (i = 0; i <= MFT_REC_VOL; i++) {
 		uint8_t *raw, *rec, *cl;
 		uint64_t lcn, vbo;
@@ -2274,7 +2219,73 @@ static int flush_overlay(struct replay *r)
 		free(raw);
 	}
 	free(mirr.runs);
+}
 
+static int flush_overlay(struct replay *r)
+{
+	uint32_t i;
+	int err;
+	uint8_t *mirr_rec = NULL;
+	struct open_attr mirr;
+
+	memset(&mirr, 0, sizeof(mirr));
+	for (i = 0; i < r->nmft; i++) {
+		struct ovl_mft *m = &r->mft[i];
+		uint8_t *copy;
+
+		if (!m->dirty)
+			continue;
+		copy = malloc(r->rs);
+		if (!copy)
+			return -ENOMEM;
+		memcpy(copy, m->rec, r->rs);
+		if (lf_get32(copy) == LFS_MAGIC_FILE && lfs_fixup_pre_write(copy, r->rs, LFS_SECTOR_SIZE)) {
+			free(copy);
+			return lfs_seterr(r->log, -EINVAL, "mft record %llu: cannot protect",
+					  (unsigned long long)m->mft_no);
+		}
+		err = r->ap->write_mft_record(r->ap->ctx, m->mft_no, copy);
+		if (err) {
+			free(copy);
+			return lfs_seterr(r->log, err < 0 ? err : -EIO, "write mft record %llu failed",
+					  (unsigned long long)m->mft_no);
+		}
+		r->res->mft_records_written++;
+		/* Keep $MFTMirr in sync for the first records. */
+		if (m->mft_no <= MFT_REC_VOL) {
+			if (!mirr_rec) {
+				struct ovl_mft *mm;
+				if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mm) && !mm->bad && check_file_record(r, mm->rec)) {
+					uint32_t o;
+					for (o = lf_get16(mm->rec + MR_ATTRS_OFFSET);
+					     lf_get32(mm->rec + o + AT_TYPE) != ATTR_TYPE_END;
+					     o += lf_get32(mm->rec + o + AT_LENGTH)) {
+						if (lf_get32(mm->rec + o + AT_TYPE) == ATTR_TYPE_DATA && !mm->rec[o + AT_NAME_LENGTH]) {
+							oa_load_extent(r, &mirr, mm->rec + o);
+							break;
+						}
+					}
+				}
+				mirr_rec = copy;
+			}
+			if (mirr.nruns && (uint64_t)(m->mft_no + 1) * r->rs <= mirr.data_size) {
+				uint64_t lcn;
+				uint64_t vbo = m->mft_no * (uint64_t)r->rs;
+				if (run_lookup(&mirr, vbo / r->cs, &lcn) && lcn != SPARSE_LCN) {
+					uint8_t *cl = malloc(r->cs);
+					if (cl && !r->ap->read_clusters(r->ap->ctx, lcn, 1, cl)) {
+						memcpy(cl + vbo % r->cs, copy, r->rs);
+						r->ap->write_clusters(r->ap->ctx, lcn, 1, cl);
+					}
+					free(cl);
+				}
+			}
+		}
+		if (mirr_rec != copy)
+			free(copy);
+		else
+			mirr_rec = NULL, free(copy);
+	}
 	/* Clusters: coalesce runs of consecutive dirty lcns. */
 	for (i = 0; i < r->clu_cap; i++) {
 		struct ovl_clu *c = &r->clu[i];
@@ -2381,12 +2392,6 @@ int ntfs_logfile_replay(ntfs_logfile_t *log, const struct ntfs_log_apply *apply,
 	if (!apply || !apply->read_mft_record || !apply->read_clusters ||
 	    (!dry_run && (!apply->write_mft_record || !apply->write_clusters)))
 		return -EINVAL;
-	if (log->state == NTFS_LOG_EMPTY || log->state == NTFS_LOG_CLEAN)
-		return 0;
-	if (log->state == NTFS_LOG_CORRUPT || log->state == NTFS_LOG_UNSUPPORTED)
-		return -EINVAL;
-	if (log->state == NTFS_LOG_CHKDSK)
-		return lfs_seterr(log, -EINVAL, "restart page written by chkdsk: let Windows finish");
 
 	memset(&r, 0, sizeof(r));
 	r.log = log;
@@ -2396,6 +2401,22 @@ int ntfs_logfile_replay(ntfs_logfile_t *log, const struct ntfs_log_apply *apply,
 	r.cs = log->geom.cluster_size;
 	r.rs = log->geom.mft_record_size;
 	log->plan_len = 0;
+
+	if (log->state == NTFS_LOG_EMPTY || log->state == NTFS_LOG_CLEAN) {
+		/* Nothing to replay, but the mirror may still be stale:
+		 * a crash between a record 0-3 $MFT writeback and its
+		 * mirror bio leaves the mirror behind with a clean log
+		 * (round 64's eager dirty-flag write is the first write
+		 * of an operation, before anything reaches the log; the
+		 * unmount's flag clear lands after the log was retired).
+		 * The heal at out: covers it. */
+		err = 0;
+		goto out;
+	}
+	if (log->state == NTFS_LOG_CORRUPT || log->state == NTFS_LOG_UNSUPPORTED)
+		return -EINVAL;
+	if (log->state == NTFS_LOG_CHKDSK)
+		return lfs_seterr(log, -EINVAL, "restart page written by chkdsk: let Windows finish");
 
 	err = lfs_tail_scan(log);
 	if (err)
@@ -2446,6 +2467,14 @@ int ntfs_logfile_replay(ntfs_logfile_t *log, const struct ntfs_log_apply *apply,
 	}
 	err = 0;
 out:
+	/*
+	 * Heal $MFTMirr last, on every successful real replay — after
+	 * the flush, so it reads the final on-disk records, and on a
+	 * clean log too (see the CLEAN early-out above). Never on a
+	 * dry run (it writes) and never after a failed replay.
+	 */
+	if (!dry_run && !err)
+		heal_mirror(&r);
 	if (err == -EINVAL)
 		result->needs_chkdsk = true;
 	result->plan = log->plan;

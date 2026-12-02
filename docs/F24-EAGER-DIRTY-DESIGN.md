@@ -111,3 +111,55 @@ still lists them.
   mid-replay `$MFT:$DATA` segment (F28), mapping-pairs empty chunk (F29).
 - Any change to when the flag is *set* (only when it is *written*), to
   `ntfs_clear_volume_flags`, or to the mount ladder's RO decision.
+
+## 5. Crash-suite finding — the eager write splits the mirror pair (round 64, found in the gate)
+
+The design above says the eager write is "the same synchronous record
+write ... (both copies)". That is true but not atomic:
+`__ntfs_write_inode(vol->vol_ino, 1)` writes the `$MFT` copy and then
+the `$MFTMirr` copy as **two separate bios**
+(`write_mft_record_nolock` + `ntfs_sync_mft_mirror`). The crash suite
+proved it: with the eager write in place, every journaled cut-point
+test fails at **cut 1 only** with `ntfsck after replay is errors:
+$MFT/$MFTMirr records do not match` — 48 failures in `test_crash`
+(9418 checks), one bad cut per test, all of them the first write of
+the operation, which is now the eager `$MFT` record-3 write with the
+mirror bio not yet issued. The pre-fix tree passes the suite, and the
+negative control (fix reverted, tests kept) fails exactly the new
+test's assertions plus leg C's — so the tests are sensitive and the
+regression is the eager write, not load (the failures are
+deterministic: same cut in every test, not the round-63 load
+intermittent's varying cuts).
+
+Why replay does not heal it: at cut 1 the log is still clean — the
+eager write runs before the operation's transaction commits anything
+— so `ntfs_logfile_replay_device` takes the "already clean" early
+return and the engine returns before `flush_overlay`. The mirror heal
+that already lives in `flush_overlay` ("Heal $MFTMirr for records
+0-3", written for exactly this torn state — it names the unmount's
+flag-clear as the routine case) never runs, because it is only
+reachable on a dirty log with dirty pages. The unmount case has the
+same shape: the flag-clear write lands after the log was retired,
+so its torn mirror also never reaches the heal.
+
+**Fix (same round, same commit): make the heal run on every
+successful real replay, including a clean log.** The heal block moves
+out of `flush_overlay` into `heal_mirror()` and runs at the end of
+`ntfs_logfile_replay()` — after the flush, so it reads the final
+on-disk records — on every successful non-dry run, including the
+CLEAN/EMPTY and no-dirty-pages early-outs. On a consistent volume
+the comparison finds nothing to do and nothing is written, so a
+clean-log replay stays a no-op in effect. A mirror write failure is
+still counted, not returned. The heal's own rules are unchanged: a
+record that fails validation is left alone (the mirror stays the
+better copy, chkdsk owns it), and it never runs on a dry run (it
+writes) or after a failed replay.
+
+Note the ordering choice: heal-last (after the cluster flush) is
+strictly safer than the old in-flush position — it reads the final
+`$MFT` bytes, so a cluster redo can no longer desync a mirror the
+heal just fixed.
+
+D1 is unchanged: the heal copies `$MFT` → mirror, it never clears
+the flag, and the replay mount of a flag-dirty volume is still
+RO/`NTFS_RO_DIRTY`.

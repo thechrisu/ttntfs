@@ -430,8 +430,37 @@ put_unm_err_out:
  */
 int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
 {
+	__le16 old_flags = vol->vol_flags;
+	int err;
+
 	flags &= VOLUME_FLAGS_MASK;
-	return ntfs_write_volume_flags(vol, vol->vol_flags | flags);
+	err = ntfs_write_volume_flags(vol, vol->vol_flags | flags);
+	if (err)
+		return err;
+	/*
+	 * F24 (docs/F24-EAGER-DIRTY-DESIGN.md): write VOLUME_IS_DIRTY
+	 * eagerly on the clean -> dirty transition, so a crash or yank
+	 * after the first write leaves the volume marked dirty on disk.
+	 * ntfs_write_volume_flags() only marks the $Volume record dirty
+	 * in memory, and sync clears the flag first, so without this the
+	 * flag never reaches the disk before a crash. The write is the
+	 * same synchronous record write ntfs_glue_write_cleared_dirty()
+	 * and ntfs_glue_stop_writes() use (both copies, $MFT's and
+	 * $MFTMirr's). Only the set is eager: the clear path stays
+	 * writeback-driven, so a crash between a CLEAR_DIRTY mount and
+	 * the writeback still leaves the flag set. Only on a read-write
+	 * volume: the CLEAR_DIRTY put-back on a volume that stayed
+	 * read-only must stay memory-only. An eager-write failure does
+	 * not fail the operation: the write path already logs it and
+	 * sets NVolErrors, and the record stays dirty for writeback to
+	 * retry, so the marker degrades to the old lazy behaviour.
+	 */
+	if ((old_flags & VOLUME_IS_DIRTY) ||
+	    !(vol->vol_flags & VOLUME_IS_DIRTY) || !vol->vol_ino ||
+	    sb_rdonly(vol->sb))
+		return 0;
+	(void)__ntfs_write_inode(vol->vol_ino, 1);
+	return 0;
 }
 
 /*
