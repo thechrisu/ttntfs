@@ -1446,8 +1446,9 @@ per create in allocation-indexed directories); and a collation
 pre-check in the allocation fallback (illegal-name creates skip the
 staging instead of remounting the volume read-only). `test_faults`
 `test_write_fail_midtransfer` now asserts the invariant that the
-sync's return matches the on-disk state (a torn write recovered
-via retry before sync is not an error at sync time).
+sync's return matches the on-disk state: the torn write is a
+`$LogFile` `DeleteDirtyClusters` append (round 65 / sweep F25), never
+retried, so the sync reports it (`-EIO`) and leaves the volume dirty.
 Next: Phase 5 (Windows round trip, blocked — needs a Windows
 machine); §2.2 ACL merge when the journal line is quiet; §4.4;
 §5.2 follow-ups; §5.3 pin move.
