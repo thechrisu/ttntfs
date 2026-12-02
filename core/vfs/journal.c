@@ -5210,8 +5210,18 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 		err = -ENOMEM;
 		goto out_free;
 	}
-	/* Snapshot $SI and the ADS from the mapped base record, before
-	 * raising the WAL gate — the setattr class's order. */
+	/* The $SI snapshot is in-memory state, the setattr form:
+	 * the mapped record's $SI bytes lag behind the log — the
+	 * handler's flags path updates ni->flags but never the
+	 * record bytes, and ctime bumps live in the inode until
+	 * writeback — so a mapped snapshot's undo would restore
+	 * the pre-previous state when two xattr transactions run
+	 * without a sync between them (round 72, sweep C11).
+	 * Only the $SI offsets and the ADS come from the mapped
+	 * record: the ADS bytes live in the record, so they are
+	 * current there. Snapshot before raising the WAL gate —
+	 * the setattr class's order. */
+	si_build(VFS_I(ni), ni, xt->si_old);
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
 		err = PTR_ERR(m);
@@ -5227,8 +5237,6 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	xt->si_attr_off = si_off;
 	xt->si_value_off =
 		le16_to_cpu(si->data.resident.value_offset);
-	memcpy(xt->si_old,
-	       (const u8 *)si + xt->si_value_off, sizeof(xt->si_old));
 	a = find_attr(m, AT_DATA, uname, ulen, &ads_off);
 	if (a) {
 		u32 alen = le32_to_cpu(a->length);

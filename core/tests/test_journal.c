@@ -6977,6 +6977,252 @@ out:
 	unlink(snap0);
 }
 
+/* ---- 14b. an xattr after a flags change journals the $SI undo -------- */
+/*
+ * Round 72, sweep C11: the xattr class snapshots its $SI undo image
+ * from the mapped record, while the setattr, EA and compressed-write
+ * classes build it from in-memory state (si_build). The mapped
+ * record's $SI bytes lag behind the log — the handler's flags path
+ * updates ni->flags but never the record bytes, and ctime bumps live
+ * in the inode until writeback — so when two xattr transactions run
+ * without a sync between them, the second one's undo image is the
+ * pre-first-transaction $SI. A replay that undoes the second
+ * transaction then restores $SI one step too far: the first
+ * transaction's flags (and ctime) are lost even though it committed.
+ *
+ * The shape, the C10 test's: flag SPARSE through the handler (a
+ * setattr transaction, committed, no sync — the mapped $SI still
+ * reads 0x0), then set a small resident xattr (an xattr-class
+ * transaction). The xattr's $SI record must undo to the post-flag
+ * state (0x200), not the mapped 0x0. Without the fix the walk
+ * assertion at [11] fails: si_undo_flags_idx[11] is 0x0.
+ */
+static void test_xattr_si_undo_journaled(void)
+{
+	char orig[1024], snap[1024], snap0[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s, s0;
+	struct ntfs_logfile_analysis an;
+	uint32_t old_flags = 0, new_flags = 0, got = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, base, i;
+
+	printf("test_xattr_si_undo_journaled\n");
+	scratch_path(orig, sizeof(orig), "xuorig");
+	scratch_path(snap, sizeof(snap), "xusnap");
+	scratch_path(snap0, sizeof(snap0), "xusnap0");
+	scratch_path(snap1, sizeof(snap1), "xusnap1");
+	scratch_path(snap2, sizeof(snap2), "xusnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_xattr_si_undo_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Pin per-commit checkpoints for this test, the C10 test's
+	 * reason: the flag and the xattr are the second and third
+	 * commits, and with the driver default (128) neither would
+	 * checkpoint — the walk would stop at the create's sync.
+	 * A checkpoint flushes the restart area without flushing
+	 * the $MFT record pages, so the walk sees the records AND
+	 * the replay below still redoes them. */
+	CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* An empty file in a subdir (not the root): the subdir's
+	 * $INDEX_ROOT has room, so the file's entry lands in the
+	 * root and the flag transaction's $FILE_NAME stage can find
+	 * it. The C10 test's note applies: a file created in the
+	 * volume root lands in the root's $INDEX_ALLOCATION block,
+	 * which find_index_entry_by_key does not search — its
+	 * setattr transaction then aborts unjournaled. That is a
+	 * separate gap, reported to the parent, not this round's
+	 * scope. */
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "s.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+	/* The setup's walk count, measured so the flag and xattr
+	 * transactions are indexed from it, not assumed. */
+	CHECK_EQ(copy_file(orig, snap0), 0);
+	CHECK_EQ(walk_log(snap0, &s0), 0);
+	base = s0.n;
+	unlink(snap0);
+
+	/* Set SPARSE through the handler: ni->flags gains 0x200 and
+	 * the conversion makes $DATA non-resident, but the mapped
+	 * $SI record bytes still read 0x0 — the $SI is only
+	 * refreshed from ni->flags at inode writeback. NO sync
+	 * between the flag and the xattr: that unflushed window is
+	 * exactly what the xattr's begin snapshot must not read
+	 * from the mapped record. */
+	err = ea_get(f, "system.ntfs_attrib", buf, 4);
+	CHECK_EQ(err, 4);
+	memcpy(&old_flags, buf, 4);
+	new_flags = old_flags | 0x200u; /* FILE_ATTRIBUTE_SPARSE_FILE */
+	err = ea_set(f, "system.ntfs_attrib", &new_flags, 4);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+
+	/* Set a small resident xattr: one xattr-class transaction.
+	 * Its $SI snapshot is taken at begin, before the op bumps
+	 * ctime — and, with the fix, from in-memory state, so its
+	 * undo image is the post-flag $SI (0x200). NO sync before
+	 * the snapshot: the commit is in the log, the record pages
+	 * unflushed, so the replay below actually redoes work. */
+	err = ntfs_setxattr(f, "user.b", "xyz", 3, 0);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: 19 records, the flag and xattr transactions
+	 * only. The setup (mkdir + create + sync, base 41) is gone
+	 * from the walk: with per-commit checkpoints the flag
+	 * transaction's checkpoint retired the setup's dirty pages
+	 * and oldest_lsn advanced past it. base is pinned as the
+	 * setup's count, not as the index — the two transactions
+	 * under test are indexed from 0.
+	 * Flag transaction [0-9]: $SI (redo 0x200, undo 0x0), the
+	 * $DATA DeleteAttribute (resident header out) +
+	 * CreateAttribute (non-resident sparse header in), the
+	 * parent's $FILE_NAME (redo 0x200, undo 0x0), Commit, the
+	 * four dumps, Forget. No opens: $SI and $DATA are resident
+	 * at begin.
+	 * Xattr transaction [10-18]: one open ($MFT:$DATA), the
+	 * $SI UpdateResidentValue [11] (redo 0x200, undo 0x200 —
+	 * the C11 record: the undo carries the post-flag in-memory
+	 * $SI, not the mapped record's 0x0), the ADS
+	 * CreateAttribute [12], Commit, the four dumps, Forget. */
+	set_ads_name("user.b");
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(base, 41);
+	CHECK_EQ(s.n, 19);
+	if (s.n == 19) {
+		CHECK_EQ(s.redo_op[0], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.target_vcn[0], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[0], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[0], 0u);
+		CHECK_EQ(s.redo_op[1], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[1], 0x18u);
+		CHECK_EQ(s.target_vcn[1], 8u);
+		CHECK_EQ(s.redo_op[2], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[2], 0x18u);
+		CHECK_EQ(s.target_vcn[2], 8u);
+		CHECK_EQ(s.redo_op[3], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[3], 0x18u);
+		CHECK_EQ(s.target_vcn[3], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[3], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[3], 0u);
+		CHECK_EQ(s.redo_op[4], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[5], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[6], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[7], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[8], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[9], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[10], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[10], 0x18u);
+		CHECK_EQ(s.target_vcn[10], 0u);
+		/* The C11 record: the xattr class's $SI undo
+		 * carries 0x200 (the post-flag in-memory $SI), not
+		 * the mapped $SI's 0x0. Without the fix this is
+		 * 0x0, and a replayed undo would clear SPARSE from
+		 * the $SI after the handler's committed transaction
+		 * applied it. */
+		CHECK_EQ(s.redo_op[11], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[11], 0x18u);
+		CHECK_EQ(s.target_vcn[11], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[11], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[11], 0x200u);
+		CHECK(s.si_redo_ctime > s.si_undo_ctime);
+		CHECK_EQ(s.si_lsn, s.lsn[11]);
+		CHECK_EQ(s.redo_op[12], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[12], 0x18u);
+		CHECK_EQ(s.target_vcn[12], 8u);
+		CHECK_EQ(s.redo_op[13], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[14], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[15], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[16], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[17], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_ForgetTransaction);
+		/* The ADS create is the only CreateAttribute carrying
+		 * "user.b". */
+		CHECK_EQ(s.ads_create_hits, 1);
+		CHECK_EQ(s.ads_create_lsn, s.lsn[12]);
+	}
+	(void)i;
+
+	/* Replay copy 1: the committed transactions redo — the
+	 * flag's 4 data records + the xattr's 2 = 6. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 6u);
+
+	/* The file is sparse and carries the xattr on the replayed
+	 * volume, and it is clean. */
+	CHECK_EQ(ea_after_mount(snap1, "sub", "s.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, new_flags);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "s.txt", "user.b",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 3u);
+	CHECK_EQ(memcmp(buf, "xyz", 3), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay copy 2: the same dirty snapshot replays to the
+	 * same 6 records. Replay is idempotent. */
+	CHECK_EQ(copy_file(snap, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 6u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap0);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(snap0);
+}
+
 /* ---- 15. a chmod + utimens journals ------------------------------------- */
 
 static void test_setattr_journaled(void)
@@ -13369,6 +13615,7 @@ int main(void)
 	test_truncate_extend_journaled();
 	test_truncate_resident_unjournaled();
 	test_truncate_sparse_flags_journaled();
+	test_xattr_si_undo_journaled();
 	test_cwrite_overwrite_journaled();
 	test_cwrite_append_journaled();
 	test_cwrite_convert_unjournaled();

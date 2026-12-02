@@ -5466,6 +5466,328 @@ static void test_journaled_truncate_sparse_flags_cut_points(void)
 	sweep_truncate_sparse_cut_points();
 }
 
+/* ---- xattr after a handler-flagged sparse file (round 72, sweep C11) -- */
+
+/* The xattr-si-undo run: mount the base, set SPARSE on d/j.txt
+ * through the handler (unlimited writes), then set user.b under
+ * the write budget. The flag is set before the budget window
+ * opens, so its transaction is always committed when the cut
+ * lands: the xattr's undo must not clear SPARSE from the $SI at
+ * any cut. The budget counts only the xattr phase (setxattr +
+ * sync + unmount). */
+static long crash_run_xattr_si_undo_journaled(const char *path,
+					      long limit)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+
+	dev = crash_bdev_open(path, LONG_MAX);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	write_count = 0;
+	write_limit = LONG_MAX;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, "j.txt", &f) == 0) {
+				flags_run_op(f, FLAGS_SPARSE);
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			/* The xattr's writes are the budgeted window:
+			 * the flag's transaction is already committed. */
+			write_count = 0;
+			write_limit = limit;
+			if (ntfs_lookup(d, "j.txt", &f) == 0) {
+				ntfs_setxattr(f, "user.b", "xyz", 3, 0);
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+	}
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return write_count;
+}
+
+/* The xattr-si-undo sweep. Same shape as the truncate-sparse
+ * sweep, but the second op is a small resident xattr set (an
+ * xattr-class transaction) instead of a truncate: the $SI flags
+ * are 0x200 (SPARSE) at every cut, and user.b is all-old (absent)
+ * or all-new ("xyz") after replay, never a mix. Pre-fix, a cut
+ * before the xattr's commit replays the xattr's undo, which
+ * carries the mapped $SI's 0x0 and clears SPARSE from the $SI
+ * after the handler's committed transaction had already applied
+ * it — ntfsck flags the $DATA-sparse/$SI-not-sparse mismatch at
+ * those cuts (the same "corrupt attribute flags" verdict the C10
+ * sweep's negative control produced). The flags check below does
+ * NOT fire without the fix, and is not the pin: the remount reads
+ * flags through ntfs_getattr, which returns in-memory ni->flags,
+ * refreshed from the parent dup — and the xattr transaction
+ * stages no $FILE_NAME record, so the dup still carries 0x200.
+ * The post-replay ntfsck check is the pin, not the flags column
+ * (the C10 sweep's honest limitation, same mechanism). The bite
+ * is the same as the flags sweep's:
+ * some cut must have made replay do redo/undo work, and the
+ * xattr outcome must split between all-old and all-new. The raw
+ * crash state is not required to be inconsistent before replay:
+ * for this op shape ntfsck cannot see the torn $SI-vs-dup
+ * state, and no clusters move — the flags sweep's comment
+ * applies. */
+static void sweep_xattr_si_undo_cut_points(void)
+{
+	char base[1024], work[1024];
+	const char *tag = "xattr-si-undo";
+	static char probe_buf[16 * 1024];
+	struct geometry g;
+	long total, cut, step;
+	int n_pre_bad = 0, n_post_bad = 0, n_old = 0, n_new = 0,
+	    n_journal = 0;
+
+	scratch_path(base, sizeof(base), "xu-base");
+	scratch_path(work, sizeof(work), "xu-work");
+	if (make_flags_base(base) != 0) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"ntfsck unavailable at '%s'\n", tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	/* The uncrashed baseline must itself be clean, or every verdict below
+	 * is measuring the wrong thing. */
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"journaled base does not pass ntfsck; the cut-point "
+				"table below is not meaningful\n");
+	}
+	if (copy_file(base, work) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	total = crash_run_xattr_si_undo_journaled(work, LONG_MAX);
+	if (total <= 0) {
+		FAILF("journaled xattr-si-undo made no writes\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  j.txt flags/xattr\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+
+	/* Sample every write: the torn window is narrow, and a sparse
+	 * sweep can miss it entirely (the rename sweeps proved that). */
+	step = 1;
+	for (cut = 1; cut <= total; cut += step) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct aftermath a;
+		struct xattr_aftermath xa;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		bool pre_bad, post_bad, is_old, is_new;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_xattr_si_undo_journaled(work, cut);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_CUT");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-cut-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept crashed image "
+							"at %s\n", kept);
+			}
+		}
+
+		/* The raw crash state, before replay touches it. */
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_REPLAYED");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-replayed-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept replayed image "
+							"at %s\n", kept);
+			}
+		}
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+		   (v_post != V_CLEAN) || (cov_post == 1);
+		if (post_bad)
+			n_post_bad++;
+
+		/* A second replay of the same image must be a no-op: the
+		 * first one marked the log clean. */
+		err_rep2 = replay_image(work, &an2);
+
+		a = remount(work, "d", "j.txt");
+		xa = xattr_remount(work, "user.b", probe_buf,
+				   sizeof(probe_buf));
+		is_old = !xa.present;
+		is_new = xa.present && xa.len == 3 &&
+			 memcmp(probe_buf, "xyz", 3) == 0;
+		if (is_old)
+			n_old++;
+		else if (is_new)
+			n_new++;
+		if (an.records_redone + an.records_undone > 0)
+			n_journal++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s 0x%08x %s\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a.mounts ? "yes" : "NO",
+		       a.flags, is_old ? "old" : (is_new ? "new" : "MIX"));
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+					tag, cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+					tag, cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+					tag, cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+					tag, cut, (unsigned long long)bad_ino,
+					(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!a.mounts || !a.file_present) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: the "
+					"volume no longer mounts or j.txt is "
+					"absent after replay\n",
+				tag, cut);
+		}
+		checks++;
+		if (a.file_present && a.flags != 0x200u) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: j.txt "
+					"flags are 0x%x after replay — the "
+					"xattr's undo cleared SPARSE (want "
+					"0x200)\n",
+				tag, cut, a.flags);
+		}
+		checks++;
+		if (a.mounts && !is_old && !is_new) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: user.b "
+					"is neither all-old (absent) nor "
+					"all-new (\"xyz\") after replay "
+					"(present %d len %zu)\n",
+				tag, cut, (int)xa.present, xa.len);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+				tag, cut, err_rep2, an2.records_redone,
+				an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- --------------------\n");
+	printf("  %d cut points: %d inconsistent before replay, %d still bad "
+	       "after it; %d with replay work; user.b all-old %d times, all-new %d times\n",
+	       (int)((total + step - 1) / step), n_pre_bad, n_post_bad,
+	       n_journal, n_old, n_new);
+
+	/*
+	 * The sweep has to bite, or it proved nothing. The bite here
+	 * is the journal itself: some cut must have made replay do
+	 * redo/undo work, and the xattr outcome must split between
+	 * all-old (cut before the commit) and all-new (after it).
+	 * The flags check above already fails any cut whose undo
+	 * cleared SPARSE.
+	 */
+	checks++;
+	if (!n_journal || !n_old || !n_new) {
+		failures++;
+		fprintf(stderr, "FAIL: the sweep did not exercise the journal "
+				"— %d cuts with replay work, all-old %d times, "
+				"all-new %d times\n",
+			n_journal, n_old, n_new);
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d cut points are still bad after replay\n",
+			n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	printf("test_journaled_%s_cut_points\n", tag);
+}
+
+static void test_journaled_xattr_si_undo_cut_points(void)
+{
+	sweep_xattr_si_undo_cut_points();
+}
+
 static void test_journaled_flags_dos_cut_points(void)
 {
 	sweep_flags_cut_points(FLAGS_DOS);
@@ -8525,6 +8847,7 @@ int main(void)
 	test_journaled_truncate_shrink_cut_points();
 	test_journaled_truncate_extend_cut_points();
 	test_journaled_truncate_sparse_flags_cut_points();
+	test_journaled_xattr_si_undo_cut_points();
 	test_journaled_setattr_cut_points();
 	test_journaled_setattr_sd_alloc_cut_points();
 	test_journaled_xattr_create_small_cut_points();
