@@ -302,18 +302,24 @@ static void scratch_path(char *out, size_t n, const char *tag)
 	snprintf(out, n, "%s/ttntfs-journal-%d-%s.img", tmpdir, (int)getpid(), tag);
 }
 
-/* Build a fresh 16 MiB NTFS volume at @path. */
-static int make_image(const char *path)
+/* Build a fresh NTFS volume of @mb MiB at @path. */
+static int make_image_mb(const char *path, int mb)
 {
 	char cmd[2600];
 	int rc;
 
 	snprintf(cmd, sizeof(cmd),
-		 "dd if=/dev/zero of='%s' bs=1048576 count=16 >/dev/null 2>&1 && "
+		 "dd if=/dev/zero of='%s' bs=1048576 count=%d >/dev/null 2>&1 && "
 		 "'%s' -Q -F -L JOURNAL '%s' >/dev/null 2>&1",
-		 path, mkntfs_path, path);
+		 path, mb, mkntfs_path, path);
 	rc = system(cmd);
 	return (rc == 0) ? 0 : -EIO;
+}
+
+/* Build a fresh 16 MiB NTFS volume at @path. */
+static int make_image(const char *path)
+{
+	return make_image_mb(path, 16);
 }
 
 static int copy_file(const char *src, const char *dst)
@@ -1500,6 +1506,14 @@ struct ext_seen {
 	uint16_t sizes_extent_roff;
 	uint64_t pairs_extent_vcn;
 	uint16_t pairs_extent_roff;
+	/* Round 68 (F28): the LARGEST extent target_vcn seen for
+	 * sizes/pairs records — the newest $MFT segment the log
+	 * touched. The first-extent fields above pin the oldest; the
+	 * max pins the newest, which is what the F28 test's
+	 * precondition needs (the tail must touch an extent segment
+	 * beyond the first). */
+	uint64_t pairs_extent_max_vcn;
+	uint64_t sizes_extent_max_vcn;
 	/* First SetNewAttributeSizes / UpdateMappingPairs targeting
 	 * record 0 (target_vcn == 0), and whether one was seen. The
 	 * round-66 test uses the sizes one: the log's oldest record-0
@@ -1548,6 +1562,8 @@ static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
 			s->sizes_extent_vcn = r->target_vcn;
 			s->sizes_extent_roff = r->record_off;
 		}
+		if (r->target_vcn != 0 && r->target_vcn > s->sizes_extent_max_vcn)
+			s->sizes_extent_max_vcn = r->target_vcn;
 	}
 	if (r->redo_op == LOP_UpdateMappingPairs) {
 		s->pairs_count++;
@@ -1564,6 +1580,8 @@ static int collect_ext_rec(const struct ntfs_log_record *r, void *ctx)
 			s->pairs_extent_vcn = r->target_vcn;
 			s->pairs_extent_roff = r->record_off;
 		}
+		if (r->target_vcn != 0 && r->target_vcn > s->pairs_extent_max_vcn)
+			s->pairs_extent_max_vcn = r->target_vcn;
 	}
 	/* Round 67, F27: $ATTRIBUTE_LIST growth records, both
 	 * targeting record 0 (target_vcn == 0). */
@@ -12514,6 +12532,261 @@ out:
 	unlink(snap1);
 }
 
+/* ---- Round 68 (F28): $MFT:$DATA segment created mid-replay ----
+ * The image's $MFT run list is loaded from record 0 alone and was
+ * refreshed only when a pairs update for a listed segment applied
+ * in a real run. A replay whose redo range holds no $MFT pairs
+ * update (the segment's pairs are already on disk, so its page is
+ * not dirty at the checkpoint) read with a segment-0-only list and
+ * failed -EIO on the first record in an extent segment (round 67's
+ * `read mft record 6907 failed`; the probe reproduced it as
+ * AddIndexEntryRoot at $MFT vcn 2593). The fix refreshes the image
+ * runs when oa_load (re)builds the $MFT:$DATA union (both runs),
+ * and records an unlisted $MFT extent segment when its pairs
+ * update arrives.
+ *
+ * Setup mirrors test_create_journaled_list_growth on a 32 MiB
+ * image (16 MiB runs out of space in phase N): fragmentation
+ * preamble, growth until the $ATTRIBUTE_LIST is non-resident on
+ * disk, then phase N — 2000 mkdir+create pairs, synced in batches
+ * of 100 up to pair 1000, then a 1000-pair unsynced tail —
+ * snapshot with no sync, replay.
+ *
+ * What it proves: the replay succeeds (not -EIO) and a directory
+ * created in the tail, whose record sits in the newest $MFT
+ * segment, is present after replay with its file. The negative
+ * control (fix reverted) fails the replay -EIO at the
+ * AddIndexEntryRoot for a record in the newest segment.
+ *
+ * What it does NOT prove (round-67 lesson): ntfsck-clean. The
+ * replayed image has a $Bitmap mismatch (2 errors) plus orphaned
+ * records for the last ~194 tail pairs, whose log records never
+ * reached the snapshot file (still in the driver's log buffer at
+ * copy time) while their $MFT records were flushed by writeback —
+ * a writer-side WAL/log-flush ordering gap, separate from F28,
+ * recorded as a follow-up in REPORT.md. This test therefore does
+ * NOT assert ntfsck-clean; asserting it would fail for that
+ * separate reason. It also does not isolate Part 2 (an unlisted
+ * segment whose pairs update IS in the redo range): no organic
+ * run produces one — writeback flushes the list entry too readily
+ * — so Part 2 is proven by reasoning (F28 design §3) plus the
+ * shared rebuild + refresh path, not by a dedicated failing test.
+ * The test DOES assert its preconditions, so it cannot pass
+ * vacuously: the setup list is non-resident, the log's walk shows
+ * a sizes/pairs record targeting an extent segment, and the
+ * replayed list is longer than the setup list (the tail grew $MFT
+ * by a segment). */
+static void test_mft_segment_mid_replay(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	char cur[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ext_seen es;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char sub[32], lastN[32];
+	const char *tmpdir = getenv("TMPDIR");
+	int err = 0, i, batch, list_state = -1;
+	int haveR = 0, nonres = 0;
+	uint64_t list_len_setup = 0, list_len_replayed = 0;
+
+	lastN[0] = '\0';
+
+	printf("test_mft_segment_mid_replay\n");
+	scratch_path(orig, sizeof(orig), "f28orig");
+	scratch_path(snap, sizeof(snap), "f28snap");
+	scratch_path(snap1, sizeof(snap1), "f28snap1");
+	scratch_path(cur, sizeof(cur), "f28cur");
+	if (!tmpdir)
+		tmpdir = "/tmp";
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_mft_segment_mid_replay: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	for (batch = 0; batch < 1200 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(copy_file(orig, cur), 0);
+		memset(&es, 0, sizeof(es));
+		CHECK_EQ(walk_log_ext(cur, &es), 0);
+		list_state = mft_attrlist_nonresident(cur);
+		if (list_state == 0 || list_state == 1) {
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			haveR = 1;
+			break;
+		}
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 1200 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 1200; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(read_mft_list_len(orig, &list_len_setup, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_setup > 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Re-mount the synced setup image for phase N. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	for (i = 0; i < 2000; i++) {
+		if (i > 0 && i % 100 == 0 && i < 1000)
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+		snprintf(sub, sizeof(sub), "n%05d", i);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		snprintf(lastN, sizeof(lastN), "%s", sub);
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(i == 2000, "phase N stopped early at pair %d (last %s, err %d)", i, lastN, err);
+	/* Crash snapshot: copy the live image with no sync. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	/* Preconditions: the log's walk must show a sizes/pairs record
+	 * targeting an extent segment (the tail grew $MFT past segment
+	 * 0) — otherwise the test never exercises the gap. */
+	memset(&es, 0, sizeof(es));
+	CHECK_EQ(walk_log_ext(snap, &es), 0);
+	CHECK_MSG(es.sizes_extent_max_vcn > 0 || es.pairs_extent_max_vcn > 0,
+		  "no log record targets an $MFT extent segment (sizes max %llu, pairs max %llu)",
+		  (unsigned long long)es.sizes_extent_max_vcn,
+		  (unsigned long long)es.pairs_extent_max_vcn);
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0);
+	/* A directory created in the tail, whose record sits in the
+	 * newest $MFT segment, is present after replay with its file.
+	 * n01750 is mid-tail (before the WAL-gap loss at n01806+). */
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "n01750"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "n01750", "f.txt"), 0);
+	CHECK_EQ(read_mft_list_len(snap1, &list_len_replayed, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK_MSG(list_len_replayed > list_len_setup,
+		  "replayed list did not grow (setup %llu, replayed %llu)",
+		  (unsigned long long)list_len_setup,
+		  (unsigned long long)list_len_replayed);
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(cur);
+}
+
 int main(void)
 {
 	tool_paths();
@@ -12523,6 +12796,7 @@ int main(void)
 	test_create_journaled_past_mft_extent();
 	test_create_journaled_stale_roff_after_shift();
 	test_create_journaled_list_growth();
+	test_mft_segment_mid_replay();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_reaper_drops_dead_index_allocation();

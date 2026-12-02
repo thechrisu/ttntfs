@@ -891,6 +891,25 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 		}
 		free(al);
 	}
+	/* F28, Part 1: the image's $MFT run list must follow the union
+	 * just built from the on-disk list (plus any list records
+	 * replayed so far). The image loads segment 0 only; without
+	 * this a replay whose redo range holds no $MFT pairs update
+	 * reads with a segment-0-only list and fails on the first
+	 * record in an extent segment. Both runs: the dry run reads
+	 * through the same list (see the pairs handler). update_mft_runs
+	 * only replaces the in-memory list; it writes nothing to disk.
+	 * Not on the `loaded` fast path: the union did not change, and
+	 * the refresh already ran when it was built. */
+	if (oa_is_mft_data(oa) && oa->nruns && r->ap->update_mft_runs) {
+		int urc = r->ap->update_mft_runs(r->ap->ctx,
+			(const struct ntfs_log_run *)oa->runs, oa->nruns);
+
+		if (urc) {
+			oa->failed = true;
+			return lfs_seterr(r->log, -EINVAL, "open attribute 0x%x: cannot refresh $MFT runs", off);
+		}
+	}
 	(void)rs;
 done:
 	if (oa->failed)
@@ -1308,6 +1327,32 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			{
 				struct open_attr tmp;
 				uint16_t mpo = lf_get16(attr + AT_MAPPING_PAIRS_OFFSET);
+				/* F28, Part 2: a $MFT:$DATA segment created
+				 * mid-replay may not be in the segment list
+				 * (its creation went unjournaled and its list
+				 * entry never reached disk). Its pairs update
+				 * arrives here all the same; record it first
+				 * so the rebuild + refresh below runs. The
+				 * criterion is definitional: a record whose
+				 * base is $MFT IS an $MFT extent (a base
+				 * field of exactly 0 means a base record; a
+				 * base number nonzero means another file's
+				 * extent). The extent record is already in
+				 * the overlay cache, so the rebuild decodes
+				 * its pairs without a disk read. */
+				if (lf_get32(attr + AT_TYPE) == ATTR_TYPE_DATA &&
+				    !attr[AT_NAME_LENGTH] && attr[AT_NON_RESIDENT] &&
+				    !oa_seg_contains(oa, mft_no, lf_get64(attr + AT_LOWEST_VCN))) {
+					uint64_t base_no = 0;
+					bool is_mft_extent = (mft_no == 0);
+
+					if (!is_mft_extent && lf_get64(rec + MR_BASE_RECORD) != 0) {
+						mft_ref_no(rec + MR_BASE_RECORD, &base_no, NULL);
+						is_mft_extent = (base_no == 0);
+					}
+					if (is_mft_extent)
+						oa_record_seg(oa, mft_no, lf_get64(attr + AT_LOWEST_VCN));
+				}
 				bool is_mft_data = (lf_get32(attr + AT_TYPE) == ATTR_TYPE_DATA &&
 						    !attr[AT_NAME_LENGTH] &&
 						    oa_seg_contains(oa, mft_no, lf_get64(attr + AT_LOWEST_VCN)));
@@ -1331,9 +1376,14 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				 * for the write-back, and it still describes
 				 * the on-disk $MFT size. Without this the
 				 * write-back of a record in the extension
-				 * fails -ENOENT (round 53). Real run only:
-				 * the dry run writes nothing. */
-				if (!r->dry_run && r->ap->update_mft_runs) {
+				 * fails -ENOENT (round 53). Both runs, not
+				 * real-only (F28 §4): the dry run reads
+				 * through the same list, and a dry run that
+				 * cannot read an extent-segment record fails
+				 * the replay before the real run starts.
+				 * update_mft_runs only replaces the in-memory
+				 * list; it writes nothing to disk. */
+				if (r->ap->update_mft_runs) {
 					int urc = r->ap->update_mft_runs(
 						r->ap->ctx,
 						(const struct ntfs_log_run *)oa->runs,
