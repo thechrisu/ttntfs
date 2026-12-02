@@ -3126,7 +3126,20 @@ struct ntfs_journal_truncate {
 	 * where they live in the record. A resize that flips the file
 	 * sparse (or back) changes them (FILE_ATTR_SPARSE_FILE) in
 	 * step with the $DATA flag; the stage journals the change so
-	 * the replay keeps the two in agreement. */
+	 * the replay keeps the two in agreement. The old value comes
+	 * from in-memory ni->flags — NOT from the mapped $SI record
+	 * bytes (round 71, sweep C10): the flags handler
+	 * (ntfs_new_attr_flags) updates ni->flags but never the $SI
+	 * record bytes, so a handler-flagged sparse file carries
+	 * 0x200 in ni->flags and 0x0 in its mapped $SI, and the
+	 * parent's entry is refreshed from ni->flags. The mapped
+	 * value is the pre-previous state: staging it as the undo
+	 * would clear SPARSE from the $SI and from the parent's
+	 * entry on replay of an uncommitted truncate, after the
+	 * handler's committed transaction had already applied it.
+	 * The setattr carrier and the compressed-write class source
+	 * their flags the same way. Only the offsets come from the
+	 * mapped record. */
 	u32 si_flags_old;
 	u16 si_attr_off;
 	u16 si_value_off;
@@ -3192,7 +3205,13 @@ static int truncate_snapshot(struct ntfs_volume *vol,
 		 * The flags live at file_attributes in the $SI value;
 		 * the attribute is always resident and always present
 		 * on a base record — anything else aborts the
-		 * transaction (the resize then proceeds unjournaled). */
+		 * transaction (the resize then proceeds unjournaled).
+		 * The old VALUE comes from in-memory ni->flags, not
+		 * from the mapped bytes (see the field comment): the
+		 * mapped record lags behind the log, and a mapped
+		 * snapshot's undo would restore the pre-previous
+		 * state. Only the offsets are read from the mapped
+		 * record. */
 		const struct attr_record *si;
 		u16 si_off = 0;
 
@@ -3207,11 +3226,7 @@ static int truncate_snapshot(struct ntfs_volume *vol,
 			t->si_attr_off = si_off;
 			t->si_value_off =
 				le16_to_cpu(si->data.resident.value_offset);
-			t->si_flags_old = le32_to_cpu(
-				*(const __le32 *)((const u8 *)si +
-					t->si_value_off +
-					offsetof(struct standard_information,
-						 file_attributes)));
+			t->si_flags_old = le32_to_cpu(ni->flags);
 		}
 	}
 	/* The parent's allocated size as it stands: the compressed
@@ -6020,11 +6035,13 @@ struct ntfs_journal_cwrite {
 	u16 si_value_off;
 	/* The $STANDARD_INFORMATION flags as they stood at begin,
 	 * from in-memory ni->flags — the parent $FILE_NAME old dup
-	 * takes its flags from here. NOT from the mapped record
-	 * (the truncate class's source): the flags handler updates
-	 * ni->flags but never the $SI record bytes, so the mapped
-	 * value lags and stages a wrong undo for handler-flagged
-	 * files. See cwrite_snapshot. */
+	 * takes its flags from here. NOT from the mapped record:
+	 * the flags handler updates ni->flags but never the $SI
+	 * record bytes, so the mapped value lags and stages a
+	 * wrong undo for handler-flagged files. The truncate
+	 * class sourced its flags from the mapped record until
+	 * round 71 (sweep C10) aligned it; see
+	 * cwrite_snapshot. */
 	u32 si_flags_old;
 	/* The parent $FILE_NAME's allocated size as it stood at
 	 * begin: ni->itype.compressed.size for a compressed file,

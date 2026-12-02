@@ -445,6 +445,10 @@ struct rec_seen {
 	uint64_t si_redo_atime, si_undo_atime;
 	uint32_t si_redo_flags, si_undo_flags;
 	uint64_t si_lsn;
+	/* Per-index $SI flags, so a test can pin one transaction's
+	 * $SI record (the last-wins scalars see only the final
+	 * one — the truncate's, in a joined truncate). */
+	uint32_t si_redo_flags_idx[256], si_undo_flags_idx[256];
 	/* UpdateResidentValue whose payload is the $EA value: the
 	 * $LXMOD entry's 4-byte mode, redo and undo. The last such
 	 * record wins. (The $SI 36-byte record and the 8-byte
@@ -454,10 +458,15 @@ struct rec_seen {
 	uint64_t ea_lsn;
 	/* UpdateFileNameRoot: the duplicated sizes/flags from the
 	 * redo/undo dup payloads (alloc at +0x20, data at +0x28,
-	 * flags at +0x30). The last such record wins. */
+	 * flags at +0x30). The last such record wins. The _idx
+	 * arrays keep every record's flags, so a test can pin
+	 * one transaction's $FILE_NAME undo (the last-wins scalar
+	 * sees only the final record — the setattr's, in a joined
+	 * truncate). */
 	uint64_t fn_redo_alloc, fn_undo_alloc;
 	uint64_t fn_redo_data, fn_undo_data;
 	uint32_t fn_redo_flags, fn_undo_flags;
+	uint32_t fn_redo_flags_idx[256], fn_undo_flags_idx[256];
 	uint64_t fnupd_lsn;
 	/* SetNewAttributeSizes: the $DATA size from redo/undo. */
 	uint64_t sizes_redo_data, sizes_undo_data;
@@ -898,6 +907,8 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)pr[34] << 16) | ((uint32_t)pr[35] << 24);
 		s->si_undo_flags = (uint32_t)pu[32] | ((uint32_t)pu[33] << 8) |
 			((uint32_t)pu[34] << 16) | ((uint32_t)pu[35] << 24);
+		s->si_redo_flags_idx[s->n] = s->si_redo_flags;
+		s->si_undo_flags_idx[s->n] = s->si_undo_flags;
 		s->si_lsn = r->lsn;
 	}
 	if (r->redo_op == LOP_UpdateResidentValue && r->redo && r->undo &&
@@ -957,6 +968,8 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)pu[0x31] << 8) |
 			((uint32_t)pu[0x32] << 16) |
 			((uint32_t)pu[0x33] << 24);
+		s->fn_redo_flags_idx[s->n] = s->fn_redo_flags;
+		s->fn_undo_flags_idx[s->n] = s->fn_undo_flags;
 		s->fnupd_lsn = r->lsn;
 	}
 	/* AddIndexEntryRoot: the entry image is the redo payload (the
@@ -6707,6 +6720,251 @@ static void test_truncate_resident_unjournaled(void)
 	unlink(orig);
 	unlink(snap);
 	unlink(snap0);
+	return;
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(snap0);
+}
+
+/* ---- 14b. a truncate of a handler-flagged sparse file stages its
+ * $FILE_NAME undo from ni->flags, not from the mapped $SI (round 71,
+ * sweep C10) -------------------------------------------------------- */
+
+static void test_truncate_sparse_flags_journaled(void)
+{
+	char orig[1024], snap[1024], snap0[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s, s0;
+	struct ntfs_logfile_analysis an;
+	uint32_t old_flags = 0, new_flags = 0, got = 0;
+	uint64_t size = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, base, i, fn1 = -1, fn2 = -1;
+
+	printf("test_truncate_sparse_flags_journaled\n");
+	scratch_path(orig, sizeof(orig), "tsporig");
+	scratch_path(snap, sizeof(snap), "tspsnap");
+	scratch_path(snap0, sizeof(snap0), "tspsnap0");
+	scratch_path(snap1, sizeof(snap1), "tspsnap1");
+	scratch_path(snap2, sizeof(snap2), "tspsnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_truncate_sparse_flags_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Pin per-commit checkpoints for this test: the flag and
+	 * the truncate are the second and third commits, and with
+	 * the driver default (128) neither would checkpoint — the
+	 * restart area would still point at the create's sync, and
+	 * the walk below would stop there (the records are on the
+	 * device — append() is synchronous — but the walk reads
+	 * from the restart area's oldest LSN). A checkpoint
+	 * flushes the restart area without flushing the $MFT
+	 * record pages, so the walk sees the records AND the
+	 * replay below still redoes them. */
+	CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* An empty file in a subdir (not the root): the subdir's
+	 * $INDEX_ROOT has room, so the file's entry lands in the
+	 * root and the setattr/truncate $FILE_NAME stage can find
+	 * it. A file created in the volume root lands in the
+	 * root's $INDEX_ALLOCATION block instead, which
+	 * find_index_entry_by_key does not search -- its setattr
+	 * and truncate transactions then abort unjournaled. That
+	 * is a separate gap (the $FILE_NAME stage cannot describe
+	 * $INDEX_ALLOCATION entries), reported to the parent, not
+	 * this round's scope. The mkdir stages its own $SI flags
+	 * record (round 70), absorbed into base below. */
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "s.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+	/* The setup's walk count, measured so the flag and truncate
+	 * transactions are indexed from it, not assumed. */
+	CHECK_EQ(copy_file(orig, snap0), 0);
+	CHECK_EQ(walk_log(snap0, &s0), 0);
+	base = s0.n;
+	unlink(snap0);
+
+	/* Set SPARSE through the handler: ni->flags gains 0x200 and
+	 * the conversion makes $DATA non-resident, but the mapped
+	 * $SI record bytes still read 0x0 — the $SI is only
+	 * refreshed from ni->flags at inode writeback. NO sync
+	 * between the flag and the truncate: that unflushed window
+	 * is exactly what the truncate's begin snapshot must not
+	 * read from the mapped record. (flags_get lives further
+	 * down the file; read through ea_get directly.) */
+	err = ea_get(f, "system.ntfs_attrib", buf, 4);
+	CHECK_EQ(err, 4);
+	memcpy(&old_flags, buf, 4);
+	new_flags = old_flags | 0x200u; /* FILE_ATTRIBUTE_SPARSE_FILE */
+	err = ea_set(f, "system.ntfs_attrib", &new_flags, 4);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+
+	/* Extend the empty sparse file to 64 KiB (hole — no clusters
+	 * move, the sizes do). The resize joins the setattr
+	 * transaction; its truncate half must not re-journal the
+	 * handler's flags change. NO sync before the snapshot: the
+	 * commit is in the log, the record pages unflushed, so the
+	 * replay below actually redoes work. */
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: 22 records, the flag and truncate transactions
+	 * only. The setup (mkdir + create + sync, base 41) is gone
+	 * from the walk: with per-commit checkpoints the flag
+	 * transaction's checkpoint retired the setup's dirty pages
+	 * and oldest_lsn advanced past it. base is pinned as the
+	 * setup's count, not as the index — the two transactions
+	 * under test are indexed from 0.
+	 * Flag transaction [0-9]: $SI (redo 0x200, undo 0x0), the
+	 * $DATA DeleteAttribute (resident header out) +
+	 * CreateAttribute (non-resident sparse header in), the
+	 * parent's $FILE_NAME (redo 0x200, undo 0x0), Commit, the
+	 * four dumps, Forget. No opens: $SI and $DATA are resident
+	 * at begin.
+	 * Truncate transaction [10-21]: one open ($DATA), the
+	 * pairs + sizes records, the truncate class's $FILE_NAME
+	 * [13] (redo 0x200, undo 0x200 — the C10 record: the undo
+	 * carries ni->flags, not the mapped $SI's 0x0), the outer
+	 * setattr's $SI [14] (times only, redo 0x200, undo 0x200)
+	 * and second $FILE_NAME [15] (same dup), Commit, the four
+	 * dumps, Forget. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(base, 41);
+	CHECK_EQ(s.n, 22);
+	if (s.n == 22) {
+		CHECK_EQ(s.redo_op[0], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[0], 0x18u);
+		CHECK_EQ(s.target_vcn[0], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[0], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[0], 0u);
+		CHECK_EQ(s.redo_op[1], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[1], 0x18u);
+		CHECK_EQ(s.target_vcn[1], 8u);
+		CHECK_EQ(s.redo_op[2], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[2], 0x18u);
+		CHECK_EQ(s.target_vcn[2], 8u);
+		CHECK_EQ(s.redo_op[3], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[3], 0x18u);
+		CHECK_EQ(s.target_vcn[3], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[3], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[3], 0u);
+		CHECK_EQ(s.redo_op[4], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[5], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[6], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[7], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[8], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[9], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[10], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[10], 0x18u);
+		CHECK_EQ(s.target_vcn[10], 0u);
+		CHECK_EQ(s.redo_op[11], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[11], 0x18u);
+		CHECK_EQ(s.target_vcn[11], 8u);
+		CHECK_EQ(s.redo_op[12], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[12], 0x18u);
+		CHECK_EQ(s.target_vcn[12], 8u);
+		/* The C10 record: the truncate class's $FILE_NAME
+		 * undo carries 0x200 (ni->flags at begin), not the
+		 * mapped $SI's 0x0. Without the fix this is 0x0, and
+		 * a replayed undo would clear SPARSE from the entry
+		 * after the handler's committed transaction applied
+		 * it. */
+		CHECK_EQ(s.redo_op[13], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[13], 0x18u);
+		CHECK_EQ(s.target_vcn[13], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[13], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[13], 0x200u);
+		CHECK_EQ(s.redo_op[14], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[14], 0x18u);
+		CHECK_EQ(s.target_vcn[14], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[14], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[14], 0x200u);
+		CHECK_EQ(s.redo_op[15], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[15], 0x18u);
+		CHECK_EQ(s.target_vcn[15], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[15], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[15], 0x200u);
+		CHECK_EQ(s.redo_op[16], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[17], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[18], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[19], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[20], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[21], LOP_ForgetTransaction);
+	}
+	(void)i;
+	(void)fn1;
+	(void)fn2;
+
+	/* Replay copy 1: the committed transactions redo — the
+	 * flag's 4 data records + the truncate's 5 = 9. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 9u);
+
+	/* The file is 64 KiB and sparse on the replayed volume, and
+	 * it is clean. */
+	CHECK_EQ(size_after_mount(snap1, "sub", "s.txt", &size), 0);
+	CHECK_EQ(size, 64u * 1024u);
+	CHECK_EQ(ea_after_mount(snap1, "sub", "s.txt",
+				"system.ntfs_attrib",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 4u);
+	memcpy(&got, buf, 4);
+	CHECK_EQ(got, new_flags);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay copy 2: the same dirty snapshot replays to the
+	 * same 9 records. Replay is idempotent. */
+	CHECK_EQ(copy_file(snap, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 9u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap0);
+	unlink(snap1);
+	unlink(snap2);
 	return;
 
 out:
@@ -13110,6 +13368,7 @@ int main(void)
 	test_truncate_shrink_journaled();
 	test_truncate_extend_journaled();
 	test_truncate_resident_unjournaled();
+	test_truncate_sparse_flags_journaled();
 	test_cwrite_overwrite_journaled();
 	test_cwrite_append_journaled();
 	test_cwrite_convert_unjournaled();
