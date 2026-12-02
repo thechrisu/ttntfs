@@ -345,6 +345,20 @@ int ntfs_log_writer_open_attr(ntfs_log_writer_t *w, uint32_t type,
 			      uint64_t mft_no, uint16_t mft_seq,
 			      const uint16_t *name, uint16_t name_len,
 			      uint32_t *attr_id_out);
+/* Set the open attribute's bytes-per-index-block (round 63, F23):
+ * the OA1 entry's BYTES_PER_INDEX field, which the replay's attr
+ * handler reads as the transfer size for an $INDEX_ALLOCATION
+ * attribute (it reads max(dlen, bytes_per_index) and re-protects
+ * that many bytes with the update sequence array). The writer
+ * never set it — no writer op staged an UpdateNonresidentValue
+ * before — so it stayed 0 and the handler read only dlen bytes,
+ * which cannot re-protect: the USA spans the whole block, so the
+ * replay refused with "cannot re-protect index block". The
+ * staging code passes the volume's index block size; the field is
+ * a property of the attribute, so setting it on the shared (round
+ * 53 dedup) entry is safe. Takes the writer lock. */
+int ntfs_log_writer_set_bytes_per_index(ntfs_log_writer_t *w,
+					uint32_t attr_id, uint32_t bytes);
 int ntfs_log_writer_checkpoint(ntfs_log_writer_t *w, uint64_t *lsn_out);
 /* Free log pages (round 53): how many record pages the writer may
  * still use before it would overwrite the oldest live page. The VFS
@@ -474,6 +488,11 @@ int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				 uint16_t attr_off, const void *new_val,
 				 uint16_t new_len, const void *old_val,
 				 uint16_t old_len);
+int ntfs_log_txn_update_nonresident(ntfs_log_txn_t *t, uint32_t mft_attr,
+				    uint64_t target_vcn, uint16_t cluster_off,
+				    const uint64_t *page_lcns, uint16_t lcns,
+				    uint16_t record_off, uint16_t attr_off,
+				    const void *new_val, uint16_t new_len);
 int ntfs_log_txn_update_filename_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				      uint64_t target_vcn, uint16_t cluster_off,
 				      uint64_t page_lcn, uint16_t record_off,

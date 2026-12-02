@@ -497,6 +497,19 @@ struct rec_seen {
 	uint16_t ea_info_redo_len, ea_info_undo_len;
 	uint32_t ea_info_redo_query, ea_info_undo_query;
 	uint64_t ea_info_lsn;
+	/* UpdateNonresidentValue carrying an index-allocation block
+	 * (round 63, F23): the redo's first 4 bytes are the INDX magic,
+	 * redo_len is the staged used portion, and the index_length
+	 * field at +0x1c is the used length the payload claims
+	 * (redo_len must equal 0x18 + index_length). The last such
+	 * record wins. */
+	int nonres_block_hits;
+	uint64_t nonres_block_lsn;
+	uint32_t nonres_block_magic;
+	uint16_t nonres_block_redo_len;
+	uint32_t nonres_block_index_length;
+	uint16_t nonres_block_undo_op;
+	uint16_t nonres_block_undo_len;
 };
 
 /* $FILE_NAME create: its redo carries the name in UTF-16LE. The
@@ -813,6 +826,30 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)p[BR_BITS + 2] << 16) |
 			((uint32_t)p[BR_BITS + 3] << 24);
 		s->clear_bits_lsn = r->lsn;
+	}
+	/* The spill block record (round 63, F23): an
+	 * UpdateNonresidentValue whose redo starts with the INDX magic.
+	 * Captures the magic, the staged length, the index_length the
+	 * payload claims (at +0x1c: the index header starts at +0x18,
+	 * index_length is its second u32), and the undo op/length
+	 * (LOP_Noop, empty). */
+	if (r->redo_op == LOP_UpdateNonresidentValue && r->redo &&
+	    r->redo_len >= 0x20) {
+		const uint8_t *pr = r->redo;
+
+		s->nonres_block_hits++;
+		s->nonres_block_lsn = r->lsn;
+		s->nonres_block_magic = (uint32_t)pr[0] |
+			((uint32_t)pr[1] << 8) |
+			((uint32_t)pr[2] << 16) |
+			((uint32_t)pr[3] << 24);
+		s->nonres_block_redo_len = r->redo_len;
+		s->nonres_block_index_length = (uint32_t)pr[0x1c] |
+			((uint32_t)pr[0x1d] << 8) |
+			((uint32_t)pr[0x1e] << 16) |
+			((uint32_t)pr[0x1f] << 24);
+		s->nonres_block_undo_op = r->undo_op;
+		s->nonres_block_undo_len = r->undo_len;
 	}
 	if (r->redo_op == LOP_UpdateResidentValue && r->redo && r->redo_len == 4 &&
 	    r->undo && r->undo_len == 4) {
@@ -2050,7 +2087,182 @@ out:
 	unlink(snap2);
 }
 
-/* ---- 1a. create past the first $MFT extent (round 55) -------------------
+/* ---- 1a. spill create (round 63, F23) -----------------------------------
+
+/*
+ * The spill create (round 63, F23): mkdir "sub", three creates in it
+ * (the $INDEX_ROOT holds ~3 entries), then a fourth create that spills
+ * the root into a fresh $INDEX_ALLOCATION block. The fourth create's
+ * transaction stages the spill as five records — UpdateResidentValue
+ * on the whole $INDEX_ROOT value, CreateAttribute($INDEX_ALLOCATION),
+ * CreateAttribute($BITMAP $I30), SetBits ($MFT:$BITMAP for the IA
+ * $DATA's clusters), UpdateNonresidentValue carrying the block's used
+ * portion — and NO AddIndexEntryAllocation (the block record subsumes
+ * the Add; see docs/F23-SPILL-DESIGN.md). The mkdir's entry lands in
+ * the volume root's $INDEX_ALLOCATION (one AddIndexEntryAllocation);
+ * j1–j3 land in the fresh directory's root (three AddIndexEntryRoot).
+ */
+static void test_create_journaled_spill(void)
+{
+	static const char *const names[] = { "j1.txt", "j2.txt", "j3.txt", "j4.txt" };
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	int err, i, n, n_add_alloc = 0, n_add_root = 0, n_upd_res = 0;
+	int spill_at = -1;
+
+	printf("test_create_journaled_spill\n");
+	scratch_path(orig, sizeof(orig), "orig");
+	scratch_path(snap, sizeof(snap), "snap");
+	scratch_path(snap1, sizeof(snap1), "snap1");
+	scratch_path(snap2, sizeof(snap2), "snap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_create_journaled_spill: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (i = 0; i < 4; i++) {
+		err = ntfs_create(d, names[i], 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Sanity: the spill file is visible on the live mount. */
+	{
+		ntfs_inode_t *g = NULL;
+
+		CHECK_EQ(ntfs_lookup(d, "j4.txt", &g), 0);
+		if (g) { ntfs_inode_put(g); g = NULL; }
+	}
+
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+	/* Snapshot after sync, original still mounted: flushed metadata
+	 * plus the still-dirty log — what a crash at this instant leaves. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	/* 86 records: the mkdir's 21, j1–j3's 13 each, the spill
+	 * create's 19, and the sync's 7 DeleteDirtyClusters. */
+	CHECK_EQ(s.n, 86);
+	/* Count the index-entry records and find the spill run: five
+	 * consecutive records [UpdateResidentValue, CreateAttribute,
+	 * CreateAttribute, SetBits, UpdateNonresidentValue]. */
+	for (n = 0; n < s.n; n++) {
+		if (s.redo_op[n] == LOP_AddIndexEntryAllocation)
+			n_add_alloc++;
+		if (s.redo_op[n] == LOP_AddIndexEntryRoot)
+			n_add_root++;
+		if (s.redo_op[n] == LOP_UpdateResidentValue)
+			n_upd_res++;
+		if (n + 4 < s.n &&
+		    s.redo_op[n] == LOP_UpdateResidentValue &&
+		    s.redo_op[n + 1] == LOP_CreateAttribute &&
+		    s.redo_op[n + 2] == LOP_CreateAttribute &&
+		    s.redo_op[n + 3] == LOP_SetBitsInNonresidentBitMap &&
+		    s.redo_op[n + 4] == LOP_UpdateNonresidentValue)
+			spill_at = n;
+	}
+	/* The mkdir's entry is the only AddIndexEntryAllocation; j1–j3
+	 * are the three AddIndexEntryRoot records; the spill create
+	 * stages no Add at all. */
+	CHECK_EQ(n_add_alloc, 1);
+	CHECK_EQ(n_add_root, 3);
+	/* The root shrink is the only UpdateResidentValue in the walk. */
+	CHECK_EQ(n_upd_res, 1);
+	CHECK_EQ(spill_at, 71);
+	if (spill_at >= 0) {
+		/* The spill run is the spill create's index staging:
+		 * the next two records are its $MFT:$BITMAP SetBits and
+		 * its Commit. */
+		CHECK_EQ(s.redo_op[spill_at + 5], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[spill_at + 5], 0x40u);
+		CHECK_EQ(s.redo_op[spill_at + 6], LOP_CommitTransaction);
+		/* The block record targets the parent's $INDEX_ALLOCATION
+		 * at vcn 0 — oatbl offset 0xb8 in this transaction (the
+		 * fifth attribute opened in the walk: $MFT:$DATA,
+		 * $Bitmap:$DATA, the root's $INDEX_ALLOCATION,
+		 * $MFT:$BITMAP, then the sub's $INDEX_ALLOCATION). */
+		CHECK_EQ(s.target_attr[spill_at + 4], 0xb8u);
+		CHECK_EQ(s.target_vcn[spill_at + 4], 0u);
+		/* The root shrink targets $MFT:$DATA, the parent's
+		 * record (vcn 6); the IA-clusters SetBits targets
+		 * $Bitmap:$DATA. */
+		CHECK_EQ(s.target_attr[spill_at], 0x18u);
+		CHECK_EQ(s.target_vcn[spill_at], 6u);
+		CHECK_EQ(s.target_attr[spill_at + 3], 0x68u);
+		CHECK_EQ(s.target_vcn[spill_at + 3], 0u);
+	}
+	/* The block record: exactly one, INDX magic, staged length
+	 * 0x18 + index_length, undo is an empty LOP_Noop. */
+	CHECK_EQ(s.nonres_block_hits, 1);
+	CHECK_EQ(s.nonres_block_magic, 0x58444e49u);
+	CHECK_EQ(s.nonres_block_redo_len,
+		 (uint16_t)(0x18u + s.nonres_block_index_length));
+	CHECK_EQ(s.nonres_block_undo_op, (uint16_t)LOP_Noop);
+	CHECK_EQ(s.nonres_block_undo_len, 0u);
+	CHECK(s.nonres_block_redo_len > 0x18u);
+	CHECK(s.nonres_block_redo_len < 4096u);
+
+	/* Replay copy 1: the sync flushed the $MFT folios and the
+	 * bitmap folio, so the replay redoes nothing — the files are
+	 * already on the volume; replay is a no-op. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+
+	/* All four files are present on the replayed volume, and it is
+	 * clean — the spill's records describe the allocation block. */
+	for (i = 0; i < 4; i++)
+		CHECK_EQ(lookup_nested_after_mount(snap1, "sub", names[i]), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay copy 2: the same dirty snapshot replays to the same
+	 * zero records. Replay is idempotent. */
+	CHECK_EQ(copy_file(snap, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+/* ---- 1b. create past the first $MFT extent (round 55) -------------------
  *
  * The journal snapshot was record-0-only: once $MFT grew its first
  * extent (round 51), $BITMAP lived in an extent record and $DATA's
@@ -2338,7 +2550,7 @@ out_umount:
 	unlink(snap1);
 }
 
-/* ---- 1b. the flush notification retires dirty pages ----------------------
+/* ---- 1c. the flush notification retires dirty pages ----------------------
  *
  * Phase 4 step 2: a sync flushes the $MFT folios and the bitmap folio,
  * and the flush notification appends DeleteDirtyClusters records that
@@ -2468,7 +2680,7 @@ out:
 	unlink(snap0);
 }
 
-/* ---- 1c. without a sync, dirty pages do not retire -----------------------
+/* ---- 1d. without a sync, dirty pages do not retire -----------------------
  *
  * Negative control for 1b: the same two creates with no sync
  * between them, then one sync. The walk still holds j.txt's
@@ -11520,6 +11732,7 @@ int main(void)
 	tool_paths();
 	ntfs_set_logger(quiet_logger, NULL);
 	test_create_journaled();
+	test_create_journaled_spill();
 	test_create_journaled_past_mft_extent();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();

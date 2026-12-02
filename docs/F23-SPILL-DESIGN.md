@@ -104,6 +104,22 @@ For the spill create, stage in order:
    undo NULL/0 (the pre-image is unrecoverable — written before staging —
    and irrelevant: the paired SetBits undo + CreateAttribute undo free
    the clusters).
+   **The staging code must also set the IA attribute's
+   `BYTES_PER_INDEX` in the writer's open-attribute entry
+   (`ntfs_log_writer_set_bytes_per_index`, the volume's index block
+   size) when it opens the attribute.** The replay handler reads
+   `max(dlen, bytes_per_index)` and re-protects that many bytes with
+   the update sequence array; the USA spans the whole block, so with
+   the field at 0 (the writer never set it — no writer op staged an
+   UpdateNonresidentValue before) the handler reads only dlen bytes
+   and `lfs_fixup_pre_write` fails `(usa_count-1)*512 != dlen`, so
+   replay refuses the whole log with "cannot re-protect index
+   block" (found in leg-C diagnosis, round 63). Windows sets the
+   field in its Open records, which is how its 2000-byte record
+   replayed. The field is a property of the attribute, so it stays
+   set on the shared (round 53 dedup) oatbl entry for later Adds;
+   the Add handler does not need it (its byte count comes from
+   `lcns * cluster_size` = the full block).
 6. **No AddIndexEntryAllocation.** The block record subsumes the Add:
    this port stages AFTER the mutation (the block bytes at stage time
    already include the new entry), whereas Windows logs the block write

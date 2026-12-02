@@ -820,6 +820,21 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	ni_mrec->link_count = cpu_to_le16(1);
 	mark_mft_record_dirty(ni);
 
+	/* PORT: snapshot the parent's $INDEX_ROOT value before the add
+	 * (round 63, F23): if the add spills the root into a fresh
+	 * $INDEX_ALLOCATION block, the spill staging needs the pre-spill
+	 * root bytes for the UpdateResidentValue record. Only taken when
+	 * the parent has no IA — the snapshot function returns 0 without
+	 * snapshotting when one is present. A snapshot failure aborts to
+	 * unjournaled via journal_stage, as for the other staging sites.
+	 */
+	if (jt) {
+		err = journal_stage(ntfs_journal_snapshot_index_root(jt, dir_ni),
+				    &jt);
+		if (err)
+			goto err_out;
+	}
+
 	/* Add FILE_NAME attribute to index. */
 	err = ntfs_index_add_filename(dir_ni, fn, child_mft_ref);
 	if (err) {

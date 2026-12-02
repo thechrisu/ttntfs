@@ -85,6 +85,16 @@ struct ntfs_journal_txn {
 	 * too, so the replay skips the $R entry record. 0 when no $R
 	 * entry was staged. */
 	u64 reparse_mft_no;
+	/* Pre-spill $INDEX_ROOT $I30 value (round 63, F23): the parent's
+	 * $INDEX_ROOT value bytes as they stood before the add, taken in
+	 * __ntfs_create just before ntfs_index_add_filename, only when
+	 * the parent has no $INDEX_ALLOCATION. The spill staging uses
+	 * the old bytes for the UpdateResidentValue record of the root
+	 * shrink. NULL when no snapshot was taken (parent already had
+	 * an IA, or the create did not spill). */
+	u8 *snap_root;
+	u32 snap_root_len;
+	bool snap_root_ok;
 };
 
 /* ---- coordinates ------------------------------------------------------- */
@@ -400,6 +410,10 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	for (i = 0; i < t->n_bmp; i++)
 		free_snapshot(&t->snap_bmp[i]);
 	t->n_data = t->n_bmp = 0;
+	kfree(t->snap_root);
+	t->snap_root = NULL;
+	t->snap_root_len = 0;
+	t->snap_root_ok = false;
 }
 
 /*
@@ -580,6 +594,9 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	}
 	jt->snap_ok = false;
 	jt->reparse_mft_no = 0;
+	jt->snap_root = NULL;
+	jt->snap_root_len = 0;
+	jt->snap_root_ok = false;
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &jt->t);
 	if (err) {
@@ -870,7 +887,17 @@ int ntfs_journal_create_ea(struct ntfs_journal_txn *t,
  * target). open_attr dedups by (type, file ref, name) — see
  * logfile_write.c — so repeated creates in the same directory share
  * one table entry instead of growing the table per create.
+ *
+ * When the create spilled the parent's $INDEX_ROOT into a fresh
+ * $INDEX_ALLOCATION block (round 63, F23), the spill is staged
+ * instead (stage_index_spill, defined below): the block record
+ * subsumes the Add.
  */
+static int stage_index_spill(struct ntfs_journal_txn *t,
+			     struct ntfs_inode *dir_ni,
+			     const struct mft_record *dir_mrec,
+			     struct ntfs_index_context *icx);
+
 static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 					struct ntfs_inode *dir_ni,
 					const struct mft_record *dir_mrec,
@@ -956,6 +983,18 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 		return -ENOENT;
 	}
 	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	if (t->snap_root_ok && block_vcn == 0) {
+		/* Spill (round 63, F23): the parent had no
+		 * $INDEX_ALLOCATION before the add and the entry landed in
+		 * the first block the spill just created. Stage the spill
+		 * — the Add is subsumed — instead of the Add. A non-zero
+		 * block vcn here would mean something other than a first
+		 * spill; that case stays on the Add path below and the
+		 * spill staging does not run. */
+		err = stage_index_spill(t, dir_ni, dir_mrec, icx);
+		ntfs_index_ctx_put(icx);
+		return err;
+	}
 	len = le16_to_cpu(icx->entry->length);
 	entry_off = (u16)((const u8 *)icx->entry - (const u8 *)icx->ib);
 	copy = kmalloc(len, GFP_NOFS);
@@ -991,6 +1030,58 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 						copy, len);
 	kfree(copy);
 	return err;
+}
+
+/*
+ * Snapshot the parent directory @dir_ni's $INDEX_ROOT $I30 value
+ * before the add (round 63, F23): if the add spills the root into a
+ * fresh $INDEX_ALLOCATION block, the spill staging needs the pre-spill
+ * root bytes for the UpdateResidentValue record of the root shrink.
+ * Only taken when the parent has no $INDEX_ALLOCATION — otherwise no
+ * spill can occur and nothing is snapshotted (returns 0, snap_root_ok
+ * stays false). The caller holds dir_ni->mrec_lock; the record is
+ * mapped only for the copy. Returns -ENOENT when the root cannot be
+ * described (missing or non-resident); the caller then aborts and
+ * proceeds unjournaled.
+ */
+int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
+				     struct ntfs_inode *dir_ni)
+{
+	struct mft_record *mrec;
+	const struct attr_record *a;
+	const u8 *value;
+	u32 vlen;
+	u16 off = 0;
+	u8 *copy;
+
+	if (!t)
+		return -EINVAL;
+	mrec = map_mft_record(dir_ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	/* $INDEX_ALLOCATION already present: no spill can occur. */
+	if (find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL))
+		goto out;
+	a = find_attr(mrec, AT_INDEX_ROOT, I30, 4, &off);
+	if (!a || a->non_resident) {
+		unmap_mft_record(dir_ni);
+		return -ENOENT;
+	}
+	value = (const u8 *)a +
+		le16_to_cpu(a->data.resident.value_offset);
+	vlen = le32_to_cpu(a->data.resident.value_length);
+	copy = kmalloc(vlen ? vlen : 1, GFP_NOFS);
+	if (!copy) {
+		unmap_mft_record(dir_ni);
+		return -ENOMEM;
+	}
+	memcpy(copy, value, vlen);
+	t->snap_root = copy;
+	t->snap_root_len = vlen;
+	t->snap_root_ok = true;
+out:
+	unmap_mft_record(dir_ni);
+	return 0;
 }
 
 int ntfs_journal_create_index(struct ntfs_journal_txn *t,
@@ -1465,6 +1556,177 @@ static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
 static int stage_bitmap_range_txn(struct ntfs_volume *vol,
 				  ntfs_log_txn_t *txn,
 				  u64 bit, u64 nbits, bool set);
+
+/*
+ * Stage an index-allocation spill (round 63, F23): the create just
+ * moved the parent's $INDEX_ROOT entries into a fresh
+ * $INDEX_ALLOCATION block (block vcn 0). Stage, in order (see
+ * docs/F23-SPILL-DESIGN.md): UpdateResidentValue on the whole
+ * $INDEX_ROOT value (old = pre-spill snapshot, new = current),
+ * CreateAttribute($INDEX_ALLOCATION), CreateAttribute($BITMAP $I30),
+ * SetBits ($MFT:$BITMAP for the IA $DATA's clusters),
+ * UpdateNonresidentValue carrying the block's used portion
+ * (IB_INDEX_HEADER + index_length — including the new entry, so the
+ * AddIndexEntryAllocation is subsumed and NOT staged). @icx is the
+ * live lookup context: its block is the deprotected in-memory block,
+ * its ia_ni the $INDEX_ALLOCATION inode. The block's clusters are
+ * collected from the IA runs one cluster at a time and SetBits per
+ * contiguous run. Returns -ENOENT when the spill cannot be
+ * described; the caller then aborts and proceeds unjournaled.
+ */
+static int stage_index_spill(struct ntfs_journal_txn *t,
+			     struct ntfs_inode *dir_ni,
+			     const struct mft_record *dir_mrec,
+			     struct ntfs_index_context *icx)
+{
+	const struct attr_record *a, *ia;
+	const u8 *value;
+	u32 vlen, used;
+	u64 vcn, page_lcn, blk_lcns[16];
+	u16 cluster_off, attr_off = 0, ncl, i;
+	u32 attr_id;
+	u8 *blk;
+	int err;
+
+	if (!t->snap_root_ok || !t->snap_root || !t->snap_root_len)
+		return -ENOENT;
+	/* The block, used portion only: the index header starts at
+	 * offsetof(struct index_block, index) and index_length is
+	 * measured from there. The tail past the used portion is zeros
+	 * in the live block (kvzalloc) and stays zeros on replay. */
+	used = (u32)offsetof(struct index_block, index) +
+		le32_to_cpu(icx->ib->index.index_length);
+	if (le32_to_cpu(icx->ib->magic) != LFS_MAGIC_INDX ||
+	    used > (u32)icx->block_size ||
+	    le32_to_cpu(icx->ib->index.index_length) <
+	    le32_to_cpu(icx->ib->index.entries_offset))
+		return -ENOENT;
+	ncl = (u16)(icx->block_size >> t->vol->cluster_size_bits);
+	if (!ncl || ncl > 16)
+		return -ENOENT;
+	blk = kmalloc(used, GFP_NOFS);
+	if (!blk)
+		return -ENOMEM;
+	memcpy(blk, icx->ib, used);
+	/* One LCN per cluster of the block, via the IA runs. */
+	for (i = 0; i < ncl; i++) {
+		err = attr_coords(t->vol, icx->ia_ni,
+				  (u64)i * t->vol->cluster_size,
+				  &vcn, &cluster_off, &blk_lcns[i]);
+		if (err) {
+			kfree(blk);
+			return err;
+		}
+	}
+	/* The IA $DATA must be exactly this block: it was created empty
+	 * and grew by the spill write alone. Anything else means the
+	 * bitmap range below would under-describe the allocation. */
+	ia = find_attr(dir_mrec, AT_INDEX_ALLOCATION, I30, 4, NULL);
+	if (!ia || !ia->non_resident ||
+	    le64_to_cpu(ia->data.non_resident.allocated_size) !=
+	    (u64)ncl * t->vol->cluster_size) {
+		kfree(blk);
+		return -ENOENT;
+	}
+	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
+	 * staged block record has a target the replay can resolve. */
+	err = ntfs_log_writer_open_attr(t->vol->log_writer,
+					AT_INDEX_ALLOCATION,
+					dir_ni->mft_no,
+					le16_to_cpu(dir_mrec->sequence_number),
+					I30, 4, &attr_id);
+	if (err) {
+		kfree(blk);
+		return err;
+	}
+	/* The replay's attr handler reads max(dlen, bytes_per_index)
+	 * and re-protects that many bytes with the update sequence
+	 * array; the USA spans the whole block, so without this the
+	 * block record replays with only dlen bytes and the replay
+	 * refuses ("cannot re-protect index block"). The field is a
+	 * property of the attribute, so it stays set on the shared
+	 * oatbl entry for later Adds. A setter failure means the
+	 * spill cannot be described correctly: -ENOENT, so the
+	 * caller aborts to unjournaled rather than staging a record
+	 * replay would refuse. */
+	err = ntfs_log_writer_set_bytes_per_index(t->vol->log_writer,
+						  attr_id,
+						  (u32)icx->block_size);
+	if (err) {
+		kfree(blk);
+		return -ENOENT;
+	}
+	/* The whole $INDEX_ROOT value: old from the pre-spill snapshot,
+	 * new from the live record. The root shrank, so the replay's
+	 * resize path handles it — and this record must come first: the
+	 * IA attr's roff in the post-spill record lies inside the old
+	 * larger root. */
+	a = find_attr(dir_mrec, AT_INDEX_ROOT, I30, 4, &attr_off);
+	if (!a || a->non_resident) {
+		kfree(blk);
+		return -ENOENT;
+	}
+	value = (const u8 *)a +
+		le16_to_cpu(a->data.resident.value_offset);
+	vlen = le32_to_cpu(a->data.resident.value_length);
+	if (!vlen) {
+		kfree(blk);
+		return -ENOENT;
+	}
+	err = mft_coords(t->vol, dir_ni->mft_no, &vcn, &cluster_off,
+			 &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_update_resident(
+			t->t, t->vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			attr_off,
+			le16_to_cpu(a->data.resident.value_offset),
+			value, (u16)vlen,
+			t->snap_root, (u16)t->snap_root_len);
+	if (err) {
+		kfree(blk);
+		return err;
+	}
+	/* The two new attributes, final bytes. */
+	err = stage_create_attr(t->t, t->vol, dir_ni, dir_mrec,
+				AT_INDEX_ALLOCATION, I30, 4, false);
+	if (err) {
+		kfree(blk);
+		return err;
+	}
+	err = stage_create_attr(t->t, t->vol, dir_ni, dir_mrec,
+				AT_BITMAP, I30, 4, false);
+	if (err) {
+		kfree(blk);
+		return err;
+	}
+	/* The IA $DATA's clusters, newly allocated: the IA attr was
+	 * empty before, so all its runs are new. SetBits each
+	 * contiguous run of the block's clusters. */
+	for (i = 0; i < ncl && !err;) {
+		u16 j = i;
+
+		while (j + 1 < ncl && blk_lcns[j + 1] == blk_lcns[j] + 1)
+			j++;
+		err = stage_bitmap_range_txn(t->vol, t->t, blk_lcns[i],
+					     j - i + 1, true);
+		i = j + 1;
+	}
+	if (err) {
+		kfree(blk);
+		return err;
+	}
+	/* The block itself, at vcn 0, offset 0. Undo is Noop — the
+	 * pre-image was written before staging and is unrecoverable,
+	 * and irrelevant: the paired SetBits undo + CreateAttribute
+	 * undos free the clusters. */
+	err = ntfs_log_txn_update_nonresident(t->t, attr_id,
+					      0, 0, blk_lcns, ncl,
+					      0, 0, blk, (u16)used);
+	kfree(blk);
+	return err;
+}
+
 
 /*
  * Stage $Bitmap SetBits for the clusters $MFT:$DATA gained since the

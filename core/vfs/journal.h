@@ -87,6 +87,18 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 			      const struct file_name_attr *fn,
 			      u32 fn_len);
 
+/* Snapshot the parent directory @dir_ni's $INDEX_ROOT $I30 value
+ * before the add (round 63, F23): if the add spills the root into a
+ * fresh $INDEX_ALLOCATION block, the spill staging needs the pre-spill
+ * root bytes for the UpdateResidentValue record of the root shrink.
+ * Only taken when the parent has no $INDEX_ALLOCATION — otherwise no
+ * spill can occur and nothing is snapshotted (returns 0,
+ * snap_root_ok stays false). The caller holds dir_ni->mrec_lock.
+ * Returns -ENOENT when the root cannot be described; the caller then
+ * aborts and proceeds unjournaled. */
+int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
+				     struct ntfs_inode *dir_ni);
+
 /* Stage the two records a reparse create adds on top of a plain
  * create, in live order: a CreateAttribute for the $REPARSE_POINT
  * attribute and an AddIndexEntryRoot for the $R index entry in

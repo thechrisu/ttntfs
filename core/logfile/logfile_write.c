@@ -999,6 +999,36 @@ out:
 	return err;
 }
 
+/* Round 63, F23: set the OA1 entry's BYTES_PER_INDEX field. See
+ * the ntfs_logfile.h declaration for why the replay needs it. */
+int ntfs_log_writer_set_bytes_per_index(ntfs_log_writer_t *w,
+					uint32_t attr_id, uint32_t bytes)
+{
+	uint8_t *e;
+	int err = 0;
+
+	if (!w)
+		return -EINVAL;
+	pthread_mutex_lock(&w->lock);
+	if (w->failed) {
+		err = -EIO;
+		goto out;
+	}
+	if (w->closed) {
+		err = -EINVAL;
+		goto out;
+	}
+	if (!w->oatbl.buf || !lfs_table_entry_ok(&w->oatbl, attr_id)) {
+		err = -EINVAL;
+		goto out;
+	}
+	e = w->oatbl.buf + attr_id;
+	lf_put32(e + OA1_BYTES_PER_INDEX, bytes);
+out:
+	pthread_mutex_unlock(&w->lock);
+	return err;
+}
+
 /* ---- checkpoint emission ----------------------------------------------- */
 
 /*
@@ -1886,6 +1916,34 @@ int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 		       mft_attr, 1, record_off, attr_off, cluster_off,
 		       target_vcn, &page_lcn, new_val, new_len, old_val,
 		       old_len);
+}
+
+/*
+ * UpdateNonresidentValue: @new_len bytes at @record_off/@attr_off
+ * (the byte offset within the attribute's value) in the non-resident
+ * attribute @mft_attr at @target_vcn take @new_val on redo. The undo
+ * is LOP_Noop with no payload: the pre-image was written to the
+ * device before staging (an index-allocation block the spill just
+ * laid down), so it is unrecoverable — and irrelevant, since the
+ * paired SetBits undo + CreateAttribute undos free the clusters the
+ * bytes sit in. The replay's undo loop skips LOP_Noop outright, and
+ * the redo handler reads max(dlen, bytes_per_index) via attr_io and
+ * re-protects with lfs_fixup_pre_write when the result is INDX, so
+ * the staged bytes must be the deprotected form. @page_lcns carries
+ * one LCN per cluster the value spans (lcns entries); txn_add
+ * registers them all as dirty pages for the attribute.
+ */
+int ntfs_log_txn_update_nonresident(ntfs_log_txn_t *t, uint32_t mft_attr,
+				    uint64_t target_vcn, uint16_t cluster_off,
+				    const uint64_t *page_lcns, uint16_t lcns,
+				    uint16_t record_off, uint16_t attr_off,
+				    const void *new_val, uint16_t new_len)
+{
+	if (!new_val || !new_len || !page_lcns || !lcns)
+		return -EINVAL;
+	return txn_add(t, LOP_UpdateNonresidentValue, LOP_Noop,
+		       mft_attr, lcns, record_off, attr_off, cluster_off,
+		       target_vcn, page_lcns, new_val, new_len, NULL, 0);
 }
 
 /*

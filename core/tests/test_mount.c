@@ -2427,16 +2427,16 @@ static void test_dirty_volume_flag_survives_replay(void)
 
 /*
  * Leg C: redo application, with the current driver. A fresh 4 MiB image,
- * mkdir "sub", three creates (all commit; a fourth would spill the
- * $INDEX_ROOT into an $INDEX_ALLOCATION block, whose creation is not
- * journaled yet — a recorded follow-up), snapshotted with NO sync and NO
- * unmount, so the creates live only in the $LogFile. The third file is
- * absent before replay (the snapshot is genuinely unflushed) and all
- * three are present after it.
+ * mkdir "sub", five creates (the fourth spills the $INDEX_ROOT into an
+ * $INDEX_ALLOCATION block — journaled since round 63, F23 — and the
+ * fifth commits against the allocation), snapshotted with NO sync and NO
+ * unmount, so the creates live only in the $LogFile. The fourth and
+ * fifth files are absent before replay (the snapshot is genuinely
+ * unflushed) and all five are present after it.
  */
 static void test_dirty_volume_redo_applies(void)
 {
-	static const char *const names[] = { "j1.txt", "j2.txt", "j3.txt" };
+	static const char *const names[] = { "j1.txt", "j2.txt", "j3.txt", "j4.txt", "j5.txt" };
 	struct ntfs_mount_options o = { .flags = 0, .uid = 0, .gid = 0,
 					.fmask = 022, .dmask = 022 };
 	char orig[1024], snap[1100];
@@ -2444,7 +2444,7 @@ static void test_dirty_volume_redo_applies(void)
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
 	struct mount_outcome m;
-	bool found[3];
+	bool found[5];
 	int err, i, nfound;
 
 	printf("test_dirty_volume_redo_applies\n");
@@ -2467,7 +2467,7 @@ static void test_dirty_volume_redo_applies(void)
 	err = ntfs_mkdir(root, "sub", 0100755, &sub);
 	CHECK(err == 0);
 	if (err) goto out;
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 5; i++) {
 		err = ntfs_create(sub, names[i], 0100644, &f);
 		CHECK(err == 0);
 		if (err) goto out;
@@ -2487,17 +2487,18 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Before replay the third file is absent: the snapshot is
+	/* Before replay the fourth and fifth files are absent: the snapshot is
 	 * genuinely unflushed, so the replay below is the only thing
-	 * that can produce it. If the snapshot had been flushed this
+	 * that can produce them. If the snapshot had been flushed this
 	 * fails loudly instead of proving nothing. */
-	CHECK(files_in_sub(snap, NTFS_MOUNT_RDONLY_FALLBACK, names, 3, found) == 0);
-	CHECK(!found[2]);
-	if (found[2])
-		fprintf(stderr, "FAIL dirty_volume_redo_applies: j3.txt already visible "
+	CHECK(files_in_sub(snap, NTFS_MOUNT_RDONLY_FALLBACK, names, 5, found) == 0);
+	CHECK(!found[3]);
+	CHECK(!found[4]);
+	if (found[3] || found[4])
+		fprintf(stderr, "FAIL dirty_volume_redo_applies: j4.txt/j5.txt already visible "
 			"before replay (snapshot flushed)\n");
 
-	/* Replay: read-write, log clean, all three creates visible. */
+	/* Replay: read-write, log clean, all five creates visible. */
 	m = mount_flags(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK);
 	CHECK(m.err == 0);
 	CHECK(!m.read_only);
@@ -2505,13 +2506,13 @@ out:
 	CHECK(m.logfile_clean);
 	CHECK(!m.dirty);
 	CHECK(files_in_sub(snap, NTFS_MOUNT_REPLAY_JOURNAL | NTFS_MOUNT_RDONLY_FALLBACK,
-			   names, 3, found) == 0);
+			   names, 5, found) == 0);
 	nfound = 0;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < 5; i++)
 		nfound += found[i] ? 1 : 0;
-	CHECK(nfound == 3);
-	if (nfound != 3)
-		fprintf(stderr, "FAIL dirty_volume_redo_applies: %d/3 creates visible after replay\n",
+	CHECK(nfound == 5);
+	if (nfound != 5)
+		fprintf(stderr, "FAIL dirty_volume_redo_applies: %d/5 creates visible after replay\n",
 			nfound);
 
 	fsck_image(snap, "dirty_volume_redo_applies");
