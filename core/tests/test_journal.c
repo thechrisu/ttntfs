@@ -467,6 +467,14 @@ struct rec_seen {
 	uint64_t fn_redo_data, fn_undo_data;
 	uint32_t fn_redo_flags, fn_undo_flags;
 	uint32_t fn_redo_flags_idx[256], fn_undo_flags_idx[256];
+	/* Per-index $FILE_NAME times (crtime +0, mtime +8, ctime +16,
+	 * atime +24 in the dup payload), so a test can pin one
+	 * transaction's $FILE_NAME times (the last-wins scalars see
+	 * only the final record). Round 73, sweep C12. */
+	uint64_t fn_redo_crtime_idx[256], fn_undo_crtime_idx[256];
+	uint64_t fn_redo_mtime_idx[256], fn_undo_mtime_idx[256];
+	uint64_t fn_redo_ctime_idx[256], fn_undo_ctime_idx[256];
+	uint64_t fn_redo_atime_idx[256], fn_undo_atime_idx[256];
 	uint64_t fnupd_lsn;
 	/* SetNewAttributeSizes: the $DATA size from redo/undo. */
 	uint64_t sizes_redo_data, sizes_undo_data;
@@ -970,6 +978,15 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)pu[0x33] << 24);
 		s->fn_redo_flags_idx[s->n] = s->fn_redo_flags;
 		s->fn_undo_flags_idx[s->n] = s->fn_undo_flags;
+		/* Dup times: crtime +0, mtime +8, ctime +16, atime +24. */
+		s->fn_redo_crtime_idx[s->n] = rd64(pr + 0);
+		s->fn_undo_crtime_idx[s->n] = rd64(pu + 0);
+		s->fn_redo_mtime_idx[s->n] = rd64(pr + 8);
+		s->fn_undo_mtime_idx[s->n] = rd64(pu + 8);
+		s->fn_redo_ctime_idx[s->n] = rd64(pr + 16);
+		s->fn_undo_ctime_idx[s->n] = rd64(pu + 16);
+		s->fn_redo_atime_idx[s->n] = rd64(pr + 24);
+		s->fn_undo_atime_idx[s->n] = rd64(pu + 24);
 		s->fnupd_lsn = r->lsn;
 	}
 	/* AddIndexEntryRoot: the entry image is the redo payload (the
@@ -1271,6 +1288,239 @@ out_img:
 	ntfs_image_close(&img);
 out_dev:
 	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Read one MFT record from the raw image at @path into a malloc'd
+ * buffer (USA fixup applied, as the driver and ntfsck do); the
+ * caller frees it. Round 73, sweep C12: the $FILE_NAME times probe
+ * reads on-disk bytes, not in-memory state. */
+static int read_mft_record_raw(const char *path, uint64_t mft_no,
+			       uint8_t **buf_out, uint32_t *rec_size_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint8_t *buf;
+	int err;
+
+	*buf_out = NULL;
+	*rec_size_out = 0;
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	*rec_size_out = img.mft_record_size;
+	buf = malloc(img.mft_record_size);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_img;
+	}
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, mft_no, buf);
+	if (!err) {
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (err) {
+		free(buf);
+		goto out_img;
+	}
+	*buf_out = buf;
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Read a record's $SI times and its first $FILE_NAME's times from
+ * the raw image at @path. The $SI value starts with the four times
+ * (crtime +0, mtime +8, ctime +16, atime +24); the $FILE_NAME
+ * value starts with the parent directory (8 bytes), so its times
+ * sit 8 further on (crtime +8, mtime +16, ctime +24, atime +32).
+ * Returns -ENOENT when the record has no $SI or no $FILE_NAME. */
+static int read_record_times(const char *path, uint64_t mft_no,
+			     uint64_t *si_crtime_out, uint64_t *si_mtime_out,
+			     uint64_t *si_ctime_out, uint64_t *si_atime_out,
+			     uint64_t *fn_crtime_out, uint64_t *fn_mtime_out,
+			     uint64_t *fn_ctime_out, uint64_t *fn_atime_out)
+{
+	uint8_t *buf = NULL;
+	uint32_t rec_size = 0;
+	uint16_t off;
+	uint32_t used;
+	bool got_si = false, got_fn = false;
+	int err;
+
+	err = read_mft_record_raw(path, mft_no, &buf, &rec_size);
+	if (err)
+		return err;
+	off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
+	used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
+		((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
+	err = -ENOENT;
+	while (off + 8 <= used) {
+		uint32_t type = (uint32_t)buf[off] |
+			((uint32_t)buf[off + 1] << 8) |
+			((uint32_t)buf[off + 2] << 16) |
+			((uint32_t)buf[off + 3] << 24);
+		uint32_t len = (uint32_t)buf[off + 4] |
+			((uint32_t)buf[off + 5] << 8) |
+			((uint32_t)buf[off + 6] << 16) |
+			((uint32_t)buf[off + 7] << 24);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			break;
+		}
+		if (!buf[off + 8] && (type == 0x10 || type == 0x30)) {
+			uint16_t voff = (uint16_t)buf[off + 20] |
+				((uint16_t)buf[off + 21] << 8);
+			uint32_t vlen = (uint32_t)buf[off + 16] |
+				((uint32_t)buf[off + 17] << 8) |
+				((uint32_t)buf[off + 18] << 16) |
+				((uint32_t)buf[off + 19] << 24);
+
+			if (voff + 32 > len || vlen < 32) {
+				err = -EIO;
+				break;
+			}
+			if (type == 0x10) {
+				*si_crtime_out = rd64(buf + off + voff + 0);
+				*si_mtime_out = rd64(buf + off + voff + 8);
+				*si_ctime_out = rd64(buf + off + voff + 16);
+				*si_atime_out = rd64(buf + off + voff + 24);
+				got_si = true;
+			} else if (!got_fn) {
+				/* $FILE_NAME value: parent_directory
+				 * first, then the four times. */
+				*fn_crtime_out = rd64(buf + off + voff + 8);
+				*fn_mtime_out = rd64(buf + off + voff + 16);
+				*fn_ctime_out = rd64(buf + off + voff + 24);
+				*fn_atime_out = rd64(buf + off + voff + 32);
+				got_fn = true;
+			}
+		}
+		off += (uint16_t)len;
+	}
+	if (err == -ENOENT && got_si && got_fn)
+		err = 0;
+	free(buf);
+	return err;
+}
+
+/* Read the $INDEX_ROOT entry dup times for @file_mft_no in
+ * @parent_mft_no's $I30. The entry key is the $FILE_NAME value;
+ * the dup starts 8 bytes in (crtime +8, mtime +16, ctime +24,
+ * atime +32 from the key start). Returns -ENOENT when the entry
+ * is not in the root (it lives in an $INDEX_ALLOCATION block). */
+static int read_index_dup_times(const char *path, uint64_t parent_mft_no,
+				uint64_t file_mft_no,
+				uint64_t *crtime_out, uint64_t *mtime_out,
+				uint64_t *ctime_out, uint64_t *atime_out)
+{
+	static const uint8_t i30_name[8] = {
+		0x24, 0x00, 0x49, 0x00, 0x33, 0x00, 0x30, 0x00
+	};
+	uint8_t *buf = NULL;
+	uint32_t rec_size = 0;
+	uint16_t off;
+	uint32_t used;
+	int err;
+
+	err = read_mft_record_raw(path, parent_mft_no, &buf, &rec_size);
+	if (err)
+		return err;
+	off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
+	used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
+		((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
+	err = -ENOENT;
+	while (off + 8 <= used) {
+		uint32_t type = (uint32_t)buf[off] |
+			((uint32_t)buf[off + 1] << 8) |
+			((uint32_t)buf[off + 2] << 16) |
+			((uint32_t)buf[off + 3] << 24);
+		uint32_t len = (uint32_t)buf[off + 4] |
+			((uint32_t)buf[off + 5] << 8) |
+			((uint32_t)buf[off + 6] << 16) |
+			((uint32_t)buf[off + 7] << 24);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			break;
+		}
+		if (type == 0x90 && !buf[off + 8] && buf[off + 9] == 4) {
+			uint16_t noff = (uint16_t)buf[off + 10] |
+				((uint16_t)buf[off + 11] << 8);
+			uint16_t voff = (uint16_t)buf[off + 20] |
+				((uint16_t)buf[off + 21] << 8);
+			const uint8_t *value;
+			uint32_t entries_off, index_len;
+			const uint8_t *e, *end;
+
+			if (noff + 8 > len || voff + 16 > len ||
+			    memcmp(buf + off + noff, i30_name, 8) != 0) {
+				off += (uint16_t)len;
+				continue;
+			}
+			value = buf + off + voff;
+			entries_off = (uint32_t)value[16] |
+				((uint32_t)value[17] << 8) |
+				((uint32_t)value[18] << 16) |
+				((uint32_t)value[19] << 24);
+			index_len = (uint32_t)value[20] |
+				((uint32_t)value[21] << 8) |
+				((uint32_t)value[22] << 16) |
+				((uint32_t)value[23] << 24);
+			e = value + 16 + entries_off;
+			end = value + 16 + index_len;
+			while (e + 16 <= end) {
+				uint16_t elen = (uint16_t)e[8] |
+					((uint16_t)e[9] << 8);
+				uint16_t flags = (uint16_t)e[12] |
+					((uint16_t)e[13] << 8);
+				uint64_t ref = rd64(e) & 0xffffffffffffULL;
+
+				if (elen < 16 || e + elen > end) {
+					err = -EIO;
+					break;
+				}
+				if (flags & 0x02)
+					break;
+				if (ref == file_mft_no) {
+					/* Key at e+16: parent +0, crtime
+					 * +8, mtime +16, ctime +24, atime
+					 * +32. */
+					*crtime_out = rd64(e + 16 + 8);
+					*mtime_out = rd64(e + 16 + 16);
+					*ctime_out = rd64(e + 16 + 24);
+					*atime_out = rd64(e + 16 + 32);
+					err = 0;
+					break;
+				}
+				e += elen;
+			}
+			break;
+		}
+		off += (uint16_t)len;
+	}
+	free(buf);
 	return err;
 }
 
@@ -7411,13 +7661,30 @@ static void test_setattr_journaled(void)
 		CHECK_EQ(s.ea_lxmod_redo, 0100444u);
 		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
 		CHECK_EQ(s.ea_lsn, s.lsn[43]);
-		/* The $FILE_NAME record (at [41]) carries the READONLY
+		/* The $FILE_NAME record (at [44]) carries the READONLY
 		 * flag and undoes to the create's flags; the sizes do
-		 * not move. */
+		 * not move. Round 73 (sweep C12): its times now carry
+		 * the utimens too — redo T0, undo the create's —
+		 * where before they were the entry's create times on
+		 * both sides. */
 		CHECK_EQ(s.fn_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.fn_undo_flags, old.file_attributes);
 		CHECK_EQ(s.fn_redo_data, 256u * 1024u);
 		CHECK_EQ(s.fn_undo_data, 256u * 1024u);
+		CHECK_EQ(s.fn_redo_mtime_idx[44], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[44],
+			 ntfs_time(old.mtime.sec, old.mtime.nsec));
+		CHECK_EQ(s.fn_redo_atime_idx[44], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.fn_undo_atime_idx[44],
+			 ntfs_time(old.atime.sec, old.atime.nsec));
+		CHECK_EQ(s.fn_redo_crtime_idx[44],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[44],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_redo_ctime_idx[44],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fn_undo_ctime_idx[44],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.fnupd_lsn, s.lsn[44]);
 	}
 	(void)i;
@@ -7453,6 +7720,268 @@ static void test_setattr_journaled(void)
 	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
 	CHECK_EQ(an.clusters_written, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+/* ---- 15b. a pure-times setattr updates $FILE_NAME times ------------ */
+
+/*
+ * Round 73 (sweep C12): the live driver never updated $FILE_NAME
+ * times on setattr. A utimens left the file's own $FILE_NAME mtime
+ * and the parent index entry's dup mtime at the create time while
+ * $SI carried the new one (probed 2026-11-27, record 65) — the
+ * file's own $FILE_NAME times were written only at create/link
+ * (namei.c) and ntfs_inode_sync_filename copied them into the
+ * parent entry without refreshing them, and the setattr
+ * transaction staged the parent's dup with the entry's times for
+ * both redo and undo, so a pure-times setattr staged no
+ * $FILE_NAME record at all.
+ *
+ * Two phases on two fresh images. Live phase: baseline utimens to
+ * T0, utimens to T1, sync, unmount — the on-disk $SI, the file's
+ * own $FILE_NAME and the parent entry's dup must all read T1.
+ * Journal phase: the same baseline and the same utimens with NO
+ * sync before the snapshot — the walk must hold the setattr's
+ * UpdateFileNameRoot with redo T1 / undo T0 (and the $SI 36-byte
+ * record the same), and the replay must put T1 into the $SI and
+ * the parent entry (ntfsck clean, second replay a no-op). The
+ * file's own $FILE_NAME is NOT journaled — it is
+ * live-writeback-only, like its sizes — so after the replay it
+ * still reads T0; that boundary is pinned here, not hidden.
+ */
+static void test_setattr_filename_times_journaled(void)
+{
+	char live[1024], orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
+	struct ntfs_attr sa;
+	uint64_t ino = 0, sub_ino = 0;
+	uint64_t si_cr, si_mt, si_ct, si_at, fn_cr, fn_mt, fn_ct, fn_at;
+	uint64_t e_cr, e_mt, e_ct, e_at;
+	int err, i, fn_idx = -1, si_idx = -1;
+
+	printf("test_setattr_filename_times_journaled\n");
+	scratch_path(live, sizeof(live), "sftlive");
+	scratch_path(orig, sizeof(orig), "sftorig");
+	scratch_path(snap, sizeof(snap), "sftsnap");
+	scratch_path(snap1, sizeof(snap1), "sftsnap1");
+	scratch_path(snap2, sizeof(snap2), "sftsnap2");
+	if (make_image(live) != 0 || make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_setattr_filename_times_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: setup, baseline utimens to T0, utimens to T1,
+	 * sync, unmount. The baseline pins the pre-test times
+	 * exactly: the file's own $FILE_NAME mtime at create is a
+	 * hair earlier than $SI's (the 256 KiB write bumps it), so
+	 * the create time cannot serve as T0. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;	/* 2021-06-07 08:09:10 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(live); unlink(orig); return; }
+
+	/* On disk after the sync: $SI, the file's own $FILE_NAME and
+	 * the parent entry's dup all carry T1; crtime and ctime are
+	 * untouched by this call, so they still read the create's. */
+	CHECK_EQ(read_record_times(live, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(si_ct, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(fn_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_ct, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(read_index_dup_times(live, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(e_ct, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	unlink(live);
+
+	/* Journal phase: the same setup, the same T0 baseline and
+	 * the same T1 utimens, but NO sync before the snapshot —
+	 * what a crash at this instant leaves. */
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the setup's 41 (the "sub" mkdir's 22, the
+	 * create's 13, the sync's 6 DeleteDirtyClusters — as in
+	 * test_setattr_journaled), the baseline's 5 (one open, the
+	 * $SI 36-byte record, the $FILE_NAME record, Commit,
+	 * Forget), the baseline sync's 2 DeleteDirtyClusters, then
+	 * the T1 setattr's 5 (one open, the $SI 36-byte record, the
+	 * $FILE_NAME record, Commit, Forget). No dumps — no commit
+	 * checkpoints at the 128 default — and no DeleteDirtyClusters
+	 * after the T1 setattr: no sync. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 53);
+	if (s.n == 53) {
+		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.target_vcn[50], 6u);
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
+	}
+	/* The T1 transaction's records, found by scanning (the
+	 * baseline's identical-shaped records sit earlier in the
+	 * walk): the last UpdateFileNameRoot is the T1 setattr's,
+	 * and the $SI 36-byte record just before it is the same
+	 * transaction's. */
+	for (i = 0; i < s.n; i++) {
+		if (s.redo_op[i] == LOP_UpdateFileNameRoot)
+			fn_idx = i;
+		if (s.redo_op[i] == LOP_UpdateResidentValue &&
+		    s.lsn[i] == s.si_lsn)
+			si_idx = i;
+	}
+	CHECK(fn_idx >= 0);
+	CHECK_EQ(fn_idx, s.n - 3);
+	CHECK_EQ(si_idx, fn_idx - 1);
+	/* The $SI record names the new mtime/atime and undoes to
+	 * the baseline's T0; crtime and ctime are untouched by
+	 * either setattr, so redo and undo agree. */
+	CHECK_EQ(s.si_redo_mtime, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(s.si_undo_mtime, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(s.si_redo_atime, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(s.si_undo_atime, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(s.si_redo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(s.si_undo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(s.si_redo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(s.si_undo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(s.si_lsn, s.lsn[si_idx]);
+	/* The $FILE_NAME record carries the same times: redo T1,
+	 * undo the baseline's T0. Before the fix there was no such
+	 * record — a pure-times setattr staged nothing for the
+	 * parent's dup. */
+	if (fn_idx >= 0) {
+		CHECK_EQ(s.fn_redo_mtime_idx[fn_idx], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[fn_idx],
+			 ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.fn_redo_atime_idx[fn_idx], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_atime_idx[fn_idx],
+			 ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.fn_redo_crtime_idx[fn_idx],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[fn_idx],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_redo_ctime_idx[fn_idx],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fn_undo_ctime_idx[fn_idx],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fnupd_lsn, s.lsn[fn_idx]);
+	}
+
+	/* Replay the crash snapshot: the setattr redoes. The $SI
+	 * and the parent entry's dup carry T1; the file's own
+	 * $FILE_NAME still reads the baseline's T0 — it is not
+	 * journaled, and the live writeback never ran. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(read_record_times(snap1, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_mt, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_ct, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(read_index_dup_times(snap1, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(attr_after_mount(snap1, "sub", "j.txt", &at), 0);
+	CHECK_EQ(at.mtime.sec, 1623053350LL);
+	CHECK_EQ(at.atime.sec, 1623053350LL);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
 
 	unlink(orig);
 	unlink(snap);
@@ -7687,12 +8216,14 @@ static void test_setattr_sd_alloc_journaled(void)
 		CHECK_EQ(s.sizes_lsn, s.lsn[c - 4]);
 		CHECK_EQ(s.sizes_redo_data, 0x40178u);
 		CHECK_EQ(s.sizes_undo_data, 0x400FCu);
-		/* No $SI-36 and no $FILE_NAME anywhere in the walk:
-		 * the only 36-byte record is the utimens', which
-		 * predates the chmod's Open, and no UpdateFileNameRoot
-		 * was captured at all. */
+		/* No $SI-36 and no $FILE_NAME in the chmod's
+		 * transaction: the only 36-byte record is the
+		 * utimens', which predates the chmod's Open, and
+		 * the only UpdateFileNameRoot is the utimens' too
+		 * (round 73, sweep C12: a pure-times setattr now
+		 * stages one, redo new times / undo old). */
 		CHECK(s.si_lsn < s.lsn[c - 6]);
-		CHECK_EQ(s.fnupd_lsn, 0u);
+		CHECK(s.fnupd_lsn < s.lsn[c - 6]);
 		/* The tail after the Forget is only the sync's
 		 * DeleteDirtyClusters records. */
 		for (i = c + 2; i < s.n; i++)
@@ -13620,6 +14151,7 @@ int main(void)
 	test_cwrite_append_journaled();
 	test_cwrite_convert_unjournaled();
 	test_setattr_journaled();
+	test_setattr_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();
 	test_setattr_size_joins();
 	test_setattr_in_root_unjournaled();

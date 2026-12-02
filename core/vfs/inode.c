@@ -2767,6 +2767,44 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));
+		/* Round 73 (sweep C12): the file's own $FILE_NAME
+		 * times were written only at create/link, so the
+		 * parent entry inherited create-time times on every
+		 * setattr. Refresh them from live state here — the
+		 * same four values ntfs_inode_sync_standard_information
+		 * writes into $SI — before copying them into the
+		 * index entry below, for every $FILE_NAME (including
+		 * the self-parented one, which has no index entry to
+		 * sync). Only on change, so a time-stable writeback
+		 * does not dirty the record. */
+		{
+			struct inode *vi = VFS_I(ni);
+			__le64 nt;
+			bool fn_modified = false;
+
+			nt = utc2ntfs(ni->i_crtime);
+			if (fn->creation_time != nt) {
+				fn->creation_time = nt;
+				fn_modified = true;
+			}
+			nt = utc2ntfs(inode_get_mtime(vi));
+			if (fn->last_data_change_time != nt) {
+				fn->last_data_change_time = nt;
+				fn_modified = true;
+			}
+			nt = utc2ntfs(inode_get_ctime(vi));
+			if (fn->last_mft_change_time != nt) {
+				fn->last_mft_change_time = nt;
+				fn_modified = true;
+			}
+			nt = utc2ntfs(inode_get_atime(vi));
+			if (fn->last_access_time != nt) {
+				fn->last_access_time = nt;
+				fn_modified = true;
+			}
+			if (fn_modified)
+				NInoSetDirty(ctx->ntfs_ino);
+		}
 		if (MREF_LE(fn->parent_directory) == ni->mft_no)
 			continue;
 

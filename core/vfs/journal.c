@@ -3606,6 +3606,17 @@ static int stage_bitmap_range(struct ntfs_journal_truncate *t,
  * entry at the pre-shrink size. @flags_old/@flags_new are CPU-order
  * (le32_to_cpu(ni->flags)); only the FILE_ATTR_VALID_FLAGS bits are
  * taken from them, the rest of the entry's flags are preserved.
+ *
+ * Round 73 (sweep C12): the times follow the same rule, when the
+ * caller supplies them. The entry's times lag behind the log
+ * exactly like its sizes/flags — a committed utimens followed by
+ * a loser's would undo to the pre-previous times — so a caller
+ * that stages $SI times passes @times_old (the begin snapshot's
+ * first 32 bytes) and @times_new (the current state's), and the
+ * staged dup carries them instead of the entry's. A caller that
+ * stages no $SI times passes NULL for both and keeps the entry's
+ * times: the truncate class (its $SI staging covers flags only).
+ * Either way the ea/reparse byte still comes from the entry.
  */
 static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 			      struct ntfs_inode *ni,
@@ -3614,6 +3625,7 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 			      u32 flags_old,
 			      u64 fn_alloc_new, u64 fn_data_new,
 			      u32 flags_new,
+			      const u8 *times_old, const u8 *times_new,
 			      bool *staged_out)
 {
 	const struct file_name_attr *fn;
@@ -3669,13 +3681,20 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 				       &entry_off, &len, &e);
 	if (err)
 		goto out_unmap;
-	/* The entry's dup bytes carry the times (unchanged by a
-	 * truncate or a setattr — the live driver never updates
-	 * $FILE_NAME times after create/link) and the ea/reparse
-	 * byte; only the sizes/flags come from the caller. */
+	/* The entry's dup bytes carry the ea/reparse byte; the
+	 * sizes/flags come from the caller, and the times come
+	 * from the caller's snapshots when it supplies them (round
+	 * 73, sweep C12 — the entry's times lag behind the log, so
+	 * a caller that stages $SI times must not take them from
+	 * the entry), or from the entry when it supplies none (the
+	 * truncate class, which stages no $SI times). */
 	memcpy(old_dup, (const u8 *)e + IE_KEY + FN_DUP_OFFSET,
 	       FN_DUP_SIZE);
 	memcpy(new_dup, old_dup, FN_DUP_SIZE);
+	if (times_old)
+		memcpy(old_dup, times_old, 32);
+	if (times_new)
+		memcpy(new_dup, times_new, 32);
 	/* Old: the snapshot's sizes and flags. */
 	v64 = cpu_to_le64(fn_alloc_old);
 	memcpy(old_dup + dup_alloc, &v64, sizeof(v64));
@@ -3740,10 +3759,14 @@ static int stage_truncate_filename_one(struct ntfs_journal_truncate *t,
 			data_attr->data.non_resident.allocated_size);
 	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
 	flags_new = le32_to_cpu(ni->flags);
+	/* No times: the truncate class stages no $SI times, so its
+	 * $FILE_NAME keeps the entry's (round 73, sweep C12 — a
+	 * follow-up for the truncate class's $SI-times staging). */
 	return stage_filename_dup(t->vol, t->t, ni, fn_attr,
 				  t->fn_alloc_old, t->snap.data,
 				  t->si_flags_old,
 				  fn_alloc_new, fn_data_new, flags_new,
+				  NULL, NULL,
 				  NULL);
 }
 
@@ -4404,6 +4427,7 @@ static int stage_setattr_filename(struct ntfs_journal_setattr *st,
 {
 	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
+	u8 si_new[36];
 	u16 off = le16_to_cpu(mrec->attrs_offset);
 	u32 used = le32_to_cpu(mrec->bytes_in_use);
 	int err = 0;
@@ -4423,6 +4447,10 @@ static int stage_setattr_filename(struct ntfs_journal_setattr *st,
 		read_unlock_irqrestore(&ni->size_lock, flags);
 	}
 	flags_new = le32_to_cpu(ni->flags);
+	/* Round 73 (sweep C12): the dup's times come from the $SI
+	 * snapshots — old at begin, new now — the same in-memory
+	 * rule as the $SI record itself, never from the entry. */
+	si_build(VFS_I(ni), ni, si_new);
 	while (off + 8 <= used) {
 		const struct attr_record *at =
 			(const struct attr_record *)((const u8 *)mrec + off);
@@ -4439,7 +4467,8 @@ static int stage_setattr_filename(struct ntfs_journal_setattr *st,
 						 st->fn_data_old,
 						 st->si_flags_old,
 						 fn_alloc_new, fn_data_new,
-						 flags_new, NULL);
+						 flags_new, st->si_old, si_new,
+						 NULL);
 			if (err)
 				return err;
 		}
@@ -6282,7 +6311,9 @@ static int ntfs_journal_cwrite_commit(struct ntfs_journal_cwrite *t,
  * ntfs_inode_sync_filename applies) and its flags from ni->flags;
  * the old dup takes its sizes/flags from the begin snapshot, never
  * from the entry (the parent's record in memory lags behind the
- * log). Only the times come from the entry.
+ * log). The times come from the $SI snapshots, old at begin and new
+ * now (round 73, sweep C12 — this class stages $SI times, so its
+ * $FILE_NAME must carry them too).
  */
 static int stage_cwrite_filename_one(struct ntfs_journal_cwrite *t,
 				     struct ntfs_inode *ni,
@@ -6291,6 +6322,7 @@ static int stage_cwrite_filename_one(struct ntfs_journal_cwrite *t,
 {
 	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
+	u8 si_new[36];
 
 	if (NInoSparse(ni) || NInoCompressed(ni))
 		fn_alloc_new = ni->itype.compressed.size;
@@ -6299,10 +6331,12 @@ static int stage_cwrite_filename_one(struct ntfs_journal_cwrite *t,
 			data_attr->data.non_resident.allocated_size);
 	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
 	flags_new = le32_to_cpu(ni->flags);
+	si_build(VFS_I(ni), ni, si_new);
 	return stage_filename_dup(t->vol, t->t, ni, fn_attr,
 				  t->fn_alloc_old, t->snap.data,
 				  t->si_flags_old,
 				  fn_alloc_new, fn_data_new, flags_new,
+				  t->si_old, si_new,
 				  NULL);
 }
 
