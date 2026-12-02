@@ -443,6 +443,26 @@ void __mark_mft_record_dirty(struct ntfs_inode *ni)
  */
 static void ntfs_bio_end_io(struct bio *bio)
 {
+	/*
+	 * F25: a failed $MFT bio used to vanish here -- bi_status was
+	 * never read, so ntfs_write_mft_block() returned 0 and the
+	 * writeback error never reached the sync. Record it against
+	 * the folio's mapping (the $MFT mapping); mapping_set_error
+	 * also records it into sb->s_wb_err, where ntfs_sync_fs
+	 * reports it. The port collapses all bio errors to -EIO
+	 * (errno_to_blk_status), so the recorded error is -EIO.
+	 * bi_private is the folio (folio_get() before submit_bio);
+	 * its mapping is alive: the folio is locked for writeback
+	 * until this callback, and the port completes bios
+	 * synchronously inside submit_bio().
+	 */
+	if (bio->bi_status) {
+		struct folio *folio = (struct folio *)bio->bi_private;
+
+		if (folio && folio->mapping)
+			mapping_set_error(folio->mapping,
+					  blk_status_to_errno(bio->bi_status));
+	}
 	if (bio->bi_private)
 		folio_put((struct folio *)bio->bi_private);
 	bio_put(bio);

@@ -272,10 +272,30 @@ int sb_min_blocksize(struct super_block *sb, int size);
 #endif
 unsigned long inode_cache_count(void);	/* cached unreferenced inodes (tests) */
 
-/* Error sequence helpers (errseq.h in the kernel). */
-static inline int errseq_check(errseq_t *eseq, errseq_t since) { (void)eseq; (void)since; return 0; }
-static inline errseq_t errseq_sample(errseq_t *eseq) { return *eseq; }
-static inline int errseq_set(errseq_t *eseq, int err) { if (err && !*eseq) *eseq = (errseq_t)-err; return err; }
+/* Error sequence helpers live in <linux/errseq.h> (kernel lib/errseq.c). */
+#include <linux/errseq.h>
+
+/*
+ * mapping_set_error - record a writeback error on a mapping.
+ * PORT: in the kernel this lives in <linux/pagemap.h> and also records
+ * into the superblock (sb->s_wb_err). It cannot live there in this port:
+ * pagemap.h is included by this header before struct inode is complete,
+ * so m->host->i_sb is an incomplete-type access there. It lives here,
+ * after struct super_block, instead. Every caller that records a
+ * writeback error must use this (not set m->wb_err directly) so the
+ * error also reaches sb->s_wb_err, where ntfs_sync_fs reports it (F25).
+ * A mapping with no host inode (the bdev mapping) records only into
+ * m->wb_err -- there is no superblock to record into.
+ */
+static inline void mapping_set_error(struct address_space *m, int error)
+{
+	if (!error)
+		return;
+	if (!m->wb_err)
+		m->wb_err = error;
+	if (m->host)
+		errseq_set(&m->host->i_sb->s_wb_err, error);
+}
 
 #include <linux/dcache.h>
 #include <linux/rbtree.h>

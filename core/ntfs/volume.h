@@ -152,6 +152,16 @@ struct ntfs_volume {
 	u8 mft_zone_multiplier;
 	u8 on_errors;
 	errseq_t wb_err;
+	/* F25: the sync cursor for sb->s_wb_err (ntfs_sync_fs reports
+	 * through this; vol->wb_err above is ntfs_handle_error's cursor,
+	 * advanced only on -ENODEV shutdown -- sharing it would blind
+	 * handle_error), and the nesting depth of ntfs_sync_fs (the
+	 * check-and-advance runs only in the outermost sync, so an
+	 * error recorded during a nested sync is reported by the outer
+	 * one). Both start at 0 via the compound-literal init in
+	 * ntfs_init_fs_context(). */
+	errseq_t sync_wb_err;
+	int sync_depth;
 	u16 sector_size;
 	u8 sector_size_bits;
 	u32 cluster_size;

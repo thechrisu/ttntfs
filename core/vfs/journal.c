@@ -178,9 +178,16 @@ static int cluster_bitmap_coords(struct ntfs_volume *vol, u64 bit,
  * allocation, e.g. a folio tail beyond initialized_size) is skipped:
  * it was never written, so there is nothing to retire for it. A
  * notification for ranges matching no entry appends nothing, so a
- * stale or duplicate notify is harmless. The emitter's errors are
- * dropped: retirement is best-effort, correctness never depends on
- * it (an unretired entry only costs log space).
+ * stale or duplicate notify is harmless. Retirement itself is
+ * best-effort -- an unretired entry only costs log space -- but a
+ * FAILED retirement append is not: the append writes a log record,
+ * so its failure means a torn log page and a failed writer
+ * (lw_append sets w->failed), after which the journal can no longer
+ * close cleanly. F25: a failed append is recorded into sb->s_wb_err
+ * and NVolErrors (below), so the sync reports it and the volume is
+ * left dirty, instead of the sync returning 0 on a volume whose log
+ * just tore (round 65 probe: a torn DeleteDirtyClusters page at
+ * vbo 20480 during sync left the volume clean).
  *
  * PORT (finding 33): nothing is retired once the volume is read-only
  * or shut down. Retiring appends a DeleteDirtyClusters record to the
@@ -222,17 +229,28 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 			continue;
 		}
 		if (nranges >= ARRAY_SIZE(ranges)) {
-			ntfs_log_writer_delete_dirty_clusters(vol->log_writer,
-							      ranges, nranges);
+			/* F25: record a failed retirement append (see below). */
+			if (ntfs_log_writer_delete_dirty_clusters(
+					vol->log_writer, ranges,
+					nranges) != 0) {
+				errseq_set(&vol->sb->s_wb_err, -EIO);
+				NVolSetErrors(vol);
+			}
 			nranges = 0;
 		}
 		ranges[nranges].lcn = lcn;
 		ranges[nranges].len = 1;
 		nranges++;
 	}
-	if (nranges)
-		ntfs_log_writer_delete_dirty_clusters(vol->log_writer,
-						      ranges, nranges);
+	if (nranges) {
+		/* F25: record a failed retirement append (see below). */
+		if (ntfs_log_writer_delete_dirty_clusters(vol->log_writer,
+						      ranges,
+					      nranges) != 0) {
+			errseq_set(&vol->sb->s_wb_err, -EIO);
+			NVolSetErrors(vol);
+		}
+	}
 }
 
 /*
@@ -293,7 +311,27 @@ static void ntfs_journal_maybe_flush_log(struct ntfs_volume *vol)
 	 * nothing is dirty. */
 	if (!sb_rdonly(vol->sb))
 		(void)sync_filesystem(vol->sb);
-	(void)ntfs_log_writer_checkpoint(vol->log_writer, NULL);
+	/*
+	 * F25: the checkpoint error used to be discarded here, so a torn
+	 * $LogFile page written during a sync-time flush left the volume
+	 * clean and the sync returning 0. Record it: the error reaches
+	 * sb->s_wb_err, NVolErrors marks the volume, and the outer sync's
+	 * check-and-advance reports it (and persists the dirty flag in
+	 * the same sync). The checkpoint stays best-effort for the
+	 * transaction -- recording does not change control flow: the
+	 * commit may still fail -ENOSPC as before. The inner
+	 * sync_filesystem above stays discarded for the same reason:
+	 * its errors already land in s_wb_err via mapping_set_error,
+	 * and the outer sync reports them.
+	 */
+	{
+		int ckpt_err = ntfs_log_writer_checkpoint(vol->log_writer, NULL);
+
+		if (ckpt_err) {
+			errseq_set(&vol->sb->s_wb_err, ckpt_err);
+			NVolSetErrors(vol);
+		}
+	}
 }
 
 /* ---- record scanning ---------------------------------------------------- */

@@ -625,10 +625,10 @@ static int writeback_one(struct address_space *m, struct folio *f)
 	err = m->a_ops && m->a_ops->write_folio ? m->a_ops->write_folio(m, f) : -EIO;
 	if (err) {
 		folio_set_error(f);
-		spin_lock(&m->tree_lock);
-		if (!m->wb_err)
-			m->wb_err = err;
-		spin_unlock(&m->tree_lock);
+		/* F25: record through mapping_set_error, not by setting
+		 * m->wb_err directly -- the sb half (s_wb_err) is what
+		 * ntfs_sync_fs reports, and a direct set would miss it. */
+		mapping_set_error(m, err);
 	}
 	folio_end_writeback(f);
 	if (!err && folio_test_dirty(f))

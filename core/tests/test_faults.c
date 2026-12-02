@@ -1359,6 +1359,57 @@ static void check_torn_volume_left_dirty(const char *tag, bool expect_dirty)
 	unlink(out);
 }
 
+/*
+ * F25: the errseq primitives themselves, against the kernel semantics
+ * (lib/errseq.c). Uses only errseq_set / errseq_check / errseq_sample
+ * so the test also builds against the old stubs for the negative
+ * control; errseq_check_and_advance (a thin composition of the three)
+ * is exercised by the sync path in T1. The port's old stubs fail the
+ * checks below: errseq_set was sticky-first (a second error never
+ * replaced the first) and stored -err as the whole u32, and
+ * errseq_check was a no-op returning 0. Negative control: revert
+ * platform/include/linux/errseq.h to the stubs and the assertions
+ * expecting -EIO / -ENODEV fail (check returns 0).
+ */
+static void test_errseq_primitives(void)
+{
+	errseq_t e = 0, since = 0;
+	int r;
+
+	/* No error: check returns 0. */
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == 0, "errseq_check on a clean sequence returned %d", r);
+	/* Set -EIO: check returns -EIO (plain check does not advance). */
+	errseq_set(&e, -EIO);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == -EIO, "errseq_check after errseq_set(-EIO) returned %d", r);
+	/* Sampling marks SEEN but does not consume: the check still
+	 * reports -EIO against the old cursor. */
+	(void)errseq_sample(&e);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == -EIO, "errseq_check after sample returned %d, expected -EIO", r);
+	/* Overwrite: a second error replaces the first (not sticky). */
+	errseq_set(&e, -ENODEV);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == -ENODEV, "errseq_check after errseq_set(-ENODEV) returned %d, expected -ENODEV", r);
+	/* A cursor that has seen the current value reports nothing. */
+	since = errseq_sample(&e);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == 0, "errseq_check against the sampled cursor returned %d", r);
+	/* Repeat of the same error after sampling is visible: the sample
+	 * above marked SEEN, so this set bumps the counter and cur !=
+	 * since. (This is the case the old sticky-first set missed: the
+	 * error never changed, so a sticky set left cur == since.) */
+	errseq_set(&e, -ENODEV);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == -ENODEV, "repeated -ENODEV after sampling returned %d, expected -ENODEV", r);
+	/* And a new error after that cursor is visible again. */
+	errseq_set(&e, -EIO);
+	r = errseq_check(&e, since);
+	CHECK_MSG(r == -EIO, "errseq_check after a new -EIO returned %d", r);
+	printf("test_errseq_primitives\n");
+}
+
 static void test_write_fail_midtransfer(void)
 {
 	struct ntfs_bdev *dev;
@@ -1388,19 +1439,29 @@ static void test_write_fail_midtransfer(void)
 	sync_err = ntfs_volume_sync(vol);
 	CHECK_MSG(fi.fired == 1, "the torn write fired %d times, expected 1", fi.fired);
 	printf("  write_fail_midtransfer: ntfs_write=%zd sync=%d\n", wn, sync_err);
+	/* F25: the torn write is a $LogFile DeleteDirtyClusters append
+	 * (the sync-time flush notification retiring flushed clusters),
+	 * not the data folio: the round-65 probe pins it to device
+	 * offset 4214784 (vbo 20480), type CLIENT tid 0x18. It is never
+	 * retried, and the writer is failed by it (w->failed), so the
+	 * sync must report it (-EIO) and leave the volume dirty.
+	 * Without the fix the sync returns 0 and the volume stays clean
+	 * (negative control: revert the F25 recording/reporting and the
+	 * assertion below fails). The data itself is complete on disk
+	 * (verified below: a contiguous 262144-byte 0x77 run) -- the
+	 * error is the torn log page, not the data. The invariant is
+	 * that the sync's return matches the on-disk state: an error
+	 * reported means dirty, success means the data is complete and
+	 * the volume is clean. A torn write that is still outstanding
+	 * at sync time must still report it (sync < 0) and leave the
+	 * volume dirty. */
+	CHECK_MSG(sync_err == -EIO,
+		  "torn log write not reported: ntfs_volume_sync returned %d, expected -EIO",
+		  sync_err);
 	/* ntfs_write() is buffered and may well return the full count; the sync
-	 * is where the caller finds out, and it has to say so -- unless the
-	 * torn folio was retried and completed before the sync returned.
-	 * Round 53: journaling the create changes writeback timing so the
-	 * torn folio is retried (the fault fires once) and the full 256 KiB
-	 * lands on disk before the sync returns. The data is complete on
-	 * disk (verified: a contiguous 262144-byte 0x77 run), so there is
-	 * no error for the sync to report and the volume is correctly
-	 * clean. The invariant is that the sync's return matches the
-	 * on-disk state: an error reported means dirty, success means
-	 * the data is complete and the volume is clean. A torn write
-	 * that is still outstanding at sync time must still report it
-	 * (sync < 0) and leave the volume dirty. */
+	 * is where the caller finds out, and it has to say so. The data
+	 * lands whole (see below); the outstanding error is the torn
+	 * log page, which the sync reported above. */
 	{
 		uint8_t rbuf[262144];
 		ssize_t rn = ntfs_read(f, rbuf, sizeof(rbuf), 0);
@@ -1410,16 +1471,13 @@ static void test_write_fail_midtransfer(void)
 		CHECK_MSG(rn == (ssize_t)sizeof(rbuf) && bad == 0,
 			  "torn write left %d bad bytes of %zd read back",
 			  bad, rn);
-		if (sync_err < 0) {
-			/* Error still outstanding: volume must be dirty. */
-			ntfs_inode_put(f);
-			f = NULL;
-			goto out_dirty;
-		}
-		/* Recovered: sync succeeded, data complete, volume clean. */
-		CHECK_MSG(sync_err == 0,
-			  "ntfs_write returned %zd and ntfs_volume_sync returned %d for a write "
-			  "that landed half on the disk", wn, sync_err);
+		/* Error still outstanding: volume must be dirty. The old
+		 * "recovered" outcome (sync 0, volume clean) no longer
+		 * applies: the log append is never retried, so a torn log
+		 * write is always outstanding at sync time. */
+		ntfs_inode_put(f);
+		f = NULL;
+		goto out_dirty;
 	}
 
 	ntfs_inode_put(f);
@@ -1441,6 +1499,93 @@ out_dirty:
 	check_torn_volume_left_dirty("write_fail_midtransfer", true);
 	drop_image();
 	printf("test_write_fail_midtransfer\n");
+}
+
+/*
+ * F25 (T2): a torn $MFT write during sync must be reported and leave
+ * the volume dirty. This is a REGRESSION GUARD for the F25 sync
+ * restructure, not a test of the fix itself: the $MFT folio writeback
+ * error already reaches the sync through the pre-existing mapping
+ * path (write_inode_now -> sync_inodes_sb -> sync_filesystem, which
+ * returns the writeback error via report_wb_err), so this test passes
+ * with the fix reverted too (whole-fix negative control: sync=-5
+ * either way). It pins that behaviour so the F25 restructure of
+ * ntfs_sync_fs (check-and-advance + the flag block moved after
+ * writeback) does not break it. The bio_end_io recording (D2c) is
+ * defence-in-depth for the async record-write path (sync=0, e.g.
+ * mft.c:3057/3108), where the bio error is otherwise invisible; it
+ * cannot be isolated by a sync-level test, because sync-time $MFT
+ * writes all wait (write_inode_now passes sync=1, and
+ * ntfs_write_mft_block waits) and their errors reach the sync
+ * through the writeback return as well. The fault is armed on the
+ * $MFT's first 64 KiB (from read_geom: the file's record lives
+ * there) just before the sync, so the first $MFT write of the sync
+ * -- the dirty file record's folio writeback -- tears.
+ */
+static void test_mft_bio_fail_sync(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *f;
+	struct geom g;
+	uint8_t wbuf[4096];
+	ssize_t wn;
+	int err, sync_err;
+
+	if (make_image("mftbio", 8) != 0)
+		return;
+	fault_clear();
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err) { drop_image(); return; }
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	err = ntfs_create(root, "mftbio.bin", 0100644, &f);
+	CHECK(err == 0);
+	if (err) goto out;
+
+	memset(wbuf, 0x55, sizeof(wbuf));
+	wn = ntfs_write(f, wbuf, sizeof(wbuf), 0);
+	/* Arm on the $MFT only, just before the sync: the first $MFT
+	 * write of the sync is the dirty file record's folio writeback
+	 * through the async bio path. */
+	if (read_geom(&g) != 0) {
+		fprintf(stderr, "FAIL test_mft_bio_fail_sync: read_geom failed\n");
+		failures++;
+		goto out_put_f;
+	}
+	fault_clear();
+	fi.mode = FAULT_WRITE;
+	fi.lo = g.mft_off;
+	fi.hi = g.mft_off + 65536;
+	fi.skip = 0;
+	fi.times = 1;
+	fi.partial = true;
+	sync_err = ntfs_volume_sync(vol);
+	CHECK_MSG(fi.fired == 1, "the torn $MFT write fired %d times, expected 1", fi.fired);
+	printf("  mft_bio_fail_sync: ntfs_write=%zd sync=%d fired_off=%llu\n",
+	       wn, sync_err, (unsigned long long)fi.fired_off);
+	CHECK_MSG(sync_err == -EIO,
+		  "torn $MFT bio not reported: ntfs_volume_sync returned %d, expected -EIO",
+		  sync_err);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	fault_clear();
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	check_torn_volume_left_dirty("mft_bio_fail_sync", true);
+	drop_image();
+	printf("test_mft_bio_fail_sync\n");
+	return;
+out_put_f:
+	ntfs_inode_put(f);
+out:
+	ntfs_inode_put(root);
+	fault_clear();
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	drop_image();
+	printf("test_mft_bio_fail_sync\n");
 }
 
 /*
@@ -2827,7 +2972,9 @@ int main(void)
 	test_write_fail_data();
 	test_fallocate_zero_failure();
 	test_write_fail_sync();
+	test_errseq_primitives();
 	test_write_fail_midtransfer();
+	test_mft_bio_fail_sync();
 	test_write_fail_into_hole("holefail", NULL);
 	test_write_fail_into_hole("holefail512", "-c 512");
 	test_flush_fail();

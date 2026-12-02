@@ -119,7 +119,9 @@ static inline void *folio_detach_private(struct folio *f) { void *p = f->private
 static inline gfp_t mapping_gfp_mask(const struct address_space *m) { return m->gfp_mask; }
 static inline gfp_t mapping_gfp_constraint(const struct address_space *m, gfp_t g) { return m->gfp_mask & g; }
 static inline void mapping_set_gfp_mask(struct address_space *m, gfp_t g) { m->gfp_mask = g; }
-static inline void mapping_set_error(struct address_space *m, int error) { if (error && !m->wb_err) m->wb_err = error; }
+/* mapping_set_error lives in <linux/fs.h> (F25): struct inode is
+ * incomplete where this header is included, so the sb half of the
+ * recording cannot be expressed here. */
 static inline unsigned long mapping_nrpages(const struct address_space *m) { return m->nrpages; }
 
 /* Contents. */

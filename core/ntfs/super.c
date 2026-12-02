@@ -2053,6 +2053,7 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct ntfs_volume *vol = NTFS_SB(sb);
 	int err = 0, ret;
+	bool outermost, was_dirty;
 
 	if (NVolShutdown(vol))
 		return -EIO;
@@ -2060,30 +2061,22 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 	if (!wait)
 		return 0;
 
-	/* If there are some dirty buffers in the bdev inode */
 	/*
-	 * Upstream 0e4c83990541: do not mark the volume clean when
-	 * errors were recorded -- put_super and the remount path
-	 * already guard the clear on NVolErrors, sync_fs must too,
-	 * or any sync() on a volume that recorded an error marks it
-	 * clean and it never runs recovery.
-	 *
-	 * PORT (finding 33, U23): with errors the flag is set, not merely
-	 * left alone: the sync that comes before put_super at unmount, or
-	 * any earlier one, must persist it, so Windows runs chkdsk. Mainline
-	 * no longer clears the flag in a sync at all, and persists it while
-	 * NVolErrors() is set; the port takes the second half, and clears it
-	 * as before without errors.
+	 * F25: the writeback-error report. Errors recorded into
+	 * sb->s_wb_err since the last sync (mapping_set_error, the
+	 * $MFT bio completion, a failed log checkpoint) are reported
+	 * here, on a cursor of this volume's own (vol->sync_wb_err),
+	 * and the volume is marked in the same sync (flag block
+	 * below). The check-and-advance runs only in the outermost
+	 * sync: ntfs_journal_maybe_flush_log() calls sync_filesystem()
+	 * during a transaction begin inside this sync, and an error
+	 * recorded during that nested sync must be reported by the
+	 * outer one -- the one whose return the caller sees -- not
+	 * consumed by the inner one.
 	 */
-	if (NVolErrors(vol)) {
-		if (ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY)) {
-			ntfs_warning(sb, "Failed to set dirty bit in volume information flags.  Run chkdsk.");
-			err = -EIO;
-		}
-	} else if (ntfs_clear_volume_flags(vol, VOLUME_IS_DIRTY)) {
-		ntfs_warning(sb, "Failed to clear dirty bit in volume information flags.  Run chkdsk.");
-		err = -EIO;
-	}
+	outermost = (vol->sync_depth == 0);
+	vol->sync_depth++;
+
 	sync_inodes_sb(sb);
 	/*
 	 * PORT: keep both return values, which upstream discards. sync_blockdev()
@@ -2100,6 +2093,81 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 	ret = blkdev_issue_flush(sb->s_bdev);
 	if (ret && !err)
 		err = ret;
+
+	if (outermost) {
+		ret = errseq_check_and_advance(&sb->s_wb_err,
+					       &vol->sync_wb_err);
+		if (ret) {
+			NVolSetErrors(vol);
+			if (!err)
+				err = ret;
+		}
+	}
+	vol->sync_depth--;
+
+	/* If there are some dirty buffers in the bdev inode */
+	/*
+	 * Upstream 0e4c83990541: do not mark the volume clean when
+	 * errors were recorded -- put_super and the remount path
+	 * already guard the clear on NVolErrors, sync_fs must too,
+	 * or any sync() on a volume that recorded an error marks it
+	 * clean and it never runs recovery.
+	 *
+	 * PORT (finding 33, U23): with errors the flag is set, not merely
+	 * left alone: the sync that comes before put_super at unmount, or
+	 * any earlier one, must persist it, so Windows runs chkdsk. Mainline
+	 * no longer clears the flag in a sync at all, and persists it while
+	 * NVolErrors() is set; the port takes the second half, and clears it
+	 * as before without errors.
+	 *
+	 * F25: this block moved after the writeback (it used to run
+	 * before it), so an error recorded during this sync -- a torn
+	 * $LogFile page in the sync-time checkpoint, a failed $MFT bio
+	 * -- is persisted (round 64's eager synchronous write, both
+	 * copies) in the same sync that reports it, not the next one.
+	 * D1 and the eager-set / lazy-clear split are unchanged.
+	 */
+	was_dirty = (vol->vol_flags & VOLUME_IS_DIRTY) != 0;
+	if (NVolErrors(vol)) {
+		if (ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY)) {
+			ntfs_warning(sb, "Failed to set dirty bit in volume information flags.  Run chkdsk.");
+			err = -EIO;
+		}
+	} else if (ntfs_clear_volume_flags(vol, VOLUME_IS_DIRTY)) {
+		ntfs_warning(sb, "Failed to clear dirty bit in volume information flags.  Run chkdsk.");
+		err = -EIO;
+	} else if (outermost && was_dirty && vol->vol_ino &&
+		   !sb_rdonly(vol->sb)) {
+		/*
+		 * F25 (clear force): moving the flag block after the
+		 * writeback broke the clear half of the sync contract.
+		 * Before, the clear was queued in memory and the writeback
+		 * that followed flushed the $Volume record to disk before
+		 * the sync returned, so a successful sync left the volume
+		 * clean on disk. After, the clear is queued after the flush
+		 * and sits in memory when the sync returns -- snapshots and
+		 * images taken after a sync still carry the dirty flag, and
+		 * the next mount comes up read-only (test_journal
+		 * test_mkdir_journaled / test_setattr_sd_alloc_journaled /
+		 * test_mknod_journaled and test_mount test_error_ro_unmount
+		 * all failed on exactly this: a sync returned 0 while the
+		 * flag stayed set on disk). So when the outermost sync
+		 * clears a flag that was set, force record 3 to disk
+		 * synchronously, the same __ntfs_write_inode() mechanism
+		 * round 64 uses for the eager set. Only the outermost sync:
+		 * a nested sync's return is discarded by the outer one,
+		 * which re-runs this block after its own writeback. A
+		 * failed force leaves the flag set on disk (the clear never
+		 * landed), which is the correct state for a sync that
+		 * reports an error, so the failure sets NVolErrors and
+		 * folds into err.
+		 */
+		if (__ntfs_write_inode(vol->vol_ino, 1)) {
+			NVolSetErrors(vol);
+			if (!err)
+				err = -EIO;
+		}
+	}
 	return err;
 }
 
