@@ -1117,8 +1117,12 @@ whole $EA stream redoes/undoes as one value, so a torn stream
 would lose it. Follow-ups, not this class:
 the xattr class's $SI snapshot comes from the mapped record, a
 latent one-step-too-far undo on $SI ctime/flags when two xattr
-transactions run without a sync between them; the handler's flags
-path is still unjournaled.
+transactions run without a sync between them — CLOSED by round 72
+(sweep C11, 2026-12-02): ntfs_journal_xattr_begin now builds the $SI
+snapshot from in-memory state via si_build(), the setattr form, so a
+second xattr transaction's undo image is the post-first-transaction
+$SI (commit 5c7078e105c4); the handler's flags path is still
+unjournaled.
 Phase 3, reparse (unlink half) — glue landed 2026-11-27 (commit,
 this round): unlinking a reparse point is now one journaled
 transaction. `ntfs_journal_unlink_check` no longer refuses reparse
