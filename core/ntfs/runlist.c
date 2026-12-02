@@ -1373,6 +1373,11 @@ err_out:
  * the next extent has to be used and the mapping pairs build has to be
  * continued with @first_vcn set to *@stop_vcn.
  *
+ * Exception (F29): on -ENOSPC with *@stop_vcn == @first_vcn, zero runs fit
+ * and @dst is untouched -- no bytes are written.  A chunk always encodes
+ * >= 1 run, or the build fails with the destination untouched, so the caller
+ * can never commit a zero-run chunk.
+ *
  * Return 0 on success and -errno on error.  The following error codes are
  * defined:
  *	-EINVAL	- Run list contains unmapped elements.  Make sure to only pass
@@ -1414,6 +1419,36 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 	if (unlikely((!rl->length && first_vcn > rl->vcn) ||
 			first_vcn < rl->vcn))
 		return -EINVAL;
+	/*
+	 * F29 (Option A): pre-check the first run's fit. If the first
+	 * run's encoding alone exceeds the destination (one byte is
+	 * reserved for the terminator), fail with -ENOSPC and leave @dst
+	 * untouched, with *stop_vcn set to @first_vcn, so the caller can
+	 * retry or fail without the record holding a zero-run chunk
+	 * (which ntfs_mapping_pairs_decompress() rejects as corrupt).
+	 * The size is computed with ntfs_get_size_for_mapping_pairs()
+	 * over the first run only, so the accounting cannot diverge
+	 * from the write path below. A first_size <= 0 (runlist error)
+	 * falls through to the normal path, which reports the same
+	 * error. When there is no first run (rl->length == 0) there is
+	 * nothing to encode and the check is skipped.
+	 */
+	if (rl->length) {
+		s64 first_end = rl[1].vcn - 1;
+		int first_size;
+
+		if (last_vcn >= 0 && last_vcn < first_end)
+			first_end = last_vcn;
+		first_size = ntfs_get_size_for_mapping_pairs(vol, rl,
+				first_vcn, first_end, dst_len);
+		if (first_size > dst_len) {
+			if (stop_vcn)
+				*stop_vcn = first_vcn;
+			if (stop_rl)
+				*stop_rl = (struct runlist_element *)rl;
+			return -ENOSPC;
+		}
+	}
 	/*
 	 * @dst_max is used for bounds checking in
 	 * ntfs_write_significant_bytes().

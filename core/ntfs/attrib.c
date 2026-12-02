@@ -3656,6 +3656,14 @@ static int __ntfs_attr_update_mapping_pairs(struct ntfs_inode *ni,
 	int err = 0, mp_size, cur_max_mp_size, exp_max_mp_size;
 	bool finished_build;
 	bool first_updated = false;
+	/*
+	 * F29: set when a too-small extent record is marked for deletion
+	 * (zero progress). The finished-build deallocation pass then also
+	 * runs when the remainder completes in a freshly allocated record.
+	 * Reset on retry with finished_build: a retry rebuilds every
+	 * record from the runlist, which overwrites any mark.
+	 */
+	bool dropped_extent = false;
 	struct super_block *sb;
 	struct runlist_element *start_rl;
 	unsigned int de_cluster_count = 0;
@@ -3687,6 +3695,7 @@ retry:
 	/* Fill attribute records with new mapping pairs. */
 	stop_vcn = 0;
 	finished_build = false;
+	dropped_extent = false;
 	start_rl = ni->runlist.rl;
 	while (!(err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
 				CASE_SENSITIVE, from_vcn, NULL, 0, ctx))) {
@@ -3867,6 +3876,84 @@ retry:
 			ntfs_error(sb, "Failed to build mapping pairs");
 			goto put_err_out;
 		}
+		/*
+		 * F29 (Option A): never commit a zero-run chunk. The build
+		 * pre-check leaves the destination untouched on zero
+		 * progress, so this record still holds its old pairs, but
+		 * committing it with highest_vcn set would put an empty
+		 * pairs array for a non-empty VCN range on disk, which the
+		 * decoder rejects. Zero progress is stop_vcn unchanged
+		 * from the chunk start (lowest_vcn, set just above).
+		 */
+		if (err == -ENOSPC &&
+		    stop_vcn == le64_to_cpu(a->data.non_resident.lowest_vcn)) {
+			if (ctx->ntfs_ino == base_ni) {
+				/*
+				 * The first extent must stay in the base
+				 * record: free space in the record and
+				 * retry the whole update. The first run
+				 * needs first_size bytes (terminator
+				 * included); free the shortfall over the
+				 * space this chunk had.
+				 */
+				int first_size, need;
+
+				if (!start_rl->length) {
+					err = -EIO;
+					ntfs_error(sb, "%s: zero-progress build with no first run",
+						   __func__);
+					goto put_err_out;
+				}
+				first_size = ntfs_get_size_for_mapping_pairs(
+					ni->vol, start_rl, stop_vcn,
+					start_rl[1].vcn - 1, 0);
+				if (first_size <= 0) {
+					err = first_size ? first_size : -EIO;
+					ntfs_error(sb, "%s: get size for first run failed",
+						   __func__);
+					goto put_err_out;
+				}
+				need = first_size - mp_size;
+				if (need <= 0) {
+					err = -EIO;
+					ntfs_error(sb, "%s: zero-progress build with room to spare",
+						   __func__);
+					goto put_err_out;
+				}
+				ntfs_attr_put_search_ctx(ctx);
+				/*
+				 * PORT (round 50): the locked inode's own
+				 * list must not be updated while its
+				 * runlist lock is held, and a deferred
+				 * attrlist update must not happen here at
+				 * all -- fail cleanly instead, as the
+				 * $ATTRIBUTE_LIST branch above does.
+				 */
+				if (locked_ni == ni || defer_attrlist)
+					return -ENOSPC;
+				err = ntfs_inode_free_space(base_ni, need);
+				if (err)
+					return err;
+				err = ntfs_attrlist_update_locked(base_ni,
+						locked_ni);
+				if (err)
+					return err;
+				goto retry;
+			}
+			/*
+			 * An extent record that cannot hold even one run:
+			 * drop it -- the finished-build pass removes it --
+			 * and build the remainder into the next record,
+			 * which takes this chunk's lowest_vcn. The build
+			 * pre-check left its old pairs untouched, so
+			 * nothing stale is committed.
+			 */
+			a->data.non_resident.highest_vcn =
+				cpu_to_le64(NTFS_VCN_DELETE_MARK);
+			mark_mft_record_dirty(ctx->ntfs_ino);
+			dropped_extent = true;
+			continue;
+		}
 		a->data.non_resident.highest_vcn = cpu_to_le64(stop_vcn - 1);
 		mark_mft_record_dirty(ctx->ntfs_ino);
 		de_cluster_count += de_cnt;
@@ -3902,8 +3989,152 @@ retry:
 		}
 	}
 
+	/*
+	 * Allocate new MFT records for the rest of mapping pairs.
+	 *
+	 * F29: the deallocation pass below used to run here, before this
+	 * loop, whenever the main loop had finished the build -- but a
+	 * too-small extent dropped for zero progress can only complete
+	 * in a freshly allocated record, so the pass must also run after
+	 * this loop. It now runs once, after both, on a fresh search
+	 * context; the bottom loop sets finished_build when a dropped
+	 * extent is waiting for it.
+	 */
+	if (!finished_build) {
+		ntfs_attr_put_search_ctx(ctx);
+		ctx = NULL;
+		while (1) {
+			struct ntfs_inode *ext_ni = NULL;
+			unsigned int de_cnt = 0;
+
+			/* Allocate new mft record. */
+			err = ntfs_mft_record_alloc(ni->vol, 0, &ext_ni, base_ni, NULL,
+					(base_ni->mft_no == FILE_MFT &&
+					 ni->type == AT_DATA && ni->name == AT_UNNAMED) ?
+						stop_vcn : -1);
+			if (err) {
+				ntfs_error(sb, "Failed to allocate extent record");
+				goto put_err_out;
+			}
+			unmap_mft_record(ext_ni);
+
+			m = map_mft_record(ext_ni);
+			if (IS_ERR(m)) {
+				ntfs_error(sb, "Could not map new MFT record");
+				if (ntfs_mft_record_free(ni->vol, ext_ni))
+					ntfs_error(sb, "Could not free MFT record");
+				ntfs_inode_close(ext_ni);
+				err = -ENOMEM;
+				ext_ni = NULL;
+				goto put_err_out;
+			}
+			/*
+			 * If mapping size exceed available space, set them to
+			 * possible maximum.
+			 */
+			cur_max_mp_size = le32_to_cpu(m->bytes_allocated) -
+				le32_to_cpu(m->bytes_in_use) -
+				(sizeof(struct attr_record) +
+				 ((NInoCompressed(ni) || NInoSparse(ni)) ?
+				  sizeof(a->data.non_resident.compressed_size) : 0)) -
+				((sizeof(__le16) * ni->name_len + 7) & ~7);
+
+			/* Calculate size of rest mapping pairs. */
+			mp_size = ntfs_get_size_for_mapping_pairs(ni->vol,
+					start_rl, stop_vcn, -1, cur_max_mp_size);
+			if (mp_size <= 0) {
+				unmap_mft_record(ext_ni);
+				ntfs_inode_close(ext_ni);
+				err = mp_size;
+				ntfs_error(sb, "%s: get mp size failed", __func__);
+				goto put_err_out;
+			}
+
+			if (mp_size > cur_max_mp_size)
+				mp_size = cur_max_mp_size;
+			/*
+			 * F29: the first run must fit in this fresh record,
+			 * or the build below would commit a zero-run chunk
+			 * and then allocate records forever. A fresh record
+			 * always has room for one run (at most 17 bytes);
+			 * fail cleanly before adding the extent if it does
+			 * not, so no record or attrlist entry is left
+			 * behind. The size is the same first-run computation
+			 * the build pre-check uses.
+			 */
+			if (start_rl->length) {
+				int first_size = ntfs_get_size_for_mapping_pairs(
+					ni->vol, start_rl, stop_vcn,
+					start_rl[1].vcn - 1, 0);
+
+				if (first_size <= 0) {
+					unmap_mft_record(ext_ni);
+					if (ntfs_mft_record_free(ni->vol, ext_ni))
+						ntfs_error(sb, "Couldn't free MFT record");
+					err = first_size ? first_size : -EIO;
+					goto put_err_out;
+				}
+				if (first_size > mp_size) {
+					unmap_mft_record(ext_ni);
+					if (ntfs_mft_record_free(ni->vol, ext_ni))
+						ntfs_error(sb, "Couldn't free MFT record");
+					err = -ENOSPC;
+					goto put_err_out;
+				}
+			}
+			/* Add attribute extent to new record. */
+			err = ntfs_non_resident_attr_record_add(ext_ni, ni->type,
+					ni->name, ni->name_len, stop_vcn, mp_size, 0);
+			if (err < 0) {
+				ntfs_error(sb, "Could not add attribute extent");
+				unmap_mft_record(ext_ni);
+				if (ntfs_mft_record_free(ni->vol, ext_ni))
+					ntfs_error(sb, "Could not free MFT record");
+				ntfs_inode_close(ext_ni);
+				goto put_err_out;
+			}
+			a = (struct attr_record *)((u8 *)m + err);
+
+			err = ntfs_mapping_pairs_build(ni->vol, (u8 *)a +
+					le16_to_cpu(a->data.non_resident.mapping_pairs_offset),
+					mp_size, start_rl, stop_vcn, -1, &stop_vcn, &start_rl,
+					&de_cnt);
+			if (err < 0 && err != -ENOSPC) {
+				ntfs_error(sb, "Failed to build MP");
+				unmap_mft_record(ext_ni);
+				if (ntfs_mft_record_free(ni->vol, ext_ni))
+					ntfs_error(sb, "Couldn't free MFT record");
+				goto put_err_out;
+			}
+			a->data.non_resident.highest_vcn = cpu_to_le64(stop_vcn - 1);
+			mark_mft_record_dirty(ext_ni);
+			unmap_mft_record(ext_ni);
+
+			de_cluster_count += de_cnt;
+			/* All mapping pairs has been written. */
+			if (!err) {
+				/*
+				 * F29: a dropped extent is waiting for the
+				 * deallocation pass below; without it there
+				 * is nothing marked for deletion.
+				 */
+				if (dropped_extent)
+					finished_build = true;
+				break;
+			}
+		}
+	}
+
 	/* Deallocate not used attribute extents and return with success. */
 	if (finished_build) {
+		if (ctx)
+			ntfs_attr_put_search_ctx(ctx);
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+		if (!ctx) {
+			ntfs_error(sb, "%s: Failed to get search context", __func__);
+			err = -ENOMEM;
+			goto put_err_out;
+		}
 		ntfs_attr_reinit_search_ctx(ctx);
 		ntfs_debug("Deallocate marked extents.\n");
 		while (!(err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
@@ -3925,93 +4156,7 @@ retry:
 		}
 		ntfs_debug("Deallocate done.\n");
 		ntfs_attr_put_search_ctx(ctx);
-		goto out;
-	}
-	ntfs_attr_put_search_ctx(ctx);
-	ctx = NULL;
-
-	/* Allocate new MFT records for the rest of mapping pairs. */
-	while (1) {
-		struct ntfs_inode *ext_ni = NULL;
-		unsigned int de_cnt = 0;
-
-		/* Allocate new mft record. */
-		err = ntfs_mft_record_alloc(ni->vol, 0, &ext_ni, base_ni, NULL,
-				(base_ni->mft_no == FILE_MFT &&
-				 ni->type == AT_DATA && ni->name == AT_UNNAMED) ?
-					stop_vcn : -1);
-		if (err) {
-			ntfs_error(sb, "Failed to allocate extent record");
-			goto put_err_out;
-		}
-		unmap_mft_record(ext_ni);
-
-		m = map_mft_record(ext_ni);
-		if (IS_ERR(m)) {
-			ntfs_error(sb, "Could not map new MFT record");
-			if (ntfs_mft_record_free(ni->vol, ext_ni))
-				ntfs_error(sb, "Could not free MFT record");
-			ntfs_inode_close(ext_ni);
-			err = -ENOMEM;
-			ext_ni = NULL;
-			goto put_err_out;
-		}
-		/*
-		 * If mapping size exceed available space, set them to
-		 * possible maximum.
-		 */
-		cur_max_mp_size = le32_to_cpu(m->bytes_allocated) -
-			le32_to_cpu(m->bytes_in_use) -
-			(sizeof(struct attr_record) +
-			 ((NInoCompressed(ni) || NInoSparse(ni)) ?
-			  sizeof(a->data.non_resident.compressed_size) : 0)) -
-			((sizeof(__le16) * ni->name_len + 7) & ~7);
-
-		/* Calculate size of rest mapping pairs. */
-		mp_size = ntfs_get_size_for_mapping_pairs(ni->vol,
-				start_rl, stop_vcn, -1, cur_max_mp_size);
-		if (mp_size <= 0) {
-			unmap_mft_record(ext_ni);
-			ntfs_inode_close(ext_ni);
-			err = mp_size;
-			ntfs_error(sb, "%s: get mp size failed", __func__);
-			goto put_err_out;
-		}
-
-		if (mp_size > cur_max_mp_size)
-			mp_size = cur_max_mp_size;
-		/* Add attribute extent to new record. */
-		err = ntfs_non_resident_attr_record_add(ext_ni, ni->type,
-				ni->name, ni->name_len, stop_vcn, mp_size, 0);
-		if (err < 0) {
-			ntfs_error(sb, "Could not add attribute extent");
-			unmap_mft_record(ext_ni);
-			if (ntfs_mft_record_free(ni->vol, ext_ni))
-				ntfs_error(sb, "Could not free MFT record");
-			ntfs_inode_close(ext_ni);
-			goto put_err_out;
-		}
-		a = (struct attr_record *)((u8 *)m + err);
-
-		err = ntfs_mapping_pairs_build(ni->vol, (u8 *)a +
-				le16_to_cpu(a->data.non_resident.mapping_pairs_offset),
-				mp_size, start_rl, stop_vcn, -1, &stop_vcn, &start_rl,
-				&de_cnt);
-		if (err < 0 && err != -ENOSPC) {
-			ntfs_error(sb, "Failed to build MP");
-			unmap_mft_record(ext_ni);
-			if (ntfs_mft_record_free(ni->vol, ext_ni))
-				ntfs_error(sb, "Couldn't free MFT record");
-			goto put_err_out;
-		}
-		a->data.non_resident.highest_vcn = cpu_to_le64(stop_vcn - 1);
-		mark_mft_record_dirty(ext_ni);
-		unmap_mft_record(ext_ni);
-
-		de_cluster_count += de_cnt;
-		/* All mapping pairs has been written. */
-		if (!err)
-			break;
+		ctx = NULL;
 	}
 out:
 	if (from_vcn == 0)

@@ -164,3 +164,73 @@ destination untouched.
   bytes of pairs space and never crowded in practice, but the code
   must handle it without corrupting the volume (fail cleanly with
   -ENOSPC rather than commit an empty chunk).
+
+## 7. Implementation notes (round 69, F29)
+
+Option A landed as decided, with two implementation choices worth
+recording (neither changes the decision):
+
+- The build pre-check does NOT hand-duplicate the first-run size
+  accounting. It calls `ntfs_get_size_for_mapping_pairs()` over the
+  first run only (`last_vcn` = the first run's last VCN), so the
+  accounting cannot diverge from the write path -- the §3 cost
+  ("must be kept in sync") is discharged by construction. The check
+  is `first_size > dst_len` (the size includes the terminator byte).
+  A `first_size <= 0` (runlist error) falls through to the normal
+  path, which reports the same error. The build's doc comment now
+  states the contract explicitly: on -ENOSPC with
+  `*stop_vcn == first_vcn`, the destination is untouched.
+- The caller guard in `__ntfs_attr_update_mapping_pairs()` is
+  zero-progress (`stop_vcn` unchanged from the chunk start, i.e. the
+  record's `lowest_vcn`):
+  - Base record: free space and retry, mirroring the existing
+    `$ATTRIBUTE_LIST` branch (`ntfs_inode_free_space(base_ni, need)`
+    where `need` is the first run's size shortfall, then
+    `ntfs_attrlist_update_locked`, then `goto retry`), with the same
+    guards (`locked_ni == ni` or `defer_attrlist` returns -ENOSPC
+    instead). The first extent must stay in the base record.
+  - Extent record: mark it for deletion
+    (`highest_vcn = NTFS_VCN_DELETE_MARK`) and continue; the next
+    record takes the chunk's `lowest_vcn`. The build pre-check left
+    its old pairs untouched, so nothing stale is committed.
+  - The finished-build deallocation pass used to run before the
+    fresh-record loop, so a dropped extent whose remainder only
+    completes in a fresh record would have leaked. It now runs once,
+    after both loops, on a fresh search context; the bottom loop
+    sets `finished_build` when a dropped extent is waiting for it.
+    `dropped_extent` is reset on `retry` with `finished_build`: a
+    retry rebuilds every record from the runlist, which overwrites
+    any mark.
+  - The fresh-record loop gets a pre-add fit check (same first-run
+    computation as the build pre-check): if the first run does not
+    fit in the fresh record, it fails with -ENOSPC before the
+    extent is added, so no record or attrlist entry is left behind
+    and the loop cannot allocate records forever. A fresh record
+    always has room for one run (at most 17 bytes), so this is
+    defence-in-depth.
+  - The other `ntfs_mapping_pairs_build()` callers (mft.c
+    $MFT/$MFTMirr extension and restore paths, attrib.c
+    resident-to-non-resident conversion) treat any build error as
+    fatal and undo; they need no guard -- the pre-check's
+    "destination untouched" contract is what protects their
+    restore paths from partial bytes.
+
+- Honest limitation on the mark-then-deallocate window: marking a
+  too-small extent for deletion and removing it in the
+  finished-build pass is the existing mechanism (the main loop
+  already marks later extents that way); this round extends its
+  window across the fresh-record loop. A failure between marking
+  and removal (e.g. an allocation failure) would leave a
+  `DELETE_MARK` record dirty in memory. The trigger requires an
+  extent record with under 18 bytes of pairs space, which has never
+  been observed and cannot occur for a fresh record; the guard is
+  defence-in-depth for a case the format makes practically
+  unreachable.
+
+- Test: the round-trip test is the evidence (new `test_runlist.c`,
+  direct build/decode boundary, fake in-memory volume). It proves
+  the build contract (a chunk always encodes >= 1 run or fails with
+  the destination untouched) and that the decoder stays strict on
+  the exact empty-chunk bytes from §1. It does NOT prove the caller
+  guard end-to-end (no organic crowded-record + wide first run
+  construction is known); the VFS-level test stays open per §5.

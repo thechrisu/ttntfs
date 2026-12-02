@@ -334,6 +334,19 @@ if(NTFS_BUILD_TESTS)
   set_tests_properties(alloc PROPERTIES
     ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
 
+  # Mapping-pairs encode/decode contract (round 69, F29): direct
+  # round-trip test of ntfs_mapping_pairs_build()/decompress() on a fake
+  # in-memory volume. No images, so no mkntfs/ntfsck environment.
+  add_executable(test_runlist core/tests/test_runlist.c)
+  target_link_libraries(test_runlist ntfscore ntfsplatform)
+  target_include_directories(test_runlist PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
+  target_compile_options(test_runlist PRIVATE
+    "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/ntfs"
+    "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/vfs")
+  add_test(NAME runlist COMMAND test_runlist)
+
   # enable-module.sh: two silent-failure bugs cost a mount each. Static checks
   # plus the real prune loop under stubbed tools; touches no system state.
   add_test(NAME enable_module_script
