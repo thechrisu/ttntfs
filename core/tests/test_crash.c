@@ -3205,6 +3205,7 @@ static void test_journaled_truncate_extend_cut_points(void)
 	sweep_truncate_cut_points(true);
 }
 
+
 /* ---- setattr ---------------------------------------------------------- */
 
 static long crash_run_setattr_journaled(const char *path, long limit)
@@ -5148,6 +5149,321 @@ static void test_journaled_flags_dir_cut_points(void)
 static void test_journaled_flags_sparse_cut_points(void)
 {
 	sweep_flags_cut_points(FLAGS_SPARSE);
+}
+
+/* ---- truncate of a handler-flagged sparse file (round 71, sweep C10) -- */
+
+/* The truncate-sparse-flags run: mount the base, set SPARSE on
+ * d/empty.txt through the handler (unlimited writes), then extend
+ * it to 64 KiB under the write budget. The flag is set before the
+ * budget window opens, so its transaction is always committed when
+ * the cut lands: the truncate's undo must not clear SPARSE from
+ * the $SI (or the entry) at any cut. The budget counts only the
+ * truncate phase (truncate + sync + unmount). */
+static long crash_run_truncate_sparse_journaled(const char *path,
+						long limit)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+
+	dev = crash_bdev_open(path, LONG_MAX);
+	if (!dev)
+		return -1;
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		ntfs_bdev_close(dev);
+		return -1;
+	}
+	write_count = 0;
+	write_limit = LONG_MAX;
+	if (ntfs_volume_root(vol, &root) == 0) {
+		if (ntfs_lookup(root, "d", &d) == 0) {
+			if (ntfs_lookup(d, "empty.txt", &f) == 0) {
+				flags_run_op(f, FLAGS_SPARSE);
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			/* The truncate's writes are the budgeted window:
+			 * the flag's transaction is already committed. */
+			write_count = 0;
+			write_limit = limit;
+			if (ntfs_lookup(d, "empty.txt", &f) == 0) {
+				ntfs_truncate(f, 64 * 1024);
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+	}
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return write_count;
+}
+
+/* The truncate-sparse-flags sweep. Same shape as the truncate
+ * sweep, but the file is empty and sparse (flagged through the
+ * handler before the cut window) and the extend is by hole: the
+ * size after replay is 0 or 64 KiB, the allocation stays 0, and
+ * the $SI flags are 0x200 (SPARSE) at every cut. Pre-fix, a cut
+ * before the truncate's commit replays the truncate's undo, which
+ * carries the mapped $SI's 0x0 and clears SPARSE from the $SI
+ * (and the entry) after the handler's committed transaction had
+ * already applied it — the flags check below fails at those cuts
+ * and ntfsck may flag the $DATA-sparse/$SI-not-sparse mismatch.
+ * The bite is the same as the truncate sweep's: some cut must
+ * leave the raw crash state inconsistent before replay, and both
+ * sizes must appear after it. */
+static void sweep_truncate_sparse_cut_points(void)
+{
+	char base[1024], work[1024];
+	const char *tag = "truncate-sparse-flags";
+	struct geometry g;
+	long total, cut, step;
+	int n_pre_bad = 0, n_post_bad = 0, n_0k = 0, n_64k = 0;
+
+	scratch_path(base, sizeof(base), "tsp-base");
+	scratch_path(work, sizeof(work), "tsp-work");
+	if (make_flags_base(base) != 0) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"mkntfs unavailable\n", tag);
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_%s_cut_points: "
+				"ntfsck unavailable at '%s'\n", tag, ntfsck_path);
+		unlink(base);
+		return;
+	}
+	/* The uncrashed baseline must itself be clean, or every verdict below
+	 * is measuring the wrong thing. */
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"journaled base does not pass ntfsck; the cut-point "
+				"table below is not meaningful\n");
+	}
+	if (copy_file(base, work) != 0) { FAILF("copy failed\n"); unlink(base); return; }
+	total = crash_run_truncate_sparse_journaled(work, LONG_MAX);
+	if (total <= 0) {
+		FAILF("journaled truncate-sparse-flags made no writes\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  empty.txt size/alloc/flags\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- -------------------------\n");
+
+	/* Sample every write: the torn window is narrow, and a sparse
+	 * sweep can miss it entirely (the rename sweeps proved that). */
+	step = 1;
+	for (cut = 1; cut <= total; cut += step) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct aftermath a;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		bool pre_bad, post_bad;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_truncate_sparse_journaled(work, cut);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_CUT");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-cut-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept crashed image "
+							"at %s\n", kept);
+			}
+		}
+
+		/* The raw crash state, before replay touches it. */
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_REPLAYED");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-%s-replayed-%ld.img",
+					 tmpdir, tag, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept replayed image "
+							"at %s\n", kept);
+			}
+		}
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+		   (v_post != V_CLEAN) || (cov_post == 1);
+		if (post_bad)
+			n_post_bad++;
+
+		/* A second replay of the same image must be a no-op: the
+		 * first one marked the log clean. */
+		err_rep2 = replay_image(work, &an2);
+
+		a = remount(work, "d", "empty.txt");
+		if (a.file_present && a.size == 0)
+			n_0k++;
+		else if (a.file_present && a.size == 64u * 1024u)
+			n_64k++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s %llu/%llu/0x%x\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a.mounts ? "yes" : "NO",
+		       (unsigned long long)a.size,
+		       (unsigned long long)a.alloc, a.flags);
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+				tag, cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+				tag, cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+				tag, cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+				tag, cut, (unsigned long long)bad_ino,
+				(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!a.mounts || !a.file_present) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: the "
+					"volume no longer mounts or empty.txt is "
+					"absent after replay\n",
+				tag, cut);
+		}
+		checks++;
+		if (a.file_present && a.size != 0 &&
+		    a.size != 64u * 1024u) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: empty.txt "
+					"is %llu bytes after replay — neither "
+					"the old nor the new size\n",
+				tag, cut, (unsigned long long)a.size);
+		}
+		checks++;
+		if (a.file_present && a.alloc != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: empty.txt "
+					"has %llu bytes allocated after replay "
+					"— an extend by hole allocates nothing\n",
+				tag, cut, (unsigned long long)a.alloc);
+		}
+		checks++;
+		if (a.file_present && a.flags != 0x200u) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: empty.txt "
+					"flags are 0x%x after replay — the "
+					"truncate's undo cleared SPARSE (want "
+					"0x200)\n",
+				tag, cut, a.flags);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL journaled %s cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+				tag, cut, err_rep2, an2.records_redone,
+				an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- -------------------------\n");
+	printf("  %d cut points: %d inconsistent before replay, %d still bad "
+	       "after it; empty.txt 0 bytes %d times, 64 KiB %d times\n",
+	       (int)((total + step - 1) / step), n_pre_bad, n_post_bad,
+	       n_0k, n_64k);
+
+	/* The sweep has to bite before replay, or it proved nothing:
+	 * if every raw crash state was already clean, the write
+	 * ordering alone saved them all and the journal's undo/redo
+	 * never ran. Both sizes must appear after replay (a cut
+	 * before the commit replays to 0, after it to 64 KiB), and
+	 * the flags check above already fails any cut whose undo
+	 * cleared SPARSE. */
+	checks++;
+	if (!n_pre_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: no cut point left the raw crash state "
+				"inconsistent before replay — the sweep did not "
+				"exercise the journal at all\n");
+	}
+	checks++;
+	if (!n_0k || !n_64k) {
+		failures++;
+		fprintf(stderr, "FAIL: the sweep did not see both outcomes "
+				"— 0 bytes %d times, 64 KiB %d times\n",
+			n_0k, n_64k);
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d cut points are still bad after replay\n",
+			n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	printf("test_journaled_%s_cut_points\n", tag);
+}
+
+static void test_journaled_truncate_sparse_flags_cut_points(void)
+{
+	sweep_truncate_sparse_cut_points();
 }
 
 static void test_journaled_flags_dos_cut_points(void)
@@ -8208,6 +8524,7 @@ int main(void)
 	test_journaled_mkdir_cut_points();
 	test_journaled_truncate_shrink_cut_points();
 	test_journaled_truncate_extend_cut_points();
+	test_journaled_truncate_sparse_flags_cut_points();
 	test_journaled_setattr_cut_points();
 	test_journaled_setattr_sd_alloc_cut_points();
 	test_journaled_xattr_create_small_cut_points();

@@ -1364,6 +1364,23 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				if (tmp.nruns)
 					lf_put64(attr + AT_HIGHEST_VCN,
 						 tmp.runs[tmp.nruns - 1].vcn + tmp.runs[tmp.nruns - 1].len - 1);
+				else
+					/* No runs at all: the pairs are just a
+					 * terminator, so the highest VCN is one
+					 * below the lowest — -1 for a base extent,
+					 * the value the attribute-creation path
+					 * writes for an empty non-resident
+					 * attribute (attrib.c). Leaving the old
+					 * value here corrupts the record: undoing
+					 * a pairs update back to an empty runlist
+					 * (e.g. a truncate of an empty sparse file
+					 * that crashes mid-transaction) left
+					 * highest_vcn at the new value while the
+					 * pairs said empty, and ntfsck reports
+					 * "highest_vcn(...) last_vcn(0x0)". Found
+					 * by the round-71 (C10) crash sweep. */
+					lf_put64(attr + AT_HIGHEST_VCN,
+						 lf_get64(attr + AT_LOWEST_VCN) - 1);
 				if (!is_mft_data) {
 					free(tmp.runs);
 					break;
