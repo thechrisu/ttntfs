@@ -550,10 +550,16 @@ record 3 is the routine case — and no log record ever touches
 record 3, so the redo/undo passes never put it in the overlay and
 the replay never healed it; `ntfsck` then reports
 "`$MFT`/`$MFTMirr` records do not match" (cut 46: one flag byte in
-record 3). After the overlay flush, `flush_overlay` in
-`core/logfile/logfile_replay.c` re-checks every record 0–3: it
-reads the raw on-disk `$MFT` bytes, validates them on a deprotected
-copy (`check_file_record`), and copies them into the mirror cluster
+record 3). After the overlay flush, the replay re-checks every
+record 0–3 — round 64 moved the heal out of `flush_overlay` into
+`heal_mirror()` and runs it at the end of `ntfs_logfile_replay()`
+on every successful real (non-dry) replay, including a clean log:
+a torn mirror can exist with a clean log (the eager dirty-flag
+write is the first write of an operation, before anything reaches
+the log; the unmount's flag clear lands after the log was retired),
+and on a clean log the old in-flush heal never ran. It reads the
+raw on-disk `$MFT` bytes, validates them on a deprotected copy
+(`check_file_record`), and copies them into the mirror cluster
 when they differ (new counter `mirror_records_healed` in
 `struct ntfs_log_replay_result`). The comparison and the copy use
 the raw bytes deliberately: protecting a copy bumps the USN
