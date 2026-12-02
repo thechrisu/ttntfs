@@ -807,12 +807,13 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 		goto err_out;
 
 	/*
-	 * PORT: journal the $SI flags for a reparse create
-	 * (docs/JOURNAL-DESIGN.md Phase 3 reparse). Staged here, not
-	 * in ntfs_journal_create_reparse: ni->flags is only final once
-	 * the $FILE_NAME is built — __ntfs_create folds
-	 * fn->file_attributes back into it below, and devices gain
-	 * FILE_ATTR_SYSTEM and dir-links gain
+	 * PORT: journal the $SI flags for a reparse create — and for a
+	 * plain mkdir (round 70, sweep C9; docs/JOURNAL-DESIGN.md
+	 * Phase 3 reparse/compressed-write follow-ups).
+	 * Staged here, not in ntfs_journal_create_reparse: ni->flags
+	 * is only final once the $FILE_NAME is built — __ntfs_create
+	 * folds fn->file_attributes back into it below, and devices
+	 * gain FILE_ATTR_SYSTEM and dir-links gain
 	 * FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT there — so the new
 	 * value is fn->file_attributes | (ni->flags &
 	 * FILE_ATTRIBUTE_RECALL_ON_OPEN), the same formula as the
@@ -821,8 +822,22 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * dir-link's without DUP (0x400, live 0x10000400): the $SI and
 	 * $FILE_NAME copies disagreed after replay, depending on
 	 * whether the record had been flushed.
+	 *
+	 * The mkdir class is the same shape without a reparse point:
+	 * the $FILE_NAME build overwrites fn->file_attributes with
+	 * FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT for a directory, and
+	 * the fold below carries it into ni->flags — but the $SI was
+	 * staged in the Initialize record with the as-added flags
+	 * (no DUP), and nothing staged the update. A crash after the
+	 * commit but before the record page flushed replayed a
+	 * directory whose $SI lacked DUP while its $FILE_NAME (both
+	 * copies) carried it. Regular files need no record: the fold
+	 * is a no-op for their flags (fn->file_attributes is
+	 * ni->flags, HIDDEN included), so the Initialize $SI already
+	 * agrees — ntfs_journal_create_si_flags stages only on
+	 * change, and the gate keeps the walk minimal.
 	 */
-	if (rollback_reparse) {
+	if (rollback_reparse || S_ISDIR(mode)) {
 		err = journal_stage(jt ? ntfs_journal_create_si_flags(jt, vol, ni, ni_mrec,
 								      fn->file_attributes |
 								      (ni->flags & FILE_ATTRIBUTE_RECALL_ON_OPEN)) : 0,

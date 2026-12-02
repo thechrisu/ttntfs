@@ -1203,8 +1203,11 @@ sweep landed. Follow-ups, not this class: no VFS operation sets
 reparse data on an existing file, so there is no standalone
 reparse-set class to journal; the mkdir class never stages a $SI
 flags update at all, so a replayed directory's $SI carries the
-as-added flags instead of the final DUP_FILE_NAME_INDEX_PRESENT —
-the same shape, unasserted there.
+as-added flags instead of the final DUP_FILE_NAME_INDEX_PRESENT --
+the same shape, unasserted there. CLOSED by round 70 (sweep C9,
+2026-12-02): the si_flags gate in `__ntfs_create` now covers
+S_ISDIR, so a mkdir's transaction stages the folded DUP flag and
+a replayed directory's $SI agrees with its $FILE_NAME.
 Phase 3, compressed-write — glue landed 2026-11-27 (commit, this
 round): the last Phase 3 class. One transaction per `do_write` on a
 compressed file that is already non-resident when the write begins,

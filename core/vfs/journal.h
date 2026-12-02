@@ -113,13 +113,19 @@ int ntfs_journal_create_reparse(struct ntfs_journal_txn *t,
 				struct ntfs_inode *ni,
 				const struct mft_record *mrec);
 
-/* Stage the $SI flags update for a reparse create: a 4-byte
- * UpdateResidentValue on the new file's record, old from the mapped
- * $SI, new as passed (the caller passes fn->file_attributes |
- * (ni->flags & FILE_ATTRIBUTE_RECALL_ON_OPEN) — the same formula
- * __ntfs_create applies when it finalises ni->flags — after the
- * $FILE_NAME is staged). Returns -ENOENT when the $SI cannot be
- * described. */
+/* Stage the $SI flags update for a reparse create — and for a plain
+ * mkdir (round 70, sweep C9): a 4-byte UpdateResidentValue on the new
+ * file's record, old from the mapped $SI, new as passed (the caller
+ * passes fn->file_attributes | (ni->flags &
+ * FILE_ATTRIBUTE_RECALL_ON_OPEN) — the same formula __ntfs_create
+ * applies when it finalises ni->flags — after the $FILE_NAME is
+ * staged). For a mkdir the update carries
+ * FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT, which the $FILE_NAME build
+ * folds into ni->flags after the $SI was staged in the Initialize
+ * record with the as-added flags. Stage only on change (the
+ * truncate $SI pattern), so a regular-file create — whose fold is a
+ * no-op for flags — stages nothing. Returns -ENOENT when the $SI
+ * cannot be described. */
 int ntfs_journal_create_si_flags(struct ntfs_journal_txn *t,
 				 struct ntfs_volume *vol,
 				 struct ntfs_inode *ni,

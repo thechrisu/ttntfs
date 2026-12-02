@@ -2795,6 +2795,23 @@ static void test_journaled_mkdir_cut_points(void)
 				cut, (unsigned long long)a.size,
 				(unsigned long long)a.alloc);
 		}
+		/* Round 70, sweep C9: when d/e is present after replay
+		 * its $SI must carry DUP_FILE_NAME_INDEX_PRESENT
+		 * (0x10000000) — the $FILE_NAME fold's flag, journaled
+		 * as an UpdateResidentValue after the $FILE_NAME
+		 * create. Before the fix a crash after commit but
+		 * before the record page flush replayed a directory
+		 * whose $SI lacked DUP while its $FILE_NAME carried
+		 * it. Cuts where d/e is absent say nothing here. */
+		checks++;
+		if (a.file_present && !(a.flags & 0x10000000u)) {
+			failures++;
+			fprintf(stderr, "FAIL journaled mkdir cut %ld: d/e "
+					"is present after replay but its $SI "
+					"lacks DUP_FILE_NAME_INDEX_PRESENT "
+					"(flags 0x%x)\n",
+				cut, (unsigned)a.flags);
+		}
 		checks++;
 		if (err_rep2 != 0 || an2.records_redone != 0 ||
 		    an2.records_undone != 0) {
