@@ -1418,9 +1418,17 @@ bits for the `$MFT` extension clusters (new
 the replayed `$MFT` is 11 clusters but `$Bitmap` still marks only 7
 used). Proof legs A–C in `core/tests/test_mount.c` (seed replay,
 flag survives replay = D1, 3-file immediate-snapshot redo, all
-`ntfsck`-clean; leg C is 3 files not 5 because the spill create's
-allocation-block creation is still unjournaled — follow-up). The
-census tests in `test_journal.c` were updated to the new correct
+`ntfsck`-clean; leg C is now 5 files, not 3: round 63 (sweep F23)
+journals the spill create's allocation-block creation — the spill
+stages the $INDEX_ROOT shrink, CreateAttribute($INDEX_ALLOCATION),
+CreateAttribute($BITMAP $I30), SetBits for the block's clusters,
+and an UpdateNonresidentValue carrying the block's used portion,
+which subsumes the AddIndexEntryAllocation (design
+docs/F23-SPILL-DESIGN.md) — plus a writer fix found in leg-C
+diagnosis: the open-attribute entry's BYTES_PER_INDEX field was
+never set, so the replay handler read only dlen bytes for the
+block record and refused it ("cannot re-protect index block").
+The census tests in `test_journal.c` were updated to the new correct
 stream (allocation entries now journal; `$MFT`-extending
 transactions carry one more record, the `$Bitmap` SetBits).
 Two more fixes landed while verifying: flush-on-pressure at
