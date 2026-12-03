@@ -276,6 +276,17 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	struct ntfs_volume *vol = dir_ni->vol;
 	struct ntfs_inode *ni;
 	struct ntfs_journal_txn *jt = NULL;
+	/* Round 76: whether the create's journal transaction was begun
+	 * and whether it committed. A begun-but-uncommitted transaction
+	 * (aborted on -ENOENT/-EAGAIN, or a begin failure after the
+	 * record was allocated) leaves the new record unjournaled: its
+	 * Initialize was discarded with the transaction, yet the record
+	 * exists in memory and later journaled transactions reference
+	 * it. The record must be forced to disk before the create
+	 * returns, or a crash leaves a journaled update pointing at a
+	 * record that was never written (round 76: record 10458, all
+	 * zeros on disk, replay -22). */
+	bool txn_begun = false, txn_committed = false;
 	bool rollback_data = false, rollback_sd = false, rollback_reparse = false;
 	struct file_name_attr *fn = NULL;
 	struct standard_information *si = NULL;
@@ -389,6 +400,7 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 		ntfs_warning(sb,
 			   "journal begin failed (%d); creating unjournaled.\n",
 			   err);
+	txn_begun = (jt != NULL);
 
 	inode_set_mtime_to_ts(dir, ni->i_crtime);
 	inode_set_ctime_to_ts(dir, ni->i_crtime);
@@ -898,6 +910,7 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 		if (!err && jt) {
 			err = ntfs_journal_create_commit(jt, ni_mrec, dni_mrec);
 			/* Commit consumed the transaction either way. */
+			txn_committed = true;
 			jt = NULL;
 		}
 		unmap_mft_record(dir_ni);
@@ -915,6 +928,25 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	vi->i_generation = ni->seq_no;
 	set_nlink(vi, 1);
 	ntfs_set_vfs_operations(vi, mode, dev);
+
+	/*
+	 * Round 76: a create whose journal transaction was begun but
+	 * never committed (aborted on -ENOENT/-EAGAIN) leaves the new
+	 * record unjournaled — its Initialize was discarded with the
+	 * transaction — yet the record exists and later journaled
+	 * transactions reference it. Force the complete record to
+	 * disk now, before the create returns, so no later journaled
+	 * transaction can point at a record that was never written.
+	 * The $MFT extension the record may sit in is forced by the
+	 * next journaled create's begin-sync (round 76, journal.c);
+	 * together the record bytes and the run list are durable.
+	 * The WAL gate is down (the transaction was aborted), no
+	 * mrec_lock is held, and the write is best-effort: a failure
+	 * leaves the record dirty for a later writeback. One
+	 * synchronous write per unjournaled create.
+	 */
+	if (txn_begun && !txn_committed)
+		__ntfs_write_inode(vi, 1);
 
 	/* Done! */
 	kfree(fn);

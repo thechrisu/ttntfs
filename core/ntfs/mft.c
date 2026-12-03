@@ -573,14 +573,27 @@ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data);
 /*
  * mft_cluster_other_dirty - is any MFT record in the clusters @mft_no
  * spans, other than @mft_no itself, still dirty in memory (Phase 4
- * step 2)? A record is dirty only when its inode is in icache and
- * NInoDirty: an inode not in icache was written back on eviction (or
- * never dirtied), so its record is already on the volume. An inode
+ * step 2)? A record is dirty when its inode is in icache and either
+ * its ntfs dirty flag (NInoDirty) or its VFS metadata-dirty state
+ * (I_DIRTY_SYNC / I_DIRTY_DATASYNC) is set. The two flags are not
+ * the same: mark_mft_record_dirty() sets only the VFS flag, while
+ * NInoDirty is set by the writeback's $SI/$FILE_NAME sync and the
+ * $MFT allocation paths — so a record can be VFS-dirty with
+ * NInoDirty clear until a writeback runs. Checking only NInoDirty
+ * let a sibling write flush a cluster (and retire its log records)
+ * while a neighbour's current bytes were still only in its mrec
+ * (round 76: record 10370's Initialize retired, replay -22).
+ * An inode not in icache was written back on eviction (or never
+ * dirtied), so its record is already on the volume. An inode
  * being created or deleted is in flux and counts as dirty. The lookup
  * grabs a reference; the inode has an icache reference too, so the
  * iput below can never drop it to zero and never evicts — safe under
  * the folio lock (the deferred-iput rule in ntfs_may_write_mft_record
  * is for an inode that may hold the last reference).
+ *
+ * Note: I_DIRTY_PAGES (dirty file-data pages) is deliberately not
+ * counted — it says nothing about the $MFT record's bytes, and
+ * counting it would block $MFT writeback for files with dirty data.
  */
 static bool mft_cluster_other_dirty(struct ntfs_volume *vol, u64 mft_no)
 {
@@ -611,7 +624,9 @@ static bool mft_cluster_other_dirty(struct ntfs_volume *vol, u64 mft_no)
 			    na.state == NI_BeingCreated)
 				return true;
 			if (vi) {
-				bool dirty = NInoDirty(NTFS_I(vi));
+				bool dirty = NInoDirty(NTFS_I(vi)) ||
+					(inode_state_read_once(vi) &
+					 (I_DIRTY_SYNC | I_DIRTY_DATASYNC));
 
 				iput(vi);
 				if (dirty)
@@ -834,6 +849,16 @@ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data)
  * record.  If it is dirty, we do not write it and return 'false' as the vfs
  * inode write paths will result in the access times being updated which would
  * cause the base mft record to be redirtied and written out again.
+ * "Dirty" here means either its ntfs flag (NInoDirty) or its VFS
+ * metadata-dirty state (I_DIRTY_SYNC / I_DIRTY_DATASYNC): the two
+ * are not the same — mark_mft_record_dirty() sets only the VFS
+ * flag, while NInoDirty is set by the writeback's $SI/$FILE_NAME
+ * sync and the $MFT allocation paths — so a record can be VFS-dirty
+ * with NInoDirty clear until a writeback runs, and writing the
+ * folio on the strength of NInoDirty alone would flush its stale
+ * slot and retire its log records (round 76: record 10370).
+ * I_DIRTY_PAGES (dirty file-data pages) is not counted: it says
+ * nothing about the $MFT record's bytes.
  *
  * If the inode is in icache and not dirty, we attempt to lock the mft record
  * and if we find the lock was already taken, it is not safe to write the mft
@@ -918,7 +943,9 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 		/* Take a reference to the ntfs inode. */
 		atomic_inc(&ni->count);
 		/* If the inode is dirty, do not write this record. */
-		if (NInoDirty(ni)) {
+		if (NInoDirty(ni) ||
+		    (inode_state_read_once(vi) &
+		     (I_DIRTY_SYNC | I_DIRTY_DATASYNC))) {
 			ntfs_debug("Inode 0x%llx is dirty, do not write it.",
 					mft_no);
 			atomic_dec(&ni->count);

@@ -13920,7 +13920,7 @@ static void test_mft_segment_mid_replay(void)
 	const char *tmpdir = getenv("TMPDIR");
 	int err = 0, i, batch, list_state = -1;
 	int haveR = 0, nonres = 0;
-	uint64_t list_len_setup = 0, list_len_replayed = 0;
+	uint64_t list_len_setup = 0, list_len_snap = 0, list_len_replayed = 0;
 
 	lastN[0] = '\0';
 
@@ -14087,15 +14087,23 @@ out_umount:
 		ntfs_bdev_close(dev);
 	if (wbuf)
 		free(wbuf);
-	/* Preconditions: the log's walk must show a sizes/pairs record
-	 * targeting an extent segment (the tail grew $MFT past segment
-	 * 0) — otherwise the test never exercises the gap. */
-	memset(&es, 0, sizeof(es));
-	CHECK_EQ(walk_log_ext(snap, &es), 0);
-	CHECK_MSG(es.sizes_extent_max_vcn > 0 || es.pairs_extent_max_vcn > 0,
-		  "no log record targets an $MFT extent segment (sizes max %llu, pairs max %llu)",
-		  (unsigned long long)es.sizes_extent_max_vcn,
-		  (unsigned long long)es.pairs_extent_max_vcn);
+	/* Precondition: the tail grew $MFT past segment 0 — the
+	 * snapshot's $ATTRIBUTE_LIST is longer than the setup's, so
+	 * the tail's creates extended $MFT into a new segment.
+	 * (Round 76: this used to be a log walk requiring a
+	 * sizes/pairs record targeting an extent segment in the redo
+	 * range. The §7 fix forces the $MFT extension to disk — the
+	 * begin-sync on abort and the record force-write on an
+	 * unjournaled create — so the redo range legitimately holds
+	 * no such record any more; the list length is the direct
+	 * evidence the tail grew $MFT, and the replay assertions
+	 * below are the proof the gap is closed.) */
+	CHECK_EQ(read_mft_list_len(snap, &list_len_snap, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK_MSG(list_len_snap > list_len_setup,
+		  "tail did not grow $MFT list (setup %llu, snap %llu)",
+		  (unsigned long long)list_len_setup,
+		  (unsigned long long)list_len_snap);
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);

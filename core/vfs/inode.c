@@ -2375,6 +2375,20 @@ static int ntfs_delete_base_inode(struct ntfs_inode *ni)
  * of the inode and returns.
  *
  * If the MFT record is dirty, we commit it before doing anything else.
+ * "Dirty" here means either its ntfs flag (NInoDirty) or its VFS
+ * metadata-dirty state (I_DIRTY_SYNC / I_DIRTY_DATASYNC): the two
+ * are not the same — mark_mft_record_dirty() sets only the VFS
+ * flag, while NInoDirty is set by the writeback's $SI/$FILE_NAME
+ * sync and the $MFT allocation paths — so a record can be VFS-dirty
+ * with NInoDirty clear until a writeback runs, and evicting it
+ * without a commit loses its bytes: the folio still holds the
+ * stale (often all-zero) bytes, a sibling's single-record write
+ * then notifies the whole cluster as flushed (the guard cannot see
+ * an evicted inode), the checkpoint retires the record's log
+ * records, and replay fails on the never-written record (round 76:
+ * record 10458, all zeros, replay -22). I_DIRTY_PAGES (dirty
+ * file-data pages) is not counted: it says nothing about the
+ * $MFT record's bytes.
  */
 void ntfs_evict_big_inode(struct inode *vi)
 {
@@ -2391,11 +2405,15 @@ void ntfs_evict_big_inode(struct inode *vi)
 		goto release;
 	}
 
-	if (NInoDirty(ni)) {
+	if (NInoDirty(ni) ||
+	    (inode_state_read_once(vi) &
+	     (I_DIRTY_SYNC | I_DIRTY_DATASYNC))) {
 		/* Committing the inode also commits all extent inodes. */
 		ntfs_commit_inode(vi);
 
-		if (NInoDirty(ni)) {
+		if (NInoDirty(ni) ||
+		    (inode_state_read_once(vi) &
+		     (I_DIRTY_SYNC | I_DIRTY_DATASYNC))) {
 			ntfs_debug("Failed to commit dirty inode 0x%llx.  Losing data!",
 				   ni->mft_no);
 			NInoClearAttrListDirty(ni);

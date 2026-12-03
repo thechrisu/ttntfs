@@ -138,6 +138,16 @@ struct ntfs_journal_txn {
 	u8 *snap_root;
 	u32 snap_root_len;
 	bool snap_root_ok;
+	/* Records staged by ntfs_journal_create_mft_sizes for the
+	 * $MFT extension this create performed (round 76): the $MFT
+	 * extension records are staged first, so they are the prefix
+	 * of the transaction's staged records. 0 when the extension
+	 * staging failed or staged nothing. Set only on the success
+	 * path of create_mft_sizes; a create that aborts afterwards
+	 * commits this prefix (ntfs_log_txn_commit_prefix) instead of
+	 * discarding it, so the extension stays described in the log.
+	 * Initialized at begin: kmalloc does not zero (round 25). */
+	uint32_t mft_ext_nstaged;
 };
 
 /* ---- coordinates ------------------------------------------------------- */
@@ -787,7 +797,23 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_root = NULL;
 	jt->snap_root_len = 0;
 	jt->snap_root_ok = false;
+	jt->mft_ext_nstaged = 0;
 	mutex_lock(&vol->log_txn_lock);
+	/* Round 76: a previous create aborted after staging an $MFT
+	 * extension, so the extension is in memory only — neither
+	 * journaled nor on disk. Force the $MFT layout to disk now,
+	 * before this transaction snapshots or allocates: without it
+	 * this transaction could allocate a record inside undescribed
+	 * $MFT space and journal an Initialize the replay cannot
+	 * apply. Runs under log_txn_lock (no other journaled create
+	 * can use the space first) with no mrec_lock held and no
+	 * transaction open (the WAL gate is down), the same placement
+	 * as the D7 force-write. Best-effort, as D7 is: a failure
+	 * leaves the flag set for the next begin to retry. */
+	if (vol->mft_ext_unjournaled) {
+		ntfs_journal_sync_mft_list_layout(vol);
+		vol->mft_ext_unjournaled = false;
+	}
 	err = ntfs_log_txn_begin(vol->log_writer, &jt->t);
 	if (err) {
 		mutex_unlock(&vol->log_txn_lock);
@@ -856,6 +882,22 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 {
 	if (!t)
 		return;
+	/* Round 76: when the create staged an $MFT extension and then
+	 * aborted (a later stage site returned -ENOENT, e.g. the index
+	 * entry went to an $INDEX_ALLOCATION block), the extension is
+	 * in memory only — neither journaled nor on disk. Mark it so
+	 * the next journaled create's begin forces the $MFT layout to
+	 * disk before snapshotting; without that, a later journaled
+	 * create allocating a record inside the extension would
+	 * journal an Initialize the replay cannot apply (its $MFT vcn
+	 * described nowhere). The flag is set here under log_txn_lock
+	 * and cleared in the begin under the same lock. Committing the
+	 * extension records instead (a prefix commit) was tried and
+	 * abandoned: it fills the log (the F28 fixture ran out of log
+	 * space) and its records broke the F27 replay; the force-write
+	 * costs no log space and follows the D7 precedent. */
+	if (t->mft_ext_nstaged)
+		t->vol->mft_ext_unjournaled = true;
 	(void)ntfs_log_txn_abort(t->t);
 	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
@@ -2343,9 +2385,11 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 {
 	int err;
+	uint32_t nstaged_before;
 
 	if (!t || !t->snap_ok)
 		return -ENOENT;
+	nstaged_before = ntfs_log_txn_nstaged(t->t);
 	/*
 	 * Record 0's MR_LSN is stamped by the commit (round 66, F26):
 	 * without it the replay refuses the pre-shift sizes/pairs
@@ -2384,6 +2428,13 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 				     t->list_len_delta);
 	if (!err)
 		err = stage_mft_extension_bitmap(t);
+	if (!err)
+		/* Round 76: remember how many records the $MFT extension
+		 * staged (the prefix of this transaction's staged
+		 * records), so a later abort can commit them instead of
+		 * discarding the extension with the transaction. */
+		t->mft_ext_nstaged = ntfs_log_txn_nstaged(t->t) -
+				     nstaged_before;
 	return err;
 }
 

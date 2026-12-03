@@ -537,6 +537,11 @@ int ntfs_log_txn_commit(ntfs_log_txn_t *t, uint64_t *first_lsn_out,
 			uint64_t *last_lsn_out);
 int ntfs_log_txn_abort(ntfs_log_txn_t *t);
 
+/* Number of records staged into @t so far (0 when @t is NULL). The
+ * create class uses it to count the $MFT-extension records staged
+ * by ntfs_journal_create_mft_sizes (round 76). */
+uint32_t ntfs_log_txn_nstaged(ntfs_log_txn_t *t);
+
 /* True when no record was ever staged into @t. The setattr class uses
  * it for its no-op decision: a transaction that staged nothing is
  * aborted, not committed — committing is a log no-op (it writes

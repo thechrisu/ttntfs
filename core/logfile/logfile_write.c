@@ -2415,6 +2415,11 @@ int ntfs_log_txn_commit(ntfs_log_txn_t *t, uint64_t *first_lsn_out,
 	return err;
 }
 
+uint32_t ntfs_log_txn_nstaged(ntfs_log_txn_t *t)
+{
+	return t ? t->nstaged : 0;
+}
+
 int ntfs_log_txn_abort(ntfs_log_txn_t *t)
 {
 	ntfs_log_writer_t *w;

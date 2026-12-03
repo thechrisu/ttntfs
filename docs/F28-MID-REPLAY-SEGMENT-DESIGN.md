@@ -246,7 +246,7 @@ commit message and REPORT.md say so plainly.
   the resident-map guard are reused as-is; Part 1 only adds the
   refresh call, Part 2 only adds the `oa_record_seg` call.
 
-## §7. Residual corner (not fixed here)
+## §7. Residual corner — FIXED in round 76 (was: not fixed here)
 
 Crash during the real run's flush, between the extent record's write
 and record 0's write: the first replay stamped the extent record's
@@ -261,6 +261,99 @@ change to the skip path. It is a crash-inside-flush window (the
 flush writes record 0 among the early records), not a crash-during-
 normal-operation state, and it is out of this round's scope; it is
 recorded here as a follow-up, not papered over.
+
+Round 76 proved the corner is broader than that window and
+deterministically reachable in normal operation: the D14 layout
+change (round 75) shortened the redo window enough that the F28
+test (`test_mft_segment_mid_replay`) failed 3/3 with replay -22
+(record 10458, all zeros on disk; its Initialize retired while the
+record was never flushed). The diagnosis found three holes, all in
+the checkpoint/DPT correctness area, and fixed them:
+
+- Hole 1, the abort hole (the load-bearing defect): a create
+  transaction stages the $MFT extension (pairs + sizes + bitmap)
+  and the new record's Initialize, then a later stage site returns
+  -ENOENT (e.g. the index entry went to an $INDEX_ALLOCATION
+  block) and `journal_stage` aborts the whole transaction,
+  discarding the staged records — including the Initialize. The
+  record still exists in memory, unjournaled, and later journaled
+  transactions reference it (e.g. a file created inside the new
+  directory updates the directory's $INDEX_ROOT). A crash then
+  leaves a journaled update pointing at a record that was never
+  written and never journaled. Fixed in two parts, both in the
+  create path: (a) `ntfs_journal_create_begin` forces the $MFT
+  extension to disk (`ntfs_journal_sync_mft_list_layout`) before
+  the next journaled create, when a previous aborted create left
+  `vol->mft_ext_unjournaled` set (flag set in
+  `ntfs_journal_create_abort` when the aborted transaction staged
+  $MFT-extension records, counted by `mft_ext_nstaged`); (b)
+  `__ntfs_create` forces the new record itself to disk
+  (`__ntfs_write_inode(vi, 1)`) at the end of a create whose
+  transaction was begun but never committed. Either part alone
+  does not fix the test (negative controls: reverting the
+  force-write, or reverting the begin-sync, each restores the
+  replay -22, 7912 checks 2 failures); together they close it.
+  Cost: one synchronous write per unjournaled create, and one
+  $MFT-list sync per journaled create following an aborted one.
+  The `journal_stage` comment's claim ("it staged nothing
+  durable") is false in this case and is corrected by the fix.
+
+- The I_DIRTY guard hole: the flush-notification guards
+  (`mft_cluster_other_dirty`, `ntfs_may_write_mft_record`) checked
+  only `NInoDirty`, but `mark_mft_record_dirty()` sets only the
+  VFS metadata-dirty flag (`I_DIRTY_DATASYNC`) — `NInoDirty` is
+  set by the writeback's $SI/$FILE_NAME sync and the $MFT
+  allocation paths. A record can therefore be VFS-dirty with
+  `NInoDirty` clear until a writeback runs, and a sibling write
+  could flush a cluster (and retire its log records) while the
+  neighbour's current bytes were still only in its mrec. Fixed by
+  treating an in-icache inode as dirty when either flag is set
+  (`NInoDirty` OR `I_DIRTY_SYNC | I_DIRTY_DATASYNC`).
+  `I_DIRTY_PAGES` (dirty file-data pages) is deliberately not
+  counted: it says nothing about the $MFT record's bytes.
+
+- The evict hole: `ntfs_evict_big_inode` committed a dirty record
+  only when `NInoDirty` was set, so a VFS-dirty (not `NInoDirty`)
+  record could be evicted without a commit, losing its bytes (the
+  folio still holds the stale, often all-zero, bytes). Fixed by
+  committing on either flag, with the same "failed to commit"
+  warning extended to the VFS flag.
+
+- Hole 2, the $MFT-extent guard hole (CONFIRMED REAL, NOT fixed):
+  `mft_cluster_other_dirty` is blind to $MFT extent records
+  (29, 31): they have no VFS inode — they live only as attached
+  extent inodes of the $MFT inode — so the lookup returns NULL
+  and the guard treats them as clean. A single-record write of
+  record 29 therefore notified cluster 7 as flushed while record
+  31 was still dirty, retiring the pairs records for record 31's
+  not-yet-durable pairs. A guard fix (scanning the $MFT inode's
+  attached extents) was tried and REVERTED: with it, the DPT
+  entry for cluster 7 is never retired during a create burst
+  (records 29 and 31 are re-dirtied by every create), so the log
+  window grows without bound and the F28 fixture runs out of log
+  space (ENOSPC at pair 962). The DPT is cluster-granular while
+  $MFT records are sub-cluster (4 records/cluster), so a sound
+  per-cluster notify cannot retire while ANY sibling is dirty —
+  and in this workload one always is. The correct fix is a
+  cluster-coalescing write (write all dirty siblings in the
+  cluster together, then notify), a significant change to
+  `write_mft_record_nolock`; it is filed as a follow-up, not
+  attempted here. The round-76 fixes make it harmless for the
+  F28 failure specifically (the pairs reach disk before any later
+  transaction can reference them), but the over-retirement
+  remains a live issue for other flows.
+
+Test change (round 76): the F28 test's precondition used to be a
+log walk requiring a sizes/pairs record targeting an extent
+segment in the redo range. The §7 fix forces the $MFT extension
+to disk, so the redo range legitimately holds no such record any
+more. The precondition is now the direct evidence the tail grew
+$MFT past segment 0: the snapshot's $ATTRIBUTE_LIST is longer
+than the setup's (`list_len_snap > list_len_setup`). The replay
+assertions (replay succeeds, `records_redone > 0`, n01750 +
+f.txt present, list grew) are unchanged and are the proof the
+gap is closed. Evidence: test_journal 7912 checks, 0 failures
+(was 7911 checks, 3 failures); negative controls above.
 
 ## §8. Temporary instrumentation (removed before push)
 

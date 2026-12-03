@@ -120,6 +120,16 @@ struct ntfs_log_writer;
  * @log_txn_lock: Serializes whole transactions (begin to commit/abort).
  *   The writer's append path and tables are shared state with no
  *   internal lock; two concurrent commits would interleave appends.
+ * @mft_ext_unjournaled: A create transaction staged an $MFT extension
+ *   (sizes/pairs/list records) and then aborted (round 76), so the
+ *   extension is in memory only — neither journaled nor on disk. The
+ *   next journaled create's begin forces the $MFT layout to disk
+ *   (ntfs_journal_sync_mft_list_layout) and clears this before
+ *   snapshotting, so no journaled transaction can allocate a record
+ *   inside undescribed $MFT space. Set only under log_txn_lock (in
+ *   the abort) and cleared only under log_txn_lock (in the begin),
+ *   so no separate lock is needed. Zero-initialised by the compound
+ *   literal at mount.
  * @sd_cache: $SDS lookup cache (docs/ACL-DESIGN.md §2.3): the computed
  *   perm bits per (security_id, is_dir), 64 entries FIFO, guarded by
  *   @sd_cache_lock. Only successful parses are cached; security_id 0
@@ -222,6 +232,7 @@ struct ntfs_volume {
 	uint32_t log_lcn_bitmap_attr;
 	atomic_t log_txn_open;
 	struct mutex log_txn_lock;
+	bool mft_ext_unjournaled;
 	struct ntfs_sd_cache_entry sd_cache[NTFS_SD_CACHE_SIZE];
 	unsigned int sd_cache_next;
 	struct mutex sd_cache_lock;
