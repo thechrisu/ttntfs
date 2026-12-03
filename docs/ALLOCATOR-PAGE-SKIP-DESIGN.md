@@ -123,6 +123,15 @@ Why this shape, and not a forward-only bounded re-scan:
   the strip the inner loop exits without testing the strip's own free
   runs. Narrow (only on the last-resort shrink path) and independent of
   the page-skip; record as a follow-up.
+  Resolved in round 86 (sweep G31, docs/G31-ZONE-END-SCAN-DESIGN.md):
+  the scan is now bounded by the zone end everywhere (`max_empty_bit_range`
+  takes a bit count; the caller passes `min(buf_size, zone_end - bmp_pos)`).
+  Measured first: the shrink-path `-ENOSPC` does *not* reproduce — the
+  data1 pass consumes the beyond-strip run before the shrink ever runs, so
+  the shrink re-scan finds the strip's own runs (probe_r86 phases 2–4:
+  120 cases, no `-ENOSPC`). The reachable form of the defect is the
+  zone-tail skip in the MFT-zone pass (a hint in the MFT zone skips its own
+  free run at LCN 3 for a longer run in data1), proven by test case F.
 * No change to the reserve/repack path itself: with the allocator fixed,
   the expand's non-contiguous retry succeeds and the reserve is
   established by expansion, so the repack stays the (unavailable, and

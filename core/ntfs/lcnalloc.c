@@ -73,23 +73,41 @@ int ntfs_cluster_free_from_rl_nolock(struct ntfs_volume *vol,
 	return ret;
 }
 
-static s64 max_empty_bit_range(unsigned char *buf, int size)
+/*
+ * max_empty_bit_range - find the longest run of clear bits in @buf
+ * @buf:	bitmap buffer to scan
+ * @nbits:	number of bits in @buf to consider, starting at bit 0
+ *
+ * Only the first @nbits bits are considered: the buffer extends past the
+ * end of the zone being searched (to the end of the bitmap page), and a
+ * run starting at or beyond the zone end must not be returned -- the
+ * caller's inner loop exits at once on such a return and the zone's own
+ * free runs in this page are never tested (round 86, sweep G31).
+ *
+ * Return the bit offset of the start of the longest clear run, or -1 if
+ * there is no clear bit in range.
+ */
+static s64 max_empty_bit_range(unsigned char *buf, int nbits)
 {
 	int i, j, run = 0;
 	int max_range = 0;
 	s64 start_pos = -1;
+	int full_bytes = nbits >> 3;
+	int tail_bits = nbits & 7;
 
 	ntfs_debug("Entering\n");
 
+	if (nbits <= 0)
+		return -1;
 	i = 0;
-	while (i < size) {
+	while (i < full_bytes) {
 		switch (*buf) {
 		case 0:
 			do {
 				buf++;
 				run += 8;
 				i++;
-			} while ((i < size) && !*buf);
+			} while ((i < full_bytes) && !*buf);
 			break;
 		case 255:
 			if (run > max_range) {
@@ -100,7 +118,7 @@ static s64 max_empty_bit_range(unsigned char *buf, int size)
 			do {
 				buf++;
 				i++;
-			} while ((i < size) && (*buf == 255));
+			} while ((i < full_bytes) && (*buf == 255));
 			break;
 		default:
 			for (j = 0; j < 8; j++) {
@@ -119,9 +137,24 @@ static s64 max_empty_bit_range(unsigned char *buf, int size)
 			buf++;
 		}
 	}
+	/* The last byte is only partly in range: test its low bits only. */
+	if (tail_bits) {
+		for (j = 0; j < tail_bits; j++) {
+			int bit = *buf & (1 << j);
+
+			if (bit) {
+				if (run > max_range) {
+					max_range = run;
+					start_pos = (s64)full_bytes * 8 + (j - run);
+				}
+				run = 0;
+			} else
+				run++;
+		}
+	}
 
 	if (run > max_range)
-		start_pos = (s64)i * 8 - run;
+		start_pos = (s64)nbits - run;
 
 	return start_pos;
 }
@@ -393,7 +426,24 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 					continue;
 				}
 			} else {
-				lcn = max_empty_bit_range(buf, buf_size >> 3);
+				/*
+				 * Bound the scan by the end of the zone: the
+				 * buffer extends past zone_end (to the end of
+				 * the bitmap page), and an unbounded scan
+				 * returns the longest run in the whole buffer.
+				 * If that run starts at or beyond zone_end the
+				 * inner loop exits at once
+				 * (lcn + bmp_pos >= zone_end) and the zone's
+				 * own free runs in this page are never tested
+				 * -- on the last-resort shrink path the
+				 * released strip's runs, and generally any
+				 * zone's last page (round 86, sweep G31).
+				 */
+				s64 scan_bits = zone_end - bmp_pos;
+
+				if (scan_bits > buf_size)
+					scan_bits = buf_size;
+				lcn = max_empty_bit_range(buf, (int)scan_bits);
 				if (lcn < 0)
 					break;
 				has_guess = 1;

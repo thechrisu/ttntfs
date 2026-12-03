@@ -627,9 +627,21 @@ static void check_runs(const char *tag, const struct outcome *o, const uint8_t *
  *      2-cluster holes. Before the round-57 fix the request collected one
  *      run per bitmap page and failed -ENOSPC; with it, 8 clusters in
  *      4 runs.
+ *   F  not contiguous, 1 cluster, hint 50 (in the MFT zone, in use), only
+ *      LCN 3 (in the MFT zone) and [500, 520) (data1) free. Before the
+ *      round-86 fix max_empty_bit_range() returned the longest run in the
+ *      whole buffer (500), past the zone end, and the MFT zone's own free
+ *      run was never tested; with it, LCN 3. The no-hint control returns
+ *      500 on any tree (the MFT zone is skipped by design without a hint).
+ *   G  not contiguous, 24 clusters, no hint, only [200, 204) (first
+ *      released strip [129, 259)) and [400, 420) (data1) free. The data1
+ *      pass takes [400, 420), the shrink re-scan takes [200, 204).
+ *      Passes with and without the fix; it guards the fix against
+ *      breaking the shrink path.
  *
  * A, C and D need 18d4d2a3ce75; B needs b05a67615b98; E needs the round-57
- * page-skip fix (docs/ALLOCATOR-PAGE-SKIP-DESIGN.md).
+ * page-skip fix (docs/ALLOCATOR-PAGE-SKIP-DESIGN.md); F needs the round-86
+ * zone-end bound (docs/G31-ZONE-END-SCAN-DESIGN.md).
  */
 static void test_alloc_cases(void)
 {
@@ -757,6 +769,67 @@ static void test_alloc_cases(void)
 		  "(round 57)", o.err, (long long)o.free_seen);
 	if (!o.err)
 		check_runs("E", &o, a, 8, false);
+
+	/*
+	 * F. The zone-end scan (round 86, sweep G31). Only two clusters are
+	 * free: LCN 3, the gap in front of $MFT inside the MFT zone, and a
+	 * 20-cluster run at 500 in data1. A non-contiguous request for 1
+	 * cluster, hint 50 (in the MFT zone, in use): the MFT zone is
+	 * searched first, so it must come back with LCN 3. Before the fix
+	 * max_empty_bit_range() returned the longest run in the whole buffer
+	 * (500), which lies beyond zone_end, and the inner loop exited
+	 * without testing LCN 3. The no-hint control returns 500 on any
+	 * tree: with no hint the MFT zone is skipped by design.
+	 */
+	memcpy(a, orig, bmp.len);
+	mark_used(a, 0, NR);
+	if (!mark_free(a, orig, 3, 4) || !mark_free(a, orig, 500, 520))
+		goto out;
+	request(a, 0, false, 1, 50, false, &o);
+	CHECK_MSG(o.err == 0, "F: failed with %d (round 86)", o.err);
+	if (!o.err) {
+		check_runs("F", &o, a, 1, false);
+		CHECK_MSG(o.nruns == 1 && o.run[0].lcn == 3,
+			  "F: came back with lcn %lld, not 3 (round 86)",
+			  o.nruns ? (long long)o.run[0].lcn : -1LL);
+	}
+	request(a, 0, false, 1, -1, false, &o);
+	CHECK_MSG(o.err == 0, "F control: failed with %d", o.err);
+	if (!o.err) {
+		check_runs("F control", &o, a, 1, false);
+		CHECK_MSG(o.nruns == 1 && o.run[0].lcn == 500,
+			  "F control: came back with lcn %lld, not 500",
+			  o.nruns ? (long long)o.run[0].lcn : -1LL);
+	}
+
+	/*
+	 * G. The shrink path still works (round 86, sweep G31). Only 24
+	 * clusters are free: [200, 204) in the first released strip
+	 * [129, 259) and [400, 420) in data1. A non-contiguous request for
+	 * 24, no hint: the data1 pass takes [400, 420), then the shrink
+	 * re-scan takes [200, 204). Passes with and without the fix; it
+	 * guards the fix against breaking the shrink path.
+	 */
+	memcpy(a, orig, bmp.len);
+	mark_used(a, 0, NR);
+	if (!mark_free(a, orig, 200, 204) || !mark_free(a, orig, 400, 420))
+		goto out;
+	request(a, 0, false, 24, -1, false, &o);
+	CHECK_MSG(o.err == 0, "G: failed with %d (round 86)", o.err);
+	if (!o.err) {
+		bool got200 = false, got400 = false;
+
+		check_runs("G", &o, a, 24, false);
+		for (int i = 0; i < o.nruns && i < MAX_RUNS; i++) {
+			if (o.run[i].lcn == 200 && o.run[i].len == 4)
+				got200 = true;
+			if (o.run[i].lcn == 400 && o.run[i].len == 20)
+				got400 = true;
+		}
+		CHECK_MSG(o.nruns == 2 && got200 && got400,
+			  "G: %d runs, not [400 len 20] [200 len 4] (round 86)",
+			  o.nruns);
+	}
 
 out:
 	/* Put mkntfs's bitmap back: nothing else on the volume was touched. */
