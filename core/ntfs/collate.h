@@ -20,16 +20,22 @@ static inline bool ntfs_is_collation_rule_supported(__le32 cr)
 	int i;
 
 	/*
-	 * COLLATION_NTOFS_SID (0x11, $Quota $O) is deliberately absent:
-	 * ntfs_collate() has no SID comparator, so advertising support
-	 * for it would only move the failure into the lookup. Only
-	 * rules with a comparator below are listed here.
+	 * COLLATION_NTOFS_SID (0x11, $Quota $O) compares SIDs field by
+	 * field in on-disk order with le32-numeric sub-authorities
+	 * (ntfs_collate_ntofs_sid). No upstream implementation exists
+	 * to port -- fs/ntfs, ntfs-3g/libntfs and ntfs3 all leave the
+	 * SID slot NULL -- so the order is defined from the SID
+	 * structure and the NTOFS family, and pinned by
+	 * test_quota_o_sid_collation. See the comparator for the basis
+	 * and the one precedence choice that is observable on real SIDs
+	 * (count before sub-authorities).
 	 * COLLATION_NTOFS_SECURITY_HASH (0x12) is the $SDH rule: its
 	 * key is (hash, security_id), two le32s ordered hash-first,
 	 * which is exactly the NTOFS_ULONGS comparison.
 	 */
 	if (unlikely(cr != COLLATION_BINARY && cr != COLLATION_NTOFS_ULONG &&
 		     cr != COLLATION_FILE_NAME &&
+		     cr != COLLATION_NTOFS_SID &&
 		     cr != COLLATION_NTOFS_SECURITY_HASH) &&
 	    cr != COLLATION_NTOFS_ULONGS)
 		return false;

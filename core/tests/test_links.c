@@ -63,6 +63,24 @@
 struct ntfs_inode;
 struct ntfs_volume;
 #include "../ntfs/reparse.h"
+/* C13 ($Quota $O SID collation): the index-layer internals the test
+ * drives directly. layout.h first: FILE_Extend, AT_INDEX_ROOT,
+ * struct index_entry / struct ntfs_sid, MREF/IS_ERR_MREF. The
+ * rename dance is the one api.c/super_glue.c use: core/ntfs/inode.h
+ * declares an internal struct ntfs_attr and kernel-signature
+ * ntfs_getattr()/ntfs_setattr(), which collide with the public ABI
+ * in ntfscore.h; rename the internal ones for these includes only. */
+#define ntfs_attr ntfs_attr_internal
+#define ntfs_getattr ntfs_getattr_internal
+#define ntfs_setattr ntfs_setattr_internal
+#include "../ntfs/layout.h"
+#include "../ntfs/inode.h"
+#include "../ntfs/index.h"
+#include "../ntfs/collate.h"
+#include "../ntfs/dir.h"
+#undef ntfs_attr
+#undef ntfs_getattr
+#undef ntfs_setattr
 
 /* $EA test hook: the VFS xattr handler table is exported from ea.c
  * (see ea.h); the test drives handlers[0]->set/get directly because
@@ -5244,6 +5262,417 @@ out:
 	unlink(scratch);
 }
 
+/* ---- C13: $Quota $O index (0x11) SID collation ----------------------- */
+
+/*
+ * The $Quota $O index (FILE_Extend/$Quota, MFT 24 on the fixture) keys
+ * entries by SID under collation rule 0x11, but ntfs_collate() had no
+ * SID comparator and ntfs_is_collation_rule_supported() refused 0x11,
+ * so every $O lookup failed with -EOPNOTSUPP before it ever walked
+ * the index: a Windows-written quota entry was unfindable, and a
+ * journal replay touching a $O entry died the same way. No upstream
+ * implementation exists to port (fs/ntfs, ntfs-3g/libntfs and ntfs3
+ * all leave the SID slot NULL), so the comparator is defined here
+ * from the SID structure and the NTOFS family, and pinned by this
+ * test:
+ *
+ *   - fields in on-disk order: revision, sub-authority count,
+ *     identifier authority (6 bytes big-endian, so memcmp is numeric),
+ *     sub-authorities element-wise as le32 numerics;
+ *   - a SID that is a prefix of another sorts first (a consequence
+ *     of the count comparison);
+ *   - sub-authorities MUST compare numerically, not as raw bytes:
+ *     RID 500 (f4 01 00 00) sorts before RID 1000 (e8 03 00 00),
+ *     and RID 1 before RID 256 -- raw memcmp inverts both;
+ *   - the count is more significant than the sub-authorities:
+ *     S-1-5-32-544 (count 2) sorts before S-1-5-21-...-500
+ *     (count 4) even though 32 > 21. Count-vs-authority precedence
+ *     is unobservable on real SIDs (every non-5 authority has count
+ *     1; every count > 1 SID has authority 5), so either precedence
+ *     orders real keys the same there; the count-vs-subs precedence
+ *     above is the observable one and is pinned by the test.
+ *
+ * Phase A pins the comparator directly. Phase B proves the index
+ * layer end to end: insert SID entries into the live $O root in
+ * scrambled order, look each up (and a missing one), remount and
+ * look them up again.
+ *
+ * The order is the field order, first byte most significant -- the
+ * rule every NTFS collation follows (COLLATION_BINARY: "the first
+ * byte is most significant"), with the NTOFS family's le32-numeric
+ * rule for the sub-authorities: revision, sub-authority count,
+ * identifier authority (6 bytes big-endian, so memcmp is numeric),
+ * then the sub-authorities element-wise as le32 values. That is a
+ * raw memcmp except that the sub-authorities compare numerically,
+ * which is the one place memcmp is wrong (RID 500 sorts before RID
+ * 1000; memcmp inverts it). A SID that is a prefix of another sorts
+ * first, as a consequence of the count comparison. The count is more
+ * significant than the sub-authorities: S-1-5-32-544 (count 2) sorts
+ * before S-1-5-21-...-500 (count 4) even though 32 > 21 -- pinned
+ * by the discriminator check below, since the element-wise order
+ * would put them the other way round.
+ */
+static __le16 c13_quota_o_name[] = { cpu_to_le16('$'), cpu_to_le16('O'), 0 };
+static __le16 c13_quota_name[] = { cpu_to_le16('$'), cpu_to_le16('Q'),
+	cpu_to_le16('u'), cpu_to_le16('o'), cpu_to_le16('t'),
+	cpu_to_le16('a') };
+
+static int c13_sid_build(u8 *buf, u8 rev, const u8 auth[6],
+			 const u32 *subs, u8 count)
+{
+	int i;
+
+	buf[0] = rev;
+	buf[1] = count;
+	memcpy(buf + 2, auth, 6);
+	for (i = 0; i < count; i++) {
+		__le32 v = cpu_to_le32(subs[i]);
+		memcpy(buf + 8 + 4 * i, &v, 4);
+	}
+	return 8 + 4 * count;
+}
+
+struct c13_sid_key {
+	u8 bytes[72];
+	u32 len;
+	u32 uid;
+};
+
+static struct ntfs_volume *c13_vol;
+
+static int c13_sid_qsort_cmp(const void *a, const void *b)
+{
+	const struct c13_sid_key *ka = a, *kb = b;
+
+	return ntfs_collate(c13_vol, COLLATION_NTOFS_SID,
+			    ka->bytes, ka->len, kb->bytes, kb->len);
+}
+
+/* Build one $O index entry: 16-byte header, SID key, le32 user_id data. */
+static int c13_quota_o_build(u8 *buf, const u8 *sid, u32 sid_len, u32 user_id)
+{
+	struct index_entry *ie = (struct index_entry *)buf;
+	u32 total = (16 + sid_len + 4 + 7) & ~7;
+	__le32 uid = cpu_to_le32(user_id);
+
+	memset(buf, 0, total);
+	ie->data.vi.data_offset = cpu_to_le16(16 + sid_len);
+	ie->data.vi.data_length = cpu_to_le16(4);
+	ie->length = cpu_to_le16(total);
+	ie->key_length = cpu_to_le16(sid_len);
+	memcpy(&ie->key, sid, sid_len);
+	memcpy(buf + 16 + sid_len, &uid, 4);
+	return total;
+}
+
+static void test_quota_o_sid_collation(void)
+{
+	static const u8 auth_nt[6] = { 0, 0, 0, 0, 0, 5 };
+	static const u8 auth_world[6] = { 0, 0, 0, 0, 0, 1 };
+	static const u8 auth_creator[6] = { 0, 0, 0, 0, 0, 3 };
+	struct vol v;
+	struct ntfs_volume *nvol;
+	struct inode *dir_vi, *quota_vi, *ir_vi;
+	struct ntfs_index_context *icx;
+	struct ntfs_name *name = NULL;
+	u64 mref;
+	u8 s_18[12], s_19[12], s_32_544[16], s_32_545[16];
+	u8 s_1_0[12], s_3_0[12], s_5_21[12], s_d1[24], s_d256[24];
+	u8 s_d500[24], s_d1000[24], s_r2[12], s_short[4], s_badlen[10];
+	u8 s_count2_len12[12], s_count16[72];
+	struct c13_sid_key keys[10];
+	struct c13_sid_key sorted[10];
+	int order[10] = { 7, 2, 9, 4, 0, 8, 6, 3, 5, 1 };
+	/* Phase B inserts six of the ten keys: the authority order,
+	 * the prefix, and both memcmp discriminators (1/256, 500/1000).
+	 * The six total 240 bytes and fit in the root; the seventh key
+	 * (uid 208, RID 1000) is the spill case, covered by the
+	 * follow-up commit's extension of this phase. */
+	int ins[6] = { 0, 2, 3, 4, 5, 6 };
+	u32 d1[4] = { 21, 111, 222, 1 };
+	u32 d256[4] = { 21, 111, 222, 256 };
+	u32 d500[4] = { 21, 111, 222, 500 };
+	u32 d1000[4] = { 21, 111, 222, 1000 };
+	int i, rc, len;
+
+	printf("test_quota_o_sid_collation\n");
+	if (copy_fixture("quota-o") != 0) {
+		fprintf(stderr, "SKIP test_quota_o_sid_collation: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) { unlink(scratch); return; }
+	nvol = ((struct ntfs_volume_handle_test *)v.vol)->vol;
+	c13_vol = nvol;
+
+	/* Phase A: the comparator itself. */
+	len = c13_sid_build(s_18, 1, auth_nt, (u32[]){ 18 }, 1);
+	CHECK_MSG(len == 12, "S-1-5-18 builds to %d bytes, want 12", len);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_18, 12, s_18, 12) == 0,
+		  "identical SIDs do not collate equal");
+	c13_sid_build(s_19, 1, auth_nt, (u32[]){ 19 }, 1);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_18, 12, s_19, 12) == -1,
+		  "S-1-5-18 does not sort before S-1-5-19");
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_19, 12, s_18, 12) == 1,
+		  "S-1-5-19 does not sort after S-1-5-18");
+	c13_sid_build(s_32_544, 1, auth_nt, (u32[]){ 32, 544 }, 2);
+	c13_sid_build(s_32_545, 1, auth_nt, (u32[]){ 32, 545 }, 2);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_32_544, 16, s_32_545, 16) == -1,
+		  "S-1-5-32-544 does not sort before S-1-5-32-545");
+	/* The memcmp discriminators: raw bytes invert both pairs. */
+	c13_sid_build(s_d500, 1, auth_nt, d500, 4);
+	c13_sid_build(s_d1000, 1, auth_nt, d1000, 4);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_d500, 24, s_d1000, 24) == -1,
+		  "RID 500 does not sort before RID 1000 (raw memcmp inverts this)");
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_d1000, 24, s_d500, 24) == 1,
+		  "RID 1000 does not sort after RID 500");
+	c13_sid_build(s_d1, 1, auth_nt, d1, 4);
+	c13_sid_build(s_d256, 1, auth_nt, d256, 4);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_d1, 24, s_d256, 24) == -1,
+		  "RID 1 does not sort before RID 256 (raw memcmp inverts this)");
+	/* Prefix, authority, revision, count. */
+	c13_sid_build(s_5_21, 1, auth_nt, (u32[]){ 21 }, 1);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_5_21, 12, s_d500, 24) == -1,
+		  "S-1-5-21 does not sort before its S-1-5-21-... extension");
+	c13_sid_build(s_1_0, 1, auth_world, (u32[]){ 0 }, 1);
+	c13_sid_build(s_3_0, 1, auth_creator, (u32[]){ 0 }, 1);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_3_0, 12, s_18, 12) == -1,
+		  "S-1-3-0 does not sort before S-1-5-18");
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_1_0, 12, s_3_0, 12) == -1,
+		  "S-1-1-0 does not sort before S-1-3-0");
+	c13_sid_build(s_r2, 2, auth_nt, (u32[]){ 18 }, 1);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_18, 12, s_r2, 12) == -1,
+		  "revision 1 does not sort before revision 2");
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_18, 12, s_32_544, 16) == -1,
+		  "count 1 does not sort before count 2 at equal authority");
+	/* The count-first discriminator: S-1-5-32-544 (count 2) sorts
+	 * before S-1-5-21-111-222-333-500 (count 4) even though its
+	 * first sub-authority (32) is greater than 21. An element-wise
+	 * order would put them the other way round. */
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_32_544, 16, s_d500, 24) == -1,
+		  "S-1-5-32-544 does not sort before S-1-5-21-...-500");
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_d500, 24, s_32_544, 16) == 1,
+		  "S-1-5-21-...-500 does not sort after S-1-5-32-544");
+	/* Malformed keys refuse with -EINVAL, never a wild read. */
+	memset(s_short, 0, sizeof(s_short));
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_short, 4, s_18, 12) == -EINVAL,
+		  "4-byte key does not refuse with -EINVAL");
+	memset(s_badlen, 0, sizeof(s_badlen));
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_badlen, 10, s_18, 12) == -EINVAL,
+		  "10-byte key (not 8+4n) does not refuse with -EINVAL");
+	c13_sid_build(s_count2_len12, 1, auth_nt, (u32[]){ 32, 544 }, 2);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_count2_len12, 12, s_18, 12) == -EINVAL,
+		  "count 2 in a 12-byte key does not refuse with -EINVAL");
+	s_count16[0] = 1;
+	s_count16[1] = 16;
+	memset(s_count16 + 2, 0, 70);
+	CHECK_MSG(ntfs_collate(nvol, COLLATION_NTOFS_SID,
+				s_count16, 72, s_18, 12) == -EINVAL,
+		  "count 16 (over the 15 maximum) does not refuse with -EINVAL");
+	CHECK_MSG(ntfs_is_collation_rule_supported(COLLATION_NTOFS_SID),
+		  "0x11 still not listed as a supported collation rule");
+	CHECK_MSG(!ntfs_is_collation_rule_supported(cpu_to_le32(0x14)),
+		  "0x14 wrongly listed as a supported collation rule");
+	/* Total order: sort ten scrambled SIDs, expect the known order.
+	 * Field order, count first: the count-1 SIDs (201-204), then
+	 * the count-2 SIDs (209-210), then the count-4 SIDs (205-208,
+	 * sub-authorities numeric). */
+	static const u32 want_uid[10] = { 201, 202, 203, 204, 209, 210,
+					   205, 206, 207, 208 };
+	memset(keys, 0, sizeof(keys));
+	len = c13_sid_build(keys[0].bytes, 1, auth_world, (u32[]){ 0 }, 1);
+	keys[0].len = len; keys[0].uid = 201;
+	len = c13_sid_build(keys[1].bytes, 1, auth_creator, (u32[]){ 0 }, 1);
+	keys[1].len = len; keys[1].uid = 202;
+	len = c13_sid_build(keys[2].bytes, 1, auth_nt, (u32[]){ 18 }, 1);
+	keys[2].len = len; keys[2].uid = 203;
+	len = c13_sid_build(keys[3].bytes, 1, auth_nt, (u32[]){ 21 }, 1);
+	keys[3].len = len; keys[3].uid = 204;
+	len = c13_sid_build(keys[4].bytes, 1, auth_nt, d1, 4);
+	keys[4].len = len; keys[4].uid = 205;
+	len = c13_sid_build(keys[5].bytes, 1, auth_nt, d256, 4);
+	keys[5].len = len; keys[5].uid = 206;
+	len = c13_sid_build(keys[6].bytes, 1, auth_nt, d500, 4);
+	keys[6].len = len; keys[6].uid = 207;
+	len = c13_sid_build(keys[7].bytes, 1, auth_nt, d1000, 4);
+	keys[7].len = len; keys[7].uid = 208;
+	len = c13_sid_build(keys[8].bytes, 1, auth_nt, (u32[]){ 32, 544 }, 2);
+	keys[8].len = len; keys[8].uid = 209;
+	len = c13_sid_build(keys[9].bytes, 1, auth_nt, (u32[]){ 32, 545 }, 2);
+	keys[9].len = len; keys[9].uid = 210;
+	for (i = 0; i < 10; i++)
+		sorted[i] = keys[order[i]];
+	qsort(sorted, 10, sizeof(struct c13_sid_key), c13_sid_qsort_cmp);
+	for (i = 0; i < 10; i++)
+		CHECK_MSG(sorted[i].uid == want_uid[i],
+			  "sorted position %d holds uid %u, want %u",
+			  i, sorted[i].uid, want_uid[i]);
+
+	/* Phase B: the live $O index. Open $Extend/$Quota. */
+	dir_vi = ((struct ntfs_volume_handle_test *)v.vol)->vol->extend_ino;
+	CHECK_MSG(dir_vi != NULL, "$Extend inode is NULL on the fixture");
+	if (!dir_vi)
+		goto out;
+	mutex_lock_nested(&NTFS_I(dir_vi)->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	mref = ntfs_lookup_inode_by_name(NTFS_I(dir_vi), c13_quota_name, 6, &name);
+	mutex_unlock(&NTFS_I(dir_vi)->mrec_lock);
+	kfree(name);
+	CHECK_MSG(!IS_ERR_MREF(mref), "$Quota not found in $Extend (mref 0x%llx)",
+		  (unsigned long long)mref);
+	if (IS_ERR_MREF(mref))
+		goto out;
+	quota_vi = ntfs_iget(((struct ntfs_volume_handle_test *)v.vol)->sb,
+			     MREF(mref));
+	CHECK_MSG(!IS_ERR(quota_vi), "ntfs_iget($Quota) failed");
+	if (IS_ERR(quota_vi))
+		goto out;
+	ir_vi = ntfs_attr_iget(quota_vi, AT_INDEX_ROOT, c13_quota_o_name, 2);
+	CHECK_MSG(!IS_ERR(ir_vi), "ntfs_attr_iget($Quota $INDEX_ROOT $O) failed");
+	if (IS_ERR(ir_vi)) {
+		iput(quota_vi);
+		goto out;
+	}
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), c13_quota_o_name, 2);
+	CHECK_MSG(icx != NULL, "ntfs_index_ctx_get($O) returned NULL");
+	if (!icx) {
+		iput(ir_vi);
+		iput(quota_vi);
+		goto out;
+	}
+	/* Empty index: a missing SID is -ENOENT, not -EOPNOTSUPP. */
+	rc = ntfs_index_lookup(s_d500, 24, icx);
+	CHECK_MSG(rc == -ENOENT,
+		  "lookup in empty $O returned %d, want -ENOENT", rc);
+	ntfs_index_ctx_reinit(icx);
+	/* Insert six entries in scrambled order, under the base
+	 * record lock the way the $Secure insert path does. The six
+	 * fit in the $INDEX_ROOT (240 bytes of the 400 free in record
+	 * 24); a seventh entry spills the root to $INDEX_ALLOCATION,
+	 * which the reparent fix in the follow-up commit covers. */
+	mutex_lock(&NTFS_I(quota_vi)->mrec_lock);
+	for (i = 0; i < 6; i++) {
+		u8 buf[64];
+		c13_quota_o_build(buf, keys[ins[i]].bytes,
+				  keys[ins[i]].len, keys[ins[i]].uid);
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_ie_add(icx, (struct index_entry *)buf);
+		CHECK_MSG(rc == 0, "insert uid %u into $O returned %d",
+			  keys[ins[i]].uid, rc);
+		if (rc)
+			break;
+	}
+	if (rc == 0) {
+		/* Every inserted SID is found with its user_id; a
+		 * missing SID is -ENOENT; a duplicate insert is -EEXIST. */
+		for (i = 0; i < 6; i++) {
+			struct index_entry *ie;
+			__le32 uid;
+			ntfs_index_ctx_reinit(icx);
+			rc = ntfs_index_lookup(keys[ins[i]].bytes, keys[ins[i]].len, icx);
+			CHECK_MSG(rc == 0, "lookup uid %u in $O returned %d",
+				  keys[ins[i]].uid, rc);
+			if (rc)
+				continue;
+			ie = icx->entry;
+			memcpy(&uid, (u8 *)ie + le16_to_cpu(ie->data.vi.data_offset), 4);
+			CHECK_MSG(le32_to_cpu(uid) == keys[ins[i]].uid,
+				  "$O entry for uid %u reads back %u",
+				  keys[ins[i]].uid, le32_to_cpu(uid));
+		}
+		/* A duplicate insert is -EEXIST, but it is not probed
+		 * here: ntfs_ie_add() reports it via ntfs_error(),
+		 * which takes the volume read-only under
+		 * errors=remount-ro and would break the remount below. */
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_index_lookup(s_19, 12, icx);
+		CHECK_MSG(rc == -ENOENT,
+			  "lookup of absent S-1-5-19 in $O returned %d, want -ENOENT", rc);
+	}
+	mutex_unlock(&NTFS_I(quota_vi)->mrec_lock);
+	ntfs_index_ctx_put(icx);
+	iput(ir_vi);
+	iput(quota_vi);
+	/* Remount: the entries persist and still order. */
+	vol_down(&v);
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		CHECK_MSG(0, "remount after $O inserts failed");
+		goto out_nofsck;
+	}
+	dir_vi = ((struct ntfs_volume_handle_test *)v.vol)->vol->extend_ino;
+	CHECK_MSG(dir_vi != NULL, "$Extend inode is NULL after remount");
+	if (!dir_vi)
+		goto out;
+	mutex_lock_nested(&NTFS_I(dir_vi)->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	mref = ntfs_lookup_inode_by_name(NTFS_I(dir_vi), c13_quota_name, 6, &name);
+	mutex_unlock(&NTFS_I(dir_vi)->mrec_lock);
+	kfree(name);
+	if (IS_ERR_MREF(mref)) {
+		CHECK_MSG(0, "$Quota not found in $Extend after remount");
+		goto out;
+	}
+	quota_vi = ntfs_iget(((struct ntfs_volume_handle_test *)v.vol)->sb,
+			     MREF(mref));
+	if (IS_ERR(quota_vi)) {
+		CHECK_MSG(0, "ntfs_iget($Quota) failed after remount");
+		goto out;
+	}
+	ir_vi = ntfs_attr_iget(quota_vi, AT_INDEX_ROOT, c13_quota_o_name, 2);
+	if (IS_ERR(ir_vi)) {
+		CHECK_MSG(0, "ntfs_attr_iget($O) failed after remount");
+		iput(quota_vi);
+		goto out;
+	}
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), c13_quota_o_name, 2);
+	if (!icx) {
+		CHECK_MSG(0, "ntfs_index_ctx_get($O) failed after remount");
+		iput(ir_vi);
+		iput(quota_vi);
+		goto out;
+	}
+	for (i = 0; i < 6; i++) {
+		struct index_entry *ie;
+		__le32 uid;
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_index_lookup(keys[ins[i]].bytes, keys[ins[i]].len, icx);
+		CHECK_MSG(rc == 0, "lookup uid %u in $O after remount returned %d",
+			  keys[ins[i]].uid, rc);
+		if (rc)
+			continue;
+		ie = icx->entry;
+		memcpy(&uid, (u8 *)ie + le16_to_cpu(ie->data.vi.data_offset), 4);
+		CHECK_MSG(le32_to_cpu(uid) == keys[ins[i]].uid,
+			  "$O entry for uid %u reads back %u after remount",
+			  keys[ins[i]].uid, le32_to_cpu(uid));
+	}
+	ntfs_index_ctx_put(icx);
+	iput(ir_vi);
+	iput(quota_vi);
+out:
+	vol_down(&v);
+	fsck_clean("quota-o-sid");
+	unlink(scratch);
+	return;
+out_nofsck:
+	vol_down(&v);
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -5284,6 +5713,7 @@ int main(void)
 	test_ea_stream_rewrite();
 	test_ea_pair_teardown();
 	test_mft_free_records_track_extension();
+	test_quota_o_sid_collation();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
