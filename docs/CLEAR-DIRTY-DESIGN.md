@@ -117,7 +117,8 @@ exactly:
 ## 6. Fork verification — every upstream premise checked in the fork's code
 
 Checked 29 Nov 2026 by reading the fork at main `aaf78148` (round 38).
-No premise failed; two are test-time confirmations (§6, last row).
+No premise failed; the last row was a test-time confirmation at round 38
+— confirmed in round 84 (3 Dec 2026), see the row.
 
 | Upstream premise | Fork status |
 |---|---|
@@ -132,7 +133,7 @@ No premise failed; two are test-time confirmations (§6, last row).
 | Clear-write-fails test premise: a failed mirror write takes the volume read-only | Holds. `write_mft_record_nolock()` (`core/ntfs/mft.c`) calls `ntfs_error()` on any I/O error, including a failed `$MFTMirr` sync, and `ntfs_error()` → `ntfs_handle_error()` switches the volume read-only. The finding-33 teardown then re-marks it dirty in both copies. |
 | Test helpers exist (`vol_rec`, `locate_vol_rec`, `vol_flags_on_disk`, `mark_dirty_on_disk`, `open_counting`, `write_restart_pages`, `RESTART_VOLUME_IS_CLEAN`, `copy_fixture`, `write_count`, `fail_lo/fail_hi/fail_times`, `discard_case`) | Hold, all in `core/tests/test_mount.c`. The port adds `set_vol_flags_on_disk` (generalising `mark_dirty_on_disk`), `open_counting_mode` (generalising `open_counting`), extracts `make_hibernated()` from `discard_case()` (fork's finding-34 helper, same shape as upstream's), and adds `have_fixture()` (from `2f9e578`), `dirty_fixture()`, `dirty_in_both()`/`clean_in_both()`, `mirror_mismatch_on_disk()`. |
 | Swift anchors exist | Hold. `journalBlocked`, `mountQuietly`/`unmountQuietly`, `confirmDiscard`/`replayJournal` (`fskit/NTFS/`); `takeOneShotRequest` 2-arg, `cFlags` with `REPLAY_JOURNAL` (`fskit/NTFSExtension/Options.swift`); the discard/replay take blocks (`fskit/NTFSExtension/NTFSFileSystem.swift`); `reasonText` cases 3 and 6 (`fskit/Shared/MountStatus.swift`); the `MountOptionsTests` flag table and the destructive-defaults test. `MountStatus` already carries `roReason`/`logfileClean`. |
-| Mirror-mismatch load check (refusal case "errors found at load") | Test-time confirmation. Upstream relies on the load comparing `$MFT`'s and `$MFTMirr`'s record 3 and recording `NVolErrors()`. The fork shares the ntfs3 load path; the ported test is the arbiter — if the fork's load does not flag it, the test names the gap instead of being weakened. |
+| Mirror-mismatch load check (refusal case "errors found at load") | Confirmed (round 84, 3 Dec 2026). `test_clear_dirty_refused` case "errors found at load" (`core/tests/test_mount.c:2691`): `mirror_mismatch_on_disk()` flips one byte in `$MFTMirr`'s copy of record 3 (`$VOLUME_INFORMATION` reserved byte, never an update-sequence slot); the mount with `NTFS_MOUNT_CLEAR_DIRTY` stays read-only for `NTFS_RO_ERRORS` with 0 device writes and the dirty flag still set in both copies. `test_mount` 513/0 under ctest, no `SKIP`. Negative control (load-time `check_mft_mirror()` call disabled at `load_system_files`, discard re-check untouched): exactly 2 failures, both in this case — the mount goes read-write (reason 0), 13 device writes, flag cleared in both copies; no other test fails. Fixture-level control: the same dirty fixture without the flip mounts read-write (`test_clear_dirty_mounts_read_write`, 4 writes). Load path: `load_system_files()` → `check_mft_mirror()` → `NVolSetErrors()` on mismatch (`core/ntfs/super.c:1519`); the ladder reports `NTFS_RO_ERRORS` before the dirty reason, which is last (`core/vfs/super_glue.c:834`). |
 
 ## 7. Port plan (round 39, first item)
 
