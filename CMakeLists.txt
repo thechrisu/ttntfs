@@ -272,9 +272,17 @@ if(NTFS_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/core/logfile
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
   add_test(NAME compress COMMAND test_compress)
+  # NTFS_MKNTFS was missing here (round 81, E19): test_compress.c's
+  # make_image() falls back to the relative tools/.local/sbin/mkntfs,
+  # which does not resolve from the build directory ctest runs in, so
+  # test_compressed_block_survives_failed_rewrite silently SKIPped with
+  # 0 checks under ctest while running 26 checks standalone from the
+  # repo root. Every other image-building suite sets it; this one now
+  # does too. No WORKING_DIRECTORY: the repo's pattern is absolute
+  # tool paths via the environment, not CWD dependence.
   set_tests_properties(compress PROPERTIES
     TIMEOUT 600
-    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_PATCH_OOB_RUN=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_oob_run.py;NTFS_PATCH_EMPTY_MAPPING_PAIRS=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_empty_mapping_pairs.py")
+    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_PATCH_OOB_RUN=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_oob_run.py;NTFS_PATCH_EMPTY_MAPPING_PAIRS=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_empty_mapping_pairs.py")
 
   # Hard links, symlinks, timestamps and permissions: all four shipped with no
   # test. Every mutating case ends in `ntfsck -n`, because a wrong link count or
