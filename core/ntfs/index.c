@@ -585,6 +585,46 @@ static struct index_root *ntfs_ir_lookup2(struct ntfs_inode *ni, __le16 *name, u
 }
 
 /*
+ * ntfs_ir_move_to_base - move the index root back to the base MFT record
+ * @icx:	index context
+ *
+ * Rollback for ntfs_ir_reparent(): after a relocation, if persisting
+ * the $ATTRIBUTE_LIST fails the root is stranded in an extent record
+ * the list does not point at. Move it back to the base record,
+ * update the list, and free the extent record it leaves empty.
+ * Upstream 9badcfb91bc3 (D14). The base inode is ntfs_icx_base_ni()
+ * (round 74): for a non-directory index idx_ni can be an attribute
+ * inode, and the move / list update / free must name the base inode.
+ */
+static struct ntfs_inode *ntfs_icx_base_ni(struct ntfs_index_context *icx);
+
+static int ntfs_ir_move_to_base(struct ntfs_index_context *icx)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_inode *base_ni = ntfs_icx_base_ni(icx);
+	struct index_root *ir;
+	bool moved = false;
+	int ret = 0;
+
+	ir = ntfs_ir_lookup(icx->idx_ni, icx->name, icx->name_len, &ctx);
+	if (!ir)
+		return -ENOENT;
+
+	if (ctx->ntfs_ino->mft_no != base_ni->mft_no) {
+		ret = ntfs_attr_record_move_to(ctx, base_ni);
+		if (!ret) {
+			moved = true;
+			ret = ntfs_attrlist_update(base_ni);
+		}
+	}
+
+	ntfs_attr_put_search_ctx(ctx);
+	if (!ret && moved)
+		ret = ntfs_inode_free_empty_extents(base_ni);
+	return ret;
+}
+
+/*
  * Find a key in the index block.
  */
 static int ntfs_ie_lookup(const void *key, const u32 key_len,
@@ -1003,6 +1043,7 @@ static s64 ntfs_ibm_pos_to_vcn(struct ntfs_index_context *icx, s64 pos)
 static int ntfs_ibm_add(struct ntfs_index_context *icx)
 {
 	u8 bmp[8];
+	int ret;
 
 	ntfs_debug("Entering\n");
 
@@ -1012,10 +1053,11 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 	 * AT_BITMAP must be at least 8 bytes.
 	 */
 	memset(bmp, 0, sizeof(bmp));
-	if (ntfs_attr_add(icx->idx_ni, AT_BITMAP, icx->name, icx->name_len,
-				bmp, sizeof(bmp))) {
+	ret = ntfs_attr_add(icx->idx_ni, AT_BITMAP, icx->name, icx->name_len,
+				bmp, sizeof(bmp));
+	if (ret) {
 		ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_BITMAP");
-		return -EINVAL;
+		return ret;
 	}
 
 	return 0;
@@ -1088,6 +1130,7 @@ static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
 {
 	u8 *bm;
 	int bit;
+	int ret;
 	s64 vcn, byte, size;
 
 	ntfs_debug("Entering\n");
@@ -1113,10 +1156,12 @@ static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
 out:
 	ntfs_debug("allocated vcn: %lld\n", vcn);
 
-	if (ntfs_ibm_set(icx, vcn))
-		vcn = (s64)-1;
+	ret = ntfs_ibm_set(icx, vcn);
 
 	kvfree(bm);
+	if (ret)
+		return ret;
+
 	return vcn;
 }
 
@@ -1287,7 +1332,7 @@ static int ntfs_ir_reparent(struct ntfs_index_context *icx)
 
 	new_ib_vcn = ntfs_ibm_get_free(icx);
 	if (new_ib_vcn < 0) {
-		ret = -EINVAL;
+		ret = (int)new_ib_vcn;
 		goto out;
 	}
 
@@ -1333,21 +1378,53 @@ retry:
 	if (ret) {
 		/*
 		 * When there is no space to build a non-resident
-		 * index, we may have to move the root to an extent
+		 * index, we may have to move the root to an extent.
+		 * Upstream 9badcfb91bc3 (D14): retry the conversion
+		 * after creating the $ATTRIBUTE_LIST first -- creating
+		 * it frees space in the base record, so the resize
+		 * often succeeds in place and the root never moves.
+		 * Do not relocate a root that is already external,
+		 * and roll the root back to the base record if
+		 * persisting the list fails after the move.
 		 */
-		if ((ret == -ENOSPC) && (ctx->al_entry || !ntfs_inode_add_attrlist(icx->idx_ni))) {
-			ntfs_attr_put_search_ctx(ctx);
-			ctx = NULL;
-			ir = ntfs_ir_lookup(icx->idx_ni, icx->name, icx->name_len, &ctx);
-			if (ir && !ntfs_attr_record_move_away(ctx, ix_root_size -
-					le32_to_cpu(ctx->attr->data.resident.value_length))) {
-				if (ntfs_attrlist_update(ctx->base_ntfs_ino ?
-							 ctx->base_ntfs_ino : ctx->ntfs_ino))
+		if (ret == -ENOSPC) {
+			if (!ctx->al_entry) {
+				ret = ntfs_inode_add_attrlist(icx->idx_ni);
+				if (ret)
 					goto clear_bmp;
+
 				ntfs_attr_put_search_ctx(ctx);
 				ctx = NULL;
 				goto retry;
 			}
+
+			if (ctx->ntfs_ino->mft_no !=
+					ntfs_icx_base_ni(icx)->mft_no)
+				goto clear_bmp;
+
+			ret = ntfs_attr_record_move_away(ctx, ix_root_size -
+					le32_to_cpu(ctx->attr->data.resident.value_length));
+			if (ret)
+				goto clear_bmp;
+
+			ret = ntfs_attrlist_update(ctx->base_ntfs_ino ?
+						     ctx->base_ntfs_ino : ctx->ntfs_ino);
+			if (ret) {
+				int rollback_ret;
+
+				ntfs_attr_put_search_ctx(ctx);
+				ctx = NULL;
+				rollback_ret = ntfs_ir_move_to_base(icx);
+				if (rollback_ret)
+					ntfs_error(icx->idx_ni->vol->sb,
+						   "Failed to roll back INDEX_ROOT relocation: %d",
+						   rollback_ret);
+				goto clear_bmp;
+			}
+
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			goto retry;
 		}
 		goto clear_bmp;
 	} else {
@@ -1574,7 +1651,7 @@ resplit:
 	median  = ntfs_ie_get_median(&ib->index);
 	new_vcn = ntfs_ibm_get_free(icx);
 	if (new_vcn < 0) {
-		ret = -EINVAL;
+		ret = (int)new_vcn;
 		goto out;
 	}
 

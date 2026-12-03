@@ -12,14 +12,15 @@ more recovered from a merge aggregate (see the quota note below) —
 > against the latest stable tag. All 125 rows below were adjudicated
 > before the move; the `needs-work` items are design-first features queued
 > for later rounds, not untriaged drift. Round 41 landed the first of
-> them (`115446b06fb7`); 6 remain after round 49.
+> them (`115446b06fb7`); 6 remain after round 49; `9badcfb91bc3` landed
+> in round 75; 5 remain.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 70 items, all landed on main (38 by doc creation
+  fix applies. 71 items, all landed on main (38 by doc creation
   2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
-  in round 41, the WOF steps in rounds 42–49). The "Porting order" section below is the order they
+  in round 41, the WOF steps in rounds 42–49, `9badcfb91bc3` in round 75). The "Porting order" section below is the order they
   landed in. (The draft tally said 61 port / 13 already-covered; the
   table as created has 60 port-track / 14 already-covered — the table
   is authoritative.)
@@ -28,9 +29,9 @@ more recovered from a merge aggregate (see the quota note below) —
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 6 items
+- **needs-work** — a feature or a fix that needs a design first. 5 items
   (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
-  steps in rounds 42–49).
+  steps in rounds 42–49, `9badcfb91bc3` in round 75).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -342,8 +343,9 @@ Features and design-first items, in rough size order:
   (RESERVED 64 / record-400 cap replaced by an in-memory tail
   reserve). Land `631946431ddc` (MFT accounting) before or with it
   — they touch the same allocator.)
-- **Index root relocation — `9badcfb91bc3`.** Design question is
-  whether the port wants index roots in extent records at all.
+- **Index root relocation — `9badcfb91bc3`.** LANDED in round 75
+  — see the master table row. (Was: design question is whether the
+  port wants index roots in extent records at all.)
 - **Native-symlink mount option — `115446b06fb7`.** LANDED in round
   41 — see the master table row. (Was: the port already decodes and
   creates native symlinks via its own implementation; only the
@@ -476,7 +478,7 @@ Features and design-first items, in rough size order:
 | `9692b1b4fc00` | ntfs: propagate reparse index insertion failure | **ported** | Ported 2026-11-25: `err = set_reparse_index(...); if (err && oldsize > 0)` — the failure now propagates even when there was no previous reparse data (oldsize == 0), which is the case that bit symlink creation. Regression test `test_reparse_index_failure_propagates` in core/tests/test_links.c with fixture patcher tools/mkfixtures/patch_stale_reparse.py (plants a stale $R entry for the record the next created file takes; the record number is learned at runtime from a sacrificial file, allocation is sequential from the fixture's highest used record 294). Evidence: test_links 657 checks 0 failures with the fix, 2 failures without it (create returns 0, half-created link left behind); plain ctest 15/15, UBSan ctest 15/15, `run-tests.sh all` 265 passed 0 failed with NTFS_REQUIRE_FSCK=1. | core/ntfs/reparse.c:618 |
 | `98716c9fce21` | ntfs: fix off-by-one page overflow in ntfs_decompress() | **ported** | Ported 2026-11-26: one character, `dp_addr > dp_sb_end` to `dp_addr >= dp_sb_end` in the token-loop range check in ntfs_decompress() (core/ntfs/compress.c:356); the pre-tag check at :343 keeps `>` exactly as upstream. When a sub-block decompresses to exactly 4096 bytes with tags remaining, the old code parsed one more token and wrote past the sub-block end. No new test, honestly: ntfs_decompress() is static, reachable only through the full read path, and the boundary needs a byte-exact hand-crafted LZ77 stream — no compressed-stream fixture helper exists in the repo. Ported for upstream fidelity, same precedent as 71feaa7686fb. | core/ntfs/compress.c:356 |
 | `9969d58a9b04` | ntfs: fix resource leak in ntfs_new_attr_flags | **ported** | Ported 2026-11-25 (same commit): no-change early return now goes through err_out (unmap_mft_record + ntfs_attr_put_search_ctx). No behavioural test - the map pin count is not observable from the test API; verified by the byte-identical diff to upstream v7.3. | core/ntfs/ea.c:682-683 |
-| `9badcfb91bc3` | ntfs: allow index root relocation | **needs-work** | Old ENOSPC-only relocation path; no ntfs_ir_move_to_base, no ntfs_inode_free_empty_extents, INDEX_ROOT still pinned to base record - design question is whether the port wants roots in extent records at all | core/ntfs/index.c:1243; core/vfs/inode.c:3408 |
+| `9badcfb91bc3` | ntfs: allow index root relocation | **ported** | Round 75: whole commit ported — reparent retries after add_attrlist, no relocate of an already-external root, ntfs_ir_move_to_base rollback, ntfs_inode_free_empty_extents, bitmap errors preserved; new test_index_root_relocation_retry (test_bigdir 498/0, negative control fails the 2 root-location checks) | core/ntfs/index.c; core/ntfs/attrib.c; core/vfs/inode.c; core/ntfs/inode.h |
 | `9cc5761b8f28` | ntfs: take invalidate_lock in ntfs_setattr_size() | **ported** | Ported 2026-11-26: ntfs_setattr_size() (core/vfs/file.c) takes filemap_invalidate_lock around the whole resize (unlocked on error too, restoring i_size first); the extension branch is truncate_pagecache(old_size) + i_size_write(new) + pagecache_isize_extended(old, new). NOTE: same unobservable-lock caveat as 67aded1da114 -- no mmap fault path, no shared invalidate_lock taker in the port, so no discriminating test is possible for the lock half; the extension zeroing is pinned by test_isize_extended() (platform/pagecache/tests/test_pagecache.c) and the setattr half of test_size_extension_zeroes() (core/tests/test_links.c). | core/vfs/file.c |
 | `9ea8d6197d9f` | Merge tag 'vfs-7.3-rc1.iomap' of git://git.kernel.org/pub/scm/linux/kernel/git/vfs/vfs | **not-applicable** | Merge commit (vfs-7.3-rc1.iomap); contents are the individual commits in this table | container |
 | `a380b9693c7a` | ntfs: drop redundant S_IFDIR from mkdir | **not-applicable** | VFS mkdir cleanup (redundant S_IFDIR); namei.c only | VFS op only |

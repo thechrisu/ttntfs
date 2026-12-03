@@ -25,6 +25,13 @@
  *                         overflow a 512-byte index block -- the root
  *                         holds 536 entry bytes against a 488-byte
  *                         capacity, so the create must fail with -EIO.
+ *   index_root_relocation_retry
+ *                         upstream 9badcfb91bc3 (D14): the reparent
+ *                         whose stub resize fails with -ENOSPC must
+ *                         create the $ATTRIBUTE_LIST and retry in
+ *                         place, not relocate the $INDEX_ROOT to an
+ *                         extent record -- the root stays in the base
+ *                         record.
  *   multilevel_growth     a few thousand entries: many ntfs_ib_split() calls,
  *                         a root that itself has to be reparented, and the
  *                         resulting tree read back after a remount.
@@ -1015,6 +1022,298 @@ out:
 	printf("test_index_root_oversized_reparent\n");
 }
 
+/* ---- 1c. the reparent that must NOT relocate the root ---------------- */
+
+/*
+ * Upstream 9badcfb91bc3 (D14): when shrinking the resident $INDEX_ROOT
+ * to its LARGE_INDEX stub fails with -ENOSPC, the old code created the
+ * $ATTRIBUTE_LIST if missing and moved the root to an extent MFT record
+ * at once. The new code creates the list and retries the resize first:
+ * creating the list runs ntfs_inode_free_space(), which moves other
+ * attributes out of the base record, so the retry often succeeds in
+ * place and the root never leaves the base record.
+ *
+ * The resize only fails when the root holds zero entries and the
+ * record is within 120 bytes of full: ntfs_attr_record_resize()
+ * refuses an $INDEX_ROOT growth when new_muse + 120 > alloc_size
+ * while old_size + 120 <= alloc_size. The stub is 56 bytes of value
+ * against a 48-byte empty root, so the resize grows by 8 bytes and
+ * fails exactly when the record holds 897..904 bytes at resize time.
+ * The $BITMAP (40 bytes) and $INDEX_ALLOCATION (80 bytes) adds run
+ * before the resize, so the record must hold 776..784 bytes before
+ * the reparent. Construction, on the 64 MB mkntfs image (1024-byte
+ * records):
+ *
+ *   - mkdir a short-named directory: 544 bytes used, root empty,
+ *     no $ATTRIBUTE_LIST.
+ *   - one resident named $DATA ("fill", value_off 32 + value) sized
+ *     so the record holds 776..784 bytes: filler = (784 - used - 32)
+ *     & ~7 (the ADS record is 8-aligned).
+ *   - create a 255-character file inside: the 592-byte index entry
+ *     cannot fit, the reparent runs, the resize fails.
+ *
+ * Old code: the root is relocated to an extent record (record 33 in
+ * the probe run; $FILE_NAME/$SECURITY_DESCRIPTOR/$DATA moved there
+ * by add_attrlist's free_space first). The directory stays readable
+ * and ntfsck stays clean -- the defect is a silent layout regression,
+ * not corruption. New code: the list creation frees 448 bytes, the
+ * retry resize succeeds in place, and the root stays in the base
+ * record. That is what the test asserts: root_mft_no() == dir_no.
+ *
+ * The filler size is computed from the measured record use, not
+ * hard-coded, so the test survives layout drift -- but the test
+ * CHECKs the resulting 780 bytes, so if the layout ever drifts past
+ * the window it fails loudly instead of silently testing the wrong
+ * thing. A second probe (filler 424, record 1000 used) showed the
+ * error-preservation hunks of the same commit are not organically
+ * observable: ntfs_attr_add() self-heals by creating the list and
+ * moving attributes out, so ntfs_ibm_add() never sees the failure
+ * the -EINVAL mask used to hide. Those hunks, the rollback helper
+ * ntfs_ir_move_to_base(), and ntfs_inode_free_empty_extents() are
+ * ported verbatim from upstream and covered by the suite as
+ * regression only; see docs/D14-INDEX-ROOT-RELOCATION-DESIGN.md §7.
+ */
+
+/* Read one record's bytes_in_use straight off the image. */
+static int read_record_bytes_used(const char *path, uint64_t mft_no, uint32_t *used_out)
+{
+	struct ntfs_image img;
+	uint8_t *rec = NULL;
+	int err;
+
+	err = ntfs_image_open(&img, path, false, 0, 0);
+	if (err)
+		return err;
+	rec = malloc(img.mft_record_size);
+	if (!rec) { err = -ENOMEM; goto out; }
+	{
+		uint64_t off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+					      img.cluster_size,
+					      mft_no * img.mft_record_size);
+		if (off == UINT64_MAX) { err = -EIO; goto out; }
+		if (pread(img.fd, rec, img.mft_record_size, (off_t)off) !=
+		    (ssize_t)img.mft_record_size) { err = -EIO; goto out; }
+	}
+	if (memcmp(rec, "FILE", 4)) { err = -EIO; goto out; }
+	if (unfixup(rec, img.mft_record_size, img.sector_size)) { err = -EIO; goto out; }
+	*used_out = g32(rec + 0x18);
+out:
+	free(rec);
+	ntfs_image_close(&img);
+	return err;
+}
+
+/* Which MFT record holds $INDEX_ROOT for mft_no: the base record, or
+ * one of the records its $ATTRIBUTE_LIST names. -ENOENT if none. */
+static int find_root_record(const char *path, uint64_t mft_no, uint64_t *out)
+{
+	struct ntfs_image img;
+	uint8_t *rec = NULL;
+	uint64_t refs[64];
+	int nrefs = 0, err;
+
+	err = ntfs_image_open(&img, path, false, 0, 0);
+	if (err)
+		return err;
+	rec = malloc(img.mft_record_size);
+	if (!rec) { err = -ENOMEM; goto out; }
+	{
+		uint64_t off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+					      img.cluster_size,
+					      mft_no * img.mft_record_size);
+		if (off == UINT64_MAX) { err = -EIO; goto out; }
+		if (pread(img.fd, rec, img.mft_record_size, (off_t)off) !=
+		    (ssize_t)img.mft_record_size) { err = -EIO; goto out; }
+	}
+	if (memcmp(rec, "FILE", 4)) { err = -EIO; goto out; }
+	if (unfixup(rec, img.mft_record_size, img.sector_size)) { err = -EIO; goto out; }
+	{
+		uint32_t used = g32(rec + 0x18);
+		uint8_t *a = rec + g16(rec + 0x14);
+
+		while ((uint32_t)(a - rec) + 8 <= used) {
+			uint32_t type = g32(a), len = g32(a + 4);
+
+			if (type == 0xffffffffu || !len)
+				break;
+			if (type == 0x90) { *out = mft_no; err = 0; goto out; }
+			if (type == 0x20 && !a[8]) {
+				uint8_t *v = a + g16(a + 0x14);
+				uint32_t vlen = g32(a + 0x10);
+				uint8_t *e = v, *end = v + vlen;
+
+				while (e + 26 <= end && nrefs < 64) {
+					uint16_t elen = g16(e + 4);
+					uint64_t mref;
+
+					if (!elen)
+						break;
+					mref = g64(e + 16) & 0xffffffffffffULL;
+					{
+						bool seen = false;
+
+						for (int i = 0; i < nrefs; i++)
+							if (refs[i] == mref) seen = true;
+						if (!seen)
+							refs[nrefs++] = mref;
+					}
+					e += elen;
+				}
+			}
+			a += len;
+		}
+	}
+	for (int i = 0; i < nrefs; i++) {
+		uint64_t off;
+
+		if (refs[i] == mft_no)
+			continue;
+		off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+				     img.cluster_size,
+				     refs[i] * img.mft_record_size);
+		if (off == UINT64_MAX)
+			continue;
+		if (pread(img.fd, rec, img.mft_record_size, (off_t)off) !=
+		    (ssize_t)img.mft_record_size)
+			continue;
+		if (memcmp(rec, "FILE", 4))
+			continue;
+		if (unfixup(rec, img.mft_record_size, img.sector_size))
+			continue;
+		{
+			uint32_t used = g32(rec + 0x18);
+			uint8_t *a = rec + g16(rec + 0x14);
+
+			while ((uint32_t)(a - rec) + 8 <= used) {
+				uint32_t type = g32(a), len = g32(a + 4);
+
+				if (type == 0xffffffffu || !len)
+					break;
+				if (type == 0x90) { *out = refs[i]; err = 0; goto out; }
+				a += len;
+			}
+		}
+	}
+	err = -ENOENT;
+out:
+	free(rec);
+	ntfs_image_close(&img);
+	return err;
+}
+
+static void test_index_root_relocation_retry(void)
+{
+	struct session s;
+	ntfs_inode_t *dir = NULL, *f = NULL;
+	char longname[256];
+	uint64_t dir_no, root_rec = 0;
+	uint32_t used = 0;
+	int filler, err;
+
+	memset(longname, 'f', 255);
+	longname[255] = 0;
+
+	scratch_path("reloc");
+	if (copy_base(scratch) != 0) {
+		fprintf(stderr, "SKIP test_index_root_relocation_retry: no base image\n");
+		return;
+	}
+
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "mount failed: %d", err);
+	if (err) goto out;
+	err = ntfs_mkdir(s.root, "grow", 0040755, &dir);
+	CHECKF(err == 0, "mkdir failed: %d", err);
+	if (err) goto close;
+	dir_no = ntfs_inode_number(dir);
+
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	CHECKF(err == 0, "read_record_bytes_used failed: %d", err);
+	if (err) goto close;
+	/* Aim for 776..784 bytes used: the window in which the reparent's
+	 * stub resize fails (see the header comment). The filler ADS
+	 * record is value_off 32 + value, 8-aligned, so round the value
+	 * down to a multiple of 8. */
+	filler = (784 - (int)used - 32) & ~7;
+	CHECKF(filler > 0, "no room for the filler: record holds %u bytes", used);
+	if (filler <= 0) goto close;
+	{
+		char *fill = malloc((size_t)filler);
+
+		if (!fill) goto close;
+		memset(fill, 'x', (size_t)filler);
+		err = ntfs_setxattr(dir, "fill", fill, (size_t)filler, 0);
+		free(fill);
+		CHECKF(err == 0, "setxattr('fill', %d) failed: %d", filler, err);
+		if (err) goto close;
+	}
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	CHECKF(err == 0, "read_record_bytes_used failed: %d", err);
+	if (err) goto close;
+	CHECKF(used > 776 && used <= 784,
+	       "record holds %u bytes after the filler, want 777..784", used);
+	if (used <= 776 || used > 784) goto close;
+
+	err = ntfs_create(dir, longname, 0100644, &f);
+	CHECKF(err == 0, "create(255-char) failed: %d", err);
+	if (err) goto close;
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+
+	/* The root must still live in the base record: the old code
+	 * relocated it to an extent record here. */
+	err = find_root_record(scratch, dir_no, &root_rec);
+	CHECKF(err == 0, "find_root_record failed: %d", err);
+	if (err == 0)
+		CHECKF(root_rec == dir_no,
+		       "$INDEX_ROOT lives in record %llu, want base record %llu",
+		       (unsigned long long)root_rec, (unsigned long long)dir_no);
+
+	/* The file itself must still be lookable-up, in-session. */
+	err = ntfs_lookup(dir, longname, &f);
+	CHECKF(err == 0, "lookup(255-char) failed after the reparent: %d", err);
+	if (err == 0) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+close:
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	session_close(&s);
+	if (err) goto out;
+	fsck_ok(scratch, "reparent that must not relocate the root");
+
+	/* And after a remount, from disk rather than from cache. */
+	if (session_open(&s, scratch) == 0) {
+		if (ntfs_lookup(s.root, "grow", &dir) == 0) {
+			err = ntfs_lookup(dir, longname, &f);
+			CHECKF(err == 0, "lookup(255-char) failed after remount: %d", err);
+			if (err == 0) {
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			err = find_root_record(scratch, dir_no, &root_rec);
+			CHECKF(err == 0, "find_root_record failed after remount: %d", err);
+			if (err == 0)
+				CHECKF(root_rec == dir_no,
+				       "$INDEX_ROOT lives in record %llu after remount, want base %llu",
+				       (unsigned long long)root_rec,
+				       (unsigned long long)dir_no);
+			ntfs_inode_put(dir);
+		} else {
+			CHECKF(false, "the directory itself vanished across a remount");
+		}
+		session_close(&s);
+	}
+out:
+	cleanup_image(scratch);
+	printf("test_index_root_relocation_retry\n");
+}
+
 /* ---- 2. several thousand entries: splits, and a root that reparents --- */
 
 /*
@@ -1540,6 +1839,7 @@ int main(void)
 
 	test_index_root_boundary();
 	test_index_root_oversized_reparent();
+	test_index_root_relocation_retry();
 	test_multilevel_growth();
 	test_delete_orders();
 	test_delete_middle();
