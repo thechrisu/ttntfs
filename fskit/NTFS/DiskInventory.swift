@@ -42,6 +42,12 @@ struct Partition: Identifiable, Equatable {
     /// The same reason as the core's enum ntfs_ro_reason; 0 when read/write.
     var roReason: Int = 0
     var logfileClean: Bool = true
+    /// The volume dirty mark (VOLUME_IS_DIRTY) as found on disk. The core's
+    /// read-only reason ranking reports hibernation first, so a hibernated
+    /// volume can also be dirty without roReason saying so; the app has to
+    /// look at this separately before offering an action that only the
+    /// hibernation is keeping from succeeding.
+    var dirty: Bool = false
     /// Windows has a suspended session saved on this volume (Fast Startup).
     /// Writing to it would corrupt the filesystem when Windows resumes, so the
     /// driver refuses until the saved session is discarded.
@@ -90,6 +96,18 @@ struct Partition: Identifiable, Equatable {
 
     /// Read-only because the journal is unclean, which replay could clear.
     var journalBlocked: Bool { !journalSummary.isEmpty && mountedReadOnly && !hibernated }
+
+    /// Discarding the saved Windows session would hand this volume back
+    /// read-write. The core only discards when the journal is clean and
+    /// the dirty mark is clear (super_glue.c) — otherwise it declines
+    /// silently and the volume stays read-only for hibernation — and
+    /// hibernation masks both in the reason ranking, so they have to be
+    /// checked separately. Offering the action on such a disk puts the
+    /// user through a destructive confirmation for something the driver
+    /// will refuse, and the only answer is "Still read-only".
+    var discardCanSucceed: Bool {
+        hibernated && mountedReadOnly && logfileClean && !dirty
+    }
 
     /// Read-only for the dirty mark alone, which Mount R/W Anyway can
     /// clear. The core checks NTFS_RO_DIRTY (3) after every other reason, so it
@@ -197,6 +215,7 @@ final class DiskInventory: ObservableObject {
                     found[index].roReason = s.roReason
                 }
                 found[index].logfileClean = s.logfileClean
+                found[index].dirty = s.dirty
                 found[index].hibernated = s.hibernated
                 found[index].journalSummary = s.journalSummary
                 found[index].journalPendingOps = s.journalPendingOps
@@ -313,6 +332,18 @@ final class DiskInventory: ObservableObject {
         return problem
     }
 
+    /// Withdraw a one-shot request the app filed. The extension takes the
+    /// request when it mounts, so this is a no-op on the success path; on a
+    /// failure path it is what stops the consent transferring to the next
+    /// disk to wear this BSD name — a request left behind by a failed
+    /// attempt would act on a disk the user never agreed about. Pure and
+    /// static so it can be tested without IOKit; see NTFSTests.
+    nonisolated static func withdrawOneShotRequest(_ bsdName: String, key: String,
+                                                   in store: UserDefaults) {
+        guard let pending = store.stringArray(forKey: key), pending.contains(bsdName) else { return }
+        store.set(pending.filter { $0 != bsdName }, forKey: key)
+    }
+
     /// Discard the saved Windows session and hand the volume back read-write.
     /// The request is left for the extension to consume at mount time — it is
     /// the only thing holding the volume's write path open — and the volume is
@@ -331,6 +362,11 @@ final class DiskInventory: ObservableObject {
                                               failure: MountFailure.readAll()[partition.bsdName],
                                               fallbackSuffix: ""))
         }
+        // The attempt is over, whether the extension took the request or not:
+        // a failed attempt must not leave a live discard behind for the next
+        // disk to wear this BSD name. Same rule as mountReadWriteAnyway.
+        Self.withdrawOneShotRequest(partition.bsdName,
+                                    key: SharedSettings.pendingHibernationDiscard, in: store)
         busy = false
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }), now.mountedReadOnly {
@@ -479,6 +515,12 @@ final class DiskInventory: ObservableObject {
                                               failure: MountFailure.readAll()[partition.bsdName],
                                               fallbackSuffix: ""))
         }
+        // Same one-shot rule as the discard: the attempt is over, whether
+        // the extension took the request or not, so a failed attempt must
+        // not leave a live replay behind for the next disk to wear this
+        // BSD name.
+        Self.withdrawOneShotRequest(partition.bsdName,
+                                    key: SharedSettings.pendingJournalReplay, in: store)
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }) {
             if now.mountedReadOnly {

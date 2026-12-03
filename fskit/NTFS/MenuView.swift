@@ -364,7 +364,7 @@ struct PartitionRow: View {
                 Button(replayButtonTitle, action: replayJournal).controlSize(.small)
                 Button("Eject", action: eject).controlSize(.small)
             }
-        } else if partition.hibernated && partition.mountedReadOnly {
+        } else if partition.discardCanSucceed {
             VStack(alignment: .trailing, spacing: 4) {
                 Button("Discard Session…", action: discardHibernation).controlSize(.small)
                 Button("Eject", action: eject).controlSize(.small)

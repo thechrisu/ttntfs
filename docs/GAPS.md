@@ -3536,7 +3536,12 @@ Porting progress (one commit per item, in the order above):
   `make_rw()` once. The `$Quota` setter named in UPSTREAM-BUGS.md was stale
   (quota handling removed in 7.2; no Quota setter in `super.c`). The two
   Swift/UI items (request left behind, menu offered where the discard cannot
-  succeed) are still open.
+  succeed) are still open; both closed in round 80 (sweep E18): the
+  discard now withdraws its one-shot request when the attempt ends
+  (shared `DiskInventory.withdrawOneShotRequest`, same fix applied to
+  the replay request), and the menu offers "Discard Session…" only
+  when `Partition.discardCanSucceed` — hibernated, read-only, journal
+  clean, dirty mark clear, exactly the core's discard gate.
 
 - 2026-11-28: upstream 0.5.0, finding 34 landed on branch
   `upstream-0.5.0-prep` (stream F): a failed discard of the

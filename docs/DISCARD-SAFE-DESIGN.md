@@ -147,3 +147,17 @@ hibernation and proceeds as a clean volume.
   Session… is offered where the discard cannot succeed" (menu offered
   for dirty/unclean-journal hibernated disks). Swift/UI side, not this
   round.
+* Round 80 (sweep E18) closed both items above, plus the same shape in
+  `replayJournal()`: `discardHibernation()` and `replayJournal()` now
+  withdraw their one-shot request when the attempt ends (shared static
+  `DiskInventory.withdrawOneShotRequest`, tested in
+  `fskit/NTFSTests/DiscardRequestTests.swift`), and the menu offers
+  "Discard Session…" only when `Partition.discardCanSucceed` — hibernated,
+  mounted read-only, journal clean, dirty mark clear, exactly the core's
+  discard gate in `super_glue.c`. The dirty mark is plumbed from the
+  status file into `Partition.dirty` by `refresh()`; the journal state
+  was already there as `logfileClean`. A hibernated disk that fails the
+  gate now offers only Eject. Residual: the gate does not check the
+  device's write-protect state (`dev->read_only` in the core gate) — a
+  write-protected hibernated disk would still be offered the action;
+  filed for triage.

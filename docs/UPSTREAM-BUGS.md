@@ -1492,19 +1492,23 @@ defects of one family -- the discard destroyed state it did not own:
   zeros on the disk. `test_mount.c` 468 checks, 0 failures; the two defect
   tests fail 9 checks without the fix.
 
-Still open:
+Fixed in round 80 (sweep E18), both Swift/UI items:
 * **A failed discard leaves its request behind.** `discardHibernation()` in
-  `fskit/NTFS/DiskInventory.swift` does not withdraw its one-shot request when
-  the unmount or the remount fails, and the request is keyed by BSD name, which
-  macOS reuses. A different disk that later gets the same name would have its
-  saved Windows session discarded at its first writable mount, without anyone
-  agreeing to it. Mount R/W Anyway withdraws its own request for that
-  reason. Present in 0.4.2; deferred on 2026-11-26.
-* **Discard Session… is offered where the discard cannot succeed.** The menu
-  offers it for every hibernated disk mounted read-only, but `ntfs_mount()`
-  discards only when the disk is not marked dirty and its journal is clean,
-  and otherwise does nothing and says nothing. Measured: a hibernated disk that
-  is also dirty, or has an unclean journal, or both, stays read-only for reason
-  4 with no device write and its header kept, and the user only sees "Still
-  read-only". Replay and Close Journal are not offered for a hibernated disk
-  either. Present in 0.4.2; deferred on 2026-11-26.
+  `fskit/NTFS/DiskInventory.swift` now withdraws its one-shot request when
+  the attempt ends, whether the extension took it or not — the same rule
+  Mount R/W Anyway already followed. The withdraw is the shared static
+  `DiskInventory.withdrawOneShotRequest(_:key:in:)`, tested with a
+  throwaway defaults suite. The same shape in `replayJournal()` (a failed
+  replay left `pendingJournalReplay` behind) is fixed in the same commit.
+  `fskit/NTFSTests/DiscardRequestTests.swift` pins the helper; the
+  wiring itself (the async action calling it) is verified by inspection,
+  like the other DiskArbitration paths — no Swift test can drive them.
+* **Discard Session… is offered where the discard cannot succeed.** The
+  menu now offers it only when `Partition.discardCanSucceed`: hibernated,
+  mounted read-only, journal clean, dirty mark clear — exactly the core's
+  discard gate in `super_glue.c`. The dirty mark is plumbed through the
+  status file into `Partition.dirty` (`refresh()`); the journal state was
+  already there as `logfileClean`. Hibernation masks both in the core's
+  reason ranking, which is why the menu could not use `roReason` for this.
+  `DiscardRequestTests` pins the truth table. A hibernated disk that fails
+  the gate now offers only Eject.
