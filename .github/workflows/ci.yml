@@ -107,7 +107,7 @@ jobs:
   # so this job IS the re-test on the current runner image / Xcode. If it
   # goes green, the hang is gone on current Xcode and the stage can join
   # the default ci.sh sequence; if it hangs, the per-test ctest timeout
-  # (60 s, stage_asan) bounds it and the log shows which tests stall.
+  # (300 s, stage_asan) bounds it and the log shows which tests stall.
   # Own concurrency group (ci-asan-<ref>): a push must never cancel this
   # job's run, and this job must never cancel a push run's checks job --
   # the two share nothing but the branch. Gated on the same budget guard.
