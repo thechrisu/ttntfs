@@ -317,7 +317,7 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 {
 	struct inode *attr_vi;
 	struct ntfs_inode *attr_ni;
-	s64 written;
+	s64 written, mid_alloc;
 	int err, retry_err;
 
 	/*
@@ -399,6 +399,33 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 			attr_ni->allocated_size < NTFS_MAX_ATTR_LIST_SIZE) {
 		retry_err = ntfs_attr_expand(attr_ni, base_ni->attr_list_size,
 				NTFS_MAX_ATTR_LIST_SIZE);
+		if (retry_err == -ENOSPC) {
+			/*
+			 * G30 (round 85): incremental fallback. The full
+			 * reserve can fail on mapping-pairs space even
+			 * when a smaller preallocation fits (on the
+			 * 2-cluster-hole fixture 32 runs need ~112 bytes
+			 * of pairs, record 0 has 80 free). Try one
+			 * midpoint per call: the reserve ratchets up
+			 * across the update calls that already happen on
+			 * every $MFT list change, and stops at the pairs
+			 * ceiling. One retry bounds the per-call cost
+			 * (a binary search would re-run ~6 failing
+			 * attempts on every update forever once at the
+			 * ceiling). Skip a zero-progress midpoint (gap
+			 * under two clusters). On a midpoint -ENOSPC,
+			 * fall through to the repack retry below.
+			 * See docs/G30-RESERVE-INCREMENTAL-DESIGN.md.
+			 */
+			mid_alloc = attr_ni->allocated_size +
+				(NTFS_MAX_ATTR_LIST_SIZE -
+				 attr_ni->allocated_size) / 2;
+			mid_alloc &= ~(s64)(attr_ni->vol->cluster_size - 1);
+			if (mid_alloc > attr_ni->allocated_size)
+				retry_err = ntfs_attr_expand(attr_ni,
+						base_ni->attr_list_size,
+						mid_alloc);
+		}
 		if (retry_err == -ENOSPC) {
 			retry_err = ntfs_attrlist_repack(attr_vi, attr_ni,
 					NTFS_MAX_ATTR_LIST_SIZE);

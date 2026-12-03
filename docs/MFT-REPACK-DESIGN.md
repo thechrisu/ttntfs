@@ -91,7 +91,12 @@ static int ntfs_attrlist_repack(struct inode *attr_vi,
   fails `-ENOSPC`, repack to 256 KiB; if the repack also fails
   `-ENOSPC`, the reserve is skipped (`retry_err = 0`) — the reserve
   is optional and must not reject the current metadata update. Any
-  other error returns the error.
+  other error returns the error. Round 85 (sweep G30) inserts one
+  midpoint retry between the full-target expand and the repack: on
+  `-ENOSPC`, try `allocated + (256 KiB - allocated) / 2`,
+  cluster-aligned down, once per call, so the reserve ratchets up
+  across updates to the pairs ceiling instead of failing outright
+  (see docs/G30-RESERVE-INCREMENTAL-DESIGN.md).
 
 ### 1c. `attrib.c` — error propagation + contiguous-first expand
 

@@ -1906,6 +1906,195 @@ static int spairs_encode(const struct srun *runs, int n, uint8_t *out,
 }
 
 /*
+ * G30 (round 85) fallout: the incremental reserve ratchets the
+ * fixture's list to 24 runs during the build, but split_attrlist_run()
+ * below needs a 1-run list. Collapse the ratcheted list back to a
+ * single run of 1 cluster, on the unmounted image: keep the first
+ * cluster (it holds the whole list data — fail if the data does not
+ * fit in one cluster), free every other list cluster in $Bitmap,
+ * rewrite the pairs, set allocated_size to 1 cluster and
+ * highest_vcn to 0. No-op when the list is already 1 run of 1 cluster.
+ * Returns 0 or -1. Record 0 is written back to $MFT and to its
+ * $MFTMirr copy (same fixup pattern as split_attrlist_run), and the
+ * freed clusters are marked free in $Bitmap. Attribute lengths and
+ * bytes_in_use stay 8-byte aligned (ntfsck rejects a misaligned
+ * "used size"). Raw surgery, like split_attrlist_run(); the repack
+ * test + ntfsck verify the result.
+ */
+static int collapse_attrlist_runs(void)
+{
+	uint8_t bs[512];
+	uint64_t mirr_lcn;
+	uint8_t *rec0 = NULL, *rec6 = NULL, *bitmap = NULL;
+	int64_t at0;
+	uint32_t aoff, boff;
+	struct srun runs[64];
+	int n, i;
+	uint64_t data_size, alloc_size, bitmap_size = 0;
+	uint8_t newpairs[64];
+	int newpairs_len, oldpairs_len;
+	struct srun newruns[1];
+
+	if (read_boot() != 0)
+		return -1;
+	if (image_io(bs, sizeof(bs), 0, false) != 0)
+		return -1;
+	mirr_lcn = le_at(bs + 0x38, 8);
+	rec0 = malloc(bmp.rec_size);
+	rec6 = malloc(bmp.rec_size);
+	if (!rec0 || !rec6)
+		goto fail;
+	at0 = read_record(0, rec0);
+	if (at0 < 0)
+		goto fail;
+	aoff = find_attr(rec0, 0x20);
+	if (!aoff || !rec0[aoff + 8])
+		goto fail;
+	{
+		uint32_t poff = (uint32_t)le_at(rec0 + aoff + 0x20, 2);
+		uint32_t alen = (uint32_t)le_at(rec0 + aoff + 4, 4);
+
+		oldpairs_len = (int)(alen - poff);
+		n = spairs_decode(rec0 + aoff + poff, oldpairs_len, runs, 64);
+		data_size = le_at(rec0 + aoff + 48, 8);
+		alloc_size = le_at(rec0 + aoff + 40, 8);
+	}
+	if (n < 1 || runs[0].vcn != 0 || runs[0].len < 1)
+		goto fail;
+	if (data_size > bmp.cluster_size || alloc_size < data_size)
+		goto fail;
+	if (n == 1 && runs[0].len == 1) {
+		free(rec0);
+		free(rec6);
+		return 0;
+	}
+	/* Read $Bitmap (record 6) and free every list cluster but the
+	 * first: the rest of run 0 and all of runs 1..n-1. */
+	if (read_record(6, rec6) < 0)
+		goto fail;
+	boff = find_attr(rec6, 0x80);
+	if (!boff || !rec6[boff + 8])
+		goto fail;
+	{
+		uint32_t poff = (uint32_t)le_at(rec6 + boff + 0x20, 2);
+		uint32_t blen = (uint32_t)le_at(rec6 + boff + 4, 4);
+		struct srun bruns[64];
+		int bn = spairs_decode(rec6 + boff + poff, blen - poff,
+					bruns, 64);
+		uint64_t done = 0;
+
+		bitmap_size = le_at(rec6 + boff + 48, 8);
+		if (bn < 0)
+			goto fail;
+		bitmap = malloc(bitmap_size);
+		if (!bitmap)
+			goto fail;
+		for (i = 0; i < bn && done < bitmap_size; i++) {
+			uint64_t want = (uint64_t)bruns[i].len * bmp.cluster_size;
+
+			if (want > bitmap_size - done)
+				want = bitmap_size - done;
+			if (image_io(bitmap + done, want,
+				     (uint64_t)bruns[i].lcn * bmp.cluster_size,
+				     false) != 0)
+				goto fail;
+			done += want;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		uint64_t c, first = (i == 0) ? 1 : 0;
+
+		for (c = first; c < (uint64_t)runs[i].len; c++) {
+			uint64_t lcn = (uint64_t)runs[i].lcn + c;
+
+			bitmap[lcn / 8] &= ~(1u << (lcn % 8));
+		}
+	}
+	/* New runlist: the first cluster only. */
+	newruns[0].vcn = 0; newruns[0].lcn = runs[0].lcn; newruns[0].len = 1;
+	newpairs_len = spairs_encode(newruns, 1, newpairs, sizeof(newpairs));
+	if (newpairs_len < 0)
+		goto fail;
+	{
+		uint32_t alen = (uint32_t)le_at(rec0 + aoff + 4, 4);
+		uint32_t poff = (uint32_t)le_at(rec0 + aoff + 0x20, 2);
+		uint32_t new_alen = (uint32_t)((poff + newpairs_len + 7) & ~7u);
+		uint32_t old_in_use = (uint32_t)le_at(rec0 + 24, 4);
+		uint8_t *after = rec0 + aoff + alen;
+		uint8_t *rec0m;
+		size_t tail;
+		int delta = (int)new_alen - (int)alen;
+
+		if (delta > 0)
+			goto fail;
+		tail = old_in_use - (aoff + alen);
+		memmove(after + delta, after, tail);
+		put_le(rec0 + aoff + 4, new_alen, 4);
+		memcpy(rec0 + aoff + poff, newpairs, newpairs_len);
+		memset(rec0 + aoff + poff + newpairs_len, 0,
+		       new_alen - (poff + newpairs_len));
+		put_le(rec0 + aoff + 40, bmp.cluster_size, 8);
+		put_le(rec0 + aoff + 24, 0, 8); /* highest_vcn = 0 */
+		put_le(rec0 + 24, old_in_use + delta, 4);
+		memset(rec0 + old_in_use + delta, 0, (size_t)-delta);
+		/* Mirror copy: same bytes, fixups redone. */
+		rec0m = malloc(bmp.rec_size);
+		if (!rec0m)
+			goto fail;
+		memcpy(rec0m, rec0, bmp.rec_size);
+		if (write_record(at0, rec0) != 0) {
+			free(rec0m);
+			goto fail;
+		}
+		{
+			uint32_t usa = (uint32_t)le_at(rec0m + 4, 2);
+			uint32_t nn = (uint32_t)le_at(rec0m + 6, 2);
+
+			for (i = 1; (uint32_t)i < nn && i * 512 <= bmp.rec_size; i++) {
+				memcpy(rec0m + usa + 2 * i, rec0m + i * 512 - 2, 2);
+				memcpy(rec0m + i * 512 - 2, rec0m + usa, 2);
+			}
+		}
+		if (image_io(rec0m, bmp.rec_size,
+			     mirr_lcn * bmp.cluster_size, true) != 0) {
+			free(rec0m);
+			goto fail;
+		}
+		free(rec0m);
+	}
+	/* Write the bitmap back through its runlist. */
+	{
+		uint32_t poff = (uint32_t)le_at(rec6 + boff + 0x20, 2);
+		uint32_t blen = (uint32_t)le_at(rec6 + boff + 4, 4);
+		struct srun bruns[64];
+		int bn = spairs_decode(rec6 + boff + poff, blen - poff,
+					bruns, 64);
+		uint64_t done = 0;
+
+		for (i = 0; i < bn && done < bitmap_size; i++) {
+			uint64_t want = (uint64_t)bruns[i].len * bmp.cluster_size;
+
+			if (want > bitmap_size - done)
+				want = bitmap_size - done;
+			if (image_io(bitmap + done, want,
+				     (uint64_t)bruns[i].lcn * bmp.cluster_size,
+				     true) != 0)
+				goto fail;
+			done += want;
+		}
+	}
+	free(rec0);
+	free(rec6);
+	free(bitmap);
+	return 0;
+fail:
+	free(rec0);
+	free(rec6);
+	free(bitmap);
+	return -1;
+}
+
+/*
  * Split $MFT's $ATTRIBUTE_LIST from 1 run to 2 runs, on the
  * unmounted image. The list must be non-resident with a single
  * 1-cluster run. On success, *out_lcn is the list's first-run LCN
@@ -2153,7 +2342,9 @@ static int64_t mft_list_alloc_size(void)
  * Leaves the image built and the volume unmounted.
  *
  * Two shapes use it. The repack test's (3000 x 8 KiB) leaves 2-cluster
- * holes; the list stays 1 run of 1 cluster (4 KiB) there, and the repack
+ * holes; the list is ratcheted there by the G30 incremental reserve
+ * (round 85) to 24 runs during the build, and build_repack_fixture()
+ * collapses it back to 1 run of 1 cluster (4 KiB) before the repack
  * test splits it. The organic-reserve test's (700 x 32 KiB) leaves
  * 8-cluster holes; the list's reserve can fire through the non-contiguous
  * expand there (8 runs of 8 clusters, pairs fit in record 0), which is
@@ -2162,7 +2353,8 @@ static int64_t mft_list_alloc_size(void)
  * mapping pairs, but record 0 holds only the list, $STANDARD_INFORMATION
  * and $MFT's $DATA -- none movable -- with 80 bytes free, so the expand
  * to 256 KiB fails on pairs space even with a perfect allocator (round
- * 57 probe: the list grows to 128 KiB in 16 runs, then stops).
+ * 85 probe: the list grows to 224 KiB in 28 runs, then stops -- the
+ * G30 incremental fallback recovers that much, no more).
  */
 static int build_fragmented_fixture_params(const char *tag, unsigned ndata,
 		unsigned ksize_kb)
@@ -2293,6 +2485,132 @@ static int build_organic_reserve_fixture(void)
 }
 
 /*
+ * G30 (round 85): the 256 KiB reserve has no incremental fallback.
+ *
+ * On the 2-cluster-hole fixture the full reserve is unreachable even
+ * with a perfect allocator (32 runs need ~112 bytes of mapping pairs,
+ * record 0 has 80 free), so without the fallback the list stays at
+ * 4 KiB: the expand to 256 KiB fails -ENOSPC on pairs space and the
+ * repack fails -ENOSPC on contiguity. With the fallback (one midpoint
+ * retry per reserve call, docs/G30-RESERVE-INCREMENTAL-DESIGN.md),
+ * the reserve ratchets up across update calls: 128 KiB (16 runs),
+ * 192 KiB (24 runs), 224 KiB (28 runs) — the pairs ceiling on this
+ * fixture — and stops there (256 KiB still unreachable).
+ *
+ * The test drives the ratchet directly through ntfs_attrlist_update_
+ * vfs() (the hook the live create path calls) because the fixture
+ * build itself may already have ratcheted partway: how far depends on
+ * where in the final batch the list went non-resident, so intermediate
+ * steps are not asserted — only the outcome. The on-disk allocation
+ * after unmount must be one of the three reachable midpoint steps:
+ * the fallback fired (not 4 KiB) and the ceiling binds (not 256 KiB).
+ * The allocation can only take the values 4 KiB, 128/192/224 KiB or
+ * 256 KiB on this fixture, because each reserve call either succeeds
+ * at a midpoint or fails; the set assertion is the pin. A 200-file
+ * create batch after the ratchet proves the ceiling does not brick
+ * $MFT growth (its $DATA pairs spill to extents once record 0 is
+ * full; list-data growth inside the preallocation needs no new pairs).
+ * Negative control: with the midpoint retry reverted, the fixture
+ * stays at 4 KiB and the set assertion fails.
+ */
+static void test_attrlist_reserve_incremental(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int64_t alloc;
+	int err, runs, prev_runs = -1, call;
+	char name[32];
+
+	if (build_fragmented_fixture_params("reserve-incremental", 3000, 8) != 0) {
+		CHECK_MSG(false, "reserve-incremental fixture build failed");
+		goto out;
+	}
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	/* Drive the ratchet: up to 6 update calls (3 suffice from 4 KiB).
+	 * The build may already have ratcheted partway, so each observed
+	 * run count must be one of the reachable steps and non-decreasing.
+	 */
+	for (call = 0; call < 6; call++) {
+		err = ntfs_attrlist_update_vfs((struct inode *)mft);
+		CHECK_MSG(err == 0, "update call %d: %d", call, err);
+		if (err != 0)
+			goto out_umount;
+		runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+		printf("reserve-incremental: call %d runs=%d\n", call, runs);
+		CHECK_MSG(runs == 1 || runs == 16 || runs == 24 || runs == 28,
+			  "call %d runs %d, want 1/16/24/28", call, runs);
+		CHECK_MSG(prev_runs < 0 || runs >= prev_runs,
+			  "call %d runs %d < previous %d", call, runs, prev_runs);
+		prev_runs = runs;
+	}
+	CHECK_MSG(runs > 1, "list runs %d, want > 1 (non-contiguous reserve)",
+		  runs);
+	/* The list data must be intact: files stay lookup-able. */
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	CHECK(ntfs_lookup(root, "d00001", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "e03000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Post-ratchet creates must succeed: the ceiling must not brick
+	 * $MFT growth (the free-record pool is exhausted by the fixture
+	 * build, so these grow $MFT past its end). */
+	for (call = 0; call < 200; call++) {
+		snprintf(name, sizeof(name), "g%05d", call);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_MSG(err == 0, "post-ratchet create %d: %d", call, err);
+		if (err != 0)
+			goto out_umount;
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "g00000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "g00199", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	alloc = mft_list_alloc_size();
+	printf("reserve-incremental: list allocated %lld\n", (long long)alloc);
+	CHECK_MSG(alloc == 128 * 1024 || alloc == 192 * 1024 ||
+		  alloc == 224 * 1024,
+		  "list allocated %lld after incremental reserve, want 131072/196608/229376",
+		  (long long)alloc);
+	check_image("reserve-incremental");
+out:
+	drop_image();
+	printf("test_attrlist_reserve_incremental\n");
+}
+
+/*
  * Build the repack fixture: the fragmented fixture above, then split the
  * list into 2 runs by raw surgery. Leaves the image unmounted. Returns 0
  * on success and fills *out_lcn (the list's first-run LCN) and *out_size
@@ -2301,6 +2619,8 @@ static int build_organic_reserve_fixture(void)
 static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
 {
 	if (build_fragmented_fixture() != 0)
+		return -1;
+	if (collapse_attrlist_runs() != 0)
 		return -1;
 	if (split_attrlist_run(out_lcn, out_size) != 0)
 		return -1;
@@ -2311,6 +2631,9 @@ static int build_repack_fixture(uint64_t *out_lcn, uint64_t *out_size)
  * Upstream b1d732e62a5b: $MFT/$ATTRIBUTE_LIST repack. The fixture's
  * list is fragmented into 2 runs by surgery; the repack must merge
  * it back into 1 run, with the list data intact and ntfsck clean.
+ * build_repack_fixture() first collapses the G30-ratcheted list
+ * (24 runs, round 85) back to 1 run (collapse_attrlist_runs), which
+ * the surgery then splits -- the surgery's 1-run precondition.
  * The repack is driven directly through the test hook (rather than
  * through the reserve path) because the reserve's 64-cluster
  * contiguous request can never be satisfied on a fragmented volume:
@@ -2403,8 +2726,9 @@ out:
  * need ~112 bytes of mapping pairs, but record 0 holds only the list,
  * $STANDARD_INFORMATION and $MFT's $DATA -- none movable -- with 80
  * bytes free, so the expand to 256 KiB fails on pairs space even with a
- * perfect allocator (the list grows to 128 KiB in 16 runs, then stops).
- * That pairs budget is a separate follow-up, not the allocator defect.
+ * perfect allocator (round 85 probe: the list grows to 224 KiB in 28
+ * runs, then stops -- the G30 incremental fallback recovers that much,
+ * and the incremental-reserve test pins it).
  */
 static void test_attrlist_reserve_organic(void)
 {
@@ -3241,6 +3565,7 @@ int main(void)
 	test_attrlist_repack();
 	test_attrlist_repack_write_fail();
 	test_attrlist_reserve_organic();
+	test_attrlist_reserve_incremental();
 	test_map_resident_attr();
 	test_mft_tail_reserve();
 	test_mft_reserve_consume();

@@ -107,12 +107,15 @@ Why this shape, and not a forward-only bounded re-scan:
   refuses to spill them to extension records and instead tries
   `ntfs_inode_free_space`), and record 0 holds only the list,
   `$STANDARD_INFORMATION` and `$MFT`'s `$DATA` -- none movable -- with
-  80 bytes free. Measured: the list grows to 128 KiB in 16 runs, then
-  the 256 KiB expand fails `-ENOSPC` on pairs space (expand to 8 KiB
-  works). So the organic e2e test uses 8-cluster holes instead (§6).
-  The reserve has no incremental fallback (it tries 256 KiB or nothing);
-  whether it should grow in steps, or the pairs budget should be
-  surfaced instead of failing silently, is a follow-up.
+  80 bytes free. Measured: a single expand grows the list to 128 KiB in
+  16 runs, then the 256 KiB expand fails `-ENOSPC` on pairs space
+  (expand to 8 KiB works). So the organic e2e test uses 8-cluster holes
+  instead (§6). Resolved in round 85 (sweep G30,
+  docs/G30-RESERVE-INCREMENTAL-DESIGN.md): the reserve now retries one
+  midpoint per update call, so the list ratchets 128 -> 192 -> 224 KiB
+  (28 runs, the pairs ceiling on this fixture) across update calls; the
+  256 KiB target itself stays unreachable, and the pairs budget is still
+  not surfaced -- the reserve fails silently by design (it is optional).
 * **Shrink-path zone-end flaw.** After all zones are searched the MFT zone
   is halved and the released strip `[new_mft_end, old_mft_end)` is
   re-scanned — but `max_empty_bit_range()` scans the whole buffer, which
