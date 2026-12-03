@@ -110,6 +110,20 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 		    struct inode *new_dir, const char *new_name, int new_len);
 /* Parent directory of @vi from its first $FILE_NAME (for ".."). */
 u64 ntfs_vfs_parent_ino(struct inode *vi);
+/* 1 if @dir is @ancestor_ino itself or descends from it, 0 if not,
+ * negative on error (D15 rename lock ordering). */
+int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino);
+
+/*
+ * Lock-order test hook (round 77, D15). When set, called after
+ * each mrec_lock take in __ntfs_vfs_rename() with a site tag
+ * ("rename:old_ni", "rename:new_ni", "rename:old_dir",
+ * "rename:new_dir") and in ntfs_vfs_fsync() / ntfs_dir_fsync()
+ * after the child lock is taken ("fsync"). NULL by default: no
+ * behaviour change when unset. Defined in namei.c; the test
+ * installs a rendezvous callback (see docs/D15-... §7).
+ */
+extern void (*ntfs_test_lock_hook)(const char *site);
 
 /* ---- file.c ----------------------------------------------------------- */
 

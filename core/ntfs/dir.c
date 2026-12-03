@@ -17,6 +17,11 @@
 
 #include <linux/filelock.h>
 
+/* D15 lock-order test hook, defined in core/vfs/namei.c and
+ * declared in core/vfs/vfs.h; core/ntfs does not include vfs.h,
+ * so declare it here. */
+extern void (*ntfs_test_lock_hook)(const char *site);
+
 /*
  * The little endian Unicode string $I30 as a global constant.
  */
@@ -1206,6 +1211,10 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 		return -ENOMEM;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_CHILD);
+	/* D15 test hook (see vfs.h): the test rendezvous here, after
+	 * the child lock is taken and before any parent lock. */
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("fsync");
 	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));

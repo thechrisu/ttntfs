@@ -1839,6 +1839,14 @@ out:
 }
 
 /*
+ * Lock-order test hook (round 77, D15). See core/vfs/vfs.h:
+ * called after each mrec_lock take in __ntfs_vfs_rename() and
+ * after the child lock in both fsyncs, with a site tag. NULL
+ * unless a test installs a rendezvous callback.
+ */
+void (*ntfs_test_lock_hook)(const char *site) = NULL;
+
+/*
  * __ntfs_vfs_rename - the kernel's ntfs_rename() without dentries
  * @new_inode:	inode currently at the target name, or NULL
  */
@@ -1849,6 +1857,7 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 {
 	int err = 0;
 	int is_dir;
+	bool new_dir_first = false;
 	struct super_block *sb = old_dir->i_sb;
 	struct ntfs_volume *vol = NTFS_SB(old_dir->i_sb);
 	struct ntfs_inode *old_ni, *new_ni = NULL;
@@ -1864,6 +1873,35 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	struct ntfs_journal_unlink *ut = NULL;
 
 	old_ni = NTFS_I(old_inode);
+
+	/*
+	 * D15 (upstream eb94f5a41a19, "ntfs: fix mrec_lock ABBA deadlock
+	 * in rename"): resolve the existing target inode and the
+	 * directory order before taking any lock. The old order took
+	 * old_dir before the target inode / target dir, while fsync
+	 * takes child before parent — a deadlock when rename holds
+	 * the old directory and fsync holds the target. The target
+	 * inode is therefore locked before any directory lock, and
+	 * for a cross-directory rename the target parent is locked
+	 * before the source parent exactly when it descends from it
+	 * (so the directory order follows the fsync child -> parent
+	 * direction); otherwise the source parent stays first.
+	 * The walk is valid because renames are serialized by the
+	 * caller (api.c: rename_mutex + both directories' i_rwsem),
+	 * so the parent chain cannot change under us. A walk error
+	 * falls back to the old directory order: the result is an
+	 * ordering hint, not a correctness gate, and failing a
+	 * rename that would have succeeded is worse than keeping
+	 * the old order for a volume that is already unreadable.
+	 */
+	if (new_inode)
+		new_ni = NTFS_I(new_inode);
+	if (old_dir != new_dir) {
+		int r = ntfs_vfs_is_subdir(new_dir, old_dir_ni->mft_no);
+
+		if (r > 0)
+			new_dir_first = true;
+	}
 
 	/*
 	 * PORT-EXTRA: same reasoning as ntfs_vfs_unlink() above — the
@@ -1893,36 +1931,47 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 			   "journal begin failed (%d); renaming unjournaled.\n",
 			   err);
 
+	/*
+	 * D15 lock order (upstream eb94f5a41a19): old inode, then the
+	 * existing target inode, then the directories — target parent
+	 * first when it descends from the source parent, else source
+	 * parent first. This is the fsync child -> parent direction
+	 * on every pair, so rename cannot deadlock against fsync.
+	 * See docs/D15-MREC-LOCK-ABBA-DESIGN.md §5/§6.
+	 */
 	mutex_lock_nested(&old_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("rename:old_ni");
+	if (new_ni) {
+		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
+		if (ntfs_test_lock_hook)
+			ntfs_test_lock_hook("rename:new_ni");
+	}
 
-	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni)) {
+	if (old_dir == new_dir) {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	} else if (new_dir_first) {
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	} else {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	}
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("rename:old_dir");
+	if (old_dir != new_dir && ntfs_test_lock_hook)
+		ntfs_test_lock_hook("rename:new_dir");
+
+	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni) ||
+	    (new_ni && NInoBeingDeleted(new_ni)) ||
+	    (old_dir != new_dir && NInoBeingDeleted(new_dir_ni))) {
 		err = -ENOENT;
-		if (ut) {
-			ntfs_journal_unlink_abort(ut);
-			ut = NULL;
-		}
-		goto unlock_old;
+		goto err_out;
 	}
 
 	is_dir = S_ISDIR(old_inode->i_mode);
 
 	if (new_inode) {
-		new_ni = NTFS_I(new_inode);
-		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
-
-		if (NInoBeingDeleted(new_ni)) {
-			err = -ENOENT;
-			goto err_out;
-		}
-
 		if (is_dir) {
 			struct mft_record *ni_mrec;
 
@@ -1941,14 +1990,6 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 				&ut);
 		if (err)
 			goto err_out;
-	} else {
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
 	}
 
 	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
@@ -2034,13 +2075,20 @@ err_out:
 		/* Commit consumed the transaction either way. */
 		ut = NULL;
 	}
-	if (old_dir != new_dir)
+	/* D15 unlock order (upstream eb94f5a41a19): directories in
+	 * reverse take order, then the target inode, then the old
+	 * inode. */
+	if (old_dir == new_dir) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	} else if (new_dir_first) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
 		mutex_unlock(&new_dir_ni->mrec_lock);
-	if (new_inode)
+	} else {
+		mutex_unlock(&new_dir_ni->mrec_lock);
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	}
+	if (new_ni)
 		mutex_unlock(&new_ni->mrec_lock);
-
-unlock_old:
-	mutex_unlock(&old_dir_ni->mrec_lock);
 	mutex_unlock(&old_ni->mrec_lock);
 
 	return err;

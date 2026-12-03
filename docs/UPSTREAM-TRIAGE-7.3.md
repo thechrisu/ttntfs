@@ -13,14 +13,15 @@ more recovered from a merge aggregate (see the quota note below) —
 > before the move; the `needs-work` items are design-first features queued
 > for later rounds, not untriaged drift. Round 41 landed the first of
 > them (`115446b06fb7`); 6 remain after round 49; `9badcfb91bc3` landed
-> in round 75; 5 remain.
+> in round 75; `eb94f5a41a19` landed in round 77; 4 remain.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 71 items, all landed on main (38 by doc creation
+  fix applies. 72 items, all landed on main (38 by doc creation
   2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
-  in round 41, the WOF steps in rounds 42–49, `9badcfb91bc3` in round 75). The "Porting order" section below is the order they
+  in round 41, the WOF steps in rounds 42–49, `9badcfb91bc3` in round 75,
+  `eb94f5a41a19` in round 77). The "Porting order" section below is the order they
   landed in. (The draft tally said 61 port / 13 already-covered; the
   table as created has 60 port-track / 14 already-covered — the table
   is authoritative.)
@@ -29,9 +30,10 @@ more recovered from a merge aggregate (see the quota note below) —
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 5 items
+- **needs-work** — a feature or a fix that needs a design first. 4 items
   (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
-  steps in rounds 42–49, `9badcfb91bc3` in round 75).
+  steps in rounds 42–49, `9badcfb91bc3` in round 75,
+  `eb94f5a41a19` in round 77).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -70,7 +72,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 70 ported items, in the order they landed, highest first)
+## Porting order (the 72 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -106,7 +108,8 @@ fetched separately from torvalds/linux and triaged here.
    record accounting), `0e4c83990541` (sync_fs clears dirty on
    errors — journal-adjacent, see JOURNAL-DESIGN.md),
    `4d730a4dd78c` (chmod mode over mount masks), `71feaa7686fb`
-   (windows_names ordering), `f72df3a4c33b` (system files
+   (windows_names ordering), `eb94f5a41a19` (mrec_lock ABBA deadlock
+   in rename, round 77), `f72df3a4c33b` (system files
    immutable), `06769b8f23b4` (hole runlist leak),
    `cf06dcd57284` (kmap leak in MFT writeback),
    `98716c9fce21` (decompress off-by-one), `b54559689a00`
@@ -350,10 +353,11 @@ Features and design-first items, in rough size order:
   41 — see the master table row. (Was: the port already decodes and
   creates native symlinks via its own implementation; only the
   `native_symlink=` option was missing.)
-- **mrec_lock ABBA in rename — `eb94f5a41a19`.** Both sides of the
-  ABBA exist in the port; needs the upstream reordering designed
-  in (rename: old inode -> old dir -> target inode -> target dir;
-  fsync: child -> parent).
+- **mrec_lock ABBA in rename — `eb94f5a41a19`.** LANDED in round 77
+  — see the master table row. (Was: both sides of the ABBA exist
+  in the port; needs the upstream reordering designed in (rename:
+  old inode -> old dir -> target inode -> target dir; fsync:
+  child -> parent).)
 - **Resident iomap reads under mrec_lock — `d9e00c457d4a`.** The
   port has the equivalent unprotected resident-read path; needs
   design for how long to hold the lock in the folio-based read
@@ -514,7 +518,7 @@ Features and design-first items, in rough size order:
 | `ea6a67ef6445` | ntfs: reject unprivileged writes to reserved $LX* xattrs | **ported** | Ported 2026-11-26: ntfs_is_reserved_lxattr() helper verbatim upstream + -EPERM check in ntfs_setxattr() (core/ntfs/ea.c). The port has no credential plumbing, so ntfs_caller_is_privileged() returns false (every handler caller is unprivileged); internal WSL creation bypasses the handler via ntfs_set_ea directly. New test test_reserved_lxattr_rejected (core/tests/test_links.c): 522 checks, 0 failures with the fix, 8 failures without. | core/ntfs/ea.c:919-955 |
 | `eb50cbe14ff9` | fs: port ->create() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->create() | VFS op only; port has no namei.c |
 | `eb67671cd814` | ntfs: write compressed data before replacing old clusters | **ported** | Old clusters are punched (1444) and the runlist merged before the new data is written (1483), so a failed write loses the old block. Ported 2026-11-25: allocate, write the new block, then punch + merge, with a shared free_rlc exit on failure; regression test test_compressed_block_survives_failed_rewrite (core/tests/test_compress.c) | core/ntfs/compress.c:1444,1483 |
-| `eb94f5a41a19` | ntfs: fix mrec_lock ABBA deadlock in rename | **needs-work** | Both sides of the ABBA exist in the port and need the upstream reordering designed in: rename takes old inode -> old dir -> target inode -> target dir, while fsync takes child -> parent | core/vfs/namei.c:1389; core/vfs/file.c:147 |
+| `eb94f5a41a19` | ntfs: fix mrec_lock ABBA deadlock in rename | **ported** (round 77) | Ported per docs/D15-MREC-LOCK-ABBA-DESIGN.md: target inode locked before any directory lock; target parent before source parent exactly when it descends from it (ntfs_vfs_is_subdir, exported from api.c's static is_subdir); BeingDeleted checks moved up front; unlock mirrors upstream. Test: new test_rename_abba in test_links.c — two-thread rendezvous via ntfs_test_lock_hook proves the old order deadlocks (negative control: watchdog timeout on the reverted tree) and the new order completes; test_links 1085/0. Walk-error fallback keeps the old directory order (design §4d). Note: the dir-fsync side is unreachable through the public API (i_rwsem serializes it); case B drives ntfs_vfs_fsync directly to pin the mrec order. | core/vfs/namei.c; core/vfs/api.c; core/vfs/vfs.h; core/vfs/file.c; core/ntfs/dir.c; core/tests/test_links.c |
 | `eec908b5c0d3` | ntfs: mft: use kmemdup() instead of kmalloc() and memcpy() | **not-applicable** | Mechanical kmalloc+memcpy to kmemdup, no behaviour change (pair still present in port, harmless) | core/ntfs/mft.c:2541 |
 | `f2240a2ff4db` | ntfs: introduce transparent compression codec interface | **ported** | Ported 2026-11-30 (round 44, WOF design §4 step 2): `core/ntfs/ntfs_codec.h` from the upstream patch (46 lines) — the one adaptation is design D5, `CONFIG_NTFS_FS_WOF_COMPRESSION` → `NTFS_WOF_COMPRESSION` (the fork's build macro, default-on), so the enum carries all five codecs in the fork build. No users yet. Test: new `test_wof_codec` group in `core/tests/test_wof.c` (11 checks): enum values (LZNT1 0, XPRESS4K 1, XPRESS8K 2, XPRESS16K 3, LZX32K 4) and a dummy ops table whose members are functions with exactly the declared signatures, called through the table; negative control: without the header the test does not compile. | core/ntfs/ntfs_codec.h |
 | `f2b2aeeaadce` | ntfs: support large pages in compressed writes | **ported** | Ported 2026-11-26: pages_per_cb is now computed with DIV_ROUND_UP(offset_in_page + cb_size, PAGE_SIZE) (once from pos, recomputed per unit) instead of block_size >> PAGE_SHIFT; page_offset is threaded through ntfs_write_cb() and ntfs_copy_cb(); insz is block_size rather than pages_per_cb << PAGE_SHIFT; the full_cb condition is now upstream-verbatim (including !page_offset and !(cb_size & (PAGE_SIZE - 1))). The upstream else-branch memcpy/pages assignment and the bio sector math are already covered in better form by the item-12 port (ntfs_copy_cb + workspace; the port has no bio). Behaviour-neutral at PAGE_SIZE 4096 — every new computation reduces to the old value — so no new test can discriminate it here; the value is structural: the 4K assumption is gone from the compressed-write path, so a future move to host page sizes (macOS arm64 is 16K) cannot silently yield pages_per_cb = 0. Measured (same scratch benchmark, 16 MiB writes, 5 reps): compressible median 69 ms (69/85/69/65/65) vs 73 ms before, random median 341 ms (326/341/331/356/342) vs 358 ms before — both inside the box's ±15% load swing, i.e. no measurable change, which is the correct result for this port. | core/ntfs/compress.c:1320,1508; platform/include/ntfsport/config.h:17 |

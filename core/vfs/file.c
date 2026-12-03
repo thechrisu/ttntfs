@@ -150,6 +150,10 @@ int ntfs_vfs_fsync(struct inode *vi, bool datasync)
 		return -ENOMEM;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_CHILD);
+	/* D15 test hook (see vfs.h): the test rendezvous here, after
+	 * the child lock is taken and before any parent lock. */
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("fsync");
 	while (!(err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		if (ctx->attr->type == AT_FILE_NAME) {
 			struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +

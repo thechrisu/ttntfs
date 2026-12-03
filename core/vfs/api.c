@@ -784,7 +784,17 @@ static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize)
 	return (ssize_t)need;
 }
 
-static int is_subdir(struct inode *dir, u64 ancestor_ino)
+/*
+ * ntfs_vfs_is_subdir - is @dir @ancestor_ino itself or below it?
+ *
+ * Walk the parent chain via ntfs_vfs_parent_ino(). Returns 1 if
+ * @dir is @ancestor_ino or descends from it, 0 if not, negative
+ * (-EIO, -ELOOP) on error. Formerly static is_subdir(); exported
+ * for the rename lock ordering (round 77, D15): the caller needs
+ * the same walk to decide which directory mrec_lock to take first.
+ * See docs/D15-MREC-LOCK-ABBA-DESIGN.md §4a.
+ */
+int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino)
 {
 	u64 cur = dir->i_ino;
 	int depth = 0;
@@ -845,7 +855,7 @@ int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 			goto out;
 		}
 		if (S_ISDIR(vi->i_mode)) {
-			int r = is_subdir(new_dir, vi->i_ino);
+			int r = ntfs_vfs_is_subdir(new_dir, vi->i_ino);
 
 			if (r < 0)
 				err = r;

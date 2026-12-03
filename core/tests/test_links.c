@@ -37,6 +37,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
@@ -5673,6 +5675,360 @@ out_nofsck:
 	unlink(scratch);
 }
 
+/* ---- D15: mrec_lock ABBA in rename ----------------------------------- */
+/*
+ * test_rename_abba: upstream eb94f5a41a19, "ntfs: fix mrec_lock ABBA
+ * deadlock in rename" (docs/D15-MREC-LOCK-ABBA-DESIGN.md §7). The
+ * old rename took old_dir before the target inode / target dir,
+ * while fsync takes child before parent; racing the two deadlocks.
+ * The test forces the interleaving with the ntfs_test_lock_hook
+ * rendezvous (declared in core/vfs/vfs.h, defined in namei.c):
+ * the rename side waits at "rename:old_dir" for the fsync side
+ * to have taken its child lock, and the fsync side waits at
+ * "fsync" for the rename side to have reached its hook, both
+ * bounded at 3 s. On the old tree both sides then block on each
+ * other's lock and the 15 s watchdog fails the test; on the fixed
+ * tree rename holds the child lock before old_dir, so fsync
+ * blocks before its hook, the rename hook times out, and both
+ * threads complete.
+ *
+ * Cases A/B discriminate the fix; C/D are controls that complete
+ * on both trees. Case B/C drive ntfs_vfs_fsync() directly on the
+ * directory (bypassing the public API's inode_lock): the public
+ * API serializes dir-fsync against rename via i_rwsem
+ * (lock_two_dirs), so the mrec-level order is only reachable
+ * that way. The fixture is quiescent apart from the two racing
+ * threads, and the rename holds both directories' i_rwsem, so
+ * the directory's parentage cannot change under the walk.
+ */
+extern void (*ntfs_test_lock_hook)(const char *site);
+extern int ntfs_vfs_fsync(struct inode *vi, bool datasync);
+
+#define ABBA_HOOK_WAIT_S 3
+#define ABBA_JOIN_WAIT_S 15
+
+static pthread_mutex_t abba_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t abba_cv = PTHREAD_COND_INITIALIZER;
+static int abba_fsync_child;	/* fsync side holds its child lock */
+static int abba_rename_in;	/* rename side reached its hook */
+static int abba_rename_done, abba_fsync_done;
+static int abba_rename_rc, abba_fsync_rc;
+static struct timespec abba_t0;	/* case start, for hook timing */
+
+static void abba_wait_for(int *flag)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ABBA_HOOK_WAIT_S;
+	while (!*flag) {
+		if (pthread_cond_timedwait(&abba_cv, &abba_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+}
+
+static void abba_hook(const char *site)
+{
+	int met = 0, waited = 0;
+	struct timespec now;
+	long ms;
+
+	pthread_mutex_lock(&abba_mu);
+	if (strcmp(site, "fsync") == 0) {
+		abba_fsync_child = 1;
+		pthread_cond_broadcast(&abba_cv);
+		abba_wait_for(&abba_rename_in);
+		met = abba_rename_in;
+		waited = 1;
+	} else if (strcmp(site, "rename:old_dir") == 0) {
+		abba_rename_in = 1;
+		pthread_cond_broadcast(&abba_cv);
+		abba_wait_for(&abba_fsync_child);
+		met = abba_fsync_child;
+		waited = 1;
+	}
+	pthread_mutex_unlock(&abba_mu);
+	if (waited) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		ms = (now.tv_sec - abba_t0.tv_sec) * 1000 +
+		     (now.tv_nsec - abba_t0.tv_nsec) / 1000000;
+		fprintf(stderr, "abba hook %s: rendezvous %s at +%ld ms\n",
+			site, met ? "met" : "timed out", ms);
+	}
+}
+
+struct abba_rename_arg {
+	ntfs_inode_t *old_dir;
+	const char *old_name;
+	ntfs_inode_t *new_dir;
+	const char *new_name;
+};
+
+struct abba_fsync_arg {
+	ntfs_inode_t *target;	/* handle; the struct inode is the handle */
+	bool direct;		/* call ntfs_vfs_fsync, skipping inode_lock */
+};
+
+static void *abba_rename_thread(void *arg)
+{
+	struct abba_rename_arg *a = arg;
+	int rc = ntfs_rename(a->old_dir, a->old_name, a->new_dir, a->new_name);
+
+	pthread_mutex_lock(&abba_mu);
+	abba_rename_done = 1;
+	abba_rename_rc = rc;
+	pthread_cond_broadcast(&abba_cv);
+	pthread_mutex_unlock(&abba_mu);
+	return NULL;
+}
+
+static void *abba_fsync_thread(void *arg)
+{
+	struct abba_fsync_arg *a = arg;
+	int rc;
+
+	if (a->direct)
+		rc = ntfs_vfs_fsync((struct inode *)a->target, false);
+	else
+		rc = ntfs_fsync(a->target, false);
+	pthread_mutex_lock(&abba_mu);
+	abba_fsync_done = 1;
+	abba_fsync_rc = rc;
+	pthread_cond_broadcast(&abba_cv);
+	pthread_mutex_unlock(&abba_mu);
+	return NULL;
+}
+
+/*
+ * Run one rename-vs-fsync race. Returns false (after CHECK-failing)
+ * if the threads did not both finish inside the watchdog — i.e. a
+ * deadlock. On a watchdog failure the binary _exits: the stuck
+ * threads hold volume locks and no later test could run.
+ */
+static bool abba_run(struct abba_rename_arg *ra, struct abba_fsync_arg *fa,
+		     const char *what)
+{
+	pthread_t th_r = 0, th_f = 0;
+	struct timespec ts;
+	bool done = false;
+	int rc;
+
+	pthread_mutex_lock(&abba_mu);
+	abba_fsync_child = abba_rename_in = 0;
+	abba_rename_done = abba_fsync_done = 0;
+	abba_rename_rc = abba_fsync_rc = 0;
+	pthread_mutex_unlock(&abba_mu);
+	clock_gettime(CLOCK_MONOTONIC, &abba_t0);
+	ntfs_test_lock_hook = abba_hook;
+
+	rc = pthread_create(&th_r, NULL, abba_rename_thread, ra);
+	CHECK_MSG(rc == 0, "abba(%s): pthread_create rename: %d", what, rc);
+	rc = pthread_create(&th_f, NULL, abba_fsync_thread, fa);
+	CHECK_MSG(rc == 0, "abba(%s): pthread_create fsync: %d", what, rc);
+	if (!th_r || !th_f) {
+		ntfs_test_lock_hook = NULL;
+		return false;
+	}
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ABBA_JOIN_WAIT_S;
+	pthread_mutex_lock(&abba_mu);
+	while (!(abba_rename_done && abba_fsync_done)) {
+		if (pthread_cond_timedwait(&abba_cv, &abba_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+	done = abba_rename_done && abba_fsync_done;
+	pthread_mutex_unlock(&abba_mu);
+	ntfs_test_lock_hook = NULL;
+	if (!done) {
+		fprintf(stderr,
+			"FAIL test_rename_abba(%s): deadlock — rename done=%d fsync done=%d\n",
+			what, abba_rename_done, abba_fsync_done);
+		checks++;
+		failures++;
+		fprintf(stderr, "%d checks, %d failures\n", checks, failures);
+		fflush(stderr);
+		_exit(1);
+	}
+	pthread_join(th_r, NULL);
+	pthread_join(th_f, NULL);
+	CHECK_MSG(abba_rename_rc == 0, "abba(%s): rename returned %d",
+		  what, abba_rename_rc);
+	CHECK_MSG(abba_fsync_rc == 0, "abba(%s): fsync returned %d",
+		  what, abba_fsync_rc);
+	return abba_rename_rc == 0 && abba_fsync_rc == 0;
+}
+
+static void test_rename_abba(void)
+{
+	struct vol v;
+	ntfs_inode_t *f = NULL, *target = NULL, *p = NULL, *q = NULL,
+		     *s = NULL;
+	struct abba_rename_arg ra;
+	struct abba_fsync_arg fa;
+
+	printf("test_rename_abba\n");
+
+	/* Case A: same directory, existing target — rename root/f to
+	 * root/target racing fsync(target) through the public API. */
+	if (copy_fixture("abbaA") != 0) {
+		fprintf(stderr, "SKIP test_rename_abba: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_rename_abba(A): mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "f", 0100644, &f) == 0);
+	CHECK(ntfs_create(v.root, "target", 0100644, &target) == 0);
+	if (f && target) {
+		ra = (struct abba_rename_arg){ v.root, "f", v.root, "target" };
+		fa = (struct abba_fsync_arg){ target, false };
+		if (abba_run(&ra, &fa, "A same-dir target")) {
+			ntfs_inode_t *l = NULL;
+
+			CHECK(ntfs_lookup(v.root, "target", &l) == 0);
+			if (l)
+				ntfs_inode_put(l);
+			CHECK(ntfs_lookup(v.root, "f", &l) == -ENOENT);
+			if (l)
+				ntfs_inode_put(l);
+		}
+	}
+	if (f)
+		ntfs_inode_put(f);
+	if (target)
+		ntfs_inode_put(target);
+	vol_down(&v);
+	fsck_clean("abba-A");
+	unlink(scratch);
+
+	/* Case B: cross-directory, target parent descends from the
+	 * source parent — rename P/f to P/Q/target racing dir-fsync(Q)
+	 * driven directly (see the header comment). */
+	f = target = NULL;
+	if (copy_fixture("abbaB") != 0) {
+		fprintf(stderr, "SKIP test_rename_abba(B): no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_rename_abba(B): mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_mkdir(v.root, "P", 0755, &p) == 0);
+	if (p) {
+		CHECK(ntfs_mkdir(p, "Q", 0755, &q) == 0);
+		CHECK(ntfs_create(p, "f", 0100644, &f) == 0);
+		if (q)
+			CHECK(ntfs_create(q, "target", 0100644, &target) == 0);
+	}
+	if (p && q && f && target) {
+		ra = (struct abba_rename_arg){ p, "f", q, "target" };
+		fa = (struct abba_fsync_arg){ q, true };
+		if (abba_run(&ra, &fa, "B descendant target dir")) {
+			ntfs_inode_t *l = NULL;
+
+			CHECK(ntfs_lookup(q, "target", &l) == 0);
+			if (l)
+				ntfs_inode_put(l);
+			CHECK(ntfs_lookup(p, "f", &l) == -ENOENT);
+			if (l)
+				ntfs_inode_put(l);
+		}
+	}
+	if (f)
+		ntfs_inode_put(f);
+	if (target)
+		ntfs_inode_put(target);
+	if (q)
+		ntfs_inode_put(q);
+	if (p)
+		ntfs_inode_put(p);
+	vol_down(&v);
+	fsck_clean("abba-B");
+	unlink(scratch);
+
+	/* Case C (control): sibling directories — rename P/f to
+	 * S/target racing dir-fsync(S). Completes on both trees. */
+	f = target = p = q = s = NULL;
+	if (copy_fixture("abbaC") != 0) {
+		fprintf(stderr, "SKIP test_rename_abba(C): no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_rename_abba(C): mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_mkdir(v.root, "P", 0755, &p) == 0);
+	CHECK(ntfs_mkdir(v.root, "S", 0755, &s) == 0);
+	if (p)
+		CHECK(ntfs_create(p, "f", 0100644, &f) == 0);
+	if (s)
+		CHECK(ntfs_create(s, "target", 0100644, &target) == 0);
+	if (p && s && f && target) {
+		ra = (struct abba_rename_arg){ p, "f", s, "target" };
+		fa = (struct abba_fsync_arg){ s, true };
+		if (abba_run(&ra, &fa, "C sibling target dir")) {
+			ntfs_inode_t *l = NULL;
+
+			CHECK(ntfs_lookup(s, "target", &l) == 0);
+			if (l)
+				ntfs_inode_put(l);
+			CHECK(ntfs_lookup(p, "f", &l) == -ENOENT);
+			if (l)
+				ntfs_inode_put(l);
+		}
+	}
+	if (f)
+		ntfs_inode_put(f);
+	if (target)
+		ntfs_inode_put(target);
+	if (s)
+		ntfs_inode_put(s);
+	if (p)
+		ntfs_inode_put(p);
+	vol_down(&v);
+	fsck_clean("abba-C");
+	unlink(scratch);
+
+	/* Case D (control): no existing target — rename root/f to
+	 * root/g racing fsync(f) through the public API. */
+	f = NULL;
+	if (copy_fixture("abbaD") != 0) {
+		fprintf(stderr, "SKIP test_rename_abba(D): no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_rename_abba(D): mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "f", 0100644, &f) == 0);
+	if (f) {
+		ra = (struct abba_rename_arg){ v.root, "f", v.root, "g" };
+		fa = (struct abba_fsync_arg){ f, false };
+		if (abba_run(&ra, &fa, "D no target")) {
+			ntfs_inode_t *l = NULL;
+
+			CHECK(ntfs_lookup(v.root, "g", &l) == 0);
+			if (l)
+				ntfs_inode_put(l);
+			CHECK(ntfs_lookup(v.root, "f", &l) == -ENOENT);
+			if (l)
+				ntfs_inode_put(l);
+		}
+		ntfs_inode_put(f);
+	}
+	vol_down(&v);
+	fsck_clean("abba-D");
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -5714,6 +6070,7 @@ int main(void)
 	test_ea_pair_teardown();
 	test_mft_free_records_track_extension();
 	test_quota_o_sid_collation();
+	test_rename_abba();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
