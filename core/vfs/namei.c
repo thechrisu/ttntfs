@@ -1847,6 +1847,15 @@ out:
 void (*ntfs_test_lock_hook)(const char *site) = NULL;
 
 /*
+ * Reparent-resize test hook (round 79, E17). See core/vfs/vfs.h:
+ * called in ntfs_ir_reparent() when the resident-value resize
+ * fails, with the $INDEX_ROOT header as it stands at that moment.
+ * NULL unless a test installs a recording callback.
+ */
+void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
+		unsigned int allocated_size, unsigned int value_length) = NULL;
+
+/*
  * __ntfs_vfs_rename - the kernel's ntfs_rename() without dentries
  * @new_inode:	inode currently at the target name, or NULL
  */

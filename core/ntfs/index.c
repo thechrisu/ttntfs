@@ -19,6 +19,12 @@
 #include "ntfs.h"
 #include "attrlist.h"
 
+/* E17 reparent-resize test hook, defined in core/vfs/namei.c and
+ * declared in core/vfs/vfs.h; core/ntfs does not include vfs.h,
+ * so declare it here. */
+extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
+		unsigned int allocated_size, unsigned int value_length);
+
 /*
  * ntfs_index_entry_inconsistent - Check the consistency of an index entry
  *
@@ -1314,6 +1320,7 @@ static int ntfs_ir_reparent(struct ntfs_index_context *icx)
 	struct index_block *ib = NULL;
 	s64 new_ib_vcn;
 	int ix_root_size;
+	int old_value_length, new_index_length;
 	int ret = 0;
 
 	ntfs_debug("Entering\n");
@@ -1360,6 +1367,46 @@ retry:
 		goto clear_bmp;
 	}
 
+	/*
+	 * Upstream 0bb508fb3b97 (E17): grow the resident value before
+	 * publishing the larger root header. The stub the reparent
+	 * leaves behind (entries_offset + sizeof(index_entry_header)
+	 * + sizeof(s64)) can be larger than the existing resident
+	 * value -- an empty root has value_length 48 (32 bytes of
+	 * index area) while the stub needs index_length and
+	 * allocated_size of 40. Publishing the larger header first
+	 * leaves the root transiently corrupt if the resize then
+	 * fails -ENOSPC: the recovery below looks attributes up
+	 * again while the header claims 40 bytes over a 32-byte
+	 * area. So compute both sizes up front; when the stub
+	 * grows, resize first and publish only after the resize
+	 * succeeds. When it shrinks (or stays the same size) keep
+	 * the old order -- the resize cannot fail -ENOSPC then,
+	 * and the value never temporarily exposes an allocated_size
+	 * beyond its bounds.
+	 */
+	old_value_length =
+		le32_to_cpu(ctx->attr->data.resident.value_length);
+	new_index_length = le32_to_cpu(ir->index.entries_offset) +
+		sizeof(struct index_entry_header) + sizeof(s64);
+	ix_root_size = offsetof(struct index_root, index) + new_index_length;
+
+	if (ix_root_size > old_value_length) {
+		/*
+		 * Grow-first. Safe before ntfs_ir_nill(): the
+		 * attribute header stays at the same offset (only
+		 * later attributes shift), the grown bytes are
+		 * zeroed by the resize, and nill operates within
+		 * the OLD index_length either way.
+		 */
+		ret = ntfs_resident_attr_value_resize(ctx->mrec, ctx->attr,
+				ix_root_size);
+		if (ret)
+			goto resize_failed;
+		icx->idx_ni->data_size = icx->idx_ni->initialized_size = ix_root_size;
+		icx->idx_ni->allocated_size = (ix_root_size + 7) & ~7;
+	}
+
 	ntfs_ir_nill(ir);
 
 	ie = ntfs_ie_get_first(&ir->index);
@@ -1368,68 +1415,16 @@ retry:
 
 	ir->index.flags = LARGE_INDEX;
 	NInoSetIndexAllocPresent(icx->idx_ni);
-	ir->index.index_length = cpu_to_le32(le32_to_cpu(ir->index.entries_offset) +
-			le16_to_cpu(ie->length));
+	ir->index.index_length = cpu_to_le32(new_index_length);
 	ir->index.allocated_size = ir->index.index_length;
 
-	ix_root_size = sizeof(struct index_root) - sizeof(struct index_header) +
-		le32_to_cpu(ir->index.allocated_size);
-	ret  = ntfs_resident_attr_value_resize(ctx->mrec, ctx->attr, ix_root_size);
-	if (ret) {
-		/*
-		 * When there is no space to build a non-resident
-		 * index, we may have to move the root to an extent.
-		 * Upstream 9badcfb91bc3 (D14): retry the conversion
-		 * after creating the $ATTRIBUTE_LIST first -- creating
-		 * it frees space in the base record, so the resize
-		 * often succeeds in place and the root never moves.
-		 * Do not relocate a root that is already external,
-		 * and roll the root back to the base record if
-		 * persisting the list fails after the move.
-		 */
-		if (ret == -ENOSPC) {
-			if (!ctx->al_entry) {
-				ret = ntfs_inode_add_attrlist(icx->idx_ni);
-				if (ret)
-					goto clear_bmp;
-
-				ntfs_attr_put_search_ctx(ctx);
-				ctx = NULL;
-				goto retry;
-			}
-
-			if (ctx->ntfs_ino->mft_no !=
-					ntfs_icx_base_ni(icx)->mft_no)
-				goto clear_bmp;
-
-			ret = ntfs_attr_record_move_away(ctx, ix_root_size -
-					le32_to_cpu(ctx->attr->data.resident.value_length));
-			if (ret)
-				goto clear_bmp;
-
-			ret = ntfs_attrlist_update(ctx->base_ntfs_ino ?
-						     ctx->base_ntfs_ino : ctx->ntfs_ino);
-			if (ret) {
-				int rollback_ret;
-
-				ntfs_attr_put_search_ctx(ctx);
-				ctx = NULL;
-				rollback_ret = ntfs_ir_move_to_base(icx);
-				if (rollback_ret)
-					ntfs_error(icx->idx_ni->vol->sb,
-						   "Failed to roll back INDEX_ROOT relocation: %d",
-						   rollback_ret);
-				goto clear_bmp;
-			}
-
-			ntfs_attr_put_search_ctx(ctx);
-			ctx = NULL;
-			goto retry;
-		}
-		goto clear_bmp;
-	} else {
+	if (ix_root_size <= old_value_length) {
+		ret = ntfs_resident_attr_value_resize(ctx->mrec, ctx->attr,
+				ix_root_size);
+		if (ret)
+			goto resize_failed;
 		icx->idx_ni->data_size = icx->idx_ni->initialized_size = ix_root_size;
-		icx->idx_ni->allocated_size = (ix_root_size  + 7) & ~7;
+		icx->idx_ni->allocated_size = (ix_root_size + 7) & ~7;
 	}
 	ntfs_ie_set_vcn(ie, new_ib_vcn);
 
@@ -1442,6 +1437,72 @@ out:
 clear_bmp:
 	ntfs_ibm_clear(icx, new_ib_vcn);
 	goto err_out;
+
+resize_failed:
+	/*
+	 * E17 test hook: record the $INDEX_ROOT header as it stands
+	 * when the resize fails. In the grow case the header is
+	 * still the old valid root (the resize ran before any
+	 * publish); in the shrink case it is the new smaller header
+	 * over the old larger value (still valid). Either way the
+	 * recovery below sees a valid root.
+	 */
+	if (ntfs_test_reparent_resize_hook)
+		ntfs_test_reparent_resize_hook(
+			le32_to_cpu(ir->index.index_length),
+			le32_to_cpu(ir->index.allocated_size),
+			le32_to_cpu(ctx->attr->data.resident.value_length));
+	/*
+	 * When there is no space to build a non-resident
+	 * index, we may have to move the root to an extent.
+	 * Upstream 9badcfb91bc3 (D14): retry the conversion
+	 * after creating the $ATTRIBUTE_LIST first -- creating
+	 * it frees space in the base record, so the resize
+	 * often succeeds in place and the root never moves.
+	 * Do not relocate a root that is already external,
+	 * and roll the root back to the base record if
+	 * persisting the list fails after the move.
+	 */
+	if (ret == -ENOSPC) {
+		if (!ctx->al_entry) {
+			ret = ntfs_inode_add_attrlist(icx->idx_ni);
+			if (ret)
+				goto clear_bmp;
+
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			goto retry;
+		}
+
+		if (ctx->ntfs_ino->mft_no !=
+				ntfs_icx_base_ni(icx)->mft_no)
+			goto clear_bmp;
+
+		ret = ntfs_attr_record_move_away(ctx, ix_root_size -
+				le32_to_cpu(ctx->attr->data.resident.value_length));
+		if (ret)
+			goto clear_bmp;
+
+		ret = ntfs_attrlist_update(ctx->base_ntfs_ino ?
+					     ctx->base_ntfs_ino : ctx->ntfs_ino);
+		if (ret) {
+			int rollback_ret;
+
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			rollback_ret = ntfs_ir_move_to_base(icx);
+			if (rollback_ret)
+				ntfs_error(icx->idx_ni->vol->sb,
+					   "Failed to roll back INDEX_ROOT relocation: %d",
+					   rollback_ret);
+			goto clear_bmp;
+		}
+
+		ntfs_attr_put_search_ctx(ctx);
+		ctx = NULL;
+		goto retry;
+	}
+	goto clear_bmp;
 }
 
 /*

@@ -125,6 +125,20 @@ int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino);
  */
 extern void (*ntfs_test_lock_hook)(const char *site);
 
+/*
+ * Reparent-resize test hook (round 79, E17). When set, called in
+ * ntfs_ir_reparent() when the resident-value resize fails, with
+ * the $INDEX_ROOT header as it stands at that moment
+ * (index_length, allocated_size, value_length). The E17 test
+ * records it: the fixed code publishes nothing before a failing
+ * grow, so the header is still the old valid root (32, 32, 48);
+ * the old code published the larger stub first (40, 40, 48).
+ * NULL by default: no behaviour change when unset. Defined in
+ * namei.c; the test only records (see docs/E17-... §6).
+ */
+extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
+		unsigned int allocated_size, unsigned int value_length);
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

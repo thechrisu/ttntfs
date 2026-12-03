@@ -3603,6 +3603,13 @@ Porting progress (one commit per item, in the order above):
   `ntfs_ir_make_space()` reporting a failed `ntfs_ir_reparent()` via
   `ntfs_error()` — on purpose, until upstream `0bb508fb` (PR #8)
   resizes first.
+  Update (round 79, E17, 3 Dec 2026): upstream `0bb508fb` is now ported
+  — the resident value is grown before the larger stub header is
+  published, so the record left behind by the failed reparent is the
+  old valid root instead of a transient corrupt one (proven by the
+  E17 test's hook; the upstream on-disk corruption does not reproduce
+  in this port). The read-only on the failed create itself REMAINS, by
+  design: the fix changes only the record left behind, not the failure.
 
 - 2026-11-29: pin moved v7.1 -> v7.3 (round 38). The drift list was
   re-derived independently first: `tools/upstream-drift.sh upstream`

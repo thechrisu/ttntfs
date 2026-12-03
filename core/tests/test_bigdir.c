@@ -32,6 +32,14 @@
  *                         place, not relocate the $INDEX_ROOT to an
  *                         extent record -- the root stays in the base
  *                         record.
+ *   index_root_grow_before_reparent
+ *                         upstream 0bb508fb3b97 (E17, CVE-2026-72211):
+ *                         on a full disk the reparent's stub resize
+ *                         fails -ENOSPC; the resident value must be
+ *                         grown before the larger stub header is
+ *                         published, so the root is still the old
+ *                         valid one when the resize fails. A test
+ *                         hook records the header at the failure.
  *   multilevel_growth     a few thousand entries: many ntfs_ib_split() calls,
  *                         a root that itself has to be reparented, and the
  *                         resulting tree read back after a remount.
@@ -491,6 +499,35 @@ static void session_close(struct session *s)
 	if (s->dev)
 		ntfs_bdev_close(s->dev);
 	memset(s, 0, sizeof(*s));
+}
+
+/* Read-only mount: a volume left dirty by a failed create (F24
+ * eager set) refuses a RW remount (D1), but mounts read-only and
+ * lookups work -- the E17 test remounts this way after the
+ * 255-char create fails. */
+static int session_open_ro(struct session *s, const char *path)
+{
+	struct ntfs_mount_options o = { .flags = NTFS_MOUNT_RDONLY, .uid = 0, .gid = 0,
+					.fmask = 022, .dmask = 022 };
+	int err;
+
+	memset(s, 0, sizeof(*s));
+	s->dev = ntfs_bdev_open_path(path, false);
+	if (!s->dev)
+		return -ENOENT;
+	err = ntfs_mount(s->dev, &o, &s->vol);
+	if (err) {
+		ntfs_bdev_close(s->dev);
+		s->dev = NULL;
+		return err;
+	}
+	err = ntfs_volume_root(s->vol, &s->root);
+	if (err) {
+		ntfs_unmount(s->vol);
+		ntfs_bdev_close(s->dev);
+		memset(s, 0, sizeof(*s));
+	}
+	return err;
 }
 
 /* ---- the expected set of names ---------------------------------------- */
@@ -1103,6 +1140,62 @@ out:
 	return err;
 }
 
+/* The $INDEX_ROOT fields of the record for mft_no, read off the
+ * image: resident value_length, index_length, allocated_size.
+ * -ENOENT if the record holds no $INDEX_ROOT. The E17 test reads
+ * the shape off disk after the failed reparent: a valid old root
+ * is (48, 32, 32); the upstream transient state would be
+ * (48, 40, 40). */
+static int read_index_root_shape(const char *path, uint64_t mft_no,
+		uint32_t *vlen_out, uint32_t *ilen_out, uint32_t *alloc_out)
+{
+	struct ntfs_image img;
+	uint8_t *rec = NULL;
+	int err;
+
+	err = ntfs_image_open(&img, path, false, 0, 0);
+	if (err)
+		return err;
+	rec = malloc(img.mft_record_size);
+	if (!rec) { err = -ENOMEM; goto out; }
+	{
+		uint64_t off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+					      img.cluster_size,
+					      mft_no * img.mft_record_size);
+		if (off == UINT64_MAX) { err = -EIO; goto out; }
+		if (pread(img.fd, rec, img.mft_record_size, (off_t)off) !=
+		    (ssize_t)img.mft_record_size) { err = -EIO; goto out; }
+	}
+	if (memcmp(rec, "FILE", 4)) { err = -EIO; goto out; }
+	if (unfixup(rec, img.mft_record_size, img.sector_size)) { err = -EIO; goto out; }
+	{
+		uint32_t used = g32(rec + 0x18);
+		uint8_t *a = rec + g16(rec + 0x14);
+
+		err = -ENOENT;
+		while ((uint32_t)(a - rec) + 8 <= used) {
+			uint32_t type = g32(a), len = g32(a + 4);
+
+			if (type == 0xffffffffu || !len)
+				break;
+			if (type == 0x90) {
+				uint8_t *v = a + g16(a + 0x14);
+
+				*vlen_out = g32(a + 0x10);
+				*ilen_out = g32(v + 20);
+				*alloc_out = g32(v + 24);
+				err = 0;
+				goto out;
+			}
+			a += len;
+		}
+	}
+out:
+	free(rec);
+	ntfs_image_close(&img);
+	return err;
+}
+
 /* Which MFT record holds $INDEX_ROOT for mft_no: the base record, or
  * one of the records its $ATTRIBUTE_LIST names. -ENOENT if none. */
 static int find_root_record(const char *path, uint64_t mft_no, uint64_t *out)
@@ -1312,6 +1405,363 @@ close:
 out:
 	cleanup_image(scratch);
 	printf("test_index_root_relocation_retry\n");
+}
+
+/* ---- E17: grow the index root value before the reparent header ---- */
+
+/*
+ * Upstream 0bb508fb3b97 (CVE-2026-72211): ntfs_ir_reparent() must
+ * grow the resident $INDEX_ROOT value BEFORE publishing the larger
+ * stub header (index_length/allocated_size 40 over a 32-byte index
+ * area for an empty root). The old code published first and
+ * resized after; when the resize failed -ENOSPC the recovery ran
+ * with a transiently corrupt root in the record.
+ *
+ * The construction is the D14 construction plus a disk-full
+ * budget, on a 2 MB image (see docs/E17-... §5 for the measured
+ * probe numbers): "grow" to the D14 window, a 1-cluster "pad"
+ * file and an empty "burn" file in the root, fill the root with
+ * 8-char names to -ENOSPC, burn exactly one MFT slot with ADS
+ * extents on "burn" (stop at the first free_mft decrease -- the
+ * remaining free bits are the $MFT tail reserve, and a further
+ * extent allocation fails and takes the volume read-only),
+ * delete "pad" for exactly 1 usable slot + 1 cluster, then
+ * create a 255-char file in "grow". The file's record takes the
+ * last usable slot, the reparent's index block takes the last
+ * cluster, the stub resize fails -ENOSPC, and the recovery finds
+ * no slot and no cluster.
+ *
+ * The DISCRIMINATING assertion is the in-memory header at the
+ * resize failure, recorded by the hook below: fixed code leaves
+ * the old valid root (32, 32, 48); old code published the stub
+ * first (40, 40, 48). The on-disk assertions are regression pins
+ * only -- the probe proves the upstream on-disk corruption does
+ * NOT reproduce in this port (the journal + inode-private mrec
+ * copies confine the transient header to the aborted
+ * transaction), so they pass on both trees.
+ */
+extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
+		unsigned int allocated_size, unsigned int value_length);
+
+static unsigned int e17_hook_fired;
+static unsigned int e17_hook_ilen, e17_hook_alloc, e17_hook_vlen;
+
+static void e17_resize_hook(unsigned int ilen, unsigned int alloc, unsigned int vlen)
+{
+	e17_hook_fired++;
+	e17_hook_ilen = ilen;
+	e17_hook_alloc = alloc;
+	e17_hook_vlen = vlen;
+}
+
+static void test_index_root_grow_before_reparent(void)
+{
+	struct session s;
+	struct ntfs_volume_info info;
+	ntfs_inode_t *dir = NULL, *f = NULL, *burn = NULL;
+	char longname[256];
+	uint64_t dir_no = 0;
+	uint64_t fill_free_mft = 0;
+	uint32_t used = 0, vlen = 0, ilen = 0, alloc = 0;
+	int filler, err;
+	int created = 0;
+
+	memset(longname, 'f', 255);
+	longname[255] = 0;
+
+	/* A 2 MB image: the construction needs the DISK full, not
+	 * just the record. make_image, not copy_base (64 MB). */
+	scratch_path("growfull");
+	if (make_image(scratch, 2) != 0) {
+		fprintf(stderr, "SKIP test_index_root_grow_before_reparent: no 2 MB image\n");
+		return;
+	}
+
+	/* ---- Session 1: setup + fill (the probe's phases 0-2). ---- */
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "mount failed: %d", err);
+	if (err) goto out;
+	err = ntfs_mkdir(s.root, "grow", 0040755, &dir);
+	CHECKF(err == 0, "mkdir failed: %d", err);
+	if (err) goto close1;
+	dir_no = ntfs_inode_number(dir);
+
+	/* "grow" to the D14 window, exactly as the D14 test does. */
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	CHECKF(err == 0, "read_record_bytes_used failed: %d", err);
+	if (err) goto close1;
+	filler = (784 - (int)used - 32) & ~7;
+	CHECKF(filler > 0, "no room for the filler: record holds %u bytes", used);
+	if (filler <= 0) goto close1;
+	{
+		char *fill = malloc((size_t)filler);
+
+		if (!fill) goto close1;
+		memset(fill, 'x', (size_t)filler);
+		err = ntfs_setxattr(dir, "fill", fill, (size_t)filler, 0);
+		free(fill);
+		CHECKF(err == 0, "setxattr('fill', %d) failed: %d", filler, err);
+		if (err) goto close1;
+	}
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	CHECKF(err == 0, "read_record_bytes_used failed: %d", err);
+	if (err) goto close1;
+	CHECKF(used > 776 && used <= 784,
+	       "record holds %u bytes after the filler, want 777..784", used);
+	if (used <= 776 || used > 784) goto close1;
+
+	/* "pad": one cluster, in the root. "burn": an empty file in
+	 * the root whose ADS extents will burn MFT slots later. */
+	err = ntfs_create(s.root, "pad", 0100644, &f);
+	CHECKF(err == 0, "create(pad) failed: %d", err);
+	if (err) goto close1;
+	{
+		char data[4096];
+
+		memset(data, 'p', sizeof(data));
+		CHECKF(ntfs_write(f, data, sizeof(data), 0) == (ssize_t)sizeof(data),
+		       "pad write failed");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_create(s.root, "burn", 0100644, &burn);
+	CHECKF(err == 0, "create(burn) failed: %d", err);
+	if (err) goto close1;
+
+	err = ntfs_volume_get_info(s.vol, &info);
+	CHECKF(err == 0, "get_info failed: %d", err);
+	if (err) goto close1;
+	CHECKF(info.free_clusters == 329,
+	       "after pad+burn free_clusters=%llu, want 329",
+	       (unsigned long long)info.free_clusters);
+	CHECKF(info.free_mft_records == 12,
+	       "after pad+burn free_mft=%llu, want 12",
+	       (unsigned long long)info.free_mft_records);
+	if (info.free_clusters != 329 || info.free_mft_records != 12) goto close1;
+
+	/* Fill the root with empty 8-char names until the disk is
+	 * full. The probe measures 1099 creates, then -ENOSPC, with
+	 * free_clusters 0 and free_mft 11 (the 11 are mostly inside
+	 * the dynamic tail reserve for $MFT metadata -- see the
+	 * design doc). The name format is the probe's ("e%05dxx"). */
+	for (int i = 0; ; i++) {
+		char name[16];
+
+		if (i > 5000) { err = -EIO; break; }
+		snprintf(name, sizeof(name), "e%05dxx", i);
+		err = ntfs_create(s.root, name, 0100644, &f);
+		if (err)
+			break;
+		ntfs_inode_put(f);
+		f = NULL;
+		created++;
+	}
+	CHECKF(err == -ENOSPC, "fill stopped with %d, want -ENOSPC", err);
+	CHECKF(created >= 1000 && created <= 1200,
+	       "fill created %d names, want 1000..1200", created);
+	if (err != -ENOSPC) goto close1;
+	err = ntfs_volume_get_info(s.vol, &info);
+	CHECKF(err == 0, "get_info failed: %d", err);
+	if (err) goto close1;
+	CHECKF(info.free_clusters == 0,
+	       "at fill failure free_clusters=%llu, want 0",
+	       (unsigned long long)info.free_clusters);
+	fill_free_mft = info.free_mft_records;
+	CHECKF(fill_free_mft >= 1 && fill_free_mft <= 16,
+	       "at fill failure free_mft=%llu, want 1..16",
+	       (unsigned long long)fill_free_mft);
+	if (info.free_clusters != 0 || fill_free_mft < 1 || fill_free_mft > 16) goto close1;
+	err = 0;	/* the fill's -ENOSPC is the expected stop */
+close1:
+	if (burn)
+		ntfs_inode_put(burn);
+	burn = NULL;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	session_close(&s);
+	if (err) goto out;
+
+	/* ---- Session 2: burn + pad-delete (probe phase 4).
+	 * A fresh mount, as in the probe: the burn's first setxattr
+	 * fails -ENOSPC in the continuing session (its attr_add
+	 * takes the $ATTRIBUTE_LIST path and the extent allocation
+	 * finds no usable slot), while in a fresh mount it works
+	 * -- the dynamic tail reserve and the $MFT runlist state
+	 * are rebuilt at mount. The reason the continuing session
+	 * differs is not fully pinned down; the test mirrors the
+	 * probe's mount boundaries rather than depending on it.
+	 * Session 2 ends here (close): the pad delete must be
+	 * flushed to disk before the trigger's abort in session 3
+	 * -- in one continuing session the abort leaves the
+	 * delete's not-yet-flushed index/$Bitmap changes behind
+	 * on disk (ntfsck: stale "pad" entry in the root,
+	 * $Bitmap mismatch), filed as sweep item G45. */
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "remount failed: %d", err);
+	if (err) goto out;
+	err = ntfs_lookup(s.root, "burn", &burn);
+	CHECKF(err == 0, "lookup(burn) failed: %d", err);
+	if (err) goto close2;
+	err = ntfs_lookup(s.root, "grow", &dir);
+	CHECKF(err == 0, "lookup(grow) failed: %d", err);
+	if (err) goto close2;
+
+	/* Burn exactly one MFT slot: add ADS streams to "burn"
+	 * until free_mft first decreases, then stop. A further
+	 * extent allocation fails -ENOSPC (the rest of the free
+	 * bits are the tail reserve) and takes the volume
+	 * read-only, so the loop must not run past the first
+	 * decrease. */
+	{
+		uint64_t start_free;
+
+		err = ntfs_volume_get_info(s.vol, &info);
+		CHECKF(err == 0, "get_info failed: %d", err);
+		if (err) goto close2;
+		start_free = info.free_mft_records;
+		for (int nads = 0; nads < 2000; nads++) {
+			char aname[32], aval[8];
+
+			snprintf(aname, sizeof(aname), "b%d", nads);
+			memset(aval, 'b', sizeof(aval));
+			err = ntfs_setxattr(burn, aname, aval, sizeof(aval), 0);
+			if (err)
+				break;
+			err = ntfs_volume_get_info(s.vol, &info);
+			if (err)
+				break;
+			if (info.free_mft_records < start_free)
+				break;
+		}
+		CHECKF(err == 0, "burn failed: %d", err);
+		CHECKF(info.free_mft_records == start_free - 1,
+		       "burn moved free_mft %llu -> %llu, want exactly one slot",
+		       (unsigned long long)start_free,
+		       (unsigned long long)info.free_mft_records);
+		if (err || info.free_mft_records != start_free - 1) goto close2;
+	}
+	ntfs_inode_put(burn);
+	burn = NULL;
+
+	/* Delete "pad": exactly 1 usable slot + 1 cluster. The
+	 * free_mft check is relative to the fill value: the burn
+	 * took one slot and deleting pad frees one. */
+	err = ntfs_unlink(s.root, "pad");
+	CHECKF(err == 0, "unlink(pad) failed: %d", err);
+	if (err) goto close2;
+	err = ntfs_volume_get_info(s.vol, &info);
+	CHECKF(err == 0, "get_info failed: %d", err);
+	if (err) goto close2;
+	CHECKF(info.free_clusters == 1,
+	       "after deleting pad free_clusters=%llu, want 1",
+	       (unsigned long long)info.free_clusters);
+	CHECKF(info.free_mft_records == fill_free_mft,
+	       "after deleting pad free_mft=%llu, want %llu (fill value)",
+	       (unsigned long long)info.free_mft_records,
+	       (unsigned long long)fill_free_mft);
+	if (info.free_clusters != 1 || info.free_mft_records != fill_free_mft) goto close2;
+	err = 0;
+close2:
+	if (burn)
+		ntfs_inode_put(burn);
+	burn = NULL;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	session_close(&s);
+	if (err) goto out;
+
+	/* ---- Session 3: trigger (probe phase 3). Fresh mount:
+	 * the pad delete is flushed to disk by session 2's close,
+	 * so the trigger's abort cannot take its index/$Bitmap
+	 * changes with it (see the session-2 note above). */
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "remount failed: %d", err);
+	if (err) goto out;
+	err = ntfs_lookup(s.root, "grow", &dir);
+	CHECKF(err == 0, "lookup(grow) failed: %d", err);
+	if (err) goto close3;
+
+	/* The trigger: a 255-char create in "grow". The file's
+	 * record takes the last usable slot, the reparent's index
+	 * block takes the last cluster, the stub resize fails
+	 * -ENOSPC, and the recovery finds no slot and no cluster.
+	 * The hook records the $INDEX_ROOT header at the resize
+	 * failure: fixed code leaves the old valid root
+	 * (32, 32, 48); old code published the stub first
+	 * (40, 40, 48). */
+	e17_hook_fired = 0;
+	e17_hook_ilen = e17_hook_alloc = e17_hook_vlen = 0;
+	ntfs_test_reparent_resize_hook = e17_resize_hook;
+	err = ntfs_create(dir, longname, 0100644, &f);
+	ntfs_test_reparent_resize_hook = NULL;
+	CHECKF(err == -ENOSPC, "create(255-char) returned %d, want -ENOSPC", err);
+	if (!err) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECKF(e17_hook_fired == 1, "resize hook fired %u times, want 1", e17_hook_fired);
+	CHECKF(e17_hook_ilen == 32, "hook index_length=%u, want 32 (old root)", e17_hook_ilen);
+	CHECKF(e17_hook_alloc == 32, "hook allocated_size=%u, want 32 (old root)", e17_hook_alloc);
+	CHECKF(e17_hook_vlen == 48, "hook value_length=%u, want 48", e17_hook_vlen);
+	if (err != -ENOSPC) goto close3;
+	err = 0;	/* the -ENOSPC above is the expected outcome */
+
+	/* Regression pins (pass on both trees -- the probe proves
+	 * the on-disk corruption does not reproduce in this port):
+	 * the on-disk root is the old valid one, ntfsck is clean,
+	 * and the directory is still readable after an RO remount. */
+	ntfs_volume_sync(s.vol);
+	err = read_index_root_shape(scratch, dir_no, &vlen, &ilen, &alloc);
+	CHECKF(err == 0, "read_index_root_shape failed: %d", err);
+	if (err == 0) {
+		CHECKF(vlen == 48 && ilen == 32 && alloc == 32,
+		       "on-disk root is (%u, %u, %u), want (48, 32, 32)",
+		       vlen, ilen, alloc);
+	}
+close3:
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	session_close(&s);
+	if (err) goto out;
+	fsck_ok(scratch, "failed reparent that must leave a valid root");
+
+	/* After an RO remount (the failed create left the volume
+	 * dirty, so RW is refused): "grow" must still be lookable
+	 * up, and the 255-char name must be absent. */
+	if (session_open_ro(&s, scratch) == 0) {
+		if (ntfs_lookup(s.root, "grow", &dir) == 0) {
+			err = ntfs_lookup(dir, longname, &f);
+			CHECKF(err == -ENOENT, "lookup(255-char) after remount returned %d, want -ENOENT", err);
+			if (err == 0) {
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			ntfs_inode_put(dir);
+			dir = NULL;
+		} else {
+			CHECKF(false, "the directory itself vanished across a remount");
+		}
+		session_close(&s);
+	} else {
+		CHECKF(false, "RO remount failed after the failed create");
+	}
+out:
+	cleanup_image(scratch);
+	printf("test_index_root_grow_before_reparent\n");
 }
 
 /* ---- 2. several thousand entries: splits, and a root that reparents --- */
@@ -1840,6 +2290,7 @@ int main(void)
 	test_index_root_boundary();
 	test_index_root_oversized_reparent();
 	test_index_root_relocation_retry();
+	test_index_root_grow_before_reparent();
 	test_multilevel_growth();
 	test_delete_orders();
 	test_delete_middle();
