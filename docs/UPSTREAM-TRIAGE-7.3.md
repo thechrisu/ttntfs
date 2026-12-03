@@ -13,27 +13,31 @@ more recovered from a merge aggregate (see the quota note below) —
 > before the move; the `needs-work` items are design-first features queued
 > for later rounds, not untriaged drift. Round 41 landed the first of
 > them (`115446b06fb7`); 6 remain after round 49; `9badcfb91bc3` landed
-> in round 75; `eb94f5a41a19` landed in round 77; 4 remain.
+> in round 75; `eb94f5a41a19` landed in round 77; `d9e00c457d4a` landed
+> in round 78; 0 remain — the needs-work list is closed.
 
 ## Verdicts (final — 0 remaining)
 
 - **ported** — the port's vendored code contained the same bug and the
-  fix applies. 72 items, all landed on main (38 by doc creation
+  fix applies. 76 items, all landed on main (38 by doc creation
   2026-11-26, 22 more in 19 commits the same day, plus `115446b06fb7`
   in round 41, the WOF steps in rounds 42–49, `9badcfb91bc3` in round 75,
-  `eb94f5a41a19` in round 77). The "Porting order" section below is the order they
+  `eb94f5a41a19` in round 77, `d9e00c457d4a` in round 78). The "Porting order" section below is the order they
   landed in. (The draft tally said 61 port / 13 already-covered; the
   table as created has 60 port-track / 14 already-covered — the table
-  is authoritative.)
+  is authoritative. The header tallies here were stale (72/4) until
+  round 78 corrected them to the true table counts: 76 ported,
+  14 already-covered, 35 not-applicable, 0 needs-work, 125 rows.)
 - **already-covered** — the port already contains the fix's substance,
   either via its own implementation or via an earlier gap fix. 14 items.
 - **not-applicable** — Linux-only (VFS op signatures, `mnt_idmap`,
   folio/pagecache/bio/kmap APIs, merges, mechanical renames with no
   behaviour change, FITRIM with no FSKit path). 35 items.
-- **needs-work** — a feature or a fix that needs a design first. 4 items
+- **needs-work** — a feature or a fix that needs a design first. 0 items
   (16 at doc creation; `115446b06fb7` landed in round 41, the WOF
   steps in rounds 42–49, `9badcfb91bc3` in round 75,
-  `eb94f5a41a19` in round 77).
+  `eb94f5a41a19` in round 77, `d9e00c457d4a` in round 78 — the list
+  is closed).
 
 ## Scope note: `fs/ntfs3` is a different driver
 
@@ -72,7 +76,7 @@ only exists in the `dbad5db3a0bb` merge aggregate — no individual
 commit touching `fs/ntfs/quota.c` is in the drift list — so it was
 fetched separately from torvalds/linux and triaged here.
 
-## Porting order (the 72 ported items, in the order they landed, highest first)
+## Porting order (the 76 ported items, in the order they landed, highest first)
 
 1. **Crash/corruption, one-liners first.** `dc09bf79b76f` (index_root
    heap OOB write in `ntfs_ir_to_ib`), `0ab6dc1ac460` + `7ed0028126b5`
@@ -311,7 +315,7 @@ fetched separately from torvalds/linux and triaged here.
     a multiple of 8). Tally now: 73 ported, 14 already-covered, 35
     not-applicable, 3 needs-work.
 
-## Needs-work (3)
+## Needs-work (0)
 
 Features and design-first items, in rough size order:
 
@@ -358,10 +362,11 @@ Features and design-first items, in rough size order:
   in the port; needs the upstream reordering designed in (rename:
   old inode -> old dir -> target inode -> target dir; fsync:
   child -> parent).)
-- **Resident iomap reads under mrec_lock — `d9e00c457d4a`.** The
-  port has the equivalent unprotected resident-read path; needs
-  design for how long to hold the lock in the folio-based read
-  (write side uses trylock).
+- **Resident iomap reads under mrec_lock — `d9e00c457d4a`.** LANDED
+  in round 78 — see the master table row. (Was: the port has the
+  equivalent unprotected resident-read path; needs design for how
+  long to hold the lock in the folio-based read (write side uses
+  trylock).)
 
 ## Already-covered (13) — worth knowing
 
@@ -511,7 +516,7 @@ Features and design-first items, in rough size order:
 | `d7aa04984f12` | ntfs: return errors from inode initialization | **already-covered** | Port's ntfs_iget() already returns ERR_PTR(err) for any init error, not just -ENOMEM | core/vfs/inode.c:175 |
 | `d8f1df2e133f` | ntfs: support creating Windows native symlinks | **already-covered** | Native symlink creation already exists via the port's own ntfs_reparse_set_win_symlink() (per-link Windows-safety rule instead of a mount option); only the symlink= option itself is missing | core/ntfs/reparse.c:827; core/vfs/namei.c:537 |
 | `d97a36bae86a` | ntfs: sanitize MFT references returned from ntfs_lookup_inode_by_name() | **ported** | Ported 2026-11-26: static inline ntfs_check_mref() added after I30 (core/ntfs/dir.c) and all four lookup return paths wrapped -- error-marked mrefs normalize to ERR_MREF(-EIO). New test test_lookup_err_mref_normalized (core/tests/test_links.c) + patcher tools/mkfixtures/patch_err_mref.py: the $I30 entry for victim.txt is set to error-bit \| 0x42 (the fixture's root index is large, so the entry lives in an $INDEX_ALLOCATION INDX block, not the $INDEX_ROOT). With the fix ntfs_lookup returns -EIO; without it, 0 with a bogus handle (MREF_ERR 66, which IS_ERR() misses). test_links 475 checks, 0 failures. | core/ntfs/dir.c:185,283,459,582 |
-| `d9e00c457d4a` | ntfs: serialize resident iomap reads with mrec_lock | **needs-work** | Port has the equivalent unprotected resident-read path (ntfs_read_folio_resident walks the MFT record via ntfs_attr_lookup with no mrec_lock while writers memmove under it); needs design for how long to hold the lock in the folio-based read (write side uses trylock) | core/vfs/aops.c:183; core/vfs/aops.c:388 |
+| `d9e00c457d4a` | ntfs: serialize resident iomap reads with mrec_lock | **ported** (round 78) | Ported per docs/D16-RESIDENT-IOMAP-READS-DESIGN.md: ntfs_read_folio_resident() (core/vfs/aops.c) now takes base_ni->mrec_lock with a blocking mutex_lock before ntfs_attr_get_search_ctx() and holds it through the memcpy, released from the out: label on every exit; the lock is the BASE inode's (attribute inodes have their own distinct mrec_lock, which the writers never take). Blocking, not trylock: no path holds mrec_lock across a resident folio fill (the one mrec-under-lock folio touch uses __filemap_get_folio(), which never calls read_folio), and read_mapping_folio() drops the folio and returns the error with no retry above, so trylock contention would surface as spurious -EAGAIN reads. No iomap_end/private machinery (the whole read is one synchronous function); no seek-path counterpart (the port's llseek is generic_file_llseek, i_size only); non-resident path untouched, as upstream. Test: new test_resident_iomap_race in core/tests/test_links.c — two-thread rendezvous via ntfs_test_lock_hook ("resident_read", after the lookup, before the memcpy): a 384-byte resident file (pattern bytes) linked as "v2", reader fills folio 0 while writer unlinks "v2"; with the fix the unlink blocks on the lock and the bytes are exact (test_links 1098/0). Negative control (lock lines only reverted, hook kept): 1098 checks, 2 failures — exactly the blocked-writer assertion and the pattern check (out[0] = 96, want 0). Sizing note: the file is 384 bytes, not 512, so the second $FILE_NAME fits in the base record (864/1024 after the write); at 512 bytes the record is 992/1024 and the link evacuates $FILE_NAME + $SECURITY_DESCRIPTOR to an extent record behind a non-resident $ATTRIBUTE_LIST, so the unlink never touches the base record and only the blocked-writer assertion can fail. The direct ADS read/write paths (resident_read/resident_write, ntfs_inode_attr_pread) still lock ni->mrec_lock, which is the wrong lock for a named $DATA stream — filed as sweep item G44, separate design round. | core/vfs/aops.c; core/tests/test_links.c |
 | `dbad5db3a0bb` | Merge tag 'ntfs-for-7.2-rc1' of git://git.kernel.org/pub/scm/linux/kernel/git/linkinjeon/ntfs | **not-applicable** | Merge commit (ntfs-for-7.2-rc1); contents are the individual commits in this table - except the quota removal, which has no individual commit in the 124 (see cbe287fd65f1 below) | container |
 | `dc09bf79b76f` | ntfs: Fix index_root heap OOB write in ntfs_ir_to_ib() | **ported** | ntfs_ir_to_ib memcpys all root entries into the fresh index block with no capacity check against allocated_size - entries_offset. Ported 2026-11-25: verbatim check in ntfs_ir_to_ib(); regression test test_index_root_oversized_reparent (core/tests/test_bigdir.c) + fixture patcher tools/mkfixtures/patch_ib_size.py. | core/ntfs/index.c:1039-1070 |
 | `e2f0d6d4569d` | fs: port ->setattr() to pass const mnt_idmap | **not-applicable** | Linux VFS idmapped-mount churn: const mnt_idmap* on ->setattr() | core/ntfs/inode.h |

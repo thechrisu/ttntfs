@@ -55,6 +55,7 @@
 #include <linux/types.h>
 #include <linux/xattr.h>
 #include <linux/fs.h>
+#include <linux/pagemap.h>
 #include <asm/byteorder.h>
 #include <linux/math64.h>
 #include "../ntfs/time.h"
@@ -6029,6 +6030,231 @@ static void test_rename_abba(void)
 	unlink(scratch);
 }
 
+/* ---- D16: resident iomap reads under mrec_lock ------------------------ */
+/*
+ * test_resident_iomap_race: upstream d9e00c457d4a, "ntfs: serialize resident
+ * iomap reads with mrec_lock" (docs/D16-RESIDENT-IOMAP-READS-DESIGN.md §4).
+ * ntfs_read_folio_resident() walked the MFT record with no lock while
+ * link()/unlink() memmove the same record under base_ni->mrec_lock, so a
+ * folio fill could copy torn length/offset fields and bytes. The test
+ * forces the interleaving with the ntfs_test_lock_hook rendezvous (same
+ * machinery as round 77's test_rename_abba): the reader thread fills
+ * folio 0 of a 384-byte resident file through read_mapping_folio() and
+ * pauses at the "resident_read" hook — after the lookup, with attr_len
+ * and kattr computed, immediately before the memcpy — while the writer
+ * thread unlinks the file's second name, which removes one $FILE_NAME
+ * attribute and memmoves the $DATA value down by that record. Without
+ * the fix the memcpy reads shifted bytes (first byte 96, want 0); with
+ * the fix the unlink blocks on mrec_lock until the copy finishes, so
+ * the bytes are exact and the writer is provably still blocked when the
+ * reader proceeds. The file is 384 bytes, not 512, on purpose: after
+ * the write the base record is 864/1024 bytes, leaving 160 free for
+ * the second $FILE_NAME (96 bytes), so the link keeps both names in
+ * the base record before $DATA. At 512 bytes the record is 992/1024
+ * after the write and the link evacuates $FILE_NAME and
+ * $SECURITY_DESCRIPTOR to an extent record behind a non-resident
+ * $ATTRIBUTE_LIST, so the unlink never touches the base record and
+ * the torn-bytes check cannot fire (probed 3 Dec: the 512-byte control
+ * failed only the blocked-writer assertion). The hook-fired assertion guards against a vacuous
+ * pass (an already-uptodate folio returns without calling read_folio),
+ * and the no-writer assertion guards against one where the writer
+ * thread never started in time. A 15 s join watchdog _exits(1) on a
+ * deadlock, as in round 77.
+ */
+#define RESID_HOOK_WAIT_S 3
+#define RESID_JOIN_WAIT_S 15
+#define RESID_LEN 384
+
+static pthread_mutex_t resid_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t resid_cv = PTHREAD_COND_INITIALIZER;
+static int resid_reader_in;	/* reader reached the hook */
+static int resid_reader_done;	/* reader thread finished */
+static int resid_writer_started;	/* writer thread entered */
+static int resid_writer_done;	/* writer finished the unlink */
+static int resid_writer_rc;
+static int resid_reader_blocked_writer;	/* writer still blocked at proceed */
+static int resid_hook_no_writer;	/* writer never started in time */
+
+static void resid_wait_for(int *flag)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += RESID_HOOK_WAIT_S;
+	while (!*flag) {
+		if (pthread_cond_timedwait(&resid_cv, &resid_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+}
+
+static void resid_hook(const char *site)
+{
+	if (strcmp(site, "resident_read") != 0)
+		return;
+	pthread_mutex_lock(&resid_mu);
+	resid_reader_in = 1;
+	pthread_cond_broadcast(&resid_cv);
+	resid_wait_for(&resid_writer_started);
+	if (!resid_writer_started) {
+		resid_hook_no_writer = 1;
+		pthread_mutex_unlock(&resid_mu);
+		return;
+	}
+	resid_wait_for(&resid_writer_done);
+	resid_reader_blocked_writer = !resid_writer_done;
+	pthread_mutex_unlock(&resid_mu);
+}
+
+struct resid_arg {
+	ntfs_inode_t *root;
+	struct inode *vi;
+	u8 *out;
+	int rc;
+};
+
+static void *resid_reader_thread(void *arg)
+{
+	struct resid_arg *a = arg;
+	struct folio *folio;
+
+	folio = read_mapping_folio(a->vi->i_mapping, 0, NULL);
+	if (IS_ERR(folio)) {
+		a->rc = (int)PTR_ERR(folio);
+	} else {
+		memcpy_from_folio((char *)a->out, folio, 0, RESID_LEN);
+		folio_put(folio);
+		a->rc = 0;
+	}
+	pthread_mutex_lock(&resid_mu);
+	resid_reader_done = 1;
+	pthread_cond_broadcast(&resid_cv);
+	pthread_mutex_unlock(&resid_mu);
+	return NULL;
+}
+
+static void *resid_writer_thread(void *arg)
+{
+	struct resid_arg *a = arg;
+	int rc;
+
+	pthread_mutex_lock(&resid_mu);
+	resid_writer_started = 1;
+	pthread_cond_broadcast(&resid_cv);
+	resid_wait_for(&resid_reader_in);
+	pthread_mutex_unlock(&resid_mu);
+	rc = ntfs_unlink(a->root, "v2");
+	pthread_mutex_lock(&resid_mu);
+	resid_writer_done = 1;
+	resid_writer_rc = rc;
+	pthread_cond_broadcast(&resid_cv);
+	pthread_mutex_unlock(&resid_mu);
+	return NULL;
+}
+
+static void test_resident_iomap_race(void)
+{
+	struct vol v;
+	ntfs_inode_t *f = NULL;
+	static u8 pattern[RESID_LEN];
+	u8 out[RESID_LEN];
+	struct resid_arg a;
+	pthread_t th_r = 0, th_w = 0;
+	struct timespec ts;
+	bool done = false;
+	int rc, i, first_diff = -1;
+
+	printf("test_resident_iomap_race\n");
+	for (i = 0; i < RESID_LEN; i++)
+		pattern[i] = (u8)i;
+	if (copy_fixture("resid") != 0) {
+		fprintf(stderr, "SKIP test_resident_iomap_race: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_resident_iomap_race: mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "v", 0100644, &f) == 0);
+	if (!f)
+		goto out;
+	CHECK(ntfs_write(f, pattern, RESID_LEN, 0) == (ssize_t)RESID_LEN);
+	CHECK_MSG(!NInoNonResident(NTFS_I((struct inode *)f)),
+		  "resid: file went non-resident after a 384-byte write");
+	CHECK(ntfs_link(f, v.root, "v2") == 0);
+	/* Drop folio 0 so the reader's fill really runs through
+	 * ntfs_read_folio_resident(). */
+	invalidate_inode_pages2_range(((struct inode *)f)->i_mapping, 0, 0);
+
+	pthread_mutex_lock(&resid_mu);
+	resid_reader_in = resid_reader_done = 0;
+	resid_writer_started = resid_writer_done = 0;
+	resid_writer_rc = 0;
+	resid_reader_blocked_writer = 0;
+	resid_hook_no_writer = 0;
+	pthread_mutex_unlock(&resid_mu);
+	memset(out, 0, sizeof(out));
+	a = (struct resid_arg){ v.root, (struct inode *)f, out, -1 };
+	ntfs_test_lock_hook = resid_hook;
+	rc = pthread_create(&th_r, NULL, resid_reader_thread, &a);
+	CHECK_MSG(rc == 0, "resid: pthread_create reader: %d", rc);
+	rc = pthread_create(&th_w, NULL, resid_writer_thread, &a);
+	CHECK_MSG(rc == 0, "resid: pthread_create writer: %d", rc);
+	if (!th_r || !th_w) {
+		ntfs_test_lock_hook = NULL;
+		goto out_put;
+	}
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += RESID_JOIN_WAIT_S;
+	pthread_mutex_lock(&resid_mu);
+	while (!(resid_reader_done && resid_writer_done)) {
+		if (pthread_cond_timedwait(&resid_cv, &resid_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+	done = resid_reader_done && resid_writer_done;
+	pthread_mutex_unlock(&resid_mu);
+	ntfs_test_lock_hook = NULL;
+	if (!done) {
+		fprintf(stderr,
+			"FAIL test_resident_iomap_race: deadlock — reader done=%d writer done=%d\n",
+			resid_reader_done, resid_writer_done);
+		checks++;
+		failures++;
+		fprintf(stderr, "%d checks, %d failures\n", checks, failures);
+		fflush(stderr);
+		_exit(1);
+	}
+	pthread_join(th_r, NULL);
+	pthread_join(th_w, NULL);
+	CHECK_MSG(resid_reader_in,
+		  "resid: hook never fired — folio was already uptodate");
+	CHECK_MSG(!resid_hook_no_writer,
+		  "resid: writer never started — race not exercised");
+	CHECK_MSG(a.rc == 0, "resid: reader returned %d", a.rc);
+	CHECK_MSG(resid_writer_rc == 0, "resid: unlink returned %d",
+		  resid_writer_rc);
+	CHECK_MSG(resid_reader_blocked_writer,
+		  "resid: unlink completed before the copy — reader not serialized");
+	for (i = 0; i < RESID_LEN; i++) {
+		if (out[i] != pattern[i]) {
+			first_diff = i;
+			break;
+		}
+	}
+	CHECK_MSG(first_diff < 0,
+		  "resid: torn read — out[%d] = %u, want %u",
+		  first_diff, out[first_diff], pattern[first_diff]);
+out_put:
+	if (f)
+		ntfs_inode_put(f);
+out:
+	vol_down(&v);
+	fsck_clean("resid");
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -6071,6 +6297,7 @@ int main(void)
 	test_mft_free_records_track_extension();
 	test_quota_o_sid_collation();
 	test_rename_abba();
+	test_resident_iomap_race();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

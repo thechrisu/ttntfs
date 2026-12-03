@@ -23,8 +23,19 @@
  * that stands in for iomap_zero_range().
  *
  * Locking: a folio lock nests outside the inode's run list lock and outside
- * the mft folio locks taken by map_mft_record(); it must never wait on an
- * mrec_lock (see ntfs_write_folio_resident).
+ * the mft folio locks taken by map_mft_record(). The write side must never
+ * wait on an mrec_lock (see ntfs_write_folio_resident): paths hold
+ * mrec_lock and then lock folios, so writeback trylocks and re-dirties.
+ * The read side is different (round 78, docs/D16-RESIDENT-IOMAP-
+ * READS-DESIGN.md §3b): ntfs_read_folio_resident() takes
+ * base_ni->mrec_lock with a blocking mutex_lock, because no path holds
+ * mrec_lock across a resident folio fill — the one mrec-under-lock folio
+ * touch (__ntfs_inode_resident_attr_pwrite()) uses __filemap_get_folio(),
+ * which never calls read_folio, and every other folio reader touches
+ * non-resident folios. A blocking lock is also required rather than a
+ * trylock: read_mapping_folio() drops the folio and returns the error,
+ * and cached_read() has no retry, so trylock contention would surface
+ * as spurious -EAGAIN read failures.
  */
 
 #include <linux/writeback.h>
@@ -181,6 +192,20 @@ int ntfs_vfs_direct_read(struct inode *vi, void *buf, loff_t pos, size_t len)
 	return ntfs_vfs_walk_runs(NTFS_I(vi), pos, len, ntfs_vfs_read_extent, &b);
 }
 
+/*
+ * ntfs_read_folio_resident - fill a folio from a resident attribute
+ *
+ * Upstream d9e00c457d4a ("ntfs: serialize resident iomap reads with
+ * mrec_lock", round 78, docs/D16-RESIDENT-IOMAP-READS-DESIGN.md):
+ * the lookup walks base_ni->mrec and the copy reads out of it, while
+ * the record-resize writers memmove the same buffer under
+ * base_ni->mrec_lock — so the whole lookup + copy runs under that
+ * lock. The lock is the BASE inode's (attribute inodes have their own
+ * distinct mrec_lock, which the writers never take). It is a blocking
+ * mutex_lock, not a trylock: no path holds mrec_lock across a resident
+ * folio fill (see the file header comment), and a trylock failure would
+ * surface as a spurious -EAGAIN read failure with no retry above.
+ */
 static int ntfs_read_folio_resident(struct inode *vi, struct folio *folio)
 {
 	struct ntfs_inode *base_ni, *ni = NTFS_I(vi);
@@ -194,9 +219,12 @@ static int ntfs_read_folio_resident(struct inode *vi, struct folio *folio)
 	else
 		base_ni = ni;
 
+	mutex_lock(&base_ni->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
-	if (!ctx)
-		return -ENOMEM;
+	if (!ctx) {
+		err = -ENOMEM;
+		goto out;
+	}
 	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
 			CASE_SENSITIVE, 0, NULL, 0, ctx);
 	if (unlikely(err)) {
@@ -223,6 +251,12 @@ static int ntfs_read_folio_resident(struct inode *vi, struct folio *folio)
 		u8 *kattr = (u8 *)ctx->attr +
 			le16_to_cpu(ctx->attr->data.resident.value_offset);
 
+		/* D16 test hook (see vfs.h): the test rendezvous here,
+		 * after the lookup, with attr_len and kattr computed and
+		 * before the copy — a writer's unlink memmove must not
+		 * interleave with the memcpy. */
+		if (ntfs_test_lock_hook)
+			ntfs_test_lock_hook("resident_read");
 		memcpy(folio->data, kattr + pos, n);
 		if (n < PAGE_SIZE)
 			folio_zero_segment(folio, n, PAGE_SIZE);
@@ -231,7 +265,9 @@ static int ntfs_read_folio_resident(struct inode *vi, struct folio *folio)
 	}
 	folio_mark_uptodate(folio);
 out:
-	ntfs_attr_put_search_ctx(ctx);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	mutex_unlock(&base_ni->mrec_lock);
 	return err;
 }
 
