@@ -695,6 +695,30 @@ static int ntfs_ie_lookup(const void *key, const u32 key_len,
 	return -EAGAIN;
 }
 
+/*
+ * ntfs_icx_base_ni - resolve an index context's inode to its base inode.
+ *
+ * icx->idx_ni is the $INDEX_ROOT attribute inode for a non-directory
+ * index (per the ntfs_index_ctx_get PORT comment, deliberately not
+ * substituted -- ntfs_ir_truncate needs ni->type). Each struct
+ * ntfs_inode carries its own folio/mrec copy of its record, and the
+ * index code mutates through the base copy (ntfs_attr_add() resolves
+ * attribute inodes to their base), so ntfs_attr_exist() /
+ * ntfs_attr_readall() / ntfs_attr_iget() on the attribute inode read
+ * a stale copy that lacks attributes added through the base -- the
+ * reparent spill then reads the just-added $BITMAP back as -ENOENT.
+ * Resolve to the base before those calls. For directory indexes
+ * idx_ni IS the base inode, so this is a no-op there.
+ */
+static struct ntfs_inode *ntfs_icx_base_ni(struct ntfs_index_context *icx)
+{
+	struct ntfs_inode *ni = icx->idx_ni;
+
+	if (NInoAttr(ni))
+		ni = ni->ext.base_ntfs_ino;
+	return ni;
+}
+
 struct ntfs_inode *ntfs_ia_open(struct ntfs_index_context *icx, struct ntfs_inode *ni)
 {
 	struct inode *ia_vi;
@@ -840,7 +864,7 @@ int ntfs_index_lookup(const void *key, const u32 key_len, struct ntfs_index_cont
 	}
 
 	/* Child node present, descend into it. */
-	icx->ia_ni = ntfs_ia_open(icx, ni);
+	icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
 	if (!icx->ia_ni) {
 		err = -ENOENT;
 		goto err_out;
@@ -982,7 +1006,7 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 
 	ntfs_debug("Entering\n");
 
-	if (ntfs_attr_exist(icx->idx_ni, AT_BITMAP, icx->name, icx->name_len))
+	if (ntfs_attr_exist(ntfs_icx_base_ni(icx), AT_BITMAP, icx->name, icx->name_len))
 		return 0;
 	/*
 	 * AT_BITMAP must be at least 8 bytes.
@@ -1009,7 +1033,7 @@ static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 
 	ntfs_debug("%s vcn: %lld\n", set ? "set" : "clear", vcn);
 
-	bmp_vi = ntfs_attr_iget(VFS_I(icx->idx_ni), AT_BITMAP, icx->name, icx->name_len);
+	bmp_vi = ntfs_attr_iget(VFS_I(ntfs_icx_base_ni(icx)), AT_BITMAP, icx->name, icx->name_len);
 	if (IS_ERR(bmp_vi)) {
 		ntfs_error(icx->idx_ni->vol->sb, "Failed to open $BITMAP attribute");
 		return PTR_ERR(bmp_vi);
@@ -1068,7 +1092,7 @@ static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
 
 	ntfs_debug("Entering\n");
 
-	bm = ntfs_attr_readall(icx->idx_ni, AT_BITMAP,  icx->name, icx->name_len,
+	bm = ntfs_attr_readall(ntfs_icx_base_ni(icx), AT_BITMAP,  icx->name, icx->name_len,
 			&size);
 	if (IS_ERR(bm))
 		return PTR_ERR(bm);
@@ -1221,7 +1245,7 @@ static int ntfs_ia_add(struct ntfs_index_context *icx)
 	if (ret)
 		return ret;
 
-	if (!ntfs_attr_exist(icx->idx_ni, AT_INDEX_ALLOCATION, icx->name, icx->name_len)) {
+	if (!ntfs_attr_exist(ntfs_icx_base_ni(icx), AT_INDEX_ALLOCATION, icx->name, icx->name_len)) {
 		ret = ntfs_attr_add(icx->idx_ni, AT_INDEX_ALLOCATION, icx->name,
 					icx->name_len, NULL, 0);
 		if (ret) {
@@ -1230,7 +1254,7 @@ static int ntfs_ia_add(struct ntfs_index_context *icx)
 		}
 	}
 
-	icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+	icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
 	if (!icx->ia_ni)
 		return -ENOENT;
 

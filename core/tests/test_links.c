@@ -5383,12 +5383,12 @@ static void test_quota_o_sid_collation(void)
 	struct c13_sid_key keys[10];
 	struct c13_sid_key sorted[10];
 	int order[10] = { 7, 2, 9, 4, 0, 8, 6, 3, 5, 1 };
-	/* Phase B inserts six of the ten keys: the authority order,
+	/* Phase B inserts seven of the ten keys: the authority order,
 	 * the prefix, and both memcmp discriminators (1/256, 500/1000).
-	 * The six total 240 bytes and fit in the root; the seventh key
-	 * (uid 208, RID 1000) is the spill case, covered by the
-	 * follow-up commit's extension of this phase. */
-	int ins[6] = { 0, 2, 3, 4, 5, 6 };
+	 * The seven total 288 bytes; the seventh key (uid 208,
+	 * RID 1000) spills the root to $INDEX_ALLOCATION, exercising
+	 * the reparent fix in the follow-up commit. */
+	int ins[7] = { 0, 2, 3, 4, 5, 6, 7 };
 	u32 d1[4] = { 21, 111, 222, 1 };
 	u32 d256[4] = { 21, 111, 222, 256 };
 	u32 d500[4] = { 21, 111, 222, 500 };
@@ -5560,13 +5560,13 @@ static void test_quota_o_sid_collation(void)
 	CHECK_MSG(rc == -ENOENT,
 		  "lookup in empty $O returned %d, want -ENOENT", rc);
 	ntfs_index_ctx_reinit(icx);
-	/* Insert six entries in scrambled order, under the base
-	 * record lock the way the $Secure insert path does. The six
-	 * fit in the $INDEX_ROOT (240 bytes of the 400 free in record
-	 * 24); a seventh entry spills the root to $INDEX_ALLOCATION,
-	 * which the reparent fix in the follow-up commit covers. */
+	/* Insert seven entries in scrambled order, under the base
+	 * record lock the way the $Secure insert path does. The seven
+	 * total 288 bytes: the seventh entry (uid 208, RID 1000)
+	 * spills the root to $INDEX_ALLOCATION, exercising the
+	 * reparent fix. */
 	mutex_lock(&NTFS_I(quota_vi)->mrec_lock);
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		u8 buf[64];
 		c13_quota_o_build(buf, keys[ins[i]].bytes,
 				  keys[ins[i]].len, keys[ins[i]].uid);
@@ -5580,7 +5580,7 @@ static void test_quota_o_sid_collation(void)
 	if (rc == 0) {
 		/* Every inserted SID is found with its user_id; a
 		 * missing SID is -ENOENT; a duplicate insert is -EEXIST. */
-		for (i = 0; i < 6; i++) {
+		for (i = 0; i < 7; i++) {
 			struct index_entry *ie;
 			__le32 uid;
 			ntfs_index_ctx_reinit(icx);
@@ -5645,7 +5645,7 @@ static void test_quota_o_sid_collation(void)
 		iput(quota_vi);
 		goto out;
 	}
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		struct index_entry *ie;
 		__le32 uid;
 		ntfs_index_ctx_reinit(icx);
