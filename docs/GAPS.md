@@ -1260,7 +1260,18 @@ sweeps, new alloc 147456 (overwrite), 212992 (append), 151552
 (two-block). No bug found: the writer's allocate-new-before-punch
 order holds even for the two-block rewrite, whose mixed blocks go
 to new clusters. This closes the compressed-write class and §1.2
-Phase 3.
+Phase 3. Count note (round 83, 2026-12-03): 9869 is the count as
+measured at landing (round 29, 2026-11-28 — the plain and ASan runs
+both read 9869, and no env-gated checks existed in test_crash.c
+then, so the standalone count was complete). The suite total has
+since moved for documented reasons, not by regression: round 32's
+flush-notification step took it to 10560, the checkpoint-default
+flip to 128 cut it to 8507 (fewer cut points — the sweeps cut at
+record boundaries), round 37 measured 8762 with the new
+$SDS-allocation sweep (8507 + 255: 36 cuts × 7 checks + 3), and it
+stands at 10489 as of round 83 (ctest; also 10489 direct with the
+full ctest env, 10216 bare-direct without it — the env-gated sweeps
+skip). The 149-cut-point sweep evidence above is unchanged.
 Follow-ups, not this class: the truncate class shared the
 flags-source shape for handler-flagged sparse files (its mapped-`$SI`
 undo would clear SPARSE from the entry after a refresh) — closed by
