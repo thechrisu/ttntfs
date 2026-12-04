@@ -593,9 +593,9 @@ dirty sibling; the single-record notify now retires the
 entry, but the two sites encode the same predicate and
 should be reconciled in a later round if it ever pins again.
 
-## 9. Open: G49 — split-staging guard redesign (separate round)
+## 9. G49 — split-staging guard redesign (round 92; landed in tree, NOT pushed — 7 G40 relocation aborts remain)
 
-The guard aborts are the remaining split-staging gap. A
+The guard aborts were the remaining split-staging gap. A
 temporary round-90 measurement on the G32 fixture read 1
 reparent abort (root shrank 368→56 — the reparent stub,
 `ntfs_ir_reparent` evacuating the root into a new IA block)
@@ -603,15 +603,182 @@ and 10 sizes-guard aborts (cascading split: the IA grew by
 2 clusters, the parent split too), 0 pairs-guard aborts.
 In F28 phase N round 89 measured 61 guard aborts. Each abort
 drops the Add and the create proceeds unjournaled, so those
-entries are lost on a crash before sync. The fix is the
-guard redesign from the round-89 investigation: generalise
-the pairs diff to a list of new blocks (N = 1 or 2), handle
-the reparent stub (root becomes a 56-byte stub, the evac
-block holds the old root entries + median) and the cascade
-parent (itself a split block, staged with live bytes + Noop
-undo), with a range-based entry diff and a multiset-diff
-helper for the checks. Ordered force-write of the split was
-considered and REJECTED as a fallback (no atomicity — a
-crash mid-force leaves an inconsistent on-disk index the
-log cannot repair). When G49 lands, the G32 bound (§8)
-should tighten from splits + 2 to splits + 1.
+entries are lost on a crash before sync.
+
+Round 92 redesigned the guards (generalised to four shapes
+— R reparent, C2 cascade into root, C3 cascade into an
+intermediate grandparent, CR cascade+reparent — via
+per-cluster LCN maps, a 0–3 extending-block sizes guard, a
+grandparent snapshot at pindex ≥ 3, a signed root delta, and
+precise parent/grandparent/evac validation by
+`index_entries_diff`). Measured on the merged test_journal
+run: split-staging guard aborts fell from 66 to 7, and the
+G32 window's splits rose from 4 to 7 (AddIdxAlloc 114,
+AddIdxRoot 120, diff 6). The plain-Add fallback was
+considered and REJECTED: a split Add targets a nearly-full
+block (entry in the old block) or a non-existent block
+(entry in a new block), so replay refuses it with
+INCOHERENT and aborts the whole replay — strictly worse
+than aborting the transaction. Ordered force-write of the
+split was considered and REJECTED as a fallback (no
+atomicity — a crash mid-force leaves an inconsistent
+on-disk index the log cannot repair).
+
+Three measured corrections to the design, all from live
+evidence in round 92 (see REPORT.md round 92):
+- The reparent stub entry is NODE|END (flags 0x03), not
+  NODE-only: `ntfs_ir_nill` moves the old END entry first,
+  then the reparent ORs in NODE. The recogniser must
+  allow END, not reject it.
+- The evac block holds the root's entries PLUS the median
+  that was inserted before evacuation, and its
+  index_length is the root's minus the root entries_offset
+  (16) plus the block entries_offset (40, USA): evac =
+  snap − 16 + 40 + median. The live root at stage time is
+  a bare stub (no median in it).
+- A stub root is not necessarily this split's doing: once
+  a root has been reparented it STAYS a stub, and later
+  plain/cascade splits under it leave it untouched. Only
+  a root that was NOT a stub at the snapshot and IS one
+  now was reparented by this split (`root_reparented`).
+  Keying the evac logic on the live stub alone aborted
+  ~1000 plain/cascade splits under already-stub roots.
+- The parent-cascade validation must strip the END entry
+  by walking to it (not by assuming 16 bytes at the end),
+  skip the parent median in the new-half snapshot slice,
+  and count the flip when it sits on the new half's END
+  entry (the old leaf was the rightmost child, so the
+  flipped entry is the END entry, which the diff strips).
+
+The 7 remaining aborts are NOT G49: they are mid-transaction
+relocations (G40) — the $INDEX_ROOT or $INDEX_ALLOCATION
+moved between the base record (mft 5) and an extent record
+(4944, 5155, 9050) between the snapshot and stage time, so
+the mft_no guard refuses the split. Staging a moved
+attribute is G40's work (a single log record cannot carry
+both the old and the new record/offset), not G49's. The
+G32 bound (§8) tightens from splits + 2 to splits + 1 when
+G40 lands (verified: diff 6 ≤ splits + 1 = 8 on the round-92
+tree). The guard-abort counter `ntfs_test_split_aborts`
+(journal.c, declared in vfs.h) is the hook for that round:
+bracket it around the G32 and F28 tests and assert the
+delta is 0.
+
+Round 93 (G40 measurement; BLOCKED, no fix — see REPORT.md
+round 93): the premise does not reproduce in test_journal
+(0 aborts + 0 moves in 5 runs, incl. no-hook and loaded runs;
+the counter is cumulative across the binary, so round 92's 7
+was never attributed per-test). The deterministic abort
+population is test_alloc's reserve-organic fixture (54
+aborts, all dir 5), in three shapes: (A) root relocation, 4×
+— $INDEX_ROOT + $FILE_NAME + $SECURITY_DESCRIPTOR move
+together 5 → new record (4454 ×3, 6471 ×1) when the
+$ATTRIBUTE_LIST is created mid-transaction; (B) IA
+last-segment append/shrink, 11× — the IA grows a new last
+segment in a new record (4559/vcn301, 6284/vcn387,
+6850/vcn358) or loses its last segment (4559/vcn301 → 5/vcn0,
+first-segment pairs shrink 736→584; shrink mechanism
+unpinned); snapshot and stage resolve different last segments
+via `ia_last_segment`, so in the append case nothing moves.
+(C) $IA $BITMAP non-resident, 39× — when record 5 fills, the
+resident-resize path evicts the $I30 $BITMAP (and the
+$ATTRIBUTE_LIST) to non-resident form and
+`stage_ia_bitmap_bits` (which requires a resident bitmap)
+fails; the $IA bitmap bits are not covered elsewhere (the
+cluster-allocation staging covers $MFT:$BITMAP only), so the
+record cannot simply be skipped. Design constraints for the
+fix rounds: shape A needs split records retargeted at
+snapshot coordinates + move staging for EVERY attribute whose
+list entry changed record + a snapshot of the directory's
+$ATTRIBUTE_LIST and per-record layouts (to compute delete
+offsets through the split resizes) + $MFT re-staging AFTER the
+index add — `ntfs_journal_create_mft_sizes` runs once before
+the add (namei.c:444), so records allocated during the add
+have no staged $MFT:$DATA growth, $MFT:$BITMAP bits, or
+InitializeFileRecordSegment. Propose splitting G40 into
+G40a (root relocation), G40b (IA segment append/shrink), G40c
+(non-resident $IA $BITMAP), and re-anchoring the landing
+criterion to test_alloc reserve-organic or per-test counter
+deltas.
+
+## 10. G40a — root-relocation staging (round 94; RESOLVED)
+
+Shape A lands in round 94. Measured layout (test_alloc
+reserve-organic, deterministic, 4 events: dest 4454 ×3,
+6471 ×1): snapshot record 5 holds SI, FN, SD, ROOT (56
+bytes), IA, BITMAP, no $ATTRIBUTE_LIST; live record 5 holds
+SI, $ATTRIBUTE_LIST (6 entries), IA (shifted 384→368), BITMAP;
+live dest record holds FN, SD, ROOT (instances reassigned
+0/1/2), the root value byte-identical. The mechanism is
+`ntfs_inode_add_attrlist` → `ntfs_inode_free_space` moving FN,
+SD, ROOT one by one via `ntfs_attr_record_move_away` /
+`ntfs_attr_record_move_to` to free the 240 bytes the list
+needs (FN+SD+ROOT = 256).
+
+DEVIATION from the round-93 decomposition (recorded here
+because the prescribed move staging is wrong): do NOT stage
+the move as DeleteAttribute + CreateAttribute + $ATTRIBUTE_LIST
+update. A Delete+Create of the resident INDEXED $FILE_NAME
+shifts the link count (record 5: 1→0, dest: 0→1), because the
+replay's Create/Delete adjust link_count for resident INDEXED
+attributes — and `inode.c` refuses to load an inode whose
+link_count is < 1, so the directory would become inaccessible
+after a crash+replay. ntfsck does not validate link_count
+(it is a TODO in ntfs-3g), so the suite would not catch it.
+No log op sets link_count directly (only a whole-record
+Initialize, or Create/Delete of INDEXED attributes). Instead
+the relocation is staged as a whole-record replacement:
+$MFT re-staging (`ntfs_journal_create_mft_sizes` called again
+after the add, preserving `mft_ext_nstaged` — the pre-add call
+only covered the new file's record 4453, not the extent
+4454/6471), then Deallocate(record 5, undo = snapshot bytes)
++ Initialize(record 5, live bytes), then Initialize(dest,
+live bytes). Order matters: Deallocate first, Initialize
+second (Initialize's LSN is later so it always applies after
+Deallocate on re-replay; the undo pass runs in reverse,
+restoring the snapshot bytes). This handles the FN/SD/ROOT
+moves, the LIST creation, the IA/BITMAP shifts AND the
+link_count (the live bytes carry link=1) in one exact
+operation, and eliminates the delete-offset computation
+(round-93 item (iii)). The existing pairs/sizes records stay
+unchanged and apply at the LIVE IA offset (368) — after the
+Initialize they are idempotent re-applications of values
+already set, since UpdateMappingPairs/SetAttrSizes do not
+verify old values.
+
+Guards: the root mft_no guard is relaxed only when the
+relocation validates as exactly shape A (root value
+unchanged; dest a fresh extent of the base beyond the
+snapshot $MFT:$DATA; dest holds exactly the attributes that
+left the base, bytes identical except the reassigned
+instance; $IA and $BITMAP still in the base; the
+$ATTRIBUTE_LIST consistent with the move). Any validation
+failure aborts (-ENOENT), the safe fallback. The IA offset
+guards are skipped when the relocation is staged — the
+Initialize establishes the live layout, so the live offset is
+correct by construction and the pairs/sizes content checks
+are the ground truth. Snapshot change: the full base-record
+bytes are captured at snapshot time (`snap_split_base_rec`)
+as the Deallocate undo payload.
+
+Correction to round 93: the "54 aborts" figure was the
+cumulative binary-wide counter, never per-test attributed.
+The per-test general-counter delta for reserve-organic is 2
+post-fix (shapes B/C only). Likewise the "4 shape-A aborts
+in reserve-organic" was a cumulative attribution: the probe
+observed 4 shape-A relocation events across the test_alloc
+binary (attrlist tests incl. reserve-organic's fixture), and
+reserve-organic's own per-test root-moved delta is 1 pre-fix
+(negative control) → 0 post-fix. The landing criterion is the
+per-test delta of the new hook
+`ntfs_test_split_aborts_root_moved` (journal.c, declared in
+vfs.h), bracketed in `test_attrlist_reserve_organic` and
+asserted 0. Results (round 94): reserve-organic
+root_moved_delta = 0; binary-wide cumulative root-moved total
+= 0 (all 4 shape-A events staged); reserve-organic general
+delta = 2; test_alloc 740/0 (739 + the new check), full suite
+green via pre-push. Negative control: forcing the root guard
+to abort (pre-fix behaviour) fails the new check
+(root_moved_delta = 1), as expected.
+G40b (IA segment append/shrink) and G40c (non-resident $IA
+$BITMAP) remain open for their own rounds.

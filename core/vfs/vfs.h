@@ -139,6 +139,25 @@ extern void (*ntfs_test_lock_hook)(const char *site);
 extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 		unsigned int allocated_size, unsigned int value_length);
 
+/*
+ * Split-staging guard-abort counter (round 92, G49). Incremented
+ * whenever stage_index_split refuses to describe a split
+ * (-ENOENT); the G32 and F28 tests bracket it and assert no guard
+ * aborted during their creates. Test-only, no behaviour change.
+ * Defined in journal.c.
+ */
+extern unsigned long ntfs_test_split_aborts;
+
+/*
+ * Root-moved split-abort counter (round 94, G40a): incremented
+ * when stage_index_split refuses a split because the $INDEX_ROOT
+ * moved mid-transaction and the relocation could not be staged.
+ * The reserve-organic test brackets it and asserts the delta is
+ * 0 (shape A stages, not aborts). Test-only, no behaviour change.
+ * Defined in journal.c.
+ */
+extern unsigned long ntfs_test_split_aborts_root_moved;
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

@@ -79,6 +79,12 @@
 #include "glue.h"		/* struct ntfs_volume_handle, and ntfscore.h */
 #include "ntfsport/bdev.h"
 
+/* Root-moved split-abort counter (round 94, G40a; defined in
+ * journal.c, declared in vfs.h): incremented when stage_index_split
+ * refuses a split because the $INDEX_ROOT moved mid-transaction and
+ * the relocation could not be staged. */
+extern unsigned long ntfs_test_split_aborts_root_moved;
+
 static int failures, checks;
 #define CHECK(cond) do {						\
 	checks++;							\
@@ -2810,6 +2816,12 @@ static void test_attrlist_reserve_organic(void)
 	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
 	int64_t alloc;
 	int err, runs;
+	/* Round 94, G40a: per-test delta of the root-moved abort
+	 * counter. Shape A (the $INDEX_ROOT relocating
+	 * mid-transaction) must stage, not abort — the delta over
+	 * this test is 0. Shapes B/C still abort and are counted by
+	 * the general ntfs_test_split_aborts counter, not here. */
+	unsigned long root_moved_before = ntfs_test_split_aborts_root_moved;
 
 	if (build_organic_reserve_fixture() != 0) {
 		CHECK_MSG(false, "reserve-organic fixture build failed");
@@ -2859,6 +2871,10 @@ out_umount:
 	umount_vol(dev, vol);
 	check_image("reserve-organic");
 out:
+	/* Round 94, G40a: shape A must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_root_moved == root_moved_before,
+		  "root-moved split aborts %lu, want 0 (shape A must stage)",
+		  ntfs_test_split_aborts_root_moved - root_moved_before);
 	drop_image();
 	printf("test_attrlist_reserve_organic\n");
 }
