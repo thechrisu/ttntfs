@@ -930,7 +930,8 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			s->ea_lsn = r->lsn;
 		}
 	}
-	if (r->redo_op == LOP_UpdateFileNameRoot && r->redo &&
+	if ((r->redo_op == LOP_UpdateFileNameRoot ||
+	     r->redo_op == LOP_UpdateFileNameAllocation) && r->redo &&
 	    r->redo_len == FN_DUP_SIZE && r->undo &&
 	    r->undo_len == FN_DUP_SIZE) {
 		const uint8_t *pr = r->redo, *pu = r->undo;
@@ -8643,22 +8644,26 @@ static void test_setattr_size_joins(void)
 
 /* ---- 17. a setattr on a root file proceeds unjournaled ------------------ */
 
-static void test_setattr_in_root_unjournaled(void)
+static void test_setattr_in_root_journaled(void)
 {
-	char orig[1024], snap[1024];
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *f = NULL;
 	struct rec_seen s;
-	struct ntfs_attr at;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
 	struct ntfs_attr sa;
+	uint64_t ino = 0;
 	int err, i;
 
-	printf("test_setattr_in_root_unjournaled\n");
+	printf("test_setattr_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "sruorig");
 	scratch_path(snap, sizeof(snap), "srusnap");
+	scratch_path(snap1, sizeof(snap1), "srusnap1");
+	scratch_path(snap2, sizeof(snap2), "srusnap2");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_setattr_in_root_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_setattr_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -8674,13 +8679,16 @@ static void test_setattr_in_root_unjournaled(void)
 	/* Round 53: the create in root now journals (its entry lands
 	 * in the root's $INDEX_ALLOCATION block, staged as
 	 * AddIndexEntryAllocation), so the walk holds the create's
-	 * 19 transaction records plus the sync's four
+	 * 21 transaction records plus the sync's five
 	 * DeleteDirtyClusters records before the setattr — the same
 	 * baseline the root-create test pins. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err)
 		goto out;
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	CHECK_EQ(old.mode, 0100644u);
+	ino = ntfs_inode_number(f);
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	CHECK_EQ(copy_file(orig, snap), 0);
 	CHECK_EQ(walk_log(snap, &s), 0);
@@ -8722,10 +8730,10 @@ static void test_setattr_in_root_unjournaled(void)
 		}
 	}
 
-	/* chmod + utimens on the root file: the $FILE_NAME stage cannot
-	 * find the entry in the root's $INDEX_ROOT (it is in
-	 * $INDEX_ALLOCATION), so the transaction aborts and the op
-	 * proceeds unjournaled — it must succeed, not fail -ENOENT. */
+	/* chmod + utimens on the root file: round 98 (G34) — the
+	 * $FILE_NAME stage now finds the entry in the root's
+	 * $INDEX_ALLOCATION block and stages UpdateFileNameAllocation,
+	 * so the transaction commits instead of aborting unjournaled. */
 	memset(&sa, 0, sizeof(sa));
 	sa.mode = 0100444;
 	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
@@ -8743,14 +8751,77 @@ static void test_setattr_in_root_unjournaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Still only the create's transaction records plus the
-	 * create's sync's five DeleteDirtyClusters records. Round 58:
-	 * the setattr's aborted transaction used to stage a
-	 * dirty-page entry the second sync then notified away as a
-	 * sixth DeleteDirtyClusters record; the abort now drops the
-	 * entry, so no sixth record appears. */
+	/* The create's 26 records plus the setattr's 8: two opens
+	 * ($MFT:$DATA and the root's $INDEX_ALLOCATION, which the
+	 * $FILE_NAME stage opens), the $SI 36-byte record, the $EA
+	 * $LXMOD record, the parent's $FILE_NAME
+	 * (UpdateFileNameAllocation, round 98), Commit, Forget, and
+	 * the sync's one DeleteDirtyClusters record. No dumps — the
+	 * setattr's commit does not checkpoint at the 128 default. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 26);
+	CHECK_EQ(s.n, 34);
+	if (s.n == 34) {
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x90u);
+		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[28], 0x18u);
+		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[29], 0x18u);
+		CHECK_EQ(s.redo_op[30], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[30], 0x90u);
+		CHECK_EQ(s.target_vcn[30], 0u);
+		CHECK_EQ(s.redo_op[31], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[32], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[33], 0u);
+		/* The $SI record (the 36-byte one, at [28]) names the
+		 * new mtime/atime and the READONLY flag, and undoes to
+		 * the create's times and flags. crtime and ctime are
+		 * untouched by this call, so redo and undo agree. */
+		CHECK_EQ(s.si_redo_mtime, ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.si_undo_mtime, ntfs_time(old.mtime.sec, old.mtime.nsec));
+		/* atime is not touched by this call (MODE | MTIME
+		 * only), so redo and undo agree on the create's atime. */
+		CHECK_EQ(s.si_redo_atime, ntfs_time(old.atime.sec, old.atime.nsec));
+		CHECK_EQ(s.si_undo_atime, ntfs_time(old.atime.sec, old.atime.nsec));
+		CHECK_EQ(s.si_redo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_undo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_redo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.si_undo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
+		CHECK_EQ(s.si_undo_flags, old.file_attributes);
+		CHECK_EQ(s.si_lsn, s.lsn[28]);
+		/* The $EA record (at [29]) carries the new $LXMOD. */
+		CHECK_EQ(s.ea_lxmod_redo, 0100444u);
+		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
+		CHECK_EQ(s.ea_lsn, s.lsn[29]);
+		/* The $FILE_NAME record (at [30]) carries the READONLY
+		 * flag and the utimens, and undoes to the create's
+		 * flags and times; the sizes do not move (the file is
+		 * empty). */
+		CHECK_EQ(s.fn_redo_flags_idx[30], old.file_attributes | 0x1u);
+		CHECK_EQ(s.fn_undo_flags_idx[30], old.file_attributes);
+		CHECK_EQ(s.fn_redo_data, 0u);
+		CHECK_EQ(s.fn_undo_data, 0u);
+		CHECK_EQ(s.fn_redo_mtime_idx[30], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[30],
+			 ntfs_time(old.mtime.sec, old.mtime.nsec));
+		CHECK_EQ(s.fn_redo_atime_idx[30],
+			 ntfs_time(old.atime.sec, old.atime.nsec));
+		CHECK_EQ(s.fn_undo_atime_idx[30],
+			 ntfs_time(old.atime.sec, old.atime.nsec));
+		CHECK_EQ(s.fn_redo_crtime_idx[30],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[30],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_redo_ctime_idx[30],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fn_undo_ctime_idx[30],
+			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fnupd_lsn, s.lsn[30]);
+	}
 	if (s.n == 26) {
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -8788,16 +8859,44 @@ static void test_setattr_in_root_unjournaled(void)
 		}
 	}
 
+	/* Replay copy 1: the $FILE_NAME record redoes — the live path
+	 * never stamps an index block's LSN (round 98: the redo is a
+	 * fixed-byte write, so re-applying it is a no-op), while the
+	 * $SI/$EA records skip on the commit-stamped MR_LSN. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+
 	/* The op still landed: mode and mtime are the new ones after a
 	 * remount, and the volume is clean. */
-	CHECK_EQ(attr_after_mount(snap, NULL, "r.txt", &at), 0);
+	CHECK_EQ(attr_after_mount(snap1, NULL, "r.txt", &at), 0);
 	CHECK_EQ(at.mode, 0100444u);
 	CHECK_EQ(at.mtime.sec, 1577934245LL);
 	CHECK_EQ(at.mtime.nsec, 0);
-	CHECK_EQ(run_ntfsck_clean(snap), 0);
+	CHECK_EQ(at.file_attributes, old.file_attributes | 0x1u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes — the first replay
+	 * wrote the block's IB_LSN, so the record skips now. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
 
 	unlink(orig);
 	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
 	return;
 
 out:
@@ -8807,6 +8906,212 @@ out:
 	ntfs_bdev_close(dev);
 	unlink(orig);
 	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+/* ---- 18b. a truncate of a root file stages UpdateFileNameAllocation
+ * (round 98, G34) ------------------------------------------------------ */
+
+static void test_truncate_in_root_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t size = 0;
+	u8 *buf = NULL;
+	int err, i;
+
+	printf("test_truncate_in_root_journaled\n");
+	scratch_path(orig, sizeof(orig), "triorig");
+	scratch_path(snap, sizeof(snap), "trisnap");
+	scratch_path(snap1, sizeof(snap1), "trisnap1");
+	scratch_path(snap2, sizeof(snap2), "trisnap2");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_truncate_in_root_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* A file in the volume root: its entry lands in the root's
+	 * $INDEX_ALLOCATION block. Write 256 KiB first so the file
+	 * is non-resident (the shrink/extend below then takes the
+	 * journaled truncate shape of test_truncate_extend_journaled;
+	 * extending an EMPTY resident file stages nothing at all —
+	 * round 98 measured s.n stuck at 26 with the size landing
+	 * only via writeback — a separate crash-window gap, filed
+	 * for triage, not G34). Pre-fix, the shrink/extend aborted
+	 * unjournaled here (round 71's note); round 98 stages
+	 * UpdateFileNameAllocation for the entry. */
+	err = ntfs_create(root, "r.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	buf = malloc(256 * 1024);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memset(buf, 'z', 256 * 1024);
+	if (ntfs_write(f, buf, 256 * 1024, 0) != 256 * 1024)
+		err = -EIO;
+	free(buf);
+	buf = NULL;
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+	CHECK_EQ(walk_log(snap, &s), 0);
+	/* The create's 26 records (the 256 KiB write stages nothing
+	 * new — its data goes through the page cache and the sync's
+	 * DeleteDirtyClusters close the create's transaction). */
+	CHECK_EQ(s.n, 26);
+	unlink(snap);
+
+	/* Shrink to 64 KiB, then extend back to 256 KiB. */
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_truncate(f, 256 * 1024);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	/* The create's 26 + the shrink's 11 + the extend's 10 +
+	 * the final sync's 2 DeleteDirtyClusters = 49. */
+	CHECK_EQ(s.n, 49);
+	if (s.n == 49) {
+		/* The shrink's 11 ([26..36]): three opens, the
+		 * cluster-free, the pairs + sizes, the truncate's
+		 * $FILE_NAME record, the $SI, the setattr's
+		 * $FILE_NAME record, Commit, Forget. Both $FILE_NAME
+		 * records are UpdateFileNameAllocation (0x14) — the
+		 * entry lives in the root's $INDEX_ALLOCATION block,
+		 * which is the G34 shape. */
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x68u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x18u);
+		CHECK_EQ(s.redo_op[28], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[28], 0x90u);
+		CHECK_EQ(s.redo_op[29], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[29], 0x68u);
+		CHECK_EQ(s.redo_op[30], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[31], 0x18u);
+		CHECK_EQ(s.redo_op[32], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[32], 0x90u);
+		CHECK_EQ(s.target_vcn[32], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[32], 0x0u);
+		CHECK_EQ(s.fn_undo_flags_idx[32], 0x0u);
+		CHECK_EQ(s.redo_op[33], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[33], 0x18u);
+		CHECK_EQ(s.target_vcn[33], 6u);
+		CHECK_EQ(s.redo_op[34], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[34], 0x90u);
+		CHECK_EQ(s.target_vcn[34], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[34], 0x0u);
+		CHECK_EQ(s.fn_undo_flags_idx[34], 0x0u);
+		CHECK_EQ(s.redo_op[35], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[36], LOP_ForgetTransaction);
+		/* The extend's 10 ([37..46]): two opens, the pairs
+		 * + sizes (the expand takes the hole path, so the
+		 * file flips sparse — the $SI record at [41] carries
+		 * that), the truncate's $FILE_NAME record with the
+		 * SPARSE flag in the redo, the setattr's $SI and
+		 * $FILE_NAME records, Commit, Forget. */
+		CHECK_EQ(s.redo_op[37], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[37], 0x18u);
+		CHECK_EQ(s.redo_op[38], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[38], 0x90u);
+		CHECK_EQ(s.redo_op[39], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[39], 0x18u);
+		CHECK_EQ(s.target_vcn[39], 6u);
+		CHECK_EQ(s.redo_op[40], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[40], 0x18u);
+		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[41], 0x18u);
+		CHECK_EQ(s.target_vcn[41], 6u);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[42], 0x90u);
+		CHECK_EQ(s.target_vcn[42], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[42], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[42], 0x0u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[43], 0x18u);
+		CHECK_EQ(s.target_vcn[43], 6u);
+		CHECK_EQ(s.redo_op[44], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[44], 0x90u);
+		CHECK_EQ(s.target_vcn[44], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[44], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[44], 0x0u);
+		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		/* The walker's $FILE_NAME data fields hold the last
+		 * such record ([44], the extend's setattr record):
+		 * redo 256 KiB, undo 64 KiB. */
+		CHECK_EQ(s.fn_redo_data, 256u * 1024u);
+		CHECK_EQ(s.fn_undo_data, 64u * 1024u);
+	}
+
+	/* Replay: the file comes back at 256 KiB and ntfsck is
+	 * clean — the index entry's dup carries the new sizes, so
+	 * the $FILE_NAME/$DATA size agreement holds after replay.
+	 * A stale dup would fail ntfsck's check here. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(size_after_mount(snap1, NULL, "r.txt", &size), 0);
+	CHECK_EQ(size, 256u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	/* Replay the replayed copy: still clean. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out:
+	if (buf) free(buf);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
 }
 
 /* ---- 19. a small resident xattr journals ------------------------------ */
@@ -14739,7 +15044,8 @@ int main(void)
 	test_setattr_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();
 	test_setattr_size_joins();
-	test_setattr_in_root_unjournaled();
+	test_setattr_in_root_journaled();
+	test_truncate_in_root_journaled();
 	test_xattr_create_journaled();
 	test_xattr_replace_journaled();
 	test_xattr_big_create_journaled();

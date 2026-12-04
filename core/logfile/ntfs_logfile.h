@@ -513,6 +513,15 @@ int ntfs_log_txn_update_filename_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				      uint64_t page_lcn, uint16_t record_off,
 				      uint16_t attr_off, const void *new_dup,
 				      const void *old_dup);
+int ntfs_log_txn_update_filename_allocation(ntfs_log_txn_t *t,
+					    uint32_t mft_attr,
+					    uint64_t target_vcn,
+					    uint16_t cluster_off,
+					    uint64_t page_lcn,
+					    uint16_t record_off,
+					    uint16_t attr_off,
+					    const void *new_dup,
+					    const void *old_dup);
 /* SetBits/ClearBits in a non-resident bitmap. @bit is the ABSOLUTE bit
  * number in the bitmap attribute; the logged offset is relative to the
  * start of the logged range (target_vcn * cluster_size +

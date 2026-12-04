@@ -8673,8 +8673,10 @@ static int stage_bitmap_range(struct ntfs_journal_truncate *t,
  * ntfs_inode_sync_filename takes, and the same lock order (the
  * file's mrec_lock is held by the caller; the parent's is taken
  * nested, NTFS_INODE_MUTEX_PARENT). When the entry lives in an
- * $INDEX_ALLOCATION block, or the parent cannot be reached, this
- * returns -ENOENT and the whole transaction aborts to unjournaled.
+ * $INDEX_ALLOCATION block, round 98 (G34) finds it with the index
+ * B-tree walk instead and stages UpdateFileNameAllocation against
+ * the block; when the parent cannot be reached, this returns
+ * -ENOENT and the whole transaction aborts to unjournaled.
  * The record is staged only when the duplicated bytes actually
  * change. Sets *staged_out when a record is staged.
  *
@@ -8728,6 +8730,13 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 	u32 old_flags, new_flags;
 	__le64 v64;
 	__le32 v32;
+	/* $INDEX_ALLOCATION fallback (round 98, G34): the B-tree
+	 * context, the entry's block vcn and the writer's attribute
+	 * id, when the entry lives in an IA block, not the root. */
+	struct ntfs_index_context *icx = NULL;
+	u64 block_vcn = 0;
+	u32 attr_id = 0;
+	bool in_alloc = false;
 	int err;
 
 	/* The duplicated fields live at FN_DUP_OFFSET in the $FILE_NAME
@@ -8764,8 +8773,55 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 	}
 	err = find_index_entry_by_key(dir_mrec, fn, fn_len, &attr_off,
 				       &entry_off, &len, &e);
-	if (err)
+	if (err == -ENOENT) {
+		/* Round 98 (G34): the entry is not in the root — it
+		 * lives in an $INDEX_ALLOCATION block. Find it with the
+		 * index B-tree walk, the exact pattern
+		 * stage_index_entry_allocation uses, including its
+		 * collation pre-check: a name the filename collation
+		 * rejects would make ntfs_index_lookup call ntfs_error,
+		 * which remounts the volume read-only — skip the
+		 * staging for it (the transaction aborts unjournaled,
+		 * as before) instead of taking the whole volume
+		 * read-only. The walk reads IA blocks through the page
+		 * cache with the parent's mrec_lock held, as the create
+		 * path and dir.c lookups already do. If the walk finds
+		 * the entry in the root after all, that is the
+		 * root-relocated-to-an-extent-record shape: the Root
+		 * record addresses the base record's page, so it cannot
+		 * describe an entry in an extent record — abort, as
+		 * today (G32/G47 territory, not this round). */
+		if (ntfs_collate(vol, COLLATION_FILE_NAME,
+				  fn, fn_len, fn, fn_len) == -EINVAL) {
+			err = -ENOENT;
+			goto out_unmap;
+		}
+		icx = ntfs_index_ctx_get(index_ni, I30, 4);
+		if (!icx) {
+			err = -ENOMEM;
+			goto out_unmap;
+		}
+		err = ntfs_index_lookup(fn, fn_len, icx);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			icx = NULL;
+			goto out_unmap;
+		}
+		if (icx->is_in_root || !icx->ib || !icx->ia_ni) {
+			ntfs_index_ctx_put(icx);
+			icx = NULL;
+			err = -ENOENT;
+			goto out_unmap;
+		}
+		e = icx->entry;
+		entry_off = (u16)((const u8 *)icx->entry -
+				  (const u8 *)icx->ib);
+		block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+		in_alloc = true;
+		err = 0;
+	} else if (err) {
 		goto out_unmap;
+	}
 	/* The entry's dup bytes carry the ea/reparse byte; the
 	 * sizes/flags come from the caller, and the times come
 	 * from the caller's snapshots when it supplies them (round
@@ -8806,15 +8862,51 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 		err = 0;
 		goto out_unmap;	/* nothing changed, no record needed */
 	}
-	err = mft_coords(vol, parent, &vcn, &cluster_off, &page_lcn);
-	if (!err)
-		err = ntfs_log_txn_update_filename_root(
-			t, vol->log_mft_data_attr,
-			vcn, cluster_off, page_lcn,
-			attr_off, entry_off, new_dup, old_dup);
+	if (in_alloc) {
+		/* The entry lives in an IA block: stage
+		 * UpdateFileNameAllocation against the block, opening
+		 * the directory's $INDEX_ALLOCATION in the writer and
+		 * setting its bytes-per-index first — without the
+		 * setter the replay reads only dlen bytes and refuses
+		 * ("cannot re-protect index block"), as in the spill
+		 * path. No IB LSN stamp: the redo is a fixed-byte write
+		 * at a fixed offset, so re-applying it is a no-op, and
+		 * the undo always applies — unlike Add, which
+		 * duplicates the entry on re-application. */
+		err = attr_coords(vol, icx->ia_ni,
+				  block_vcn * (u64)icx->block_size,
+				  &vcn, &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_writer_open_attr(vol->log_writer,
+							AT_INDEX_ALLOCATION,
+							parent,
+							le16_to_cpu(dir_mrec->sequence_number),
+							I30, 4, &attr_id);
+		if (!err)
+			err = ntfs_log_writer_set_bytes_per_index(
+				vol->log_writer, attr_id,
+				(u32)icx->block_size);
+		if (!err)
+			err = ntfs_log_txn_update_filename_allocation(
+				t, attr_id,
+				vcn, cluster_off, page_lcn,
+				0, entry_off, new_dup, old_dup);
+	} else {
+		err = mft_coords(vol, parent, &vcn, &cluster_off,
+				 &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_update_filename_root(
+				t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				attr_off, entry_off, new_dup, old_dup);
+	}
 	if (!err && staged_out)
 		*staged_out = true;
 out_unmap:
+	if (icx) {
+		ntfs_index_ctx_put(icx);
+		icx = NULL;
+	}
 	unmap_mft_record(index_ni);
 out_unlock:
 	mutex_unlock(&index_ni->mrec_lock);

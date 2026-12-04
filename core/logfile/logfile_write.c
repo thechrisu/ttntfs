@@ -2015,6 +2015,41 @@ int ntfs_log_txn_update_filename_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 }
 
 /*
+ * UpdateFileNameAllocation: the duplicated $FILE_NAME values (FN_DUP_SIZE
+ * bytes at FN_DUP_OFFSET into the index entry's key, at @attr_off in the
+ * index block at @target_vcn in the $INDEX_ALLOCATION attribute @mft_attr)
+ * take @new_dup on redo and @old_dup on undo. The mirror of
+ * UpdateFileNameRoot for an entry that lives in an $INDEX_ALLOCATION
+ * block (round 98, G34): the replay already applies this op (redo and
+ * undo) through the attr-op path, the writer is what was missing — without
+ * it every setattr/truncate on a file in a full directory aborted its
+ * transaction unjournaled. @record_off is the block's offset in the read
+ * buffer (0: the block starts the buffer), as for AddIndexEntryAllocation.
+ * No IB LSN stamp is needed: the redo is a fixed-byte write at a fixed
+ * offset, so re-applying it is a no-op, and the undo always applies
+ * (undo actions carry lsn 0, so the LSN skip never fires) — unlike Add,
+ * which duplicates the entry on re-application.
+ */
+int ntfs_log_txn_update_filename_allocation(ntfs_log_txn_t *t,
+					    uint32_t mft_attr,
+					    uint64_t target_vcn,
+					    uint16_t cluster_off,
+					    uint64_t page_lcn,
+					    uint16_t record_off,
+					    uint16_t attr_off,
+					    const void *new_dup,
+					    const void *old_dup)
+{
+	if (!new_dup || !old_dup)
+		return -EINVAL;
+	return txn_add(t, LOP_UpdateFileNameAllocation,
+		       LOP_UpdateFileNameAllocation,
+		       mft_attr, 1, record_off, attr_off, cluster_off,
+		       target_vcn, &page_lcn, new_dup, FN_DUP_SIZE, old_dup,
+		       FN_DUP_SIZE);
+}
+
+/*
  * SetBits/ClearBits in a non-resident bitmap. @bit is the ABSOLUTE bit
  * number in the bitmap attribute (a cluster number for $Bitmap, a
  * record number for $MFT:$BITMAP). The logged offset is relative to
