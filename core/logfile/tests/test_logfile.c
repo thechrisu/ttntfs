@@ -3476,6 +3476,66 @@ static void test_journal_create_commit(void)
 }
 
 
+/* Round 87 (G32): SetBits with cluster_off != 0.
+ * ntfs_log_txn_set_bitmap used to store the ABSOLUTE bit in the redo
+ * payload, but the replay applies it buffer-relative — from the start
+ * of the logged range, vbo = target_vcn * cluster_size +
+ * cluster_off * 512. A bit whose byte sits past the first sector of
+ * its cluster (cluster_off != 0) landed cluster_off * 512 bytes too
+ * far into the attribute, into the slack past the bitmap data. Here
+ * bit 9000 (byte 1125, sector 2, cluster_off 2) must set byte 1125
+ * of the $MFT:$BITMAP cluster; the old writer set byte 2149 instead
+ * (1024 + 1125). The negative control (absolute bit) fails exactly
+ * that: byte 1125 stays 0 and byte 2149 becomes 0x01. */
+static void test_setbits_cluster_off(void)
+{
+	uint8_t *buf = malloc(LSIZE);
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	ntfs_log_txn_t *t;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint64_t first_lsn;
+	int i;
+
+	printf("test_setbits_cluster_off\n");
+	m.buf = buf;
+	CHECK_EQ(journal_setup(&m, &io, &log, &w), 0);
+	CHECK_EQ(ntfs_log_txn_begin(w, &t), 0);
+	/* Bit 9000: byte 1125, bit 0 — sector 2 of the cluster, so
+	 * cluster_off 2. */
+	CHECK_EQ(ntfs_log_txn_set_bitmap(t, 0x40, 0, 2, MFTBMP_LCN,
+					  9000, 1, true), 0);
+	CHECK_EQ(ntfs_log_txn_commit(t, &first_lsn, NULL), 0);
+	(void)first_lsn;
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+
+	vol_init(&v);
+	vol_apply(&v, &ap);
+	CHECK_EQ(ntfs_logfile_replay(log = open_log(&m, &io), &ap, false,
+				     &res), 0);
+	CHECK_EQ(res.records_redone, 1);
+	CHECK_EQ(res.clusters_written, 1);
+	CHECK(!res.needs_chkdsk);
+	ntfs_logfile_close(log);
+
+	/* Bit 9000 set (byte 1125, bit 0), nothing else. In
+	 * particular byte 2149 — where the absolute bit landed
+	 * before the fix — is clear. */
+	CHECK_EQ(v.disk[MFTBMP_LCN * VCS + 1125], 0x01);
+	for (i = 0; i < (int)VCS; i++) {
+		if (i == 1125)
+			continue;
+		CHECK_EQ(v.disk[MFTBMP_LCN * VCS + i], 0);
+	}
+	free(v.disk);
+	free(buf);
+}
+
 /* Walk counter for the periodic-checkpoint test: the 64-slot rec_seen
  * collector is too small for five creates, and this test counts
  * checkpoints, not individual records. first_op is the redo op of the
@@ -5393,6 +5453,7 @@ int main(void)
 	test_writer_wrap_readback();
 	test_writer_clean_close();
 	test_journal_create_commit();
+	test_setbits_cluster_off();
 	test_writer_periodic_checkpoint();
 	test_checkpoint_policy_amplification();
 	test_writer_delete_dirty_clusters();

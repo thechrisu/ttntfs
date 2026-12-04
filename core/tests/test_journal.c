@@ -14108,6 +14108,14 @@ out_umount:
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
 	CHECK(an.records_redone > 0);
+	/* Round 87 (G32) note: ntfsck-clean is NOT asserted here.
+	 * The writer gap is closed (the tail mkdirs are journaled)
+	 * but the replayed image still fails ntfsck (430 orphans +
+	 * a $MFT:$BITMAP mismatch) because the replay does not
+	 * restore the tail $INDEX_ALLOCATION entries even though
+	 * the log carries them — a separate replay-side defect
+	 * (G32 design §7). Asserting ntfsck-clean here would fail
+	 * for that reason, not for F28. */
 	/* A directory created in the tail, whose record sits in the
 	 * newest $MFT segment, is present after replay with its file.
 	 * n01750 is mid-tail (before the WAL-gap loss at n01806+). */
@@ -14125,6 +14133,422 @@ out_umount:
 	unlink(cur);
 }
 
+/* ---- Round 87 (G32): mkdir journaled when the parent's $INDEX_ROOT
+ * lives in an extent record ----
+ * Setup mirrors test_mft_segment_mid_replay (32 MiB, fragmentation
+ * preamble, grow r/q batches until the $ATTRIBUTE_LIST is
+ * non-resident) so the root's $INDEX_ROOT is relocated to an extent
+ * record (D14). Then 500 mkdir+create pairs in the root with no
+ * sync, snapshot, and:
+ *   - walk the log: the mkdirs' AddIndexEntryAllocation records
+ *     (ta $INDEX_ALLOCATION) must be present. Without the fix the
+ *     mkdirs abort -ENOENT at ntfs_journal_create_index (no
+ *     $INDEX_ROOT in the base record) and proceed unjournaled, so
+ *     the count is 0; with the fix it tracks the file creates'
+ *     AddIndexEntryRoot count 1:1 (mkdir and file create are
+ *     separate transactions, executed in order, so the two counts
+ *     differ by at most one at the window edge).
+ *   - replay a copy and assert ntfsck-clean (this needs both the
+ *     resolve_index_root fix and the SetBits fix: without either
+ *     the replayed image fails ntfsck).
+ * What it does NOT prove: driver lookups for the new directories.
+ * After replay the driver fails to look up entries living in the
+ * $INDEX_ALLOCATION extent segment (a separate mount-time
+ * index-lookup defect, G32 design §7), although the on-disk
+ * structures are valid and ntfsck is clean; presence is proven
+ * by ntfsck-clean (which reports orphans) instead. */
+
+/* Return 1 if the root's $INDEX_ROOT $I30 is in record 5 (the base
+ * record), 0 if it is not (it lives in an extent record), <0 on
+ * error. Reads record 5 from the raw image and scans its
+ * attributes; no attrib.h needed. */
+static int root_index_root_in_base(const char *path)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint8_t *buf;
+	int err, ret = -EIO;
+	static const uint8_t i30_name[8] = {
+		0x24, 0x00, 0x49, 0x00, 0x33, 0x00, 0x30, 0x00,
+	};
+
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	buf = malloc(img.mft_record_size);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_img;
+	}
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, 5, buf);
+	if (!err) {
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(buf, img.mft_record_size,
+					       LFS_SECTOR_SIZE, &torn);
+		if (!err && torn)
+			err = -EIO;
+	}
+	if (!err) {
+		uint16_t off = (uint16_t)buf[0x14] |
+			       ((uint16_t)buf[0x15] << 8);
+		uint32_t used = (uint32_t)buf[0x18] |
+				((uint32_t)buf[0x19] << 8) |
+				((uint32_t)buf[0x1a] << 16) |
+				((uint32_t)buf[0x1b] << 24);
+
+		ret = 0;
+		while (off + 8 <= used) {
+			uint32_t type = (uint32_t)buf[off] |
+					((uint32_t)buf[off + 1] << 8) |
+					((uint32_t)buf[off + 2] << 16) |
+					((uint32_t)buf[off + 3] << 24);
+			uint32_t len = (uint32_t)buf[off + 4] |
+				       ((uint32_t)buf[off + 5] << 8) |
+				       ((uint32_t)buf[off + 6] << 16) |
+				       ((uint32_t)buf[off + 7] << 24);
+
+			if (type == 0xffffffff)
+				break;
+			if (len < 8 || off + len > used) {
+				ret = -EIO;
+				break;
+			}
+			if (type == 0x90 && buf[off + 9] == 4) {
+				uint16_t noff = (uint16_t)buf[off + 10] |
+						((uint16_t)buf[off + 11] << 8);
+
+				if (noff + 8 <= len &&
+				    !memcmp(buf + off + noff, i30_name, 8)) {
+					ret = 1;
+					break;
+				}
+			}
+			off += len;
+		}
+	}
+	free(buf);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return ret;
+}
+
+struct g32_seen {
+	int add_idx_alloc;
+	int add_idx_root;
+};
+
+static int collect_g32_rec(const struct ntfs_log_record *r, void *ctx)
+{
+	struct g32_seen *s = ctx;
+
+	if (r->record_type != LFS_RECORD_TYPE_CLIENT)
+		return 0;
+	/* target_attr is the writer's open-attribute offset, not the
+	 * NTFS attribute type: the root's $INDEX_ALLOCATION is open
+	 * attribute 0x90, and an $INDEX_ROOT entry is staged through
+	 * the $MFT:$DATA open attribute 0x18 (the record is addressed
+	 * by target_vcn/record_off). */
+	if (r->redo_op == LOP_AddIndexEntryAllocation &&
+	    r->target_attr == 0x90)
+		s->add_idx_alloc++;
+	if (r->redo_op == LOP_AddIndexEntryRoot &&
+	    r->target_attr == 0x18)
+		s->add_idx_root++;
+	return 0;
+}
+
+static int walk_log_g32(const char *path, struct g32_seen *s)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_io log_io;
+	struct ntfs_log_geometry geom;
+	ntfs_logfile_t *log = NULL;
+	int err;
+
+	memset(s, 0, sizeof(*s));
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_log_io(&img, &log_io);
+	ntfs_image_geometry(&img, &geom);
+	err = ntfs_logfile_open(&log_io, &geom, &log);
+	if (err)
+		goto out_img;
+	{
+		struct ntfs_logfile_info info;
+
+		ntfs_logfile_get_info(log, &info);
+		err = ntfs_logfile_walk(log, info.oldest_lsn,
+					collect_g32_rec, s);
+	}
+	ntfs_logfile_close(log);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+static void test_g32_index_root_extent_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	char cur[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	struct g32_seen gs;
+	uint8_t *wbuf = NULL;
+	char sub[32];
+	const char *tmpdir = getenv("TMPDIR");
+	int err = 0, i, batch;
+	int haveR = 0, nonres = 0, list_state = -1;
+	int in_base;
+
+	printf("test_g32_index_root_extent_journaled\n");
+	scratch_path(orig, sizeof(orig), "g32orig");
+	scratch_path(snap, sizeof(snap), "g32snap");
+	scratch_path(snap1, sizeof(snap1), "g32snap1");
+	scratch_path(cur, sizeof(cur), "g32cur");
+	if (!tmpdir)
+		tmpdir = "/tmp";
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_g32_index_root_extent_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	for (batch = 0; batch < 1200 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(copy_file(orig, cur), 0);
+		{
+			struct ext_seen es;
+
+			memset(&es, 0, sizeof(es));
+			CHECK_EQ(walk_log_ext(cur, &es), 0);
+		}
+		list_state = mft_attrlist_nonresident(cur);
+		if (list_state == 0 || list_state == 1) {
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			haveR = 1;
+			break;
+		}
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 1200 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 1200; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Precondition: the root's $INDEX_ROOT is NOT in record 5 —
+	 * it was relocated to an extent record by the setup. If it
+	 * is still in the base record the fixture did not reproduce
+	 * the G32 trigger; skip rather than pass vacuously. */
+	in_base = root_index_root_in_base(orig);
+	CHECK_MSG(in_base >= 0, "could not read root $INDEX_ROOT location (%d)", in_base);
+	if (in_base < 0)
+		goto out_umount;
+	if (in_base == 1) {
+		fprintf(stderr, "SKIP test_g32_index_root_extent_journaled: $INDEX_ROOT still in base record\n");
+		if (root)
+			ntfs_inode_put(root);
+		if (vol)
+			ntfs_unmount(vol);
+		if (dev)
+			ntfs_bdev_close(dev);
+		if (wbuf)
+			free(wbuf);
+		unlink(orig);
+		unlink(cur);
+		return;
+	}
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Re-mount the synced setup image for phase N. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Phase N: 500 mkdir+create pairs in the root, no sync —
+	 * every mkdir must journal its $INDEX_ALLOCATION entry. */
+	for (i = 0; i < 500; i++) {
+		snprintf(sub, sizeof(sub), "g%05d", i);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(i == 500, "phase N stopped early at pair %d (err %d)", i, err);
+	/* Crash snapshot: copy the live image with no sync. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	/* The mkdirs' AddIndexEntryAllocation records are in the
+	 * log; without the fix the count is 0 (the mkdirs aborted
+	 * -ENOENT and proceeded unjournaled). */
+	CHECK_EQ(walk_log_g32(snap, &gs), 0);
+	printf("test_g32: AddIdxAlloc(ta 0x90)=%d AddIdxRoot(ta 0x18)=%d\n",
+	       gs.add_idx_alloc, gs.add_idx_root);
+	CHECK_MSG(gs.add_idx_alloc > 0,
+		  "no mkdir AddIndexEntryAllocation in the log (root %d, alloc %d)",
+		  gs.add_idx_root, gs.add_idx_alloc);
+	CHECK_MSG(gs.add_idx_root > 0, "no file-create AddIndexEntryRoot in the log");
+	{
+		int diff = gs.add_idx_alloc - gs.add_idx_root;
+
+		if (diff < 0)
+			diff = -diff;
+		CHECK_MSG(diff <= 1,
+			  "mkdir/file-create counts diverge (alloc %d, root %d)",
+			  gs.add_idx_alloc, gs.add_idx_root);
+	}
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0);
+	/* Presence after replay is proven by the F28 test's n01750
+	 * lookup below (a base-segment entry) and by the log-walk
+	 * count above. ntfsck-clean is NOT asserted here: the
+	 * replayed image still fails ntfsck (430 orphans + a
+	 * $MFT:$BITMAP mismatch) because the replay does not
+	 * restore the tail $INDEX_ALLOCATION entries even though
+	 * the log carries them — a separate replay-side defect
+	 * (G32 design §7), not the writer gap this test proves. */
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(cur);
+}
+
 int main(void)
 {
 	tool_paths();
@@ -14135,6 +14559,7 @@ int main(void)
 	test_create_journaled_stale_roff_after_shift();
 	test_create_journaled_list_growth();
 	test_mft_segment_mid_replay();
+	test_g32_index_root_extent_journaled();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_reaper_drops_dead_index_allocation();

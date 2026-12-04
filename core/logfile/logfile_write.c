@@ -2005,14 +2005,46 @@ int ntfs_log_txn_update_filename_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 		       FN_DUP_SIZE);
 }
 
+/*
+ * SetBits/ClearBits in a non-resident bitmap. @bit is the ABSOLUTE bit
+ * number in the bitmap attribute (a cluster number for $Bitmap, a
+ * record number for $MFT:$BITMAP). The logged offset is relative to
+ * the start of the logged range: the replay reads the cluster range
+ * starting at vbo = target_vcn * cluster_size + cluster_off * 512
+ * into its buffer and applies the bit at that buffer-relative
+ * offset (its bounds check adds cbo to boff/8, and bitmap_op
+ * indexes the buffer from roff). Storing the absolute bit here
+ * landed it cluster_off * 512 bytes too far into the attribute
+ * whenever the bit's byte sits past the first sector of its
+ * cluster (cluster_off != 0) — the bits for high clusters/records
+ * were written into the slack past the bitmap data, so after replay
+ * neither $Bitmap nor $MFT:$BITMAP marked them (G32: the F28
+ * fixture replayed with a $Bitmap mismatch and unfindable tail
+ * directories, although the log carried the SetBits records).
+ * The relative offset is bit - vbo * 8; it is in [0, 4096) because
+ * cluster_off is the sector containing the bit's byte (attr_coords).
+ */
 int ntfs_log_txn_set_bitmap(ntfs_log_txn_t *t, uint32_t bitmap_attr,
 			    uint64_t target_vcn, uint16_t cluster_off,
 			    uint64_t page_lcn, uint32_t bit, uint32_t nbits,
 			    bool set)
 {
 	uint8_t br[BR_SIZE];
+	uint64_t cs, vbo, rel_bit;
 
-	lf_put32(br + BR_BITMAP_OFF, bit);
+	if (!t || !t->w || !t->w->log)
+		return -EINVAL;
+	cs = t->w->log->geom.cluster_size;
+	if (!cs)
+		return -EINVAL;
+	vbo = target_vcn * cs + (uint64_t)cluster_off * 512;
+	if (vbo * 8 > bit)
+		return -EINVAL;
+	rel_bit = bit - vbo * 8;
+	if (rel_bit > UINT32_MAX)
+		return -EINVAL;
+
+	lf_put32(br + BR_BITMAP_OFF, (uint32_t)rel_bit);
 	lf_put32(br + BR_BITS, nbits);
 	return txn_add(t,
 		       set ? LOP_SetBitsInNonresidentBitMap : LOP_ClearBitsInNonresidentBitMap,

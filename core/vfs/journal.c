@@ -1360,6 +1360,81 @@ out:
 	return 0;
 }
 
+/*
+ * resolve_index_root - find the parent's $INDEX_ROOT $I30 and the
+ * record holding it (round 87, G32).
+ *
+ * The $INDEX_ROOT usually lives in the parent's base record, but
+ * when that record is full it is relocated to an extent record
+ * (D14 relocation). find_attr() scans one record only, so a create
+ * into such a directory returned -ENOENT here and the transaction
+ * aborted — the create proceeded unjournaled, and a crash left the
+ * index entry (and the $Bitmap bits) in dirty memory with no log
+ * record to restore them. In the F28 fixture the root's
+ * $INDEX_ROOT is in record 4944, and 1998/2000 phase-N mkdirs
+ * aborted on exactly this.
+ *
+ * On success fills *attr_out (the $INDEX_ROOT attr record),
+ * *attr_off_out (its offset in its holding record) and
+ * *mft_no_out (that record's number), and *ctx_out (the search
+ * context holding the extent record mapped, to release with
+ * ntfs_attr_put_search_ctx once the entry copy and the
+ * coordinates are taken; NULL when the attribute is in the base
+ * record and no context was allocated). Returns 0, -ENOENT when
+ * the attribute cannot be described, or -ENOMEM.
+ */
+static int resolve_index_root(struct ntfs_inode *dir_ni,
+			      const struct mft_record *dir_mrec,
+			      const struct attr_record **attr_out,
+			      u16 *attr_off_out, u64 *mft_no_out,
+			      struct ntfs_attr_search_ctx **ctx_out)
+{
+	u16 attr_off = 0;
+	const struct attr_record *a;
+
+	*ctx_out = NULL;
+	a = find_attr(dir_mrec, AT_INDEX_ROOT, I30, 4, &attr_off);
+	if (a && !a->non_resident) {
+		*attr_out = a;
+		*attr_off_out = attr_off;
+		*mft_no_out = dir_ni->mft_no;
+		return 0;
+	}
+	/* Not in the base record: follow the $ATTRIBUTE_LIST to the
+	 * extent record holding it. The search context is created
+	 * over the caller's already-mapped base record, so putting
+	 * it does not unmap dir_mrec (mapped_mrec is false for a
+	 * passed-in record); only the extent record it maps is
+	 * released on put. */
+	{
+		struct ntfs_attr_search_ctx *ctx;
+		int err;
+
+		ctx = ntfs_attr_get_search_ctx(dir_ni,
+					       (struct mft_record *)dir_mrec);
+		if (!ctx)
+			return -ENOMEM;
+		err = ntfs_attr_lookup(AT_INDEX_ROOT, I30, 4,
+				       CASE_SENSITIVE, 0, NULL, 0, ctx);
+		if (err) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		a = ctx->attr;
+		if (!a || a->non_resident) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		*attr_out = a;
+		*attr_off_out = (u16)((const u8 *)a - (const u8 *)ctx->mrec);
+		*mft_no_out = ctx->al_entry ?
+			MREF_LE(ctx->al_entry->mft_reference) :
+			dir_ni->mft_no;
+		*ctx_out = ctx;
+		return 0;
+	}
+}
+
 int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 			      struct ntfs_inode *dir_ni,
 			      const struct mft_record *dir_mrec,
@@ -1375,15 +1450,20 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 	u16 attr_off = 0;
 	u8 *copy;
 	u32 len;
-	u64 vcn, page_lcn;
+	u64 vcn, page_lcn, root_mft_no;
 	u16 cluster_off, entry_off;
+	struct ntfs_attr_search_ctx *ctx = NULL;
 	int err;
 
 	if (!t)
 		return -EINVAL;
-	a = find_attr(dir_mrec, AT_INDEX_ROOT, I30, 4, &attr_off);
-	if (!a || a->non_resident)
-		return -ENOENT;
+	/* Round 87 (G32): the $INDEX_ROOT may live in an extent
+	 * record, not the base record; resolve it through the
+	 * $ATTRIBUTE_LIST instead of failing -ENOENT here. */
+	err = resolve_index_root(dir_ni, dir_mrec, &a, &attr_off,
+				 &root_mft_no, &ctx);
+	if (err)
+		return err;
 	value = (const u8 *)a +
 		le16_to_cpu(a->data.resident.value_offset);
 	ir = (const struct index_root *)value;
@@ -1396,14 +1476,20 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 	entries = (const u8 *)ih + le32_to_cpu(ih->entries_offset);
 	end = (const u8 *)ih + le32_to_cpu(ih->index_length);
 	if (entries < value ||
-	    end > value + le32_to_cpu(a->data.resident.value_length))
+	    end > value + le32_to_cpu(a->data.resident.value_length)) {
+		if (ctx)
+			ntfs_attr_put_search_ctx(ctx);
 		return -EINVAL;
+	}
 	for (e = (const struct index_entry *)entries;
 	     (const u8 *)e + 16 <= end;) {
 		u16 elen = le16_to_cpu(e->length);
 
-		if (elen < 16 || (const u8 *)e + elen > end)
+		if (elen < 16 || (const u8 *)e + elen > end) {
+			if (ctx)
+				ntfs_attr_put_search_ctx(ctx);
 			return -EINVAL;
+		}
 		if (e->flags & INDEX_ENTRY_END)
 			break;
 		if (le64_to_cpu(e->data.dir.indexed_file) == child_mref) {
@@ -1416,17 +1502,26 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 	 * Look it up there by its $FILE_NAME key and stage the
 	 * allocation record (round 53). If the lookup cannot find it,
 	 * the transaction aborts as before. */
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
 	return stage_index_entry_allocation(t, dir_ni, dir_mrec, fn, fn_len);
 
 found:
 	copy = kmalloc(len, GFP_NOFS);
-	if (!copy)
+	if (!copy) {
+		if (ctx)
+			ntfs_attr_put_search_ctx(ctx);
 		return -ENOMEM;
+	}
 	memcpy(copy, e, len);
 	/* aoff is the entry's offset from the attribute record's start. */
 	entry_off = (u16)((const u8 *)e - (const u8 *)a);
-	err = mft_coords(t->vol, dir_ni->mft_no, &vcn, &cluster_off,
+	/* The holding record's $MFT page (the base record's when the
+	 * root is there, the extent record's otherwise). */
+	err = mft_coords(t->vol, root_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
 	if (!err)
 		err = ntfs_log_txn_add_index_root(t->t,
 						  t->vol->log_mft_data_attr,
