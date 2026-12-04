@@ -92,6 +92,13 @@ extern unsigned long ntfs_test_split_aborts_root_moved;
  * could not be staged. */
 extern unsigned long ntfs_test_split_aborts_ia_segment;
 
+/* IA-bitmap-nonresident split-abort counter (round 96, G40c;
+ * defined in journal.c, declared in vfs.h): incremented when
+ * stage_index_split refuses a split because the $INDEX_ALLOCATION
+ * $BITMAP ($I30) went non-resident mid-transaction and the bitmap
+ * bits could not be staged. */
+extern unsigned long ntfs_test_split_aborts_ia_bitmap;
+
 static int failures, checks;
 #define CHECK(cond) do {						\
 	checks++;							\
@@ -2607,6 +2614,11 @@ static void test_attrlist_reserve_incremental(void)
 	int64_t alloc;
 	int err, runs, prev_runs = -1, call;
 	char name[32];
+	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
+	 * abort counter. Shape C (the $INDEX_ALLOCATION $BITMAP
+	 * going non-resident mid-transaction) must stage, not
+	 * abort — the delta over this test is 0. */
+	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
 
 	if (build_fragmented_fixture_params("reserve-incremental", 3000, 8) != 0) {
 		CHECK_MSG(false, "reserve-incremental fixture build failed");
@@ -2692,6 +2704,10 @@ out_umount:
 		  (long long)alloc);
 	check_image("reserve-incremental");
 out:
+	/* Round 96, G40c: shape C must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
+		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
+		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
 	drop_image();
 	printf("test_attrlist_reserve_incremental\n");
 }
@@ -2737,6 +2753,9 @@ static void test_attrlist_repack(void)
 	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
 	uint64_t list_lcn = 0, list_size = 0;
 	int err, runs;
+	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
+	 * abort counter (shape C must stage, not abort — delta 0). */
+	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
 
 	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
 		CHECK_MSG(false, "repack fixture build failed");
@@ -2788,6 +2807,10 @@ out_umount:
 	umount_vol(dev, vol);
 	check_image("repack");
 out:
+	/* Round 96, G40c: shape C must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
+		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
+		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
 	drop_image();
 	printf("test_attrlist_repack\n");
 }
@@ -2836,6 +2859,11 @@ static void test_attrlist_reserve_organic(void)
 	 * this test is 0. Shape C still aborts and is counted by
 	 * the general ntfs_test_split_aborts counter, not here. */
 	unsigned long ia_segment_before = ntfs_test_split_aborts_ia_segment;
+	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
+	 * abort counter. Shape C (the $INDEX_ALLOCATION $BITMAP
+	 * going non-resident mid-transaction) must stage, not
+	 * abort — the delta over this test is 0. */
+	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
 
 	if (build_organic_reserve_fixture() != 0) {
 		CHECK_MSG(false, "reserve-organic fixture build failed");
@@ -2893,6 +2921,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_ia_segment == ia_segment_before,
 		  "ia-segment split aborts %lu, want 0 (shape B must stage)",
 		  ntfs_test_split_aborts_ia_segment - ia_segment_before);
+	/* Round 96, G40c: shape C must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
+		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
+		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
 	drop_image();
 	printf("test_attrlist_reserve_organic\n");
 }
@@ -2960,6 +2992,9 @@ static void test_attrlist_repack_write_fail(void)
 	uint64_t list_lcn = 0, list_size = 0;
 	uint8_t *list_data = NULL;
 	int err, runs;
+	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
+	 * abort counter (shape C must stage, not abort — delta 0). */
+	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
 
 	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
 		CHECK_MSG(false, "repack fixture build failed");
@@ -3032,6 +3067,10 @@ out_umount:
 	check_image("repack");
 out:
 	free(list_data);
+	/* Round 96, G40c: shape C must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
+		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
+		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
 	drop_image();
 	printf("test_attrlist_repack_write_fail\n");
 }

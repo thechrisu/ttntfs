@@ -169,6 +169,18 @@ extern unsigned long ntfs_test_split_aborts_root_moved;
  */
 extern unsigned long ntfs_test_split_aborts_ia_segment;
 
+/*
+ * IA-bitmap-nonresident split-abort counter (round 96, G40c):
+ * incremented when stage_index_split refuses a split because the
+ * directory's $INDEX_ALLOCATION $BITMAP ($I30) went non-resident
+ * mid-transaction (record 5 filled and the resident-resize path
+ * evicted it) and the bitmap bits could not be staged. The
+ * reserve-organic test brackets it and asserts the delta is 0
+ * (shape C stages, not aborts). Test-only, no behaviour change.
+ * Defined in journal.c.
+ */
+extern unsigned long ntfs_test_split_aborts_ia_bitmap;
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

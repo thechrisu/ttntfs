@@ -198,6 +198,25 @@ struct ntfs_journal_txn {
 	 * (single segment) or the capture failed. */
 	u8 *snap_split_dir_list;
 	u32 snap_split_dir_list_len;
+	/* The directory's $INDEX_ALLOCATION $BITMAP ($I30) value +
+	 * pairs at snapshot time (round 96, G40c): the bitmap's
+	 * pre-transaction bytes (the undo payload for the
+	 * non-resident bytes record) and, when it is already
+	 * non-resident, its mapping pairs (the validator compares
+	 * the decoded runs against the live ones — a bitmap whose
+	 * data moved to different clusters mid-transaction is a
+	 * different shape). Copied from the record when resident,
+	 * read via pread through the attribute inode when
+	 * non-resident. NULL/0 when the directory had no bitmap
+	 * or the capture failed — the split then aborts at stage
+	 * time. */
+	u8 *snap_split_bmp;
+	u32 snap_split_bmp_len;
+	bool snap_split_bmp_nonresident;
+	u8 *snap_split_bmp_pairs;
+	u16 snap_split_bmp_pairs_len;
+	u64 snap_split_bmp_lowest_vcn;
+	u64 snap_split_bmp_mft_no;
 	u8 *snap_split_blk;
 	u64 snap_split_blk_vcn;
 	/* The split target's PARENT block (round 88, G33): the median
@@ -634,6 +653,15 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	kfree(t->snap_split_dir_list);
 	t->snap_split_dir_list = NULL;
 	t->snap_split_dir_list_len = 0;
+	kfree(t->snap_split_bmp);
+	t->snap_split_bmp = NULL;
+	t->snap_split_bmp_len = 0;
+	t->snap_split_bmp_nonresident = false;
+	kfree(t->snap_split_bmp_pairs);
+	t->snap_split_bmp_pairs = NULL;
+	t->snap_split_bmp_pairs_len = 0;
+	t->snap_split_bmp_lowest_vcn = 0;
+	t->snap_split_bmp_mft_no = 0;
 	kfree(t->snap_split_blk);
 	t->snap_split_blk = NULL;
 	t->snap_split_blk_vcn = 0;
@@ -939,6 +967,13 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_split_ia_seg_rec_len = 0;
 	jt->snap_split_dir_list = NULL;
 	jt->snap_split_dir_list_len = 0;
+	jt->snap_split_bmp = NULL;
+	jt->snap_split_bmp_len = 0;
+	jt->snap_split_bmp_nonresident = false;
+	jt->snap_split_bmp_pairs = NULL;
+	jt->snap_split_bmp_pairs_len = 0;
+	jt->snap_split_bmp_lowest_vcn = 0;
+	jt->snap_split_bmp_mft_no = 0;
 	jt->snap_split_blk = NULL;
 	jt->snap_split_blk_vcn = 0;
 	jt->snap_split_parent = NULL;
@@ -1542,6 +1577,64 @@ static int resolve_index_bitmap(struct ntfs_inode *dir_ni,
 		}
 		a = ctx->attr;
 		if (!a || a->non_resident) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		*attr_out = a;
+		*attr_off_out = (u16)((const u8 *)a - (const u8 *)ctx->mrec);
+		*mft_no_out = ctx->al_entry ?
+			MREF_LE(ctx->al_entry->mft_reference) :
+			dir_ni->mft_no;
+		*ctx_out = ctx;
+		return 0;
+	}
+}
+
+/*
+ * Resolve the directory's $INDEX_ALLOCATION $BITMAP ($I30) when it
+ * is NON-resident (round 96, G40c): the mirror of
+ * resolve_index_bitmap for the shape-C case, where record 5 filled
+ * mid-transaction and the resident-resize path evicted the bitmap
+ * to non-resident form. Returns 0 with the attribute, its offset
+ * in its holding record and that record's number, or -ENOENT when
+ * the bitmap is absent or resident (the resident case belongs to
+ * resolve_index_bitmap). The caller owns *ctx_out (NULL when the
+ * attribute is in the base record).
+ */
+static int resolve_index_bitmap_nonresident(
+				struct ntfs_inode *dir_ni,
+				const struct mft_record *dir_mrec,
+				const struct attr_record **attr_out,
+				u16 *attr_off_out, u64 *mft_no_out,
+				struct ntfs_attr_search_ctx **ctx_out)
+{
+	u16 attr_off = 0;
+	const struct attr_record *a;
+
+	*ctx_out = NULL;
+	a = find_attr(dir_mrec, AT_BITMAP, I30, 4, &attr_off);
+	if (a && a->non_resident) {
+		*attr_out = a;
+		*attr_off_out = attr_off;
+		*mft_no_out = dir_ni->mft_no;
+		return 0;
+	}
+	{
+		struct ntfs_attr_search_ctx *ctx;
+		int err;
+
+		ctx = ntfs_attr_get_search_ctx(dir_ni,
+					       (struct mft_record *)dir_mrec);
+		if (!ctx)
+			return -ENOMEM;
+		err = ntfs_attr_lookup(AT_BITMAP, I30, 4,
+				       CASE_SENSITIVE, 0, NULL, 0, ctx);
+		if (err) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		a = ctx->attr;
+		if (!a || !a->non_resident) {
 			ntfs_attr_put_search_ctx(ctx);
 			return -ENOENT;
 		}
@@ -2344,6 +2437,103 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 			t->snap_split_dir_list_len =
 				dir_ni->attr_list_size;
 		}
+	}
+	/* The directory's $INDEX_ALLOCATION $BITMAP value + pairs
+	 * (round 96, G40c): the pre-transaction bitmap bytes (the
+	 * undo payload for the non-resident bytes record) and, when
+	 * already non-resident, its mapping pairs (the validator
+	 * compares the decoded runs against the live ones). Resident:
+	 * copy the value from the record. Non-resident: copy the
+	 * pairs from the record and read the value via pread through
+	 * the attribute inode. A missing capture (no bitmap,
+	 * allocation failure, or unreadable value) leaves
+	 * snap_split_bmp NULL and the split aborts at stage time. */
+	{
+		const struct attr_record *a_bmp = NULL;
+		u16 bmp_off = 0;
+		u64 bmp_mft_no = 0;
+		struct ntfs_attr_search_ctx *bmp_ctx = NULL;
+
+		if (!resolve_index_bitmap(dir_ni, mrec, &a_bmp,
+					  &bmp_off, &bmp_mft_no,
+					  &bmp_ctx)) {
+			u16 bmp_voff =
+				le16_to_cpu(a_bmp->data.resident.value_offset);
+			u32 bmp_vlen =
+				le32_to_cpu(a_bmp->data.resident.value_length);
+
+			if (bmp_vlen > 0 && bmp_vlen <= 65536 &&
+			    bmp_voff + bmp_vlen <=
+			    le32_to_cpu(a_bmp->length)) {
+				u8 *bcopy = kmalloc(bmp_vlen, GFP_NOFS);
+
+				if (bcopy) {
+					memcpy(bcopy,
+					       (const u8 *)a_bmp + bmp_voff,
+					       bmp_vlen);
+					t->snap_split_bmp = bcopy;
+					t->snap_split_bmp_len = bmp_vlen;
+					t->snap_split_bmp_nonresident = false;
+					t->snap_split_bmp_mft_no = bmp_mft_no;
+				}
+			}
+		} else if (!resolve_index_bitmap_nonresident(
+					dir_ni, mrec, &a_bmp, &bmp_off,
+					&bmp_mft_no, &bmp_ctx)) {
+			u64 bmp_dsz =
+				le64_to_cpu(a_bmp->data.non_resident.data_size);
+			u16 bmp_poff =
+				le16_to_cpu(a_bmp->data.non_resident.mapping_pairs_offset);
+			u32 bmp_alen = le32_to_cpu(a_bmp->length);
+
+			if (bmp_dsz > 0 && bmp_dsz <= 65536 &&
+			    bmp_poff < bmp_alen) {
+				u8 *bcopy = kmalloc(bmp_dsz, GFP_NOFS);
+				u8 *pcopy =
+					kmalloc(bmp_alen - bmp_poff, GFP_NOFS);
+
+				if (bcopy && pcopy) {
+					struct inode *bmp_vi;
+					s64 bmp_nread = -1;
+
+					memcpy(pcopy,
+					       (const u8 *)a_bmp + bmp_poff,
+					       bmp_alen - bmp_poff);
+					bmp_vi = ntfs_attr_iget(
+						VFS_I(dir_ni),
+						AT_BITMAP, I30, 4);
+					if (!IS_ERR(bmp_vi)) {
+						bmp_nread =
+							ntfs_inode_attr_pread(
+								bmp_vi, 0,
+								(s64)bmp_dsz,
+								bcopy);
+						iput(bmp_vi);
+					}
+					if (bmp_nread == (s64)bmp_dsz) {
+						t->snap_split_bmp = bcopy;
+						t->snap_split_bmp_len =
+							(u32)bmp_dsz;
+						t->snap_split_bmp_nonresident =
+							true;
+						t->snap_split_bmp_pairs =
+							pcopy;
+						t->snap_split_bmp_pairs_len =
+							(u16)(bmp_alen - bmp_poff);
+						t->snap_split_bmp_lowest_vcn =
+							le64_to_cpu(a_bmp->data.non_resident.lowest_vcn);
+						t->snap_split_bmp_mft_no =
+							bmp_mft_no;
+						bcopy = NULL;
+						pcopy = NULL;
+					}
+				}
+				kfree(bcopy);
+				kfree(pcopy);
+			}
+		}
+		if (bmp_ctx)
+			ntfs_attr_put_search_ctx(bmp_ctx);
 	}
 	t->snap_split_ok = true;
 	err = 0;
@@ -3153,6 +3343,13 @@ unsigned long ntfs_test_split_aborts_root_moved = 0;
  * not be staged. */
 unsigned long ntfs_test_split_aborts_ia_segment = 0;
 
+/* IA-bitmap-nonresident split-abort counter (round 96, G40c): how
+ * many staged split attempts aborted because the directory's
+ * $INDEX_ALLOCATION $BITMAP ($I30) went non-resident
+ * mid-transaction (record 5 filled and the resident-resize path
+ * evicted it) and the bitmap bits could not be staged. */
+unsigned long ntfs_test_split_aborts_ia_bitmap = 0;
+
 /*
  * pairs_grew_by_runs - verify the live mapping pairs are the snapshot
  * pairs plus one to three new blocks (round 92, G49).
@@ -3845,6 +4042,23 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 	err = resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp,
 				   &bmp_off, &bmp_mft_no, &bmp_ctx);
 	if (err) {
+		/* Round 96, G40c: the bitmap went non-resident
+		 * mid-transaction (record 5 filled, the
+		 * resident-resize path evicted it) — count it as a
+		 * shape-C abort, not a generic guard abort. The
+		 * resolver above only accepts a resident bitmap, so
+		 * a non-resident one lands here. */
+		const struct attr_record *a_nr = NULL;
+		u16 nr_off = 0;
+		u64 nr_mft_no = 0;
+		struct ntfs_attr_search_ctx *nr_ctx = NULL;
+
+		if (!resolve_index_bitmap_nonresident(
+				dir_ni, dir_mrec, &a_nr, &nr_off,
+				&nr_mft_no, &nr_ctx))
+			ntfs_test_split_aborts_ia_bitmap++;
+		if (nr_ctx)
+			ntfs_attr_put_search_ctx(nr_ctx);
 		goto out_bmp;
 	}
 	bmp_voff = le16_to_cpu(a_bmp->data.resident.value_offset);
@@ -4732,6 +4946,737 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 	return 0;
 }
 
+/* Diff two $ATTRIBUTE_LIST values (round 96, G40c): the live
+ * list must equal the snapshot list, or differ by exactly one
+ * entry (added in the live list, or removed from it). Returns 0
+ * with *diff = 0 (identical), 1 (one entry added in live), or -1
+ * (one entry removed from live); fills *extra_* with the
+ * differing entry's type, lowest_vcn and mft_reference (full
+ * mref). Returns -ENOENT on any other difference or a malformed
+ * list. A same-count change (an entry modified in place, e.g. a
+ * file_ref moved by a root relocation) is rejected: it is a
+ * combined case for a later round, not the G40b segment move. */
+static int r96_list_diff_entry(const u8 *snap, u32 snap_len,
+			       const u8 *live, u32 live_len,
+			       u32 *extra_type, u64 *extra_lowest_vcn,
+			       u64 *extra_mref, int *diff)
+{
+	u32 sp = 0, lp = 0;
+	int nsnap = 0, nlive = 0;
+	u16 slen, llen;
+
+	*diff = 0;
+	/* Validate both lists and count their entries. */
+	while (sp + 26 <= snap_len) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(snap + sp);
+
+		slen = le16_to_cpu(e->length);
+		if (slen < 26 || (slen & 7) || sp + slen > snap_len)
+			return -ENOENT;
+		nsnap++;
+		sp += slen;
+	}
+	if (sp != snap_len)
+		return -ENOENT;
+	while (lp + 26 <= live_len) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(live + lp);
+
+		llen = le16_to_cpu(e->length);
+		if (llen < 26 || (llen & 7) || lp + llen > live_len)
+			return -ENOENT;
+		nlive++;
+		lp += llen;
+	}
+	if (lp != live_len)
+		return -ENOENT;
+	if (nsnap == nlive) {
+		if (snap_len == live_len &&
+		    !memcmp(snap, live, snap_len))
+			return 0;
+		return -ENOENT;
+	}
+	if (nlive == nsnap + 1)
+		*diff = 1;
+	else if (nlive == nsnap - 1)
+		*diff = -1;
+	else
+		return -ENOENT;
+	/* Walk in lockstep to the differing entry. */
+	sp = 0;
+	lp = 0;
+	for (;;) {
+		const struct attr_list_entry *se, *le;
+
+		if (sp >= snap_len) {
+			/* Snapshot exhausted: the rest of live is
+			 * the extra entry (exactly one). */
+			if (*diff != 1 || lp + 26 > live_len)
+				return -ENOENT;
+			le = (const struct attr_list_entry *)(live + lp);
+			llen = le16_to_cpu(le->length);
+			if (lp + llen != live_len)
+				return -ENOENT;
+			*extra_type = le32_to_cpu(le->type);
+			*extra_lowest_vcn = le64_to_cpu(le->lowest_vcn);
+			*extra_mref = le64_to_cpu(le->mft_reference);
+			return 0;
+		}
+		if (lp >= live_len) {
+			/* Live exhausted: the rest of snapshot is
+			 * the removed entry (exactly one). */
+			if (*diff != -1 || sp + 26 > snap_len)
+				return -ENOENT;
+			se = (const struct attr_list_entry *)(snap + sp);
+			slen = le16_to_cpu(se->length);
+			if (sp + slen != snap_len)
+				return -ENOENT;
+			*extra_type = le32_to_cpu(se->type);
+			*extra_lowest_vcn = le64_to_cpu(se->lowest_vcn);
+			*extra_mref = le64_to_cpu(se->mft_reference);
+			return 0;
+		}
+		se = (const struct attr_list_entry *)(snap + sp);
+		le = (const struct attr_list_entry *)(live + lp);
+		slen = le16_to_cpu(se->length);
+		llen = le16_to_cpu(le->length);
+		if (slen == llen && !memcmp(snap + sp, live + lp, slen)) {
+			sp += slen;
+			lp += llen;
+			continue;
+		}
+		/* The differing entry is the extra one; the tails
+		 * after it must match exactly. */
+		if (*diff == 1) {
+			*extra_type = le32_to_cpu(le->type);
+			*extra_lowest_vcn = le64_to_cpu(le->lowest_vcn);
+			*extra_mref = le64_to_cpu(le->mft_reference);
+			if (live_len - (lp + llen) != snap_len - sp ||
+			    memcmp(live + lp + llen, snap + sp,
+				   snap_len - sp) != 0)
+				return -ENOENT;
+			return 0;
+		}
+		*extra_type = le32_to_cpu(se->type);
+		*extra_lowest_vcn = le64_to_cpu(se->lowest_vcn);
+		*extra_mref = le64_to_cpu(se->mft_reference);
+		if (snap_len - (sp + slen) != live_len - lp ||
+		    memcmp(snap + sp + slen, live + lp,
+			   live_len - lp) != 0)
+			return -ENOENT;
+		return 0;
+	}
+}
+
+/*
+ * IA $BITMAP non-resident validation + staging (round 96, G40c).
+ * When record 5 fills mid-transaction, the resident-resize path
+ * (ntfs_resident_attr_expand -> ntfs_attr_make_non_resident)
+ * evicts the $I30 $BITMAP (and the $ATTRIBUTE_LIST) to
+ * non-resident form, and stage_ia_bitmap_bits — which requires a
+ * resident bitmap — fails, so the split aborts to unjournaled.
+ * Measured (test_alloc, deterministic): 39 events binary-wide,
+ * all dir 5 — 10 in test_attrlist_repack, 10 in
+ * test_attrlist_repack_write_fail, 19 in
+ * test_attrlist_reserve_incremental, 0 in reserve-organic. In
+ * every event the live bitmap is one cluster (LCN 1129, dsz 56,
+ * asz 4096) and the list is already non-resident at snapshot and
+ * stage time with its value unchanged. In 36 events the bitmap was
+ * already non-resident at snapshot time; in 3 it converted during
+ * the transaction (resident 48 bytes -> non-resident 56 bytes).
+ *
+ * Two shapes, staged differently:
+ *   PREEXISTING (snapshot non-resident): the data cluster predates
+ *     the transaction, so its $Bitmap bit is NOT staged — only its
+ *     bytes, with a REAL undo (old = snapshot bytes, new = live
+ *     bytes). Staging a SetBits with a clear-undo would free a
+ *     cluster the transaction did not allocate.
+ *   CONVERSION (snapshot resident): the data cluster was allocated
+ *     during the add, so the bytes are staged with a Noop undo
+ *     (mirroring the new-block pattern, step 5/7) and the
+ *     cluster's $Bitmap bit is staged (redo set, undo clear).
+ *     The bitmap header change in record 5 is staged by a
+ *     whole-record replacement (Deallocate undo = snapshot bytes,
+ *     Initialize live bytes), following G40a/G40b — unless steps
+ *     0/0b already replaced record 5. No $MFT re-staging: the
+ *     conversion allocates data clusters, not MFT records.
+ *
+ * The list needs no staging in either shape: its value is unchanged
+ * between snapshot and stage (the list entries do not record
+ * residency), its header is unchanged (already non-resident), and
+ * its data cluster predates the transaction. The validator requires
+ * the list value byte-equal to the snapshot (or the split aborts):
+ * a list that changed mid-transaction (a concurrent shape A/B, or
+ * a list created during the add) is a combined case for a later
+ * round, not staged here.
+ *
+ * The validator pins the change exactly: the snapshot and live
+ * bitmap values differ ONLY in the new blocks' bits (every flipped
+ * bit is a new-block bit, every new-block bit is set live), the
+ * runs are identical (pre-existing) or newly allocated
+ * (conversion), and the bitmap lives in the base record. Any other
+ * shape aborts (-ENOENT), the safe fallback — and counts the
+ * shape-C hook, so the per-test deltas stay exact.
+ */
+
+#define R96_BMP_NONE 0
+#define R96_BMP_PREEXISTING 1
+#define R96_BMP_CONVERSION 2
+
+struct r96_bmp_change {
+	int shape;		/* NONE, PREEXISTING or CONVERSION */
+	u64 dsz;		/* live bitmap value length */
+	u64 snap_len;		/* snapshot bitmap value length */
+	u8 *live_bytes;		/* kmalloc'd live value (owned) */
+	u64 *page_lcns;		/* kmalloc'd data-cluster LCNs (owned) */
+	u16 ncl;		/* data clusters */
+	u64 bmp_mft_no;		/* record holding the bitmap */
+	/* The list value, when it changed by exactly the G40b
+	 * segment move (one $IA $I30 entry added or removed):
+	 * list_changed is +1 (added) or -1 (removed), 0 when the
+	 * list is unchanged. list_page_lcns are the list value's
+	 * data clusters (owned), which the validator proved
+	 * unchanged between snapshot and stage. */
+	int list_changed;
+	u64 *list_page_lcns;
+	u16 list_ncl;
+};
+
+static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
+				  struct ntfs_inode *dir_ni,
+				  const struct mft_record *dir_mrec,
+				  const u64 *new_vcns, int n_new,
+				  bool ia_segment_moved,
+				  const struct r95_ia_seg_change *seg_chg,
+				  struct r96_bmp_change *chg)
+{
+	const struct attr_record *a_bmp = NULL;
+	u16 bmp_off = 0;
+	u64 bmp_mft_no = 0;
+	struct ntfs_attr_search_ctx *bmp_ctx = NULL;
+	struct pairs_run snap_runs[8];
+	struct pairs_run live_runs[8];
+	int n_snap_runs = 0, n_live_runs = 0;
+	int i, j;
+
+	chg->shape = R96_BMP_NONE;
+	chg->dsz = 0;
+	chg->snap_len = 0;
+	chg->live_bytes = NULL;
+	chg->page_lcns = NULL;
+	chg->ncl = 0;
+	chg->bmp_mft_no = 0;
+	chg->list_changed = 0;
+	chg->list_page_lcns = NULL;
+	chg->list_ncl = 0;
+	/* The live bitmap resident is the normal path (not shape C):
+	 * step 8 stages it as before. */
+	if (!resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp,
+				  &bmp_off, &bmp_mft_no, &bmp_ctx)) {
+		if (bmp_ctx)
+			ntfs_attr_put_search_ctx(bmp_ctx);
+		return 0;
+	}
+	/* The live bitmap non-resident is shape C. From here, any
+	 * validation failure is a shape-C abort: count the hook. */
+	if (resolve_index_bitmap_nonresident(dir_ni, dir_mrec, &a_bmp,
+					     &bmp_off, &bmp_mft_no,
+					     &bmp_ctx)) {
+		/* No bitmap at all: not shape C. Leave the count to
+		 * the step-8 path, which fails the same way as before
+		 * (the caller aborts here either way). */
+		return -ENOENT;
+	}
+	/* (1) The snapshot captured the bitmap, in the base record,
+	 * and the live bitmap is in the base record too. */
+	if (!t->snap_split_bmp || !t->snap_split_bmp_len) {
+		goto fail;
+	}
+	if (t->snap_split_bmp_mft_no != dir_ni->mft_no ||
+	    bmp_mft_no != dir_ni->mft_no) {
+		goto fail;
+	}
+	/* (2) The list value: unchanged, or changed by exactly the
+	 * G40b segment move (one $INDEX_ALLOCATION $I30 entry added
+	 * or removed — the segment record staged by step 0b). The
+	 * differing entry must be that segment (its file_ref is the
+	 * segment record, its lowest_vcn that segment's), and the
+	 * list's data clusters must be unchanged (the value still
+	 * fits the snapshot's clusters — a list that grew a cluster
+	 * is a further combined case). Any other list change aborts:
+	 * a same-count change (an entry modified in place, e.g. a
+	 * file_ref moved by a root relocation) and a list created
+	 * mid-transaction are combined cases for a later round. The
+	 * changed value is staged with a real undo at step 0c: the
+	 * list predates the transaction, so its cluster is not the
+	 * transaction's to free. */
+	if (!t->snap_split_dir_list || !t->snap_split_dir_list_len ||
+	    !NInoAttrList(dir_ni) || !dir_ni->attr_list ||
+	    dir_ni->attr_list_size < 26 ||
+	    dir_ni->attr_list_size > 0xffff ||
+	    t->snap_split_dir_list_len > 0xffff) {
+		goto fail;
+	}
+	{
+		u32 extra_type = 0;
+		u64 extra_lowest_vcn = 0, extra_mref = 0;
+		int ldiff = 0;
+
+		if (r96_list_diff_entry(t->snap_split_dir_list,
+					t->snap_split_dir_list_len,
+					dir_ni->attr_list,
+					dir_ni->attr_list_size,
+					&extra_type, &extra_lowest_vcn,
+					&extra_mref, &ldiff)) {
+			goto fail;
+		}
+		if (ldiff != 0) {
+			/* Exactly one $IA $I30 entry, and it is the
+			 * segment that moved (G40b). */
+			if (!ia_segment_moved || !seg_chg ||
+			    extra_type !=
+			    le32_to_cpu(AT_INDEX_ALLOCATION) ||
+			    MREF(extra_mref) != seg_chg->seg_mft_no) {
+				goto fail;
+			}
+			/* The entry's lowest_vcn is that segment's. */
+			{
+				u64 mrefs[8], vcns[8];
+				int nsegs, k, found = 0;
+
+				if (ldiff == 1)
+					nsegs = r95_live_ia_segs(dir_ni,
+								 mrefs, vcns, 8);
+				else
+					nsegs = r95_snap_ia_segs(
+						t, dir_ni->mft_no,
+						mrefs, vcns, 8);
+				if (nsegs < 0) {
+					goto fail;
+				}
+				for (k = 0; k < nsegs; k++) {
+					if (MREF(mrefs[k]) ==
+					    seg_chg->seg_mft_no &&
+					    vcns[k] == extra_lowest_vcn) {
+						found = 1;
+						break;
+					}
+				}
+				if (!found) {
+					goto fail;
+				}
+			}
+			/* The list is non-resident at both snapshot and
+			 * stage, and its data clusters are unchanged. */
+			{
+				const struct attr_record *a_list = NULL;
+				const struct attr_record *a_snap_list = NULL;
+				u16 list_off = 0, snap_list_off = 0;
+				struct pairs_run snap_list_runs[8];
+				struct pairs_run live_list_runs[8];
+				int n_snap_list_runs = 0, n_live_list_runs = 0;
+				int k;
+
+				if (!t->snap_split_base_rec) {
+					goto fail;
+				}
+				a_list = find_attr(dir_mrec, AT_ATTRIBUTE_LIST,
+						   NULL, 0, &list_off);
+				a_snap_list = find_attr(
+					(const struct mft_record *)
+					t->snap_split_base_rec,
+					AT_ATTRIBUTE_LIST, NULL, 0,
+					&snap_list_off);
+				if (!a_list || !a_snap_list ||
+				    !a_list->non_resident ||
+				    !a_snap_list->non_resident ||
+				    le64_to_cpu(a_list->data.non_resident.lowest_vcn) != 0 ||
+				    le64_to_cpu(a_snap_list->data.non_resident.lowest_vcn) != 0 ||
+				    le64_to_cpu(a_list->data.non_resident.data_size) !=
+				    dir_ni->attr_list_size ||
+				    le64_to_cpu(a_snap_list->data.non_resident.data_size) !=
+				    t->snap_split_dir_list_len) {
+					goto fail;
+				}
+				{
+					u16 poff = le16_to_cpu(a_snap_list->data.non_resident.mapping_pairs_offset);
+					u32 alen = le32_to_cpu(a_snap_list->length);
+
+					if (poff >= alen) {
+						goto fail;
+					}
+					n_snap_list_runs = pairs_decode_runs(
+						(const u8 *)a_snap_list + poff,
+						(u16)(alen - poff),
+						le64_to_cpu(a_snap_list->data.non_resident.lowest_vcn),
+						snap_list_runs, 8, NULL);
+				}
+				{
+					u16 poff = le16_to_cpu(a_list->data.non_resident.mapping_pairs_offset);
+					u32 alen = le32_to_cpu(a_list->length);
+
+					if (poff >= alen) {
+						goto fail;
+					}
+					n_live_list_runs = pairs_decode_runs(
+						(const u8 *)a_list + poff,
+						(u16)(alen - poff),
+						le64_to_cpu(a_list->data.non_resident.lowest_vcn),
+						live_list_runs, 8, NULL);
+				}
+				if (n_snap_list_runs < 0 || n_live_list_runs < 0 ||
+				    n_snap_list_runs != n_live_list_runs) {
+					goto fail;
+				}
+				for (k = 0; k < n_snap_list_runs; k++) {
+					if (snap_list_runs[k].vcn !=
+					    live_list_runs[k].vcn ||
+					    snap_list_runs[k].len !=
+					    live_list_runs[k].len ||
+					    snap_list_runs[k].lcn !=
+					    live_list_runs[k].lcn) {
+						goto fail;
+					}
+				}
+				/* The list value's clusters, from the live
+				 * pairs (authoritative — the record's own
+				 * bytes). */
+				chg->list_ncl = (u16)((dir_ni->attr_list_size +
+						       (u64)t->vol->cluster_size - 1) >>
+					      t->vol->cluster_size_bits);
+				if (!chg->list_ncl || chg->list_ncl > 64) {
+					goto fail;
+				}
+				{
+					struct runlist_element *rl = NULL;
+					size_t count = 0;
+
+					rl = ntfs_mapping_pairs_decompress(
+						t->vol, a_list, NULL, &count);
+					if (IS_ERR(rl)) {
+						goto fail;
+					}
+					chg->list_page_lcns = kmalloc_array(
+						chg->list_ncl,
+						sizeof(*chg->list_page_lcns),
+						GFP_NOFS);
+					if (!chg->list_page_lcns) {
+						kfree(rl);
+						goto fail;
+					}
+					for (k = 0; k < chg->list_ncl; k++) {
+						s64 lcn = ntfs_rl_vcn_to_lcn(
+							rl, (s64)k);
+
+						if (lcn < 0) {
+							kfree(rl);
+							goto fail;
+						}
+						chg->list_page_lcns[k] = (u64)lcn;
+					}
+					kfree(rl);
+				}
+			}
+			chg->list_changed = ldiff;
+		}
+	}
+	/* (3) The live bitmap's shape: one value starting at vcn 0,
+	 * small enough to stage, clusters exactly covering it. */
+	chg->dsz = le64_to_cpu(a_bmp->data.non_resident.data_size);
+	chg->snap_len = t->snap_split_bmp_len;
+	chg->bmp_mft_no = bmp_mft_no;
+	if (!chg->dsz || chg->dsz > 0xffff || chg->snap_len > 0xffff ||
+	    le64_to_cpu(a_bmp->data.non_resident.lowest_vcn) != 0 ||
+	    le64_to_cpu(a_bmp->data.non_resident.allocated_size) <
+	    chg->dsz) {
+		goto fail;
+	}
+	chg->ncl = (u16)((chg->dsz + (u64)t->vol->cluster_size - 1) >>
+			 t->vol->cluster_size_bits);
+	if (!chg->ncl || chg->ncl > 64) {
+		goto fail;
+	}
+	/* (4) The shape: pre-existing (snapshot non-resident, same
+	 * runs) or conversion (snapshot resident). A conversion
+	 * needs the snapshot base record (the replacement undo)
+	 * unless steps 0/0b already replaced record 5 — those
+	 * required it themselves, so requiring it here is safe. */
+	if (t->snap_split_bmp_nonresident) {
+		struct runlist_element *rl = NULL;
+		size_t count = 0;
+
+		chg->shape = R96_BMP_PREEXISTING;
+		if (chg->dsz != chg->snap_len) {
+			goto fail;
+		}
+		/* The runs are identical, decoded (not byte-compared:
+		 * the pairs can be re-encoded). */
+		n_snap_runs = pairs_decode_runs(
+			t->snap_split_bmp_pairs,
+			t->snap_split_bmp_pairs_len,
+			t->snap_split_bmp_lowest_vcn,
+			snap_runs, 8, NULL);
+		{
+			u16 poff = le16_to_cpu(a_bmp->data.non_resident.mapping_pairs_offset);
+			u32 alen = le32_to_cpu(a_bmp->length);
+
+			if (poff >= alen) {
+				goto fail;
+			}
+			n_live_runs = pairs_decode_runs(
+				(const u8 *)a_bmp + poff,
+				(u16)(alen - poff),
+				le64_to_cpu(a_bmp->data.non_resident.lowest_vcn),
+				live_runs, 8, NULL);
+		}
+		if (n_snap_runs < 0 || n_live_runs < 0 ||
+		    n_snap_runs != n_live_runs) {
+			goto fail;
+		}
+		for (i = 0; i < n_snap_runs; i++) {
+			if (snap_runs[i].vcn != live_runs[i].vcn ||
+			    snap_runs[i].len != live_runs[i].len ||
+			    snap_runs[i].lcn != live_runs[i].lcn) {
+				goto fail;
+			}
+		}
+		/* The live clusters, from the live pairs
+		 * (authoritative — the record's own bytes). */
+		rl = ntfs_mapping_pairs_decompress(t->vol, a_bmp,
+						   NULL, &count);
+		if (IS_ERR(rl)) {
+			goto fail;
+		}
+		chg->page_lcns = kmalloc_array(chg->ncl,
+					       sizeof(*chg->page_lcns),
+					       GFP_NOFS);
+		if (!chg->page_lcns) {
+			kfree(rl);
+			goto fail;
+		}
+		for (i = 0; i < chg->ncl; i++) {
+			s64 lcn = ntfs_rl_vcn_to_lcn(rl, (s64)i);
+
+			if (lcn < 0) {
+				kfree(rl);
+				goto fail;
+			}
+			chg->page_lcns[i] = (u64)lcn;
+		}
+		kfree(rl);
+	} else {
+		chg->shape = R96_BMP_CONVERSION;
+		if (chg->dsz < chg->snap_len) {
+			goto fail;
+		}
+		if (!t->snap_split_base_rec) {
+			goto fail;
+		}
+		/* The new data clusters, from the live pairs. */
+		{
+			struct runlist_element *rl = NULL;
+			size_t count = 0;
+
+			rl = ntfs_mapping_pairs_decompress(t->vol, a_bmp,
+							   NULL, &count);
+			if (IS_ERR(rl)) {
+				goto fail;
+			}
+			chg->page_lcns = kmalloc_array(
+				chg->ncl, sizeof(*chg->page_lcns),
+				GFP_NOFS);
+			if (!chg->page_lcns) {
+				kfree(rl);
+				goto fail;
+			}
+			for (i = 0; i < chg->ncl; i++) {
+				s64 lcn = ntfs_rl_vcn_to_lcn(rl, (s64)i);
+
+				if (lcn < 0) {
+					kfree(rl);
+					goto fail;
+				}
+				chg->page_lcns[i] = (u64)lcn;
+			}
+			kfree(rl);
+		}
+	}
+	/* (5) The live value: read it, and require it to differ from
+	 * the snapshot ONLY in the new blocks' bits (every flipped
+	 * bit is a new-block bit, every new-block bit is set live).
+	 * The snapshot is zero-extended when the value grew (the
+	 * conversion case: 48 -> 56 bytes). */
+	chg->live_bytes = kmalloc(chg->dsz, GFP_NOFS);
+	if (!chg->live_bytes) {
+		goto fail;
+	}
+	{
+		struct inode *bmp_vi;
+		s64 bmp_nread = -1;
+
+		bmp_vi = ntfs_attr_iget(VFS_I(dir_ni), AT_BITMAP, I30, 4);
+		if (!IS_ERR(bmp_vi)) {
+			bmp_nread = ntfs_inode_attr_pread(
+				bmp_vi, 0, (s64)chg->dsz, chg->live_bytes);
+			iput(bmp_vi);
+		}
+		if (bmp_nread != (s64)chg->dsz) {
+			goto fail;
+		}
+	}
+	for (i = 0; i < n_new; i++) {
+		if (new_vcns[i] / 8 >= chg->dsz ||
+		    !(chg->live_bytes[new_vcns[i] / 8] &
+		      (u8)(1 << (new_vcns[i] % 8)))) {
+			goto fail;
+		}
+	}
+	for (i = 0; i < (int)chg->dsz; i++) {
+		u8 snap_b = i < (int)chg->snap_len ?
+			t->snap_split_bmp[i] : 0;
+		u8 diff = (u8)(chg->live_bytes[i] ^ snap_b);
+		u8 want = 0;
+
+		for (j = 0; j < n_new; j++) {
+			if (new_vcns[j] / 8 == (u64)i)
+				want |= (u8)(1 << (new_vcns[j] % 8));
+		}
+		if (diff != want) {
+			goto fail;
+		}
+	}
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	return 0;
+fail:
+	ntfs_test_split_aborts_ia_bitmap++;
+	kfree(chg->live_bytes);
+	chg->live_bytes = NULL;
+	kfree(chg->page_lcns);
+	chg->page_lcns = NULL;
+	kfree(chg->list_page_lcns);
+	chg->list_page_lcns = NULL;
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	return -ENOENT;
+}
+
+/* Stage the validated non-resident $IA $BITMAP (round 96, G40c):
+ * in the conversion case, replace record 5 wholesale first
+ * (Deallocate undo = snapshot bytes, Initialize live bytes — the
+ * bitmap header change; skipped when steps 0/0b already replaced
+ * it), then stage the bitmap's data-cluster bytes: a real undo
+ * (old = snapshot bytes) when the cluster predates the transaction,
+ * a Noop undo + $Bitmap SetBits when the cluster was allocated
+ * during the add. Called from stage_index_split's emission section
+ * (step 0c, after step 0b), so the pairs/sizes records below apply
+ * against the live layout. Step 8 is skipped when this staged the
+ * bits. Returns 0 or -ENOENT (caller aborts the split). */
+static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
+			       struct ntfs_inode *dir_ni,
+			       const struct mft_record *dir_mrec,
+			       const struct r96_bmp_change *chg,
+			       bool root_relocated, bool ia_segment_moved)
+{
+	u32 attr_id = 0;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (chg->shape == R96_BMP_CONVERSION &&
+	    !root_relocated && !ia_segment_moved) {
+		/* Replace the base record wholesale: Deallocate
+		 * (undo = snapshot bytes) then Initialize (live
+		 * bytes). No $MFT re-staging: the conversion
+		 * allocates data clusters, not MFT records. */
+		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_deallocate_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)t->snap_split_base_rec,
+				t->snap_split_base_rec_len);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)dir_mrec,
+				le32_to_cpu(dir_mrec->bytes_in_use));
+		if (err)
+			return -ENOENT;
+	}
+	/* Open the bitmap in the writer, so the staged value record
+	 * has a target the replay can resolve. */
+	err = ntfs_log_writer_open_attr(
+		t->vol->log_writer, AT_BITMAP, dir_ni->mft_no,
+		le16_to_cpu(dir_mrec->sequence_number),
+		I30, 4, &attr_id);
+	if (err)
+		return -ENOENT;
+	if (chg->shape == R96_BMP_PREEXISTING) {
+		err = ntfs_log_txn_update_nonresident_undo(
+			t->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
+			0, 0, chg->live_bytes, (u16)chg->dsz,
+			t->snap_split_bmp, (u16)chg->snap_len);
+	} else {
+		err = ntfs_log_txn_update_nonresident(
+			t->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
+			0, 0, chg->live_bytes, (u16)chg->dsz);
+		if (!err) {
+			/* SetBits for the new cluster(s), per
+			 * contiguous run (as in step 5/7). */
+			u16 k = 0;
+
+			while (k < chg->ncl && !err) {
+				u16 j = k;
+
+				while (j + 1 < chg->ncl &&
+				       chg->page_lcns[j + 1] ==
+				       chg->page_lcns[j] + 1)
+					j++;
+				err = stage_bitmap_range_txn(
+					t->vol, t->t, chg->page_lcns[k],
+					j - k + 1, true);
+				k = j + 1;
+			}
+		}
+	}
+	if (err)
+		return -ENOENT;
+	/* The list value changed by exactly the G40b segment move
+	 * (one $IA $I30 entry, validated above): stage it with a
+	 * real undo (old = snapshot bytes, new = live bytes). The
+	 * list predates the transaction, so its cluster's $Bitmap
+	 * bit is NOT staged. The header (data_size) is carried by
+	 * the record-5 replacement staged by step 0b, so on
+	 * rollback the undo's shorter old value is bounded by
+	 * the restored header. */
+	if (chg->list_changed) {
+		u32 list_attr_id = 0;
+
+		err = ntfs_log_writer_open_attr(
+			t->vol->log_writer, AT_ATTRIBUTE_LIST,
+			dir_ni->mft_no,
+			le16_to_cpu(dir_mrec->sequence_number),
+			NULL, 0, &list_attr_id);
+		if (err)
+			return -ENOENT;
+		err = ntfs_log_txn_update_nonresident_undo(
+			t->t, list_attr_id, 0, 0,
+			chg->list_page_lcns, chg->list_ncl,
+			0, 0,
+			dir_ni->attr_list,
+			(u16)dir_ni->attr_list_size,
+			t->snap_split_dir_list,
+			(u16)t->snap_split_dir_list_len);
+		if (err)
+			return -ENOENT;
+	}
+	return 0;
+}
+
 /*
  * Stage an index-block split (round 88, G33; guard redesign round
  * 92, G49): the create just split an $INDEX_ALLOCATION leaf block
@@ -4814,6 +5759,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * with a whole-record replacement instead of aborted. */
 	bool ia_segment_moved = false;
 	struct r95_ia_seg_change seg_chg;
+	/* Round 96, G40c: the $INDEX_ALLOCATION $BITMAP went
+	 * non-resident mid-transaction and the change validated
+	 * as exactly shape C — the split is staged with the
+	 * bitmap staging instead of aborted. */
+	bool ia_bitmap_moved = false;
+	struct r96_bmp_change bmp_chg = { 0 };
 	u64 evac_vcn = 0, parent_vcn = 0, grandparent_vcn = 0;
 	u64 new_vcns[3], new_lcns[3];
 	bool new_extends[3];
@@ -5687,6 +6638,19 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			}
 		}
 	}
+	/* The $IA $BITMAP went non-resident mid-transaction (round
+	 * 96, G40c): validate it is exactly shape C; if so, stage
+	 * it instead of aborting at step 8. A resident bitmap is
+	 * the normal path (shape NONE) and step 8 runs as before.
+	 * A bitmap that is missing entirely is not shape C — the
+	 * validator aborts the same way step 8 would. */
+	if (r96_validate_ia_bitmap(t, dir_ni, dir_mrec,
+				    new_vcns, n_new, ia_segment_moved,
+				    &seg_chg, &bmp_chg)) {
+		err = -ENOENT;
+		goto out;
+	}
+	ia_bitmap_moved = (bmp_chg.shape != R96_BMP_NONE);
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
 	 * staged block records have a target the replay can resolve
 	 * (as in the spill). */
@@ -5732,6 +6696,22 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		err = r95_stage_ia_segment_change(t, dir_ni, dir_mrec,
 						  &seg_chg,
 						  root_relocated);
+		if (err) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	/* 0c. The $IA $BITMAP went non-resident mid-transaction
+	 * (round 96, G40c): stage the bitmap (whole-record
+	 * replacement in the conversion case, bytes in both
+	 * shapes) now, so the pairs/sizes records below apply
+	 * against the live layout. Step 8 below is skipped when
+	 * this staged the bits. */
+	if (ia_bitmap_moved) {
+		err = r96_stage_ia_bitmap(t, dir_ni, dir_mrec,
+					  &bmp_chg,
+					  root_relocated,
+					  ia_segment_moved);
 		if (err) {
 			err = -ENOENT;
 			goto out;
@@ -5838,10 +6818,14 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* 8. The $IA $BITMAP bits for the new blocks: one record
 	 * for all of them (a per-block record would leave all but
 	 * one bit set on rollback — whole-value undos overwrite
-	 * each other). */
-	err = stage_ia_bitmap_bits(t, dir_ni, dir_mrec, new_vcns, n_new);
-	if (err) {
-		goto out;
+	 * each other). Skipped when the bitmap went non-resident
+	 * mid-transaction (round 96, G40c): step 0c staged its
+	 * bytes (and its $Bitmap bit, in the conversion case). */
+	if (!ia_bitmap_moved) {
+		err = stage_ia_bitmap_bits(t, dir_ni, dir_mrec, new_vcns, n_new);
+		if (err) {
+			goto out;
+		}
 	}
 	/* 6. The parent block (intermediate parent only). A plain
 	 * split grew it by the median; stage it with a real undo
@@ -5914,6 +6898,9 @@ out:
 		kfree(new_blks[i]);
 	kfree(parent_blk);
 	kfree(grandparent_blk);
+	kfree(bmp_chg.live_bytes);
+	kfree(bmp_chg.page_lcns);
+	kfree(bmp_chg.list_page_lcns);
 	return err;
 }
 

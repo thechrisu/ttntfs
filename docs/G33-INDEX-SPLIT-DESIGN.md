@@ -888,7 +888,8 @@ run-to-run variation, not a pass criterion), crash suite
 green. Negative control: forcing the validator to fail
 reproduces the pre-fix failure exactly ("ia-segment split
 aborts 2, want 0", 741 checks, 1 failure); restoring the
-fix passes. G40c (non-resident $IA $BITMAP) remains open.
+fix passes. G40c (non-resident $IA $BITMAP) is RESOLVED in
+round 96 (section 12 below).
 
 Instrumentation lesson (round 95): a python script that
 inserts a `printk` before a bare `return -ENOENT;` under a
@@ -904,3 +905,128 @@ when REMOVING prints: a removed printk can leave a dangling
 line of a multi-line comment — both happened in this round's
 cleanup and were caught by the build (unclosed `/*`) and by
 inspection (the `out:` triple-if, restored to a single if).
+
+## 12. G40c — non-resident $IA $BITMAP staging (round 96; RESOLVED)
+
+Shape C lands in round 96. Measured layout (test_alloc,
+deterministic, 39 events binary-wide, all dir 5): 10 in
+test_attrlist_repack, 10 in test_attrlist_repack_write_fail,
+19 in test_attrlist_reserve_incremental, 0 in
+reserve-organic. In every event the live bitmap is one
+cluster (LCN 1129, dsz 56, asz 4096) and the list is already
+non-resident at snapshot and stage time. In 36 events the
+bitmap was already non-resident at snapshot; in 3 it
+converted during the transaction (resident 48 bytes ->
+non-resident 56 bytes).
+
+Correction to the brief: the landing criterion as written
+(reserve-organic shape-C delta -> 0) was already 0 —
+vacuous. The parent re-anchored it to the per-test deltas
+in repack / repack_write_fail / reserve_incremental -> 0.
+The hook is bracketed + asserted 0 in all three of those
+tests plus reserve-organic (test_alloc.c).
+
+Fix (`r96_validate_ia_bitmap` + `r96_stage_ia_bitmap` +
+`r96_list_diff_entry`, journal.c; hook
+`ntfs_test_split_aborts_ia_bitmap`, declared in vfs.h;
+snapshot fields `snap_split_bmp` / `snap_split_bmp_len` /
+`snap_split_bmp_nonresident` / `snap_split_bmp_pairs` /
+`snap_split_bmp_pairs_len` / `snap_split_bmp_lowest_vcn` /
+`snap_split_bmp_mft_no`, journal.h): the validator runs
+just before the emission section (after the pairs
+comparison, when new_vcns / root_relocated /
+ia_segment_moved are known) and returns NONE (bitmap
+resident — step 8 runs as before), PREEXISTING, or
+CONVERSION. It pins the change exactly: the snapshot and
+live bitmap values differ ONLY in the new blocks' bits
+(every flipped bit is a new-block bit, every new-block bit
+is set live), the runs are identical (pre-existing) or newly
+allocated (conversion), and the bitmap lives in the base
+record. Any other shape aborts (-ENOENT), the safe fallback
+— and counts the shape-C hook, so the per-test deltas stay
+exact.
+
+Two bitmap shapes, staged differently at step 0c (after
+step 0b, before step 1), so the pairs/sizes records below
+apply against the live layout; step 8 is skipped when the
+bitmap moved:
+- PREEXISTING (snapshot non-resident): the data cluster
+  predates the transaction, so its $Bitmap bit is NOT
+  staged — only its bytes, with a REAL undo (old =
+  snapshot bytes, new = live bytes). Staging a SetBits
+  with a clear-undo would free a cluster the transaction
+  did not allocate.
+- CONVERSION (snapshot resident): the data cluster was
+  allocated during the add, so the bytes are staged with a
+  Noop undo (mirroring the new-block pattern, step 5/7)
+  and the cluster's $Bitmap bit is staged (redo set, undo
+  clear). The bitmap header change in record 5 is staged
+  by a whole-record replacement (Deallocate undo =
+  snapshot bytes, Initialize live bytes), following
+  G40a/G40b — unless steps 0/0b already replaced record 5.
+  No $MFT re-staging: the conversion allocates data
+  clusters, not MFT records.
+
+The list (correction to the round-96 design): the list DOES
+change in 3 of the 39 events — it grows 216 -> 256 bytes,
+one $IA $I30 entry added, the combined B+C case (the G40b
+segment append). The first validator draft required the
+list byte-equal to the snapshot and rejected all three.
+The fix stages the list value too, when the change is
+exactly the G40b segment move: `r96_list_diff_entry`
+walks both lists in lockstep and requires the ONLY
+difference to be one inserted/removed $IA $I30 entry whose
+file_ref is the moved segment record (checked against
+`seg_chg.seg_mft_no`) and whose lowest_vcn is that
+segment's (checked against the live/snapshot segment map,
+`r95_live_ia_segs` / `r95_snap_ia_segs`). The list's data
+clusters must be identical between snapshot and stage
+(decoded runs compared, snapshot header from
+`snap_split_base_rec`) — a list that grew a cluster is a
+further combined case. The changed value is staged with a
+real undo at step 0c (old = snapshot bytes, new = live
+bytes); its cluster's $Bitmap bit is NOT staged. The
+header (data_size) is carried by the record-5 replacement
+staged by step 0b, so on rollback the undo's shorter old
+value is bounded by the restored header. A same-count
+change (an entry modified in place, e.g. a file_ref moved
+by a root relocation) and a list created mid-transaction
+abort — combined cases for a later round.
+
+This exposes the latent G40a/G40b hole: a list value
+changed by a root relocation or a pure segment move
+(without shape C) is still NOT staged by steps 0/0b — the
+list value lives in a data cluster, and the record
+replacements carry only its header. No dedicated crash test
+exercises a root-relocation or segment-change split + crash,
+so the hole is untested (round 94/95 honest limitations).
+Filed as a follow-up for triage: stage the directory list
+value whenever steps 0/0b replace record 5 (the same
+UpdateNonresidentValue-with-real-undo primitive used here).
+
+Results (round 96): test_alloc 745/0 (742 + the 3 new
+checks); per-test shape-C deltas 0 in repack,
+repack_write_fail, reserve_organic and
+reserve_incremental; test_journal 9615/0 (within the known
+9579-9660 run-to-run variation, not a pass criterion);
+crash suite green (pre-push). Binary-wide general aborts
+42 -> 3 (the 3 F27 form-change events, unchanged from round
+95). Negative control: forcing the validator to fail gives
+745 checks, 3 failures with per-test deltas 11/11/20 — the
+10/10/19 pre-fix baseline plus one per test: the 3
+form-change events also carry non-resident bitmaps and
+reach the validator before aborting at step 0b, so the
+forced-fail hook counts them; the general total matches
+exactly (42 = 42). Restoring the fix passes. All temporary
+probe instrumentation removed (0 TEMPORARY/R96PROBE/
+R96VALIDATE/r96_mark/r96_why markers in the pushed files).
+
+Honest limitations: the 3 F27 $MFT-list form-change events
+still abort (unchanged from round 95); no dedicated crash
+test exercises a bitmap-conversion split + crash, a
+segment-change split + crash, or a root-relocation split +
+crash; the ntfs_may_write_mft_record folio-path predicate
+asymmetry is unreconciled; the 3+-level cascade abort
+remains; a list that grew a new data cluster
+mid-transaction is not staged. With G40c, the G40 sequence
+is done and G49 is fully landed.
