@@ -99,6 +99,20 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 				     struct ntfs_inode *dir_ni);
 
+/* Snapshot the parent directory @dir_ni's pre-split index state
+ * before the add (round 88, G33): if the add splits an
+ * $INDEX_ALLOCATION block, the split staging needs the pre-split
+ * $INDEX_ROOT bytes, $INDEX_ALLOCATION pairs+sizes and target
+ * leaf block bytes. Only taken when the parent has an
+ * $INDEX_ALLOCATION — otherwise no split can occur and nothing is
+ * snapshotted (returns 0, snap_split_ok stays false). The caller
+ * holds dir_ni->mrec_lock. Returns -ENOENT when the state cannot
+ * be described; the caller then aborts and proceeds unjournaled. */
+int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
+				      struct ntfs_inode *dir_ni,
+				      const struct file_name_attr *fn,
+				      u32 fn_len);
+
 /* Stage the two records a reparse create adds on top of a plain
  * create, in live order: a CreateAttribute for the $REPARSE_POINT
  * attribute and an AddIndexEntryRoot for the $R index entry in

@@ -452,6 +452,67 @@ static bool check_if_alloc_index(const uint8_t *ib, uint32_t attr_off)
 	return o == attr_off;
 }
 
+/* Is the entry in @data (an AddIndexEntryAllocation redo payload)
+ * already present in the index block @ib? (round 88, G33 (A).)
+ *
+ * The commit-time LSN stamp normally lets the replay skip an Add
+ * whose block was already flushed, but a writeback can flush the
+ * block between the live add and the stamp, leaving the block with
+ * the new entry and a stale LSN. Re-applying the Add would then
+ * duplicate the entry (or refuse for want of room). The entry is
+ * identified by its file reference, its parent directory reference
+ * and its name — the fields a later $FILE_NAME update does not
+ * change. A match means the Add is already applied: skip it.
+ */
+static bool index_entry_already_present(const uint8_t *ib,
+					const uint8_t *data, uint32_t dlen)
+{
+	const uint8_t *hdr = ib + IB_INDEX_HEADER;
+	uint32_t de_off = lf_get32(hdr + IH_ENTRIES_OFFSET);
+	uint32_t used = lf_get32(hdr + IH_INDEX_LENGTH);
+	const uint8_t *dkey, *dname;
+	uint16_t dkey_len;
+	uint8_t dname_len;
+	uint32_t o = de_off;
+
+	if (dlen < IE_KEY + 66 + 2)
+		return false;
+	dkey = data + IE_KEY;
+	dkey_len = lf_get16(data + IE_KEY_LENGTH);
+	if (dkey_len < 66 || IE_KEY + dkey_len > dlen)
+		return false;
+	dname_len = dkey[64];
+	if (66 + (uint32_t)dname_len * 2 > dkey_len)
+		return false;
+	dname = dkey + 66;
+	while (o + IE_MIN_SIZE <= used) {
+		const uint8_t *e = hdr + o;
+		uint16_t esize = lf_get16(e + IE_LENGTH);
+		uint16_t ekey_len;
+		const uint8_t *ekey;
+		uint8_t ename_len;
+
+		if (esize < IE_MIN_SIZE || o + esize > used)
+			return false;
+		if (lf_get16(e + IE_FLAGS) & INDEX_ENTRY_END)
+			break;
+		ekey_len = lf_get16(e + IE_KEY_LENGTH);
+		if (ekey_len >= 66 && IE_KEY + ekey_len <= esize) {
+			ekey = e + IE_KEY;
+			ename_len = ekey[64];
+			if (ename_len == dname_len &&
+			    66 + (uint32_t)ename_len * 2 <= ekey_len &&
+			    memcmp(e, data, 8) == 0 &&
+			    memcmp(ekey, dkey, 8) == 0 &&
+			    memcmp(ekey + 66, dname,
+				   (size_t)dname_len * 2) == 0)
+				return true;
+		}
+		o += esize;
+	}
+	return false;
+}
+
 /* Grow/shrink an attribute record inside an MFT record. */
 static void change_attr_size(uint8_t *rec, uint8_t *attr, uint32_t nsize)
 {
@@ -1645,6 +1706,24 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				case LOP_AddIndexEntryAllocation:
 					if (dlen < IE_MIN_SIZE)
 						goto bad_ib;
+					/* Idempotent replay (round 88,
+					 * G33 (A)): the entry may already
+					 * be in the block (flushed between
+					 * the live add and the commit-time
+					 * LSN stamp). Skip it rather than
+					 * duplicating it or refusing. */
+					{
+						bool dup = index_entry_already_present(ib,
+										       data,
+										       dlen);
+
+						if (dup) {
+							free(buf);
+							return plan_skip(r, a->lsn,
+									 op, a->undo,
+									 "index entry already present");
+						}
+					}
 					esize = lf_get16(data + IE_LENGTH);
 					if (esize > dlen || used + esize > total || e > hdr + used)
 						goto bad_ib;

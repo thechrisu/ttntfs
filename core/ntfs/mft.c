@@ -575,14 +575,30 @@ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data);
  * spans, other than @mft_no itself, still dirty in memory (Phase 4
  * step 2)? A record is dirty when its inode is in icache and either
  * its ntfs dirty flag (NInoDirty) or its VFS metadata-dirty state
- * (I_DIRTY_SYNC / I_DIRTY_DATASYNC) is set. The two flags are not
- * the same: mark_mft_record_dirty() sets only the VFS flag, while
- * NInoDirty is set by the writeback's $SI/$FILE_NAME sync and the
- * $MFT allocation paths — so a record can be VFS-dirty with
- * NInoDirty clear until a writeback runs. Checking only NInoDirty
- * let a sibling write flush a cluster (and retire its log records)
- * while a neighbour's current bytes were still only in its mrec
- * (round 76: record 10370's Initialize retired, replay -22).
+ * (I_DIRTY_SYNC) is set. mark_mft_record_dirty() sets NInoDirty
+ * (test-and-set) and, on first set, I_DIRTY_DATASYNC via
+ * __mark_mft_record_dirty — so a record with unwritten $MFT bytes
+ * always carries NInoDirty until it is written, when NInoDirty is
+ * cleared. I_DIRTY_DATASYNC is deliberately NOT counted: it is the
+ * VFS file-data datasync flag (see the __mark_mft_record_dirty
+ * comment — it means "->write_inode needs to be called even in case
+ * of fdatasync", i.e. the file data has not hit the device), and it
+ * lingers after the $MFT record itself is written, because the VFS
+ * clears it only when writeback runs the inode through
+ * ->write_inode. Counting it blocked the flush notification
+ * forever: a sibling whose record was already on disk (NInoDirty
+ * clear, I_DIRTY_SYNC clear, only I_DIRTY_DATASYNC still set)
+ * suppressed every later notify for its cluster, so the
+ * dirty-page entry for that $MFT page never retired, first_lsn
+ * stayed pinned, and the log filled until appends failed -ENOSPC
+ * (round 91: $MFT:$DATA page 163, records 652-655; the entry
+ * created by the Initialize at LSN 0xbf13c never retired because
+ * record 655's notify was blocked by record 653's stale
+ * I_DIRTY_DATASYNC). Checking only NInoDirty let a sibling write
+ * flush a cluster (and retire its log records) while a neighbour's
+ * current bytes were still only in its mrec (round 76: record
+ * 10370's Initialize retired, replay -22) — hence NInoDirty and
+ * I_DIRTY_SYNC are both kept.
  * An inode not in icache was written back on eviction (or never
  * dirtied), so its record is already on the volume. An inode
  * being created or deleted is in flux and counts as dirty. The lookup
@@ -626,7 +642,7 @@ static bool mft_cluster_other_dirty(struct ntfs_volume *vol, u64 mft_no)
 			if (vi) {
 				bool dirty = NInoDirty(NTFS_I(vi)) ||
 					(inode_state_read_once(vi) &
-					 (I_DIRTY_SYNC | I_DIRTY_DATASYNC));
+					 I_DIRTY_SYNC);
 
 				iput(vi);
 				if (dirty)

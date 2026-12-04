@@ -288,6 +288,11 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * zeros on disk, replay -22). */
 	bool txn_begun = false, txn_committed = false;
 	bool rollback_data = false, rollback_sd = false, rollback_reparse = false;
+	/* Round 90, G50: whether the live index add below succeeded.
+	 * A create that fails afterwards (staging/commit -ENOSPC)
+	 * must remove the live-added entry in err_out, or it dangles
+	 * pointing at the freed record. */
+	bool index_added = false;
 	struct file_name_attr *fn = NULL;
 	struct standard_information *si = NULL;
 	int err = 0, fn_len, si_len;
@@ -879,12 +884,30 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 			goto err_out;
 	}
 
+	/* PORT: snapshot the parent's pre-split index state before the
+	 * add (round 88, G33): if the add splits an $INDEX_ALLOCATION
+	 * block, the split staging needs the pre-split root bytes,
+	 * IA pairs+sizes and target block bytes. Only taken when the
+	 * parent has an IA — the snapshot function returns 0 without
+	 * snapshotting when none is present. A snapshot failure aborts
+	 * to unjournaled via journal_stage, as for the other staging
+	 * sites.
+	 */
+	if (jt) {
+		err = journal_stage(ntfs_journal_snapshot_index_split(jt, dir_ni,
+								      fn, fn_len),
+				    &jt);
+		if (err)
+			goto err_out;
+	}
+
 	/* Add FILE_NAME attribute to index. */
 	err = ntfs_index_add_filename(dir_ni, fn, child_mft_ref);
 	if (err) {
 		ntfs_debug("Failed to add entry to the index");
 		goto err_out;
 	}
+	index_added = true;
 
 	if (jt) {
 		/*
@@ -964,6 +987,17 @@ err_out:
 	 */
 	if (jt)
 		ntfs_journal_create_abort(jt);
+
+	/* Round 90, G50: remove the live-added index entry (reverse
+	 * order — the add was the last live mutation). Without this
+	 * a create failing after the add (log-space -ENOSPC at
+	 * commit) leaves a dangling entry pointing at the record
+	 * freed below; ntfsck reports it as a corrupt index entry.
+	 * Same pattern as ntfs_link's rollback. A removal failure
+	 * is reported but does not mask the original error. */
+	if (index_added && ntfs_index_remove(dir_ni, fn, fn_len))
+		ntfs_error(sb,
+			"Rollback failed. Leaving inconsistent metadata.\n");
 
 	if (rollback_sd)
 		ntfs_attr_remove(ni, AT_SECURITY_DESCRIPTOR, AT_UNNAMED, 0);
