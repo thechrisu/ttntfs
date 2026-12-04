@@ -276,7 +276,23 @@ static int load_attr_names(ntfs_logfile_t *log, uint64_t lsn)
 	lcns = lf_get16(rec.data + NR_LCNS_TO_FOLLOW);
 	hdr_len = NR_HEADER_SIZE + 8u * (lcns ? lcns : 1);
 	free(log->attr_names);
-	log->attr_names_len = rec.data_len - hdr_len;
+	/* G51: the dump pads the names to 8-byte alignment (lw_dump_table
+	 * stores hdr + LF_ALIGN8(len)), so rec.data_len - hdr_len counts
+	 * the zero padding as names. The padding reads as a zero entry,
+	 * which the name scan treats as the end of the blob, so names
+	 * appended after it (in a later session) became invisible to the
+	 * open-attribute dedup and the table grew one duplicate entry per
+	 * session until the checkpoint's table dump exceeded the 16-bit
+	 * record length and the close failed -E2BIG, leaving the volume
+	 * dirty. NR_REDO_LENGTH is the true names length as dumped; use
+	 * it when it is in range, and fall back to the padded length when
+	 * the field is implausible. */
+	{
+		uint32_t avail = rec.data_len - hdr_len;
+		uint16_t redo_len = lf_get16(rec.data + NR_REDO_LENGTH);
+
+		log->attr_names_len = (redo_len && redo_len <= avail) ? redo_len : avail;
+	}
 	log->attr_names = malloc(log->attr_names_len ? log->attr_names_len : 1);
 	if (!log->attr_names) {
 		lfs_free_record(&rec);
@@ -449,6 +465,14 @@ static const uint16_t *find_attr_name(const ntfs_logfile_t *log, uint32_t off, u
 	while (p + AN_NAME <= log->attr_names_len) {
 		uint16_t eo = lf_get16(log->attr_names + p + AN_OFFSET);
 		uint16_t nb = lf_get16(log->attr_names + p + AN_NAME_BYTES);
+		/* G51: skip zero entries (alignment padding / terminator
+		 * left by an older writer's dump/load round-trip); names
+		 * stored after them are still live. A zero offset with a
+		 * nonzero length is corrupt, not padding: stop there. */
+		if (!eo && !nb) {
+			p += AN_NAME;
+			continue;
+		}
 		if (!eo || p + AN_NAME + nb > log->attr_names_len)
 			break;
 		if (eo == off) {

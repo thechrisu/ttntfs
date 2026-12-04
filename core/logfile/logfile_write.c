@@ -885,6 +885,15 @@ static const uint16_t *oatbl_name_for(ntfs_log_writer_t *w, uint32_t off,
 		uint16_t eo = lf_get16(w->attr_names + p + AN_OFFSET);
 		uint16_t nb = lf_get16(w->attr_names + p + AN_NAME_BYTES);
 
+		/* G51: a zero entry is alignment padding (or a terminator)
+		 * left by an older writer's dump/load round-trip; names
+		 * stored after it are still live, so skip it instead of
+		 * treating it as the end of the blob. A zero offset with a
+		 * nonzero length is corrupt, not padding: stop there. */
+		if (!eo && !nb) {
+			p += AN_NAME;
+			continue;
+		}
 		if (!eo || p + AN_NAME + nb > w->attr_names_len)
 			break;
 		if (eo == off) {

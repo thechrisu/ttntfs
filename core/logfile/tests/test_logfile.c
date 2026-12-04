@@ -2607,6 +2607,97 @@ static void test_writer_checkpoint_reopen(void)
 }
 
 /*
+ * G51: the open-attribute dedup must survive checkpoint dump/load cycles.
+ *
+ * The names dump pads the blob to 8-byte alignment, and the loader used
+ * to count that padding as names, so a zero entry (the padding) sat in
+ * the middle of the adopted blob. A name appended after it — a second
+ * directory's $INDEX_ALLOCATION opened in a later session — was
+ * invisible to the dedup scan, which stopped at the zero entry, and the
+ * table grew one duplicate entry per session. At ~1633 entries the
+ * checkpoint's table dump exceeded the 16-bit record length and the
+ * close failed -E2BIG, leaving the volume dirty and every later mount
+ * read-only (the benchmark's large-directory wall: creates stop at
+ * file 1632 in one subdirectory, 1895 of 2001 in the harness tree).
+ *
+ * Three sessions are needed: the first opens N1, the second opens N2
+ * (appended after the padding), the third must dedup N2 instead of
+ * allocating a duplicate.
+ */
+static void test_writer_checkpoint_oat_dedup_across_sessions(void)
+{
+	uint8_t *buf = malloc(LSIZE);
+	uint8_t p1[64], c1[512];
+	struct memio m;
+	struct ntfs_log_io io;
+	struct ntfs_log_geometry g = { 4096, 1024, 512 };
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	struct ntfs_logfile_info info;
+	struct ckpt_oa oa;
+	struct ntfs_log_table_cbs cbs;
+	static const uint16_t nm[] = { '$', 'I', '3', '0' };
+	uint32_t n1, id1 = 0, id2 = 0, id2_again = 0;
+	uint64_t lsn1, rlsn;
+	int i;
+
+	printf("test_writer_checkpoint_oat_dedup_across_sessions\n");
+	memset(buf, 0xff, LSIZE);
+	m.buf = buf; m.size = LSIZE; m.writes = 0;
+	memset(&io, 0, sizeof(io));
+	io.ctx = &m; io.size = LSIZE; io.read = mem_read; io.write = mem_write;
+	for (i = 0; i < 64; i++)
+		p1[i] = (uint8_t)(0x11 + i);
+	n1 = build_noop(c1, p1, sizeof(p1));
+
+	CHECK_EQ(ntfs_log_writer_format(&io, &g, LSIZE), 0);
+
+	/* Session A: open N1 (mft 27 $INDEX_ALLOCATION $I30). */
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_log_writer_open(log, &w), 0);
+	CHECK_EQ(ntfs_log_writer_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c1, n1, &lsn1), 0);
+	CHECK_EQ(ntfs_log_writer_open_attr(w, ATTR_TYPE_INDEX_ALLOCATION, 27, 1, nm, 4, &id1), 0);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, &rlsn), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+
+	/* Session B: open N2 (mft 28 $INDEX_ALLOCATION $I30). Its name is
+	 * appended after the alignment padding of the adopted blob. */
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_log_writer_open(log, &w), 0);
+	CHECK_EQ(ntfs_log_writer_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c1, n1, &lsn1), 0);
+	CHECK_EQ(ntfs_log_writer_open_attr(w, ATTR_TYPE_INDEX_ALLOCATION, 28, 1, nm, 4, &id2), 0);
+	CHECK(id2 != id1);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, &rlsn), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+
+	/* Session C: opening N2 again must dedup to the same entry. */
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_log_writer_open(log, &w), 0);
+	CHECK_EQ(ntfs_log_writer_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c1, n1, &lsn1), 0);
+	CHECK_EQ(ntfs_log_writer_open_attr(w, ATTR_TYPE_INDEX_ALLOCATION, 28, 1, nm, 4, &id2_again), 0);
+	CHECK_EQ(id2_again, id2);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, &rlsn), 0);
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+
+	/* The checkpoint still holds exactly the two attributes, both
+	 * with their names. */
+	log = open_log(&m, &io);
+	CHECK_EQ(ntfs_logfile_load_checkpoint(log), 0);
+	ntfs_logfile_get_info(log, &info);
+	CHECK_EQ(info.table_open_attrs, 2);
+	memset(&oa, 0, sizeof(oa));
+	memset(&cbs, 0, sizeof(cbs));
+	cbs.open_attr = ckpt_oa_cb;
+	CHECK_EQ(ntfs_logfile_tables(log, &cbs, &oa), 0);
+	CHECK_EQ(oa.n, 2);
+	ntfs_logfile_close(log);
+	free(buf);
+}
+
+/*
  * Fill the log until appends refuse, checkpoint (which must still fit
  * in the reserve), fill again, checkpoint again. The second checkpoint
  * is the referenced one after reopen.
@@ -5449,6 +5540,7 @@ int main(void)
 	test_reader_wart_first_page_torn_spanning();
 	test_writer_checkpoint_basic();
 	test_writer_checkpoint_reopen();
+	test_writer_checkpoint_oat_dedup_across_sessions();
 	test_writer_checkpoint_reserve();
 	test_writer_wrap_readback();
 	test_writer_clean_close();
