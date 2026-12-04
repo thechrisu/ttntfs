@@ -85,6 +85,13 @@
  * the relocation could not be staged. */
 extern unsigned long ntfs_test_split_aborts_root_moved;
 
+/* IA-segment-moved split-abort counter (round 95, G40b; defined in
+ * journal.c, declared in vfs.h): incremented when stage_index_split
+ * refuses a split because the $INDEX_ALLOCATION's last segment
+ * moved mid-transaction (append/shrink) and the segment change
+ * could not be staged. */
+extern unsigned long ntfs_test_split_aborts_ia_segment;
+
 static int failures, checks;
 #define CHECK(cond) do {						\
 	checks++;							\
@@ -2822,6 +2829,13 @@ static void test_attrlist_reserve_organic(void)
 	 * this test is 0. Shapes B/C still abort and are counted by
 	 * the general ntfs_test_split_aborts counter, not here. */
 	unsigned long root_moved_before = ntfs_test_split_aborts_root_moved;
+	/* Round 95, G40b: per-test delta of the IA-segment-moved abort
+	 * counter. Shape B (the $INDEX_ALLOCATION's last segment
+	 * appending to a fresh record or shrinking away
+	 * mid-transaction) must stage, not abort — the delta over
+	 * this test is 0. Shape C still aborts and is counted by
+	 * the general ntfs_test_split_aborts counter, not here. */
+	unsigned long ia_segment_before = ntfs_test_split_aborts_ia_segment;
 
 	if (build_organic_reserve_fixture() != 0) {
 		CHECK_MSG(false, "reserve-organic fixture build failed");
@@ -2875,6 +2889,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_root_moved == root_moved_before,
 		  "root-moved split aborts %lu, want 0 (shape A must stage)",
 		  ntfs_test_split_aborts_root_moved - root_moved_before);
+	/* Round 95, G40b: shape B must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_segment == ia_segment_before,
+		  "ia-segment split aborts %lu, want 0 (shape B must stage)",
+		  ntfs_test_split_aborts_ia_segment - ia_segment_before);
 	drop_image();
 	printf("test_attrlist_reserve_organic\n");
 }

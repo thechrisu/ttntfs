@@ -175,6 +175,29 @@ struct ntfs_journal_txn {
 	 * taken. */
 	u8 *snap_split_base_rec;
 	u32 snap_split_base_rec_len;
+	/* The last-segment record's full bytes at snapshot time
+	 * (round 95, G40b): the Deallocate undo payload if the
+	 * last segment is removed mid-transaction (a shrink) —
+	 * restoring the record byte-identical on rollback.
+	 * Captured only when the last segment lives in an extent
+	 * record; when it lives in the base record
+	 * snap_split_base_rec already covers it. NULL/0 when no
+	 * snapshot was taken, the last segment is in the base
+	 * record, or the capture failed (allocation failure) — a
+	 * shrink then aborts at stage time. */
+	u8 *snap_split_ia_seg_rec;
+	u32 snap_split_ia_seg_rec_len;
+	/* The directory's $ATTRIBUTE_LIST value at snapshot time
+	 * (round 95, G40b): the snapshot segment list is walked
+	 * from here, not from the base record — the list is
+	 * non-resident once it outgrows the record, and its value
+	 * bytes are not in snap_split_base_rec. Copied from the
+	 * directory's in-memory list (kept in sync by the
+	 * list-maintenance code), the same source the $MFT list
+	 * snapshot uses. NULL/0 when the directory had no list
+	 * (single segment) or the capture failed. */
+	u8 *snap_split_dir_list;
+	u32 snap_split_dir_list_len;
 	u8 *snap_split_blk;
 	u64 snap_split_blk_vcn;
 	/* The split target's PARENT block (round 88, G33): the median
@@ -605,6 +628,12 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	kfree(t->snap_split_base_rec);
 	t->snap_split_base_rec = NULL;
 	t->snap_split_base_rec_len = 0;
+	kfree(t->snap_split_ia_seg_rec);
+	t->snap_split_ia_seg_rec = NULL;
+	t->snap_split_ia_seg_rec_len = 0;
+	kfree(t->snap_split_dir_list);
+	t->snap_split_dir_list = NULL;
+	t->snap_split_dir_list_len = 0;
 	kfree(t->snap_split_blk);
 	t->snap_split_blk = NULL;
 	t->snap_split_blk_vcn = 0;
@@ -906,6 +935,10 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_split_root_mft_no = 0;
 	jt->snap_split_base_rec = NULL;
 	jt->snap_split_base_rec_len = 0;
+	jt->snap_split_ia_seg_rec = NULL;
+	jt->snap_split_ia_seg_rec_len = 0;
+	jt->snap_split_dir_list = NULL;
+	jt->snap_split_dir_list_len = 0;
 	jt->snap_split_blk = NULL;
 	jt->snap_split_blk_vcn = 0;
 	jt->snap_split_parent = NULL;
@@ -2052,6 +2085,30 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		t->snap_split_ia.lowest_vcn =
 			le64_to_cpu(a_ia->data.non_resident.lowest_vcn);
 	}
+	/* The last-segment record's full bytes (round 95, G40b):
+	 * the Deallocate undo payload if the segment is removed
+	 * mid-transaction. Captured here, at snapshot time, while
+	 * the record still holds the segment — ia_ctx->mrec is
+	 * the mapped record. Only when the last segment lives in
+	 * an extent record; in the base record
+	 * snap_split_base_rec already covers it. A missing
+	 * capture (allocation failure) forces an abort at stage
+	 * time — the replacement cannot be staged without its
+	 * undo bytes. */
+	if (!err && ia_mft_no != dir_ni->mft_no && ia_ctx &&
+	    ia_ctx->mrec) {
+		u32 seg_used = le32_to_cpu(ia_ctx->mrec->bytes_in_use);
+
+		if (seg_used <= t->vol->mft_record_size) {
+			u8 *scopy = kmalloc(seg_used, GFP_NOFS);
+
+			if (scopy) {
+				memcpy(scopy, ia_ctx->mrec, seg_used);
+				t->snap_split_ia_seg_rec = scopy;
+				t->snap_split_ia_seg_rec_len = seg_used;
+			}
+		}
+	}
 	if (ia_ctx)
 		ntfs_attr_put_search_ctx(ia_ctx);
 	ia_ctx = NULL;
@@ -2268,6 +2325,24 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 				t->snap_split_base_rec = rcopy;
 				t->snap_split_base_rec_len = rec_used;
 			}
+		}
+	}
+	/* The directory's $ATTRIBUTE_LIST value (round 95, G40b):
+	 * the snapshot segment list is walked from here. Copied
+	 * from the in-memory list, which is complete whether the
+	 * on-disk list is resident or not. A missing capture
+	 * (allocation failure) forces the validator to treat the
+	 * directory as single-segment and abort any segment move. */
+	if (NInoAttrList(dir_ni) && dir_ni->attr_list &&
+	    dir_ni->attr_list_size >= 26) {
+		u8 *lcopy = kmalloc(dir_ni->attr_list_size, GFP_NOFS);
+
+		if (lcopy) {
+			memcpy(lcopy, dir_ni->attr_list,
+			       dir_ni->attr_list_size);
+			t->snap_split_dir_list = lcopy;
+			t->snap_split_dir_list_len =
+				dir_ni->attr_list_size;
 		}
 	}
 	t->snap_split_ok = true;
@@ -3000,9 +3075,15 @@ struct pairs_run {
  * Decode a mapping-pairs array into runs. Returns the run count, or
  * a negative errno. The offset delta is sign-extended from its most
  * significant byte (the last offset byte, not the last length byte).
+ * @hole, when non-NULL, is filled per run: 1 when the run is a hole
+ * (no offset bytes — its lcn is the previous run's lcn, not its
+ * own, so the map builder must leave those clusters unmapped
+ * instead of filling them with the stale lcn). Callers that do not
+ * need hole information pass NULL.
  */
 static int pairs_decode_runs(const u8 *pairs, u16 len, u64 lowest_vcn,
-			     struct pairs_run *runs, int max_runs)
+			     struct pairs_run *runs, int max_runs,
+			     u8 *hole)
 {
 	u64 vcn = lowest_vcn, lcn = 0;
 	const u8 *q = pairs, *qend = pairs + len;
@@ -3030,6 +3111,8 @@ static int pairs_decode_runs(const u8 *pairs, u16 len, u64 lowest_vcn,
 		runs[n].vcn = vcn;
 		runs[n].len = rlen;
 		runs[n].lcn = lcn;
+		if (hole)
+			hole[n] = (ob == 0);
 		n++;
 		vcn += rlen;
 	}
@@ -3039,6 +3122,14 @@ static int pairs_decode_runs(const u8 *pairs, u16 len, u64 lowest_vcn,
 }
 
 #define PAIRS_MAX_RUNS 512
+
+/* Forward declaration (round 95, G40b): the map comparison lives
+ * below pairs_grew_by_runs, which calls it. */
+static int pairs_maps_grew_by_runs(const u64 *s_map, u64 s_total,
+				   const u64 *l_map, u64 l_total,
+				   u64 lowest_vcn, u16 ncl,
+				   u64 *new_vcns, u64 *new_lcns,
+				   bool *new_extends, int *n_new_out);
 
 /*
  * Split-staging guard-abort counter (round 92, G49). Test-only:
@@ -3054,6 +3145,13 @@ unsigned long ntfs_test_split_aborts = 0;
  * staged split attempts aborted because the $INDEX_ROOT moved
  * mid-transaction and the relocation could not be staged. */
 unsigned long ntfs_test_split_aborts_root_moved = 0;
+
+/* IA-segment-moved split-abort counter (round 95, G40b): how many
+ * staged split attempts aborted because the $INDEX_ALLOCATION's
+ * last segment moved mid-transaction (appended to a fresh record
+ * or removed, the pairs re-packed) and the segment change could
+ * not be staged. */
+unsigned long ntfs_test_split_aborts_ia_segment = 0;
 
 /*
  * pairs_grew_by_runs - verify the live mapping pairs are the snapshot
@@ -3082,7 +3180,7 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 {
 	struct pairs_run *s_runs, *l_runs;
 	u64 *s_map = NULL, *l_map = NULL;
-	u64 s_total = 0, l_total = 0, s_end;
+	u64 s_total = 0, l_total = 0;
 	u64 v;
 	int ns, nl, i, n_new = 0;
 	int err = -ENOENT;
@@ -3094,13 +3192,13 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 		goto out;
 	}
 	ns = pairs_decode_runs(snap_pairs, snap_len, lowest_vcn,
-			       s_runs, PAIRS_MAX_RUNS);
+			       s_runs, PAIRS_MAX_RUNS, NULL);
 	if (ns < 0) {
 		err = ns;
 		goto out;
 	}
 	nl = pairs_decode_runs(live_pairs, live_len, lowest_vcn,
-			       l_runs, PAIRS_MAX_RUNS);
+			       l_runs, PAIRS_MAX_RUNS, NULL);
 	if (nl < 0) {
 		err = nl;
 		goto out;
@@ -3113,7 +3211,6 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 	    s_total > PAIRS_MAP_MAX_CLUSTERS ||
 	    l_total > PAIRS_MAP_MAX_CLUSTERS)
 		goto out;
-	s_end = lowest_vcn + s_total;
 	/* Per-cluster LCN maps, (u64)-1 for unmapped (a hole). */
 	s_map = kmalloc_array(s_total, sizeof(*s_map), GFP_NOFS);
 	l_map = kmalloc_array(l_total, sizeof(*l_map), GFP_NOFS);
@@ -3147,12 +3244,52 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 			l_map[idx] = l_runs[i].lcn + j;
 		}
 	}
+	err = pairs_maps_grew_by_runs(s_map, s_total, l_map, l_total,
+				      lowest_vcn, ncl, new_vcns,
+				      new_lcns, new_extends, &n_new);
+	if (err)
+		goto out;
+	if (!n_new)
+		goto out;
+	err = 0;
+	*n_new_out = n_new;
+out:
+	kfree(s_runs);
+	kfree(l_runs);
+	kfree(s_map);
+	kfree(l_map);
+	return err;
+}
+
+/*
+ * Compare two per-cluster LCN maps (round 95, G40b): the live map
+ * must contain the snapshot map unchanged, and the live-only
+ * clusters must group into one to three whole index blocks.
+ * @s_total/@l_total are the maps' spans in clusters from
+ * @lowest_vcn (so a hole inside the range occupies map slots
+ * holding (u64)-1, as the multi-segment builder leaves them).
+ * new_extends[i] is true when the block starts at or past the
+ * snapshot's end (lowest_vcn + s_total). Unlike
+ * pairs_grew_by_runs, a zero new-block count is NOT an error
+ * here — the caller decides whether a pure re-pack (no new
+ * clusters) is stageable. Returns 0 or -ENOENT.
+ */
+static int pairs_maps_grew_by_runs(const u64 *s_map, u64 s_total,
+				   const u64 *l_map, u64 l_total,
+				   u64 lowest_vcn, u16 ncl,
+				   u64 *new_vcns, u64 *new_lcns,
+				   bool *new_extends, int *n_new_out)
+{
+	u64 s_end = lowest_vcn + s_total;
+	u64 v;
+	int n_new = 0;
+
 	/* The live mapping must contain the snapshot mapping
 	 * unchanged. */
 	for (v = 0; v < s_total; v++) {
 		if (s_map[v] != (u64)-1 &&
 		    (v >= l_total || l_map[v] != s_map[v]))
-			goto out;
+			return -ENOENT;
 	}
 	/* The live-only clusters, grouped into maximal consecutive
 	 * runs; each group is one or more new blocks. */
@@ -3169,24 +3306,24 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 				v++;
 			b = v;
 			if ((b - a) % ncl)
-				goto out;
+				return -ENOENT;
 			nb = (int)((b - a) / ncl);
 			if (n_new + nb > 3)
-				goto out;
+				return -ENOENT;
 			for (k = 0; k < nb; k++) {
 				u64 fvcn = lowest_vcn + a + (u64)k * ncl;
 				u64 flcn = l_map[a + (u64)k * ncl];
 				u64 j;
 
 				if (fvcn % ncl)
-					goto out;
+					return -ENOENT;
 				/* Each block's clusters must be
 				 * LCN-consecutive (one run per
 				 * block, as the allocator produces). */
 				for (j = 0; j < ncl; j++) {
 					if (l_map[a + (u64)k * ncl + j] !=
 					    flcn + j)
-						goto out;
+						return -ENOENT;
 				}
 				new_vcns[n_new] = fvcn / ncl;
 				new_lcns[n_new] = flcn;
@@ -3197,15 +3334,161 @@ static int pairs_grew_by_runs(const u8 *snap_pairs, u16 snap_len,
 			v++;
 		}
 	}
-	if (!n_new)
-		goto out;
-	err = 0;
 	*n_new_out = n_new;
+	return 0;
+}
+
+/* One $INDEX_ALLOCATION segment's mapping pairs (round 95, G40b):
+ * the pairs bytes and the segment's lowest VCN. Each segment's
+ * pairs are self-contained — ntfs_mapping_pairs_build restarts
+ * its LCN delta from 0 for every segment — so each segment
+ * decodes standalone to absolute LCNs and the segments merge
+ * into one map indexed by absolute VCN. */
+struct pairs_seg {
+	const u8 *pairs;
+	u16 len;
+	u64 lowest_vcn;
+};
+
+/*
+ * Compare the $INDEX_ALLOCATION mapping across a segment move
+ * (round 95, G40b): the snapshot segments against the live
+ * segments, decoded per segment (each from its own lowest_vcn,
+ * LCN deltas from 0) and merged into one per-cluster map each,
+ * indexed by absolute VCN from 0. Hole runs leave their clusters
+ * unmapped (-1) in the map, so a split that fills a freed hole
+ * reads as a new block and a split that reuses an already-mapped
+ * block reads as no new block — both decided by the maps, not
+ * by byte lengths. The maps' spans are the highest end VCN on
+ * each side. Returns 0 or -ENOENT (via pairs_maps_grew_by_runs),
+ * or -ENOMEM.
+ */
+static int pairs_segments_grew_by_runs(const struct pairs_seg *snap_segs,
+				       int n_snap,
+				       const struct pairs_seg *live_segs,
+				       int n_live, u16 ncl,
+				       u64 *new_vcns, u64 *new_lcns,
+				       bool *new_extends, int *n_new_out)
+{
+	struct pairs_run *runs = NULL;
+	u8 *hole = NULL;
+	u64 *s_map = NULL, *l_map = NULL;
+	u64 s_span = 0, l_span = 0;
+	int i, err = -ENOENT;
+
+	runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*runs), GFP_NOFS);
+	hole = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*hole), GFP_NOFS);
+	if (!runs || !hole) {
+		err = -ENOMEM;
+		goto out;
+	}
+	/* First pass: decode every segment to find the spans. */
+	for (i = 0; i < n_snap; i++) {
+		int n = pairs_decode_runs(snap_segs[i].pairs,
+					  snap_segs[i].len,
+					  snap_segs[i].lowest_vcn,
+					  runs, PAIRS_MAX_RUNS, hole);
+
+		if (n < 0) {
+			err = n;
+			goto out;
+		}
+		if (n > 0) {
+			u64 end = runs[n - 1].vcn + runs[n - 1].len;
+
+			if (end > s_span)
+				s_span = end;
+		}
+	}
+	for (i = 0; i < n_live; i++) {
+		int n = pairs_decode_runs(live_segs[i].pairs,
+					  live_segs[i].len,
+					  live_segs[i].lowest_vcn,
+					  runs, PAIRS_MAX_RUNS, hole);
+
+		if (n < 0) {
+			err = n;
+			goto out;
+		}
+		if (n > 0) {
+			u64 end = runs[n - 1].vcn + runs[n - 1].len;
+
+			if (end > l_span)
+				l_span = end;
+		}
+	}
+	if (!s_span || !l_span || s_span > PAIRS_MAP_MAX_CLUSTERS ||
+	    l_span > PAIRS_MAP_MAX_CLUSTERS)
+		goto out;
+	s_map = kmalloc_array(s_span, sizeof(*s_map), GFP_NOFS);
+	l_map = kmalloc_array(l_span, sizeof(*l_map), GFP_NOFS);
+	if (!s_map || !l_map) {
+		err = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; (u64)i < s_span; i++)
+		s_map[i] = (u64)-1;
+	for (i = 0; (u64)i < l_span; i++)
+		l_map[i] = (u64)-1;
+	/* Second pass: fill the maps, skipping hole runs. */
+	for (i = 0; i < n_snap; i++) {
+		int n = pairs_decode_runs(snap_segs[i].pairs,
+					  snap_segs[i].len,
+					  snap_segs[i].lowest_vcn,
+					  runs, PAIRS_MAX_RUNS, hole);
+		int r;
+
+		if (n < 0) {
+			err = n;
+			goto out;
+		}
+		for (r = 0; r < n; r++) {
+			u64 j;
+
+			if (hole[r])
+				continue;
+			for (j = 0; j < runs[r].len; j++) {
+				u64 idx = runs[r].vcn + j;
+
+				if (idx >= s_span || s_map[idx] != (u64)-1)
+					goto out;
+				s_map[idx] = runs[r].lcn + j;
+			}
+		}
+	}
+	for (i = 0; i < n_live; i++) {
+		int n = pairs_decode_runs(live_segs[i].pairs,
+					  live_segs[i].len,
+					  live_segs[i].lowest_vcn,
+					  runs, PAIRS_MAX_RUNS, hole);
+		int r;
+
+		if (n < 0) {
+			err = n;
+			goto out;
+		}
+		for (r = 0; r < n; r++) {
+			u64 j;
+
+			if (hole[r])
+				continue;
+			for (j = 0; j < runs[r].len; j++) {
+				u64 idx = runs[r].vcn + j;
+
+				if (idx >= l_span || l_map[idx] != (u64)-1)
+					goto out;
+				l_map[idx] = runs[r].lcn + j;
+			}
+		}
+	}
+	err = pairs_maps_grew_by_runs(s_map, s_span, l_map, l_span, 0,
+				      ncl, new_vcns, new_lcns,
+				      new_extends, n_new_out);
 out:
+	kfree(runs);
+	kfree(hole);
 	kfree(s_map);
 	kfree(l_map);
-	kfree(s_runs);
-	kfree(l_runs);
 	return err;
 }
 
@@ -3982,6 +4265,474 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 }
 
 /*
+ * IA last-segment append/shrink validation + staging (round 95,
+ * G40b). When the $INDEX_ALLOCATION's last segment moves
+ * mid-transaction — a new last segment in a fresh record
+ * (append) or the last segment removed and its runs re-packed
+ * into the first segment (shrink) — the snapshot and stage
+ * resolve different last segments via ia_last_segment, so the
+ * mft_no guard refuses the split. The split is staged instead
+ * of aborted by validating the change is exactly an append or
+ * a shrink and replacing the affected records wholesale in
+ * the log, following the G40a whole-record-replacement pattern:
+ *
+ *   $MFT re-staging (ntfs_journal_create_mft_sizes again, so
+ *     records allocated during the add are covered — the
+ *     pre-add call does not see them)
+ *   Deallocate(record 5, undo = snapshot bytes) +
+ *     Initialize(record 5, live bytes) — covers the first
+ *     segment's pairs change, the $ATTRIBUTE_LIST update and
+ *     the bitmap move in one exact operation (a Delete+Create
+ *     of the $FILE_NAME would shift link_count and is unsafe
+ *     — round 94)
+ *   Append: Initialize(new segment record, live bytes) +
+ *     SetBitmap for its $MFT:$BITMAP bit
+ *   Shrink: Deallocate(old segment record, undo = snapshot
+ *     bytes) + ClearBits for its $MFT:$BITMAP bit
+ *
+ * The step-2 pairs record is skipped in shape B: its content
+ * is carried by the Initializes, and staging it would target
+ * the wrong record with a bogus undo. The step-3 sizes record
+ * (first segment) and steps 4-9 (blocks, bitmap bits) are
+ * unchanged. A pure re-pack with no new clusters (the split
+ * reuses an already-mapped block — ntfs_index_rm_leaf clears
+ * only the $IA $BITMAP bit, the clusters stay mapped) is NOT
+ * stageable here: the reused block's content has no snapshot
+ * undo, so it aborts to unjournaled as before. Any failure
+ * aborts (-ENOENT), the safe fallback.
+ *
+ * Order matters, as in G40a: the $MFT re-stage and the record
+ * replacements come FIRST (step 0b, after step 0), so the
+ * pairs/sizes records below apply against the live layout.
+ */
+
+#define R95_IA_SEG_APPEND 1
+#define R95_IA_SEG_SHRINK 2
+
+struct r95_ia_seg_change {
+	int shape;		/* APPEND or SHRINK */
+	u64 seg_mref;		/* full mref of the new (append) or
+				 * removed (shrink) segment record */
+	u64 seg_mft_no;		/* its record number */
+};
+
+/* The live $INDEX_ALLOCATION $I30 segments, from the directory's
+ * in-memory $ATTRIBUTE_LIST (same walk as ia_last_segment, all
+ * segments instead of the last). With no list there is one
+ * segment in the base record. Returns the count, or a negative
+ * errno. */
+static int r95_live_ia_segs(struct ntfs_inode *dir_ni, u64 *mrefs,
+			    u64 *lowest_vcns, int max)
+{
+	u8 *al;
+	u32 size, p = 0;
+	int n = 0;
+
+	if (!NInoAttrList(dir_ni)) {
+		if (max < 1)
+			return -ENOSPC;
+		mrefs[0] = dir_ni->mft_no;
+		lowest_vcns[0] = 0;
+		return 1;
+	}
+	al = dir_ni->attr_list;
+	size = dir_ni->attr_list_size;
+	if (!al || size < 26)
+		return -EIO;
+	while (p + 26 <= size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(al + p);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26 || (elen & 7) || p + elen > size)
+			return -EIO;
+		if (le32_to_cpu(e->type) == le32_to_cpu(AT_INDEX_ALLOCATION) &&
+		    e->name_length == 4 &&
+		    e->name_offset >= 26 &&
+		    e->name_offset + 4 * 2 <= elen &&
+		    !memcmp(al + p + e->name_offset, I30, 4 * 2)) {
+			if (n >= max)
+				return -ENOSPC;
+			if (n > 0 && le64_to_cpu(e->lowest_vcn) <=
+			    lowest_vcns[n - 1])
+				return -EIO;
+			mrefs[n] = le64_to_cpu(e->mft_reference);
+			lowest_vcns[n] = le64_to_cpu(e->lowest_vcn);
+			n++;
+		}
+		p += elen;
+	}
+	return n ? n : -ENOENT;
+}
+
+/* The snapshot $INDEX_ALLOCATION $I30 segments, from the
+ * $ATTRIBUTE_LIST value captured at snapshot time
+ * (snap_split_dir_list). With no list captured there is one
+ * segment in the base record. A capture failure (allocation)
+ * also reads as a single segment — the validator then aborts
+ * any move, since the snapshot's last segment will not match
+ * the single-segment claim. Returns the count, or a negative
+ * errno. */
+static int r95_snap_ia_segs(struct ntfs_journal_txn *t, u64 dir_mft_no,
+			    u64 *mrefs, u64 *lowest_vcns, int max)
+{
+	const u8 *lv;
+	u32 lvlen, off = 0;
+	int n = 0;
+
+	if (!t->snap_split_dir_list || !t->snap_split_dir_list_len) {
+		if (max < 1)
+			return -ENOSPC;
+		mrefs[0] = dir_mft_no;
+		lowest_vcns[0] = 0;
+		return 1;
+	}
+	lv = t->snap_split_dir_list;
+	lvlen = t->snap_split_dir_list_len;
+	if (lvlen < 26)
+		return -EIO;
+	while (off + 26 <= lvlen) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(lv + off);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26 || (elen & 7) || off + elen > lvlen)
+			return -EIO;
+		if (le32_to_cpu(e->type) == le32_to_cpu(AT_INDEX_ALLOCATION) &&
+		    e->name_length == 4 &&
+		    e->name_offset >= 26 &&
+		    e->name_offset + 4 * 2 <= elen &&
+		    !memcmp(lv + off + e->name_offset, I30, 4 * 2)) {
+			if (n >= max)
+				return -ENOSPC;
+			if (n > 0 && le64_to_cpu(e->lowest_vcn) <=
+			    lowest_vcns[n - 1])
+				return -EIO;
+			mrefs[n] = le64_to_cpu(e->mft_reference);
+			lowest_vcns[n] = le64_to_cpu(e->lowest_vcn);
+			n++;
+		}
+		off += elen;
+	}
+	return n ? n : -ENOENT;
+}
+
+/* Fetch one live $INDEX_ALLOCATION segment's mapping pairs: map
+ * its record (base or extent), verify the attribute's lowest_vcn,
+ * copy the pairs. The caller kfrees *pairs_out. Returns 0 or a
+ * negative errno. */
+static int r95_fetch_seg_pairs(struct ntfs_inode *dir_ni, u64 mref,
+			       u64 lowest_vcn, u8 **pairs_out,
+			       u16 *len_out)
+{
+	struct mft_record *m = NULL;
+	struct ntfs_inode *ni = NULL;
+	const struct attr_record *a;
+	u16 off = 0, pairs_off;
+	u32 len;
+	u8 *copy;
+	int err = -ENOENT;
+
+	if (MREF(mref) == dir_ni->mft_no) {
+		m = map_mft_record(dir_ni);
+		if (IS_ERR(m))
+			return PTR_ERR(m);
+	} else {
+		m = map_extent_mft_record(dir_ni, mref, &ni);
+		if (IS_ERR(m))
+			return PTR_ERR(m);
+	}
+	a = find_attr(m, AT_INDEX_ALLOCATION, I30, 4, &off);
+	if (!a || !a->non_resident ||
+	    le64_to_cpu(a->data.non_resident.lowest_vcn) != lowest_vcn)
+		goto out;
+	len = le32_to_cpu(a->length);
+	pairs_off = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
+	if (pairs_off >= len)
+		goto out;
+	copy = kmalloc(len - pairs_off, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(copy, (const u8 *)a + pairs_off, len - pairs_off);
+	*pairs_out = copy;
+	*len_out = (u16)(len - pairs_off);
+	err = 0;
+out:
+	if (ni)
+		unmap_extent_mft_record(ni);
+	else
+		unmap_mft_record(dir_ni);
+	return err;
+}
+
+/* Validate the IA segment change is exactly an append or a
+ * shrink. On success returns 0, fills @chg and the new-block
+ * arrays (from the multi-segment map comparison — n_new may be
+ * 0 only for a pure re-pack, which is NOT stageable and returns
+ * -ENOENT); on any mismatch returns -ENOENT and the caller
+ * aborts the split (counting it in ntfs_test_split_aborts_ia_segment). */
+static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
+			struct ntfs_inode *dir_ni, u16 ncl,
+			u64 *new_vcns, u64 *new_lcns,
+			bool *new_extends, int *n_new_out,
+			struct r95_ia_seg_change *chg)
+{
+	u64 snap_mrefs[4], snap_vcns[4], live_mrefs[4], live_vcns[4];
+	struct pairs_seg snap_segs[2], live_segs[2];
+	u8 *live_first_pairs = NULL, *live_last_pairs = NULL;
+	u16 live_first_len = 0, live_last_len = 0;
+	int n_snap, n_live, n_new = 0, i;
+	int err = -ENOENT;
+
+	n_snap = r95_snap_ia_segs(t, dir_ni->mft_no, snap_mrefs,
+				  snap_vcns, 4);
+	n_live = r95_live_ia_segs(dir_ni, live_mrefs, live_vcns, 4);
+	if (n_snap < 0 || n_live < 0)
+		return -ENOENT;
+	/* The snapshot stores only the first and last segments'
+	 * pairs — more segments than that cannot be described. */
+	if (n_snap > 2 || n_live > 2)
+		return -ENOENT;
+	/* The first segment is always in the base record, and the
+	 * snapshot's last segment is the one the snapshot captured. */
+	if (MREF(snap_mrefs[0]) != dir_ni->mft_no ||
+	    snap_vcns[0] != 0 ||
+	    MREF(live_mrefs[0]) != dir_ni->mft_no ||
+	    live_vcns[0] != 0 ||
+	    MREF(snap_mrefs[n_snap - 1]) != t->snap_split_ia.mft_no ||
+	    snap_vcns[n_snap - 1] != t->snap_split_ia.lowest_vcn)
+		return -ENOENT;
+	if (n_live == n_snap + 1) {
+		/* Append: the first n_snap live segments are the
+		 * snapshot's, unchanged; the new last segment has a
+		 * higher lowest_vcn. */
+		for (i = 0; i < n_snap; i++) {
+			if (MREF(live_mrefs[i]) != MREF(snap_mrefs[i]) ||
+			    live_vcns[i] != snap_vcns[i])
+				return -ENOENT;
+		}
+		if (live_vcns[n_live - 1] <= snap_vcns[n_snap - 1])
+			return -ENOENT;
+		chg->shape = R95_IA_SEG_APPEND;
+		chg->seg_mref = live_mrefs[n_live - 1];
+		chg->seg_mft_no = MREF(live_mrefs[n_live - 1]);
+		/* The new record must be beyond the snapshot
+		 * $MFT:$DATA — allocated mid-transaction. A reused
+		 * freed record cannot be verified free at snapshot
+		 * time, so it aborts. */
+		if (t->n_data == 0)
+			return -ENOENT;
+		if (chg->seg_mft_no * (u64)t->vol->mft_record_size <
+		    t->snap_data[0].data)
+			return -ENOENT;
+	} else if (n_live == n_snap - 1 && n_snap >= 2) {
+		/* Shrink: the live segments are the snapshot's
+		 * minus the last one. */
+		for (i = 0; i < n_live; i++) {
+			if (MREF(live_mrefs[i]) != MREF(snap_mrefs[i]) ||
+			    live_vcns[i] != snap_vcns[i])
+				return -ENOENT;
+		}
+		chg->shape = R95_IA_SEG_SHRINK;
+		chg->seg_mref = snap_mrefs[n_snap - 1];
+		chg->seg_mft_no = MREF(snap_mrefs[n_snap - 1]);
+		/* The removed record must really be freed: its
+		 * $MFT:$BITMAP bit clear (the allocator's ground
+		 * truth — ntfs_mft_record_free clears it), and its
+		 * snapshot bytes captured (the Deallocate undo). */
+		if (!t->snap_split_ia_seg_rec ||
+		    !t->snap_split_ia_seg_rec_len)
+			return -ENOENT;
+		{
+			u8 byte = 0;
+			s64 nread = ntfs_inode_attr_pread(
+				VFS_I(NTFS_I(t->vol->mftbmp_ino)),
+				(s64)(chg->seg_mft_no >> 3), 1, &byte);
+
+			if (nread != 1 ||
+			    (byte >> (chg->seg_mft_no & 7)) & 1)
+				return -ENOENT;
+		}
+	} else {
+		/* A pure move (same count, different record) or any
+		 * other shape is not describable here. */
+		return -ENOENT;
+	}
+	/* The mapping, compared across the segments: the snapshot
+	 * first + last pairs against the live first + last pairs
+	 * (a single segment is both first and last). */
+	snap_segs[0].pairs = t->snap_split_ia_first.pairs;
+	snap_segs[0].len = t->snap_split_ia_first.pairs_len;
+	snap_segs[0].lowest_vcn = 0;
+	if (n_snap == 2) {
+		snap_segs[1].pairs = t->snap_split_ia.pairs;
+		snap_segs[1].len = t->snap_split_ia.pairs_len;
+		snap_segs[1].lowest_vcn = t->snap_split_ia.lowest_vcn;
+	}
+	err = r95_fetch_seg_pairs(dir_ni, live_mrefs[0], 0,
+				  &live_first_pairs, &live_first_len);
+	if (err) {
+		goto out;
+	}
+	live_segs[0].pairs = live_first_pairs;
+	live_segs[0].len = live_first_len;
+	live_segs[0].lowest_vcn = 0;
+	if (n_live == 2) {
+		err = r95_fetch_seg_pairs(dir_ni,
+					  live_mrefs[n_live - 1],
+					  live_vcns[n_live - 1],
+					  &live_last_pairs, &live_last_len);
+		if (err) {
+			goto out;
+		}
+		live_segs[1].pairs = live_last_pairs;
+		live_segs[1].len = live_last_len;
+		live_segs[1].lowest_vcn = live_vcns[n_live - 1];
+	}
+	err = pairs_segments_grew_by_runs(snap_segs, n_snap,
+					  live_segs, n_live, ncl,
+					  new_vcns, new_lcns,
+					  new_extends, &n_new);
+	if (err) {
+		goto out;
+	}
+	if (!n_new) {
+		/* Pure re-pack: the split reused an already-mapped
+		 * block, so no new clusters exist to stage — and
+		 * the reused block's content has no snapshot undo.
+		 * Abort to unjournaled. */
+		err = -ENOENT;
+		goto out;
+	}
+	*n_new_out = n_new;
+	err = 0;
+out:
+	kfree(live_first_pairs);
+	kfree(live_last_pairs);
+	return err;
+}
+
+/* Stage a ClearBits for one $MFT:$BITMAP bit (round 95, G40b):
+ * the mirror of ntfs_journal_create_bitmap (set), for a record
+ * freed mid-transaction. */
+static int r95_stage_mft_bitmap_clear(struct ntfs_journal_txn *t,
+				      struct ntfs_volume *vol, u64 mft_no)
+{
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	err = bitmap_coords(vol, mft_no, &vcn, &cluster_off, &page_lcn);
+	if (err)
+		return err;
+	return ntfs_log_txn_set_bitmap(t->t, vol->log_mft_bitmap_attr,
+				       vcn, cluster_off, page_lcn,
+				       (u32)mft_no, 1, false);
+}
+
+/* Stage the validated IA segment change (round 95, G40b): $MFT
+ * re-staging + whole-record replacement of record 5 (unless
+ * @base_replaced — step 0 already did both when the root
+ * relocated), then the segment record itself. Returns 0 or
+ * -ENOENT (caller aborts the split). */
+static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
+			struct ntfs_inode *dir_ni,
+			const struct mft_record *dir_mrec,
+			const struct r95_ia_seg_change *chg,
+			bool base_replaced)
+{
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (!base_replaced) {
+		u32 saved_nstaged = t->mft_ext_nstaged;
+
+		/* (iv) Re-stage $MFT after the add (same as G40a):
+		 * the pre-add call does not cover records allocated
+		 * during the add. Preserve the pre-add staged count. */
+		err = ntfs_journal_create_mft_sizes(t);
+		if (err) {
+			t->mft_ext_nstaged = saved_nstaged;
+			return -ENOENT;
+		}
+		if (t->mft_ext_nstaged < saved_nstaged)
+			t->mft_ext_nstaged = saved_nstaged;
+		/* Replace the base record wholesale: Deallocate
+		 * (undo = snapshot bytes) then Initialize (live
+		 * bytes). */
+		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_deallocate_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)t->snap_split_base_rec,
+				t->snap_split_base_rec_len);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)dir_mrec,
+				le32_to_cpu(dir_mrec->bytes_in_use));
+		if (err) {
+			return -ENOENT;
+		}
+	}
+	if (chg->shape == R95_IA_SEG_APPEND) {
+		struct mft_record *seg_rec;
+		struct ntfs_inode *seg_ni = NULL;
+
+		/* Initialise the fresh segment record with its
+		 * live bytes, then set its $MFT:$BITMAP bit. */
+		seg_rec = map_extent_mft_record(dir_ni, chg->seg_mref,
+						&seg_ni);
+		if (IS_ERR(seg_rec)) {
+			return -ENOENT;
+		}
+		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)seg_rec,
+				le32_to_cpu(seg_rec->bytes_in_use));
+		unmap_extent_mft_record(seg_ni);
+		if (err) {
+			return -ENOENT;
+		}
+		err = ntfs_journal_create_bitmap(t, t->vol,
+						 chg->seg_mft_no);
+		if (err) {
+			return -ENOENT;
+		}
+	} else {
+		/* Deallocate the removed segment record (undo =
+		 * snapshot bytes), then clear its $MFT:$BITMAP bit. */
+		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_deallocate_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)t->snap_split_ia_seg_rec,
+				t->snap_split_ia_seg_rec_len);
+		if (err) {
+			return -ENOENT;
+		}
+		err = r95_stage_mft_bitmap_clear(t, t->vol,
+						 chg->seg_mft_no);
+		if (err) {
+			return -ENOENT;
+		}
+	}
+	return 0;
+}
+
+/*
  * Stage an index-block split (round 88, G33; guard redesign round
  * 92, G49): the create just split an $INDEX_ALLOCATION leaf block
  * (the snapshot's target block) and added the entry to the new
@@ -4057,6 +4808,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * aborted. reloc_dest_mref is the dest record's full mref. */
 	bool root_relocated = false;
 	u64 reloc_dest_mref = 0;
+	/* Round 95, G40b: the $INDEX_ALLOCATION's last segment
+	 * moved mid-transaction (append/shrink) and the change
+	 * validated as exactly that shape — the split is staged
+	 * with a whole-record replacement instead of aborted. */
+	bool ia_segment_moved = false;
+	struct r95_ia_seg_change seg_chg;
 	u64 evac_vcn = 0, parent_vcn = 0, grandparent_vcn = 0;
 	u64 new_vcns[3], new_lcns[3];
 	bool new_extends[3];
@@ -4219,8 +4976,25 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		goto out;
 	}
 	if (ia_mft_no != t->snap_split_ia.mft_no) {
-		err = -ENOENT;
-		goto out;
+		/* Round 95, G40b: the last segment moved
+		 * mid-transaction (append/shrink). Validate it is
+		 * exactly that shape; if so, stage the segment
+		 * change instead of aborting. Any other shape aborts
+		 * as before. The validator fills the new-block
+		 * arrays, so the pairs comparison below is skipped
+		 * when it succeeds. */
+		seg_chg.shape = 0;
+		seg_chg.seg_mref = 0;
+		seg_chg.seg_mft_no = 0;
+		if (r95_validate_ia_segment_change(t, dir_ni, ncl,
+						   new_vcns, new_lcns,
+						   new_extends, &n_new,
+						   &seg_chg)) {
+			ntfs_test_split_aborts_ia_segment++;
+			err = -ENOENT;
+			goto out;
+		}
+		ia_segment_moved = true;
 	}
 	{
 		u16 expect_off = t->snap_split_ia.attr_off;
@@ -4233,8 +5007,15 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		 * the live layout, so the live IA offset is correct
 		 * by construction — the pairs/sizes content checks
 		 * are the ground truth. The offset guard only applies
-		 * when the record layout is unchanged. */
-		if (!root_relocated && ia_off != expect_off) {
+		 * when the record layout is unchanged. Round 95,
+		 * G40b: likewise when the last segment moved — the
+		 * live last segment is a different record, so its
+		 * offset is that record's layout, not the snapshot's,
+		 * and step 0b's whole-record replacement establishes
+		 * it. The validator established the segment's identity
+		 * by mref + vcn. */
+		if (!root_relocated && !ia_segment_moved &&
+		    ia_off != expect_off) {
 			err = -ENOENT;
 			goto out;
 		}
@@ -4260,8 +5041,14 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			expect_off = (u16)((int)expect_off + root_delta);
 		/* Round 94, G40a: as above — the replacement
 		 * establishes the live layout, so skip the offset
-		 * guard when the root relocated. */
-		if (!root_relocated && first_ia_off != expect_off) {
+		 * guard when the root relocated. Round 95, G40b:
+		 * likewise when the last segment moved — the
+		 * $ATTRIBUTE_LIST grows (append) or shrinks (shrink)
+		 * in record 5, so the first segment's live offset
+		 * differs from the snapshot's, and step 0b's
+		 * whole-record replacement establishes it. */
+		if (!root_relocated && !ia_segment_moved &&
+		    first_ia_off != expect_off) {
 			err = -ENOENT;
 			goto out;
 		}
@@ -4278,9 +5065,15 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		live_pairs_len = (u16)(len - live_pairs_off);
 	}
 	live_pairs = (const u8 *)a_ia + live_pairs_off;
-	if (live_pairs_off != t->snap_split_ia.pairs_off ||
-	    le16_to_cpu(a_ia->flags) != t->snap_split_ia.flags ||
-	    le16_to_cpu(a_ia->name_offset) != t->snap_split_ia.name_off) {
+	/* Round 95, G40b: when the last segment moved, the live
+	 * last segment is a different record — its pairs offset,
+	 * flags and name offset are that record's, not the
+	 * snapshot's. The pairs content check is replaced by the
+	 * multi-segment map comparison in the validator. */
+	if (!ia_segment_moved &&
+	    (live_pairs_off != t->snap_split_ia.pairs_off ||
+	     le16_to_cpu(a_ia->flags) != t->snap_split_ia.flags ||
+	     le16_to_cpu(a_ia->name_offset) != t->snap_split_ia.name_off)) {
 		err = -ENOENT;
 		goto out;
 	}
@@ -4330,15 +5123,20 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* The pairs grew by one to three new blocks: compared
 	 * DECODED, not byte-wise — the pairs can be re-encoded (a
 	 * run's length/offset field widening shifts the bytes)
-	 * without changing the logical runs. */
-	err = pairs_grew_by_runs(t->snap_split_ia.pairs,
-				 t->snap_split_ia.pairs_len,
-				 live_pairs, live_pairs_len,
-				 t->snap_split_ia.lowest_vcn,
-				 ncl, new_vcns, new_lcns, new_extends,
-				 &n_new);
-	if (err) {
-		goto out;
+	 * without changing the logical runs. Skipped when the
+	 * last segment moved (round 95, G40b): the validator
+	 * already compared the mappings across the segments and
+	 * filled the new-block arrays. */
+	if (!ia_segment_moved) {
+		err = pairs_grew_by_runs(t->snap_split_ia.pairs,
+					 t->snap_split_ia.pairs_len,
+					 live_pairs, live_pairs_len,
+					 t->snap_split_ia.lowest_vcn,
+					 ncl, new_vcns, new_lcns, new_extends,
+					 &n_new);
+		if (err) {
+			goto out;
+		}
 	}
 	for (i = 0; i < (u16)n_new; i++) {
 		if (new_vcns[i] == old_vcn) {
@@ -4922,6 +5720,23 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			goto out;
 		}
 	}
+	/* 0b. The IA segment change (round 95, G40b): when the
+	 * last segment moved mid-transaction, stage the
+	 * whole-record replacement next — the $MFT re-staging
+	 * (skipped when step 0 already did it), the base record's
+	 * Deallocate+Initialize (likewise), and the segment
+	 * record's Initialize (append) or Deallocate (shrink)
+	 * with its $MFT:$BITMAP bit — so the sizes record below
+	 * applies against the live layout. */
+	if (ia_segment_moved) {
+		err = r95_stage_ia_segment_change(t, dir_ni, dir_mrec,
+						  &seg_chg,
+						  root_relocated);
+		if (err) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
 	/* 1. The root (when it changed): whole value, old =
 	 * snapshot, new = live. First, so the pairs/sizes records
 	 * below (staged with the post-change IA offset) apply
@@ -4944,20 +5759,26 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			goto out;
 		}
 	}
-	/* 2. The IA pairs: old = snapshot, new = live. */
-	err = mft_coords(t->vol, ia_mft_no, &vcn, &cluster_off, &page_lcn);
-	if (!err)
-		err = ntfs_log_txn_update_mapping_pairs(
-			t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
-			page_lcn, ia_off, live_pairs_off,
-			le16_to_cpu(a_ia->flags),
-			le16_to_cpu(a_ia->name_offset),
-			live_pairs, live_pairs_len,
-			t->snap_split_ia.flags, t->snap_split_ia.name_off,
-			t->snap_split_ia.pairs_off,
-			t->snap_split_ia.pairs, t->snap_split_ia.pairs_len);
-	if (err) {
-		goto out;
+	/* 2. The IA pairs: old = snapshot, new = live. Skipped
+	 * when the last segment moved (round 95, G40b): the pairs
+	 * content is carried by the Initializes in step 0b, and
+	 * staging it here would target the wrong record with a
+	 * bogus undo. */
+	if (!ia_segment_moved) {
+		err = mft_coords(t->vol, ia_mft_no, &vcn, &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_update_mapping_pairs(
+				t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
+				page_lcn, ia_off, live_pairs_off,
+				le16_to_cpu(a_ia->flags),
+				le16_to_cpu(a_ia->name_offset),
+				live_pairs, live_pairs_len,
+				t->snap_split_ia.flags, t->snap_split_ia.name_off,
+				t->snap_split_ia.pairs_off,
+				t->snap_split_ia.pairs, t->snap_split_ia.pairs_len);
+		if (err) {
+			goto out;
+		}
 	}
 	/* 3. The IA sizes: one block larger per extending new block,
 	 * staged against the FIRST segment (round 90, G48) — the
@@ -5082,7 +5903,6 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 				icx->block_size);
 	err = 0;
 out:
-	if (err)
 	if (err == -ENOENT)
 		ntfs_test_split_aborts++;
 	if (root_ctx)
@@ -5372,8 +6192,9 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 
 	t->list_len_delta = 0;
 	m = map_mft_seg_record(vol, 0, &ni);
-	if (IS_ERR(m))
+	if (IS_ERR(m)) {
 		return -EAGAIN;
+	}
 	a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
 	if (!a && !t->snap_list.present) {
 		/* No list before, no list now: nothing to stage. */
@@ -5490,8 +6311,9 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 		m = NULL;
 		err = stage_mft_attr_seg(t, AT_ATTRIBUTE_LIST,
 				       &t->snap_list.segs[0], 0, 0);
-		if (err)
+		if (err) {
 			return -EAGAIN;
+		}
 		t->list_len_delta = (int)live_attr_len -
 				    (int)t->snap_list.attr_len;
 		first_diff = 0;
@@ -5510,13 +6332,15 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 		start = first_diff & ~511u;
 		new_len = live_len - start;
 		old_len = snap_len - start;
-		if (new_len > 0xffff || old_len > 0xffff)
+		if (new_len > 0xffff || old_len > 0xffff) {
 			return -EAGAIN;
+		}
 		first_vcn = start >> vol->cluster_size_bits;
 		last_vcn = (live_len - 1) >> vol->cluster_size_bits;
 		ncl = last_vcn - first_vcn + 1;
-		if (ncl > 64)
+		if (ncl > 64) {
 			return -EAGAIN;
+		}
 		cluster_off = (u16)((start & vol->cluster_size_mask) >> 9);
 		/* The clusters covering the tail, from the live
 		 * pairs (authoritative — the record's own bytes,

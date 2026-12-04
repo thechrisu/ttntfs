@@ -782,3 +782,125 @@ to abort (pre-fix behaviour) fails the new check
 (root_moved_delta = 1), as expected.
 G40b (IA segment append/shrink) and G40c (non-resident $IA
 $BITMAP) remain open for their own rounds.
+
+## 11. G40b — IA last-segment append/shrink staging (round 95; RESOLVED)
+
+Shape B lands in round 95. Measured layout (test_alloc,
+deterministic, 11 events binary-wide, all dir 5): 7 appends
+(the $IA grows a new last segment in a fresh record —
+4559/vcn301 ×4, 6284/vcn387 ×2, 6850/vcn358 ×1) and 4 shrinks
+(the last segment is removed — 4559/vcn301 ×3, 6850/vcn358
+×1 → 5/vcn0 — and its runs re-pack into the first segment,
+whose pairs grow by exactly 8 bytes, e.g. 504→512). In every
+event the IA grows by exactly one block (growth_blocks 1,
+n_extending 1, n_new 1, entry in the new block).
+
+Mechanism (pinned from `__ntfs_attr_update_mapping_pairs`,
+attrib.c:3652): the pairs are rebuilt wholesale from the
+runlist on every update; each segment is filled to its
+record's capacity (`exp_max_mp_size`); when the rebuilt pairs
+do not fit in the existing segments a new MFT record is
+allocated (`ntfs_mft_record_alloc` +
+`ntfs_non_resident_attr_record_add`) — the append; when the
+rebuilt pairs fit entirely in earlier segments, later
+segments are marked `highest_vcn = NTFS_VCN_DELETE_MARK` and
+the deallocation pass removes them with `ntfs_attr_record_rm`
+— the shrink, which frees the MFT record (`ntfs_mft_record_free`)
+when the record becomes empty. The segment-count change and
+the size growth are independent: a shrink still grows the IA
+by one block (the split's new leaf block), while the segment
+count drops 2→1.
+
+Fix (`r95_validate_ia_segment_change` +
+`r95_stage_ia_segment_change`, journal.c; hook
+`ntfs_test_split_aborts_ia_segment`, declared in vfs.h):
+validate the change is exactly an append (n_live ==
+n_snap+1, first n_snap live segments identical, new last vcn
+higher, new record beyond the snapshot $MFT:$DATA) or a
+shrink (n_live == n_snap−1, live segments are the snapshot's
+minus the last, removed record's $MFT:$BITMAP bit clear by
+pread ground truth), with at most 2 segments per side (the
+snapshot stores only first + last pairs), then compare the
+multi-segment maps (per-segment decode + merge, see below)
+and stage as a whole-record replacement in log order: $MFT
+re-staging (`ntfs_journal_create_mft_sizes` again after the
+add, preserving `mft_ext_nstaged`, as in G40a) +
+Deallocate(record 5, undo = snapshot bytes) + Initialize
+(record 5, live bytes), then Append: Initialize(new segment
+record, live bytes) + SetBitmap for its $MFT:$BITMAP bit, or
+Shrink: Deallocate(old segment record, undo = snapshot
+segment bytes) + ClearBits for its $MFT:$BITMAP bit
+(`r95_stage_mft_bitmap_clear`, the mirror of
+`ntfs_journal_create_bitmap`). The Delete+Create lesson from
+G40a applies here too: no Delete+Create of an INDEXED
+attribute, only whole-record replacement.
+
+Key design points (each measured, not assumed):
+- Each segment's mapping pairs ARE self-contained:
+  `ntfs_mapping_pairs_build` (runlist.c:1391) resets
+  `prev_lcn = 0` at the start of every call and stores the
+  first run's LCN offset absolute. So concatenated-pairs
+  decoding with lowest_vcn 0 is INVALID (it re-bases the
+  second segment); per-segment decode + merge into one
+  absolute-VCN map is valid (`pairs_segments_grew_by_runs`).
+  Hole runs carry a stale lcn (delta 0 bytes) and must leave
+  their clusters unmapped (-1), not filled.
+- The snapshot's $ATTRIBUTE_LIST can be NON-RESIDENT (7 of
+  the 11 events): it cannot be parsed from the base-record
+  bytes in `snap_split_base_rec`. The fix captures
+  `dir_ni->attr_list` at snapshot time into
+  `snap_split_dir_list` and walks that instead
+  (`r95_snap_ia_segs`).
+- The first segment's pairs change in a shrink (re-pack), so
+  the last-segment offset guard, the first-segment offset
+  guard, and the pairs offset/flags/name guard are all
+  skipped when the segment moved — step 0b's whole-record
+  replacement establishes the live layout, and the
+  validator's map comparison is the ground truth. Step 2
+  (UpdateMappingPairs) is skipped in shape B: its content is
+  carried by the Initializes, and staging it would target
+  the wrong record with a bogus undo. Steps 3–9 unchanged.
+- Pure re-pack (n_new == 0: the split reuses an
+  already-mapped block — `ntfs_index_rm_leaf` clears only
+  the $IA $BITMAP bit, the clusters stay mapped) is NOT
+  stageable: the reused block's content has no snapshot undo,
+  so it aborts to unjournaled. (Did not occur in test_alloc:
+  no SEGSTAGE-NONE event in the measured runs.)
+
+Honest limitation — the F27 $MFT-list form-change case (3
+of the 11 events): when the add pushes $MFT past an extent
+boundary, $MFT's own $ATTRIBUTE_LIST goes resident →
+non-resident during the add, and the step-0b re-stage's list
+staging returns -EAGAIN (the form change cannot be
+described as one record pair; round 67, F27/D7). Those 3
+events abort to unjournaled, exactly as pre-G40b (safe; the
+create proceeds unjournaled). The -EAGAIN is collapsed to
+-ENOENT at this layer, the same established pattern as
+G40a's re-stage — propagating it for the D7 sync is a design
+decision for a later round, affecting G40a too, not part of
+G40b. Binary-wide post-fix aborts: 39 shape C (G40c) + 3
+form-change; 8 of 11 shape-B events stage fully.
+
+Results (round 95): reserve-organic shape-B delta 2 → 0
+and general delta 2 → 0; test_alloc 741/0 (740 + the new
+check), test_journal 9660/0 (within the known 9579↔9660
+run-to-run variation, not a pass criterion), crash suite
+green. Negative control: forcing the validator to fail
+reproduces the pre-fix failure exactly ("ia-segment split
+aborts 2, want 0", 741 checks, 1 failure); restoring the
+fix passes. G40c (non-resident $IA $BITMAP) remains open.
+
+Instrumentation lesson (round 95): a python script that
+inserts a `printk` before a bare `return -ENOENT;` under a
+braceless `if (...)` turns the return UNCONDITIONAL (the
+printk becomes the if-body) — the validator then failed on
+every call, and the compiler eliminated the now-unreachable
+later printks and their strings, which looked like a stale
+binary. Probes must be standalone statements or braced
+blocks; verify the binary contains the probe strings before
+trusting a run. The same class of damage applies in reverse
+when REMOVING prints: a removed printk can leave a dangling
+`if (...)` over the next statement, or delete the closing
+line of a multi-line comment — both happened in this round's
+cleanup and were caught by the build (unclosed `/*`) and by
+inspection (the `out:` triple-if, restored to a single if).

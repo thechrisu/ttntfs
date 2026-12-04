@@ -158,6 +158,17 @@ extern unsigned long ntfs_test_split_aborts;
  */
 extern unsigned long ntfs_test_split_aborts_root_moved;
 
+/*
+ * IA-segment-moved split-abort counter (round 95, G40b):
+ * incremented when stage_index_split refuses a split because the
+ * $INDEX_ALLOCATION's last segment moved mid-transaction (append
+ * or shrink) and the segment change could not be staged. The
+ * reserve-organic test brackets it and asserts the delta is 0
+ * (shape B stages, not aborts). Test-only, no behaviour change.
+ * Defined in journal.c.
+ */
+extern unsigned long ntfs_test_split_aborts_ia_segment;
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);
