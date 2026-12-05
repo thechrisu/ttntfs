@@ -431,8 +431,11 @@ struct rec_seen {
 	uint32_t clear_bits_bit, clear_bits_count;
 	uint64_t clear_bits_lsn;
 	uint16_t clear_bits_target_attr;
-	/* UpdateResidentValue: the 4-byte redo/undo values (the $SI
-	 * flags the truncate stages when the file flips sparse). */
+	/* UpdateResidentValue: the 4-byte redo/undo values. The
+	 * truncate used to stage its $SI flags this way when the
+	 * file flipped sparse (round 102, G36, stages the full 36
+	 * bytes instead); a 4-byte record now comes from other
+	 * classes (the mkdir's $SI flags, round 70). */
 	uint32_t res_redo, res_undo;
 	uint64_t res_lsn;
 	/* UpdateResidentValue with a 36-byte payload: the $SI times +
@@ -449,6 +452,14 @@ struct rec_seen {
 	 * $SI record (the last-wins scalars see only the final
 	 * one — the truncate's, in a joined truncate). */
 	uint32_t si_redo_flags_idx[256], si_undo_flags_idx[256];
+	/* Per-index $SI times, so a test can pin one transaction's
+	 * $SI record (the last-wins scalars see only the final
+	 * one — the truncate's, in a joined truncate). Round 102,
+	 * sweep G36. */
+	uint64_t si_redo_crtime_idx[256], si_undo_crtime_idx[256];
+	uint64_t si_redo_mtime_idx[256], si_undo_mtime_idx[256];
+	uint64_t si_redo_ctime_idx[256], si_undo_ctime_idx[256];
+	uint64_t si_redo_atime_idx[256], si_undo_atime_idx[256];
 	/* UpdateResidentValue whose payload is the $EA value: the
 	 * $LXMOD entry's 4-byte mode, redo and undo. The last such
 	 * record wins. (The $SI 36-byte record and the 8-byte
@@ -917,6 +928,19 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 			((uint32_t)pu[34] << 16) | ((uint32_t)pu[35] << 24);
 		s->si_redo_flags_idx[s->n] = s->si_redo_flags;
 		s->si_undo_flags_idx[s->n] = s->si_undo_flags;
+		/* Per-index $SI times (round 102, G36): the
+		 * truncate's $SI record is no longer the last
+		 * 36-byte record in a joined truncate — the outer
+		 * finish stages its own after it — so the times
+		 * must be kept per index to pin them. */
+		s->si_redo_crtime_idx[s->n] = s->si_redo_crtime;
+		s->si_undo_crtime_idx[s->n] = s->si_undo_crtime;
+		s->si_redo_mtime_idx[s->n] = s->si_redo_mtime;
+		s->si_undo_mtime_idx[s->n] = s->si_undo_mtime;
+		s->si_redo_ctime_idx[s->n] = s->si_redo_ctime;
+		s->si_undo_ctime_idx[s->n] = s->si_undo_ctime;
+		s->si_redo_atime_idx[s->n] = s->si_redo_atime;
+		s->si_undo_atime_idx[s->n] = s->si_undo_atime;
 		s->si_lsn = r->lsn;
 	}
 	if (r->redo_op == LOP_UpdateResidentValue && r->redo && r->undo &&
@@ -6404,40 +6428,44 @@ static void test_truncate_shrink_journaled(void)
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	/* Round 53: the "sub" mkdir in the root now journals, so the
-	 * walk holds 50 records: the "sub" mkdir's 19 (3 opens, the
+	 * walk holds 55 records: the "sub" mkdir's 22 (3 opens, the
 	 * $MFT extension UpdateMappingPairs + size record, the new
-	 * record + 5 attributes, the allocation index entry, the
-	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
-	 * 13 (2 opens, the size extension, the new record + 5
-	 * attributes, the root index entry, the bitmap SetBits,
-	 * Commit and Forget — no dumps: its commit does not
-	 * checkpoint, the mkdir's already wrote one), the sync's
-	 * five DeleteDirtyClusters records, and the shrink's 10 (2
-	 * opens + 6 data + Commit + Forget, then the sync's three
-	 * DeleteDirtyClusters records). The mkdir's and the
-	 * create's records are NOT gone, unlike at every=1: the
-	 * sync after the create flushed the $MFT folios and the
-	 * bitmap folio and the flush notification (Phase 4 step 2)
-	 * retired the create's dirty pages, but retirement alone
-	 * does not move oldest_lsn — only a checkpoint does, and
-	 * at the 128 default the shrink's commit does not
-	 * checkpoint, so oldest_lsn stays at the mkdir's first
-	 * open (its first-commit checkpoint).
+	 * record + 5 attributes, the $SI flags record, the
+	 * allocation index entry, the bitmap SetBits, Commit, 4
+	 * dumps and Forget), the create's 13 (2 opens, the size
+	 * extension, the new record + 5 attributes, the root index
+	 * entry, the bitmap SetBits, Commit and Forget — no dumps:
+	 * its commit does not checkpoint, the mkdir's already
+	 * wrote one), the sync's six DeleteDirtyClusters records,
+	 * and the shrink's 11 (2 opens + 7 data + Commit +
+	 * Forget, then the sync's three DeleteDirtyClusters
+	 * records). The mkdir's and the create's records are NOT
+	 * gone, unlike at every=1: the sync after the create
+	 * flushed the $MFT folios and the bitmap folio and the
+	 * flush notification (Phase 4 step 2) retired the create's
+	 * dirty pages, but retirement alone does not move
+	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * default the shrink's commit does not checkpoint, so
+	 * oldest_lsn stays at the mkdir's first open (its
+	 * first-commit checkpoint).
 	 * ntfs_truncate routes through ntfs_setattr, so the resize
-	 * joins the setattr transaction: the truncate's 6 (2 open +
-	 * 4 data) plus the setattr's 2 (the $SI 36 bytes, then a
+	 * joins the setattr transaction: the truncate's 7 (2 open +
+	 * 5 data) plus the setattr's 2 (the $SI 36 bytes, then a
 	 * second UpdateFileNameRoot with the same dup — the setattr
 	 * stages its own $FILE_NAME record from its begin snapshot,
 	 * it does not dedupe against the truncate's), plus Commit +
-	 * Forget, with no dumps. The four truncate data records are
+	 * Forget, with no dumps. The five truncate data records are
 	 * the $Bitmap ClearBits for the freed run, the
 	 * UpdateMappingPairs for the shorter run list, the
-	 * SetNewAttributeSizes for the new sizes, and the
+	 * SetNewAttributeSizes for the new sizes, the $SI 36 bytes
+	 * (round 102, G36 — the truncate's own $SI times, staged
+	 * where the flags-only record used to sit), and the
 	 * UpdateFileNameRoot for the parent's $FILE_NAME — in that
 	 * order: clusters first, then the pairs that name them,
-	 * then the sizes, then the parent's duplicated sizes. */
+	 * then the sizes, then the $SI, then the parent's
+	 * duplicated sizes. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 54);
+	CHECK_EQ(s.n, 55);
 	if (s.n != 53) {
 		int k;
 		for (k = 0; k < s.n; k++)
@@ -6445,7 +6473,7 @@ static void test_truncate_shrink_journaled(void)
 				k, s.redo_op[k], s.target_attr[k],
 				(unsigned long long)s.lsn[k]);
 	}
-	if (s.n == 54) {
+	if (s.n == 55) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
@@ -6525,29 +6553,48 @@ static void test_truncate_shrink_journaled(void)
 		CHECK_EQ(s.target_attr[44], 0x18u);
 		CHECK_EQ(s.redo_op[45], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[45], 0x18u);
-		CHECK_EQ(s.redo_op[46], LOP_UpdateFileNameRoot);
+		/* Round 102 (G36): the truncate's own $SI record —
+		 * the 36 bytes, times + flags. The flags do not move
+		 * on a plain shrink (0x0 both sides); the times do.
+		 * Its redo times equal its $FILE_NAME redo times
+		 * (same si_build), and both undos equal the
+		 * setattr's $SI undo (the true pre-transaction
+		 * times) — the entry's pre-previous times no longer
+		 * appear anywhere in this transaction. */
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[46], 0x18u);
+		CHECK_EQ(s.si_redo_flags_idx[46], 0x0u);
+		CHECK_EQ(s.si_undo_flags_idx[46], 0x0u);
+		CHECK(s.si_redo_mtime_idx[46] != s.si_undo_mtime_idx[46]);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.fn_redo_mtime_idx[47], s.si_redo_mtime_idx[46]);
+		CHECK_EQ(s.fn_undo_mtime_idx[47], s.si_undo_mtime_idx[46]);
 		/* The setattr's two records, staged at finish after
 		 * the truncate's: the $SI 36 bytes (mtime/ctime moved
 		 * by the resize) and a second UpdateFileNameRoot —
 		 * same dup as [24], staged from the setattr's begin
 		 * snapshot. Both address the file's record through
 		 * $MFT:$DATA (0x18). */
-		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[47], 0x18u);
-		CHECK_EQ(s.redo_op[48], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[48], 0x18u);
-		CHECK_EQ(s.redo_op[49], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[50], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.fn_redo_mtime_idx[49], s.si_redo_mtime_idx[48]);
+		CHECK_EQ(s.fn_undo_mtime_idx[49], s.si_undo_mtime_idx[48]);
+		CHECK_EQ(s.si_undo_mtime_idx[48], s.si_undo_mtime_idx[46]);
+		CHECK_EQ(s.fn_undo_mtime_idx[49], s.fn_undo_mtime_idx[47]);
+		CHECK_EQ(s.redo_op[50], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[51], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[51], 0u);
 		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[52], 0u);
 		CHECK_EQ(s.redo_op[53], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[53], 0u);
+		CHECK_EQ(s.redo_op[54], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[54], 0u);
 		/* The $FILE_NAME record names the new sizes (64 KiB)
 		 * and undoes to the old ones (256 KiB); the parent's
 		 * record is addressed through $MFT:$DATA, like the
@@ -6557,9 +6604,9 @@ static void test_truncate_shrink_journaled(void)
 		CHECK_EQ(s.fn_redo_alloc, 64u * 1024u);
 		CHECK_EQ(s.fn_undo_alloc, 256u * 1024u);
 		/* The collector keeps the LAST $FILE_NAME record: the
-		 * setattr's dup at [44], identical to the truncate's
-		 * at [42]. */
-		CHECK_EQ(s.fnupd_lsn, s.lsn[48]);
+		 * setattr's dup at [49], identical to the truncate's
+		 * at [47]. */
+		CHECK_EQ(s.fnupd_lsn, s.lsn[49]);
 		/* The ClearBits frees 48 clusters, one run. (The
 		 * SetBits fields still hold the create's 1-bit record;
 		 * the clear has its own capture.) */
@@ -6650,10 +6697,10 @@ static void test_truncate_extend_journaled(void)
 	CHECK(ino > 16);
 
 	/* Shrink journaled, then extend back to 256 KiB journaled: the
-	 * walk then holds the "sub" mkdir (19) + create (13) + the
-	 * sync's five DeleteDirtyClusters records + the shrink
-	 * transaction (10) + the extend transaction (9) + the final
-	 * sync's three DeleteDirtyClusters records = 59. Each
+	 * walk then holds the "sub" mkdir (22) + create (13) + the
+	 * sync's six DeleteDirtyClusters records + the shrink
+	 * transaction (11) + the extend transaction (9) + the final
+	 * sync's three DeleteDirtyClusters records = 64. Each
 	 * ntfs_truncate routes
 	 * through ntfs_setattr, so each resize joins its setattr
 	 * transaction and adds the setattr's two records (the $SI
@@ -6666,10 +6713,11 @@ static void test_truncate_extend_journaled(void)
 	 * record at all, so the extend has a single open ($DATA).
 	 * The flip also sets the sparse bit in the $STANDARD_
 	 * INFORMATION flags, which the truncate stages as a fourth
-	 * data record (UpdateResidentValue) so the replay keeps the
-	 * $DATA and $SI in agreement — and a fifth, the parent's
-	 * $FILE_NAME, so the replay keeps the duplicated sizes in
-	 * agreement too. */
+	 * record (the 36-byte $SI record, round 102 — the
+	 * flags-only record it replaced carried the same flags
+	 * change) so the replay keeps the $DATA and $SI in
+	 * agreement — and a fifth, the parent's $FILE_NAME, so the
+	 * replay keeps the duplicated sizes in agreement too. */
 	err = ntfs_truncate(f, 64 * 1024);
 	CHECK_EQ(err, 0);
 	if (err)
@@ -6693,8 +6741,8 @@ out:
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 63);
-	if (s.n == 63) {
+	CHECK_EQ(s.n, 64);
+	if (s.n == 64) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
@@ -6755,24 +6803,25 @@ out:
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The shrink's records sit at [37..46] — its two
-		 * opens included, its $FILE_NAME at [42], its
-		 * setattr's $SI at [43] and second $FILE_NAME at
-		 * [44], as in the shrink test. The extend's records
-		 * sit at [47..55]: one open ($DATA — no $Bitmap
-		 * record, so $BITMAP never opens), then pairs,
-		 * sizes, the $SI flags, the parent's $FILE_NAME,
-		 * then the setattr's $SI and second $FILE_NAME,
-		 * Commit, Forget — with no dumps, since neither the
-		 * shrink's nor the extend's commit checkpoints at
-		 * the 128 default. The mkdir's and the create's
-		 * records are NOT gone, unlike at every=1: the sync
-		 * after the create flushed the $MFT folios and the
-		 * bitmap folio and the flush notification (Phase 4
-		 * step 2) retired the create's dirty pages, but
-		 * retirement alone does not move oldest_lsn — only
-		 * a checkpoint does, and oldest_lsn stays at the
-		 * mkdir's first open (its first-commit checkpoint). */
+		/* The shrink's records sit at [41..51] — its two
+		 * opens included, the truncate's $SI at [46], its
+		 * $FILE_NAME at [47], its setattr's $SI at [48] and
+		 * second $FILE_NAME at [49], as in the shrink test.
+		 * The extend's records sit at [52..60]: one open
+		 * ($DATA — no $Bitmap record, so $BITMAP never
+		 * opens), then pairs, sizes, the $SI, the parent's
+		 * $FILE_NAME, then the setattr's $SI and second
+		 * $FILE_NAME, Commit, Forget — with no dumps, since
+		 * neither the shrink's nor the extend's commit
+		 * checkpoints at the 128 default. The mkdir's and
+		 * the create's records are NOT gone, unlike at
+		 * every=1: the sync after the create flushed the
+		 * $MFT folios and the bitmap folio and the flush
+		 * notification (Phase 4 step 2) retired the create's
+		 * dirty pages, but retirement alone does not move
+		 * oldest_lsn — only a checkpoint does, and
+		 * oldest_lsn stays at the mkdir's first open (its
+		 * first-commit checkpoint). */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[41], s.clear_bits_target_attr);
 		CHECK_EQ(s.redo_op[42], LOP_OpenNonresidentAttribute);
@@ -6783,41 +6832,46 @@ out:
 		CHECK_EQ(s.target_attr[44], 0x18u);
 		CHECK_EQ(s.redo_op[45], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[45], 0x18u);
-		CHECK_EQ(s.redo_op[46], LOP_UpdateFileNameRoot);
+		/* Round 102 (G36): the shrink's truncate $SI record
+		 * — the 36 bytes, where the plain shrink used to
+		 * stage nothing. */
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[46], 0x18u);
-		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateFileNameRoot);
 		CHECK_EQ(s.target_attr[47], 0x18u);
-		CHECK_EQ(s.redo_op[48], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[48], 0x18u);
-		CHECK_EQ(s.redo_op[49], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[50], LOP_ForgetTransaction);
-		CHECK_EQ(s.redo_op[51], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[51], 0x18u);
-		CHECK_EQ(s.redo_op[52], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.redo_op[50], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[51], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[52], 0x18u);
-		CHECK_EQ(s.redo_op[53], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[53], LOP_UpdateMappingPairs);
 		CHECK_EQ(s.target_attr[53], 0x18u);
-		CHECK_EQ(s.redo_op[54], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[54], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[54], 0x18u);
-		CHECK_EQ(s.redo_op[55], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[55], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[55], 0x18u);
-		CHECK_EQ(s.redo_op[56], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[56], LOP_UpdateFileNameRoot);
 		CHECK_EQ(s.target_attr[56], 0x18u);
-		CHECK_EQ(s.redo_op[57], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[57], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[57], 0x18u);
-		CHECK_EQ(s.redo_op[58], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[59], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[58], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[58], 0x18u);
+		CHECK_EQ(s.redo_op[59], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[60], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[60], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[60], 0u);
 		CHECK_EQ(s.redo_op[61], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[61], 0u);
 		CHECK_EQ(s.redo_op[62], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[62], 0u);
+		CHECK_EQ(s.redo_op[63], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[63], 0u);
 		/* The extend's $FILE_NAME record (the last one the
-		 * collector saw — the setattr's second dup at [53])
+		 * collector saw — the setattr's second dup at [58])
 		 * names the new sizes (256 KiB) and undoes to the old
 		 * ones (64 KiB); the sparse flag flips with it (0x200
 		 * set, 0x0 undone). */
@@ -6831,16 +6885,17 @@ out:
 		 * carry only the sparse bit. */
 		CHECK_EQ(s.fn_redo_flags, 0x200u);
 		CHECK_EQ(s.fn_undo_flags, 0u);
-		CHECK_EQ(s.fnupd_lsn, s.lsn[57]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[58]);
 		/* The $SI record sets the sparse bit (0x200) and
 		 * undoes to clear (0x0) — the $DATA flag flips in
 		 * step, so the two agree after replay either way. The
-		 * 4-byte capture ignores the setattr's 36-byte $SI
-		 * record at [52], so this is still the truncate's
-		 * flags record at [50]. */
-		CHECK_EQ(s.res_redo, 0x200u);
-		CHECK_EQ(s.res_undo, 0u);
-		CHECK_EQ(s.res_lsn, s.lsn[54]);
+		 * truncate's $SI record is the 36-byte one at [55]
+		 * (round 102, G36 — the 4-byte flags record it
+		 * replaced); pin it through the per-index flags
+		 * capture, since the last-wins 4-byte capture no
+		 * longer fires for it. */
+		CHECK_EQ(s.si_redo_flags_idx[55], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[55], 0u);
 		/* No bitmap record in the extend: the ClearBits
 		 * fields still hold the shrink's 48-cluster free. */
 		CHECK_EQ(s.clear_bits_count, 48u);
@@ -6848,10 +6903,10 @@ out:
 		/* The sizes record names the new data size. */
 		CHECK_EQ(s.sizes_redo_data, 256u * 1024u);
 		CHECK_EQ(s.sizes_undo_data, 64u * 1024u);
-		CHECK_EQ(s.sizes_lsn, s.lsn[53]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[54]);
 		/* The pairs record is the $DATA attribute, at the
 		 * same record offset as the sizes record. */
-		CHECK_EQ(s.record_off[52], s.record_off[53]);
+		CHECK_EQ(s.record_off[53], s.record_off[54]);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -7214,7 +7269,7 @@ static void test_truncate_sparse_flags_journaled(void)
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk: 22 records, the flag and truncate transactions
+	/* The walk: 23 records, the flag and truncate transactions
 	 * only. The setup (mkdir + create + sync, base 41) is gone
 	 * from the walk: with per-commit checkpoints the flag
 	 * transaction's checkpoint retired the setup's dirty pages
@@ -7227,17 +7282,19 @@ static void test_truncate_sparse_flags_journaled(void)
 	 * parent's $FILE_NAME (redo 0x200, undo 0x0), Commit, the
 	 * four dumps, Forget. No opens: $SI and $DATA are resident
 	 * at begin.
-	 * Truncate transaction [10-21]: one open ($DATA), the
-	 * pairs + sizes records, the truncate class's $FILE_NAME
-	 * [13] (redo 0x200, undo 0x200 — the C10 record: the undo
-	 * carries ni->flags, not the mapped $SI's 0x0), the outer
-	 * setattr's $SI [14] (times only, redo 0x200, undo 0x200)
-	 * and second $FILE_NAME [15] (same dup), Commit, the four
-	 * dumps, Forget. */
+	 * Truncate transaction [10-22]: one open ($DATA), the
+	 * pairs + sizes records, the truncate class's $SI [13]
+	 * (36 bytes, round 102 — flags 0x200/0x200, times moved),
+	 * the truncate class's $FILE_NAME [14] (redo 0x200, undo
+	 * 0x200 — the C10 record: the undo carries ni->flags, not
+	 * the mapped $SI's 0x0), the outer setattr's $SI [15]
+	 * (times only, redo 0x200, undo 0x200) and second
+	 * $FILE_NAME [16] (same dup), Commit, the four dumps,
+	 * Forget. */
 	CHECK_EQ(walk_log(snap, &s), 0);
 	CHECK_EQ(base, 41);
-	CHECK_EQ(s.n, 22);
-	if (s.n == 22) {
+	CHECK_EQ(s.n, 23);
+	if (s.n == 23) {
 		CHECK_EQ(s.redo_op[0], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.target_vcn[0], 8u);
@@ -7269,44 +7326,57 @@ static void test_truncate_sparse_flags_journaled(void)
 		CHECK_EQ(s.redo_op[12], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[12], 0x18u);
 		CHECK_EQ(s.target_vcn[12], 8u);
+		/* Round 102 (G36): the truncate's own $SI record —
+		 * the 36 bytes, where the plain extend used to stage
+		 * nothing. The flags do not move here (0x200 both
+		 * sides — the handler already set SPARSE before the
+		 * truncate); the times do. */
+		CHECK_EQ(s.redo_op[13], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[13], 0x18u);
+		CHECK_EQ(s.target_vcn[13], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[13], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[13], 0x200u);
+		CHECK(s.si_redo_mtime_idx[13] != s.si_undo_mtime_idx[13]);
 		/* The C10 record: the truncate class's $FILE_NAME
 		 * undo carries 0x200 (ni->flags at begin), not the
 		 * mapped $SI's 0x0. Without the fix this is 0x0, and
 		 * a replayed undo would clear SPARSE from the entry
 		 * after the handler's committed transaction applied
 		 * it. */
-		CHECK_EQ(s.redo_op[13], LOP_UpdateFileNameRoot);
-		CHECK_EQ(s.target_attr[13], 0x18u);
-		CHECK_EQ(s.target_vcn[13], 6u);
-		CHECK_EQ(s.fn_redo_flags_idx[13], 0x200u);
-		CHECK_EQ(s.fn_undo_flags_idx[13], 0x200u);
-		CHECK_EQ(s.redo_op[14], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[14], LOP_UpdateFileNameRoot);
 		CHECK_EQ(s.target_attr[14], 0x18u);
-		CHECK_EQ(s.target_vcn[14], 8u);
-		CHECK_EQ(s.si_redo_flags_idx[14], 0x200u);
-		CHECK_EQ(s.si_undo_flags_idx[14], 0x200u);
-		CHECK_EQ(s.redo_op[15], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_vcn[14], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[14], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[14], 0x200u);
+		CHECK_EQ(s.fn_redo_mtime_idx[14], s.si_redo_mtime_idx[13]);
+		CHECK_EQ(s.fn_undo_mtime_idx[14], s.si_undo_mtime_idx[13]);
+		CHECK_EQ(s.redo_op[15], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[15], 0x18u);
-		CHECK_EQ(s.target_vcn[15], 6u);
-		CHECK_EQ(s.fn_redo_flags_idx[15], 0x200u);
-		CHECK_EQ(s.fn_undo_flags_idx[15], 0x200u);
-		CHECK_EQ(s.redo_op[16], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[17], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[18], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[19], LOP_AttributeNamesDump);
-		CHECK_EQ(s.redo_op[20], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[21], LOP_ForgetTransaction);
+		CHECK_EQ(s.target_vcn[15], 8u);
+		CHECK_EQ(s.si_redo_flags_idx[15], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[15], 0x200u);
+		CHECK_EQ(s.redo_op[16], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[16], 0x18u);
+		CHECK_EQ(s.target_vcn[16], 6u);
+		CHECK_EQ(s.fn_redo_flags_idx[16], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[16], 0x200u);
+		CHECK_EQ(s.redo_op[17], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[18], LOP_TransactionTableDump);
+		CHECK_EQ(s.redo_op[19], LOP_DirtyPageTableDump);
+		CHECK_EQ(s.redo_op[20], LOP_AttributeNamesDump);
+		CHECK_EQ(s.redo_op[21], LOP_OpenAttributeTableDump);
+		CHECK_EQ(s.redo_op[22], LOP_ForgetTransaction);
 	}
 	(void)i;
 	(void)fn1;
 	(void)fn2;
 
 	/* Replay copy 1: the committed transactions redo — the
-	 * flag's 4 data records + the truncate's 5 = 9. */
+	 * flag's 4 data records + the truncate's 6 = 10. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 9u);
+	CHECK_EQ(an.records_redone, 10u);
 
 	/* The file is 64 KiB and sparse on the replayed volume, and
 	 * it is clean. */
@@ -7321,11 +7391,11 @@ static void test_truncate_sparse_flags_journaled(void)
 	CHECK_EQ(run_ntfsck_clean(snap1), 0);
 
 	/* Replay copy 2: the same dirty snapshot replays to the
-	 * same 9 records. Replay is idempotent. */
+	 * same 10 records. Replay is idempotent. */
 	CHECK_EQ(copy_file(snap, snap2), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap2, &an), 0);
-	CHECK_EQ(an.records_redone, 9u);
+	CHECK_EQ(an.records_redone, 10u);
 
 	unlink(orig);
 	unlink(snap);
@@ -8106,6 +8176,306 @@ static void test_setattr_filename_times_journaled(void)
 	unlink(snap2);
 }
 
+/* ---- 15c. a truncate journals its $FILE_NAME times (round 102, G36) -- */
+/*
+ * Round 102, sweep G36: the truncate class staged no $SI times, so
+ * its $FILE_NAME record kept the parent entry's times — which lag
+ * behind the log (the entry is only refreshed at parent writeback).
+ * Two measured failures (probe_r102a, same T0/T1 shape as this
+ * test):
+ *  - joined: the truncate's $FILE_NAME record carried T0/T0 while
+ *    the true pre-transaction times were T1, so a loser's replay
+ *    would undo the parent entry to T0 and clobber the committed
+ *    T1; the outer finish's record (T1->T2) masked it on redo.
+ *  - standalone: the truncate's $FILE_NAME record was the ONLY
+ *    times record and it carried the stale T0, while $SI stayed
+ *    T1 unjournaled — $SI and the parent entry disagreed after
+ *    replay.
+ * The fix stages the truncate's $SI times (a 36-byte record from
+ * the begin snapshot) and passes them to stage_filename_dup, so
+ * the truncate's $FILE_NAME record redoes to the truncate's new
+ * times and undoes to the true pre-transaction times. The
+ * truncate's new times (Tb) and the outer finish's (Ts) differ by
+ * a few microseconds — the bump happens in ntfs_truncate_vfs, the
+ * finish's current_time after it — so the test pins the undos
+ * exactly (T1) and the redos by agreement ($SI == $FILE_NAME
+ * within each pair), never by absolute value.
+ * Boundary (round 73): the file's own $FILE_NAME times are
+ * live-writeback-only after replay, like its sizes — only the
+ * parent entry's times are journaled. The replay phase pins that
+ * the own $FILE_NAME still reads T0 while $SI and the parent
+ * entry carry the new times.
+ */
+static void test_truncate_filename_times_journaled(void)
+{
+	char live[1024], orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
+	struct ntfs_attr sa;
+	uint64_t ino = 0, sub_ino = 0, size = 0;
+	uint64_t si_cr, si_mt, si_ct, si_at, fn_cr, fn_mt, fn_ct, fn_at;
+	uint64_t e_cr, e_mt, e_ct, e_at;
+	int err;
+
+	printf("test_truncate_filename_times_journaled\n");
+	scratch_path(live, sizeof(live), "tftlive");
+	scratch_path(orig, sizeof(orig), "tftorig");
+	scratch_path(snap, sizeof(snap), "tftsnap");
+	scratch_path(snap1, sizeof(snap1), "tftsnap1");
+	scratch_path(snap2, sizeof(snap2), "tftsnap2");
+	if (make_image(live) != 0 || make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_truncate_filename_times_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: setup, baseline utimens to T0, utimens to T1,
+	 * sync, truncate to 64 KiB, sync, unmount. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;	/* 2021-06-07 08:09:10 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(live); unlink(orig); return; }
+
+	/* On disk after the sync: $SI, the file's own $FILE_NAME and
+	 * the parent entry's dup all carry the truncate's new times
+	 * — an exact value is not pinned (it is current_time), so
+	 * the three are pinned to agree with each other and to have
+	 * moved off T1; crtime is untouched, atime still T1. */
+	CHECK_EQ(read_record_times(live, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, fn_mt);
+	CHECK(si_mt != ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_ct, fn_ct);
+	CHECK(si_ct != ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(live, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(size_after_mount(live, "sub", "j.txt", &size), 0);
+	CHECK_EQ(size, 64u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(live), 0);
+	unlink(live);
+
+	/* Journal phase: the same setup, the same T0 baseline and
+	 * the same T1 utimens, but NO sync before the snapshot —
+	 * what a crash at this instant leaves. The truncate joins
+	 * the outer setattr transaction, as in the shrink test. */
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the setup's 41, the baseline's 5, the baseline
+	 * sync's 2 DeleteDirtyClusters, the T1 setattr's 5 — as in
+	 * test_setattr_filename_times_journaled — then the
+	 * truncate's 11 (2 opens + ClearBits + pairs + sizes +
+	 * the truncate's $SI + the truncate's $FILE_NAME + the
+	 * setattr's $SI + the setattr's $FILE_NAME + Commit +
+	 * Forget) = 64. No dumps, no DeleteDirtyClusters after
+	 * the truncate: no sync. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 64);
+	if (s.n == 64) {
+		/* The T1 setattr's records anchor the baseline:
+		 * its $SI redoes to T1 and undoes to T0, and its
+		 * $FILE_NAME does the same. */
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.si_redo_mtime_idx[49], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[49], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.redo_op[50], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.target_vcn[50], 6u);
+		CHECK_EQ(s.fn_redo_mtime_idx[50], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[50], ntfs_time(1577934245LL, 0));
+		/* The truncate's records. The $SI at [58] is the
+		 * fix: without it the walk holds 63 records and the
+		 * $FILE_NAME at [58] carries the entry's T0 times. */
+		CHECK_EQ(s.redo_op[53], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[53], 0x68u);
+		CHECK_EQ(s.redo_op[54], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[54], 0x18u);
+		CHECK_EQ(s.redo_op[55], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[55], 0x68u);
+		CHECK_EQ(s.redo_op[56], LOP_UpdateMappingPairs);
+		CHECK_EQ(s.target_attr[56], 0x18u);
+		CHECK_EQ(s.redo_op[57], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[57], 0x18u);
+		CHECK_EQ(s.redo_op[58], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[58], 0x18u);
+		CHECK_EQ(s.target_vcn[58], 8u);
+		/* The truncate's $SI undoes to the true
+		 * pre-transaction times (T1) — not the entry's T0 —
+		 * and redoes to the truncate's new times; atime and
+		 * crtime do not move, and ctime moves with mtime
+		 * (the bump sets both to the same current_time). */
+		CHECK_EQ(s.si_undo_mtime_idx[58], ntfs_time(1623053350LL, 0));
+		CHECK(s.si_redo_mtime_idx[58] != ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_atime_idx[58], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_redo_atime_idx[58], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_crtime_idx[58],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_redo_crtime_idx[58],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_redo_ctime_idx[58], s.si_redo_mtime_idx[58]);
+		CHECK_EQ(s.redo_op[59], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[59], 0x18u);
+		CHECK_EQ(s.target_vcn[59], 6u);
+		/* The truncate's $FILE_NAME carries the same times
+		 * as its $SI: redo the truncate's new times, undo
+		 * T1 — the gap was redo/undo T0 here. */
+		CHECK_EQ(s.fn_undo_mtime_idx[59], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_mtime_idx[59], s.si_redo_mtime_idx[58]);
+		CHECK_EQ(s.fn_undo_mtime_idx[59], s.si_undo_mtime_idx[58]);
+		CHECK_EQ(s.fn_undo_atime_idx[59], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_atime_idx[59], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_ctime_idx[59], s.si_redo_ctime_idx[58]);
+		CHECK_EQ(s.fn_undo_ctime_idx[59], s.si_undo_ctime_idx[58]);
+		CHECK_EQ(s.fn_redo_crtime_idx[59],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[59],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		/* The outer finish's records: same undos (T1), and
+		 * redos a few microseconds later than the
+		 * truncate's (its own current_time) — pinned by
+		 * agreement with each other, not by value. */
+		CHECK_EQ(s.redo_op[60], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[60], 0x18u);
+		CHECK_EQ(s.target_vcn[60], 8u);
+		CHECK_EQ(s.si_undo_mtime_idx[60], ntfs_time(1623053350LL, 0));
+		CHECK(s.si_redo_mtime_idx[60] != ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[60], s.si_undo_mtime_idx[58]);
+		CHECK_EQ(s.si_undo_ctime_idx[60], s.si_undo_ctime_idx[58]);
+		CHECK_EQ(s.si_redo_ctime_idx[60], s.si_redo_mtime_idx[60]);
+		CHECK_EQ(s.redo_op[61], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[61], 0x18u);
+		CHECK_EQ(s.target_vcn[61], 6u);
+		CHECK_EQ(s.fn_undo_mtime_idx[61], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_mtime_idx[61], s.si_redo_mtime_idx[60]);
+		CHECK_EQ(s.fn_undo_mtime_idx[61], s.fn_undo_mtime_idx[59]);
+		CHECK_EQ(s.redo_op[62], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[63], LOP_ForgetTransaction);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[61]);
+	}
+
+	/* Replay the crash snapshot: the truncate redoes. $SI and
+	 * the parent entry's dup carry the truncate's new times
+	 * (pinned by agreement, not by value); the file's own
+	 * $FILE_NAME still reads the baseline's T0 — it is not
+	 * journaled, and the live writeback never ran (round 73
+	 * boundary). The size lands at 64 KiB. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(read_record_times(snap1, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK(si_mt != ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_mt, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_ct, ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(snap1, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(attr_after_mount(snap1, "sub", "j.txt", &at), 0);
+	CHECK_EQ(at.size, 64u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
 /* ---- 16. SIZE + MODE in one call is one transaction --------------------- */
 
 /*
@@ -8474,34 +8844,34 @@ static void test_setattr_size_joins(void)
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	/* Round 53: the "sub" mkdir in the root now journals, so the
-	 * walk holds 51 records: the "sub" mkdir's 19 (3 opens, the
+	 * walk holds 56 records: the "sub" mkdir's 22 (3 opens, the
 	 * $MFT extension UpdateMappingPairs + size record, the new
-	 * record + 5 attributes, the allocation index entry, the
-	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
-	 * 13 (2 opens, the size extension, the new record + 5
-	 * attributes, the root index entry, the bitmap SetBits,
-	 * Commit and Forget — no dumps: its commit does not
-	 * checkpoint, the mkdir's already wrote one), the sync's
-	 * five DeleteDirtyClusters records, and one 11-record
-	 * transaction (2 opens + 7 data + Commit + Forget, then
-	 * the sync's three DeleteDirtyClusters records). The
-	 * mkdir's and the create's records are NOT gone, unlike at
-	 * every=1: the sync after the create (in truncate_setup)
-	 * flushed the $MFT folios and the bitmap folio and the
-	 * flush notification (Phase 4 step 2) retired the create's
-	 * dirty pages, but retirement alone does not move
-	 * oldest_lsn — only a checkpoint does, and at the 128
+	 * record + 5 attributes, the $SI flags record, the
+	 * allocation index entry, the bitmap SetBits, Commit, 4
+	 * dumps and Forget), the create's 13 (2 opens, the size
+	 * extension, the new record + 5 attributes, the root index
+	 * entry, the bitmap SetBits, Commit and Forget — no dumps:
+	 * its commit does not checkpoint, the mkdir's already
+	 * wrote one), the sync's six DeleteDirtyClusters records,
+	 * and one 12-record transaction (2 opens + 8 data + Commit
+	 * + Forget, then the sync's three DeleteDirtyClusters
+	 * records). The mkdir's and the create's records are NOT
+	 * gone, unlike at every=1: the sync after the create (in
+	 * truncate_setup) flushed the $MFT folios and the bitmap
+	 * folio and the flush notification (Phase 4 step 2) retired
+	 * the create's dirty pages, but retirement alone does not
+	 * move oldest_lsn — only a checkpoint does, and at the 128
 	 * default this transaction's commit does not checkpoint,
 	 * so oldest_lsn stays at the mkdir's first open (its
 	 * first-commit checkpoint). The transaction is the
-	 * truncate's 6 (2 opens + ClearBits + pairs + sizes +
-	 * $FILE_NAME), the setattr's 3 ($SI + $EA + a second
+	 * truncate's 7 (2 opens + ClearBits + pairs + sizes + the
+	 * $SI + $FILE_NAME), the setattr's 3 ($SI + $EA + a second
 	 * $FILE_NAME with the same dup), and one Commit + Forget —
 	 * not two transactions. The $SI here carries the resize's
 	 * mtime/ctime (current_time) as well as the READONLY flag. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 55);
-	if (s.n == 55) {
+	CHECK_EQ(s.n, 56);
+	if (s.n == 56) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
@@ -8562,7 +8932,7 @@ static void test_setattr_size_joins(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The joined transaction's 11: no dumps — its commit
+		/* The joined transaction's 12: no dumps — its commit
 		 * does not checkpoint at the 128 default. */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.redo_op[42], LOP_OpenNonresidentAttribute);
@@ -8572,25 +8942,43 @@ static void test_setattr_size_joins(void)
 		CHECK_EQ(s.target_attr[44], 0x18u);
 		CHECK_EQ(s.redo_op[45], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[45], 0x18u);
-		CHECK_EQ(s.redo_op[46], LOP_UpdateFileNameRoot);
+		/* Round 102 (G36): the truncate's own $SI record —
+		 * the 36 bytes. Its redo times equal its $FILE_NAME
+		 * redo times (same si_build); both undos equal the
+		 * setattr's $SI undo (the true pre-transaction
+		 * times). The mode change (READONLY) is not in it:
+		 * ni->flags only gains READONLY in setattr_copy,
+		 * after the resize returns — the setattr's $SI at
+		 * [48] carries that. */
+		CHECK_EQ(s.redo_op[46], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[46], 0x18u);
-		CHECK_EQ(s.redo_op[47], LOP_UpdateResidentValue);
+		CHECK_EQ(s.si_redo_flags_idx[46], old.file_attributes);
+		CHECK_EQ(s.si_undo_flags_idx[46], old.file_attributes);
+		CHECK_EQ(s.redo_op[47], LOP_UpdateFileNameRoot);
 		CHECK_EQ(s.target_attr[47], 0x18u);
+		CHECK_EQ(s.fn_redo_mtime_idx[47], s.si_redo_mtime_idx[46]);
+		CHECK_EQ(s.fn_undo_mtime_idx[47], s.si_undo_mtime_idx[46]);
 		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[48], 0x18u);
-		CHECK_EQ(s.redo_op[49], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[49], 0x18u);
-		CHECK_EQ(s.redo_op[50], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[51], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[50], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.fn_redo_mtime_idx[50], s.si_redo_mtime_idx[48]);
+		CHECK_EQ(s.fn_undo_mtime_idx[50], s.si_undo_mtime_idx[48]);
+		CHECK_EQ(s.si_undo_mtime_idx[48], s.si_undo_mtime_idx[46]);
+		CHECK_EQ(s.fn_undo_mtime_idx[50], s.fn_undo_mtime_idx[47]);
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[52], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[52], 0u);
 		CHECK_EQ(s.redo_op[53], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[53], 0u);
 		CHECK_EQ(s.redo_op[54], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[54], 0u);
+		CHECK_EQ(s.redo_op[55], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[55], 0u);
 		/* Exactly three commits in the walk: the mkdir's, the
 		 * create's and this transaction's. A separate resize
 		 * transaction would show up as a fourth commit here —
@@ -8599,22 +8987,22 @@ static void test_setattr_size_joins(void)
 			if (s.redo_op[i] == LOP_CommitTransaction)
 				commits++;
 		CHECK_EQ(commits, 3);
-		/* The setattr's $SI (at [43], the last 36-byte one)
+		/* The setattr's $SI (at [48], the last 36-byte one)
 		 * carries the READONLY flag; the resize moved the
 		 * times, so redo and undo differ there too. */
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.si_undo_flags, old.file_attributes);
 		CHECK(s.si_redo_mtime != s.si_undo_mtime);
-		CHECK_EQ(s.si_lsn, s.lsn[47]);
-		/* The $EA record (at [45]) carries the new $LXMOD. */
+		CHECK_EQ(s.si_lsn, s.lsn[48]);
+		/* The $EA record (at [49]) carries the new $LXMOD. */
 		CHECK_EQ(s.ea_lxmod_redo, 0100444u);
 		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
-		CHECK_EQ(s.ea_lsn, s.lsn[48]);
+		CHECK_EQ(s.ea_lsn, s.lsn[49]);
 		/* The last $FILE_NAME record (the setattr's dup at
-		 * [45]) names the new sizes. */
+		 * [50]) names the new sizes. */
 		CHECK_EQ(s.fn_redo_data, 64u * 1024u);
 		CHECK_EQ(s.fn_undo_data, 256u * 1024u);
-		CHECK_EQ(s.fnupd_lsn, s.lsn[49]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[50]);
 	}
 	(void)i;
 
@@ -8999,17 +9387,18 @@ static void test_truncate_in_root_journaled(void)
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	CHECK_EQ(walk_log(snap, &s), 0);
-	/* The create's 26 + the shrink's 11 + the extend's 10 +
-	 * the final sync's 2 DeleteDirtyClusters = 49. */
-	CHECK_EQ(s.n, 49);
-	if (s.n == 49) {
-		/* The shrink's 11 ([26..36]): three opens, the
+	/* The create's 26 + the shrink's 12 + the extend's 10 +
+	 * the final sync's 2 DeleteDirtyClusters = 50. */
+	CHECK_EQ(s.n, 50);
+	if (s.n == 50) {
+		/* The shrink's 12 ([26..37]): three opens, the
 		 * cluster-free, the pairs + sizes, the truncate's
-		 * $FILE_NAME record, the $SI, the setattr's
-		 * $FILE_NAME record, Commit, Forget. Both $FILE_NAME
-		 * records are UpdateFileNameAllocation (0x14) — the
-		 * entry lives in the root's $INDEX_ALLOCATION block,
-		 * which is the G34 shape. */
+		 * $SI record (round 102, G36), the truncate's
+		 * $FILE_NAME record, the setattr's $SI, the
+		 * setattr's $FILE_NAME record, Commit, Forget. Both
+		 * $FILE_NAME records are UpdateFileNameAllocation
+		 * (0x14) — the entry lives in the root's
+		 * $INDEX_ALLOCATION block, which is the G34 shape. */
 		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[26], 0x68u);
 		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
@@ -9023,58 +9412,71 @@ static void test_truncate_in_root_journaled(void)
 		CHECK_EQ(s.target_vcn[30], 6u);
 		CHECK_EQ(s.redo_op[31], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[31], 0x18u);
-		CHECK_EQ(s.redo_op[32], LOP_UpdateFileNameAllocation);
-		CHECK_EQ(s.target_attr[32], 0x90u);
-		CHECK_EQ(s.target_vcn[32], 0u);
-		CHECK_EQ(s.fn_redo_flags_idx[32], 0x0u);
-		CHECK_EQ(s.fn_undo_flags_idx[32], 0x0u);
-		CHECK_EQ(s.redo_op[33], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[33], 0x18u);
-		CHECK_EQ(s.target_vcn[33], 6u);
-		CHECK_EQ(s.redo_op[34], LOP_UpdateFileNameAllocation);
-		CHECK_EQ(s.target_attr[34], 0x90u);
-		CHECK_EQ(s.target_vcn[34], 0u);
-		CHECK_EQ(s.fn_redo_flags_idx[34], 0x0u);
-		CHECK_EQ(s.fn_undo_flags_idx[34], 0x0u);
-		CHECK_EQ(s.redo_op[35], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[36], LOP_ForgetTransaction);
-		/* The extend's 10 ([37..46]): two opens, the pairs
+		CHECK_EQ(s.redo_op[32], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[32], 0x18u);
+		CHECK_EQ(s.target_vcn[32], 6u);
+		CHECK_EQ(s.si_redo_flags_idx[32], 0x0u);
+		CHECK_EQ(s.si_undo_flags_idx[32], 0x0u);
+		CHECK_EQ(s.redo_op[33], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[33], 0x90u);
+		CHECK_EQ(s.target_vcn[33], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[33], 0x0u);
+		CHECK_EQ(s.fn_undo_flags_idx[33], 0x0u);
+		CHECK_EQ(s.fn_redo_mtime_idx[33], s.si_redo_mtime_idx[32]);
+		CHECK_EQ(s.fn_undo_mtime_idx[33], s.si_undo_mtime_idx[32]);
+		CHECK_EQ(s.redo_op[34], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[34], 0x18u);
+		CHECK_EQ(s.target_vcn[34], 6u);
+		CHECK_EQ(s.redo_op[35], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[35], 0x90u);
+		CHECK_EQ(s.target_vcn[35], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[35], 0x0u);
+		CHECK_EQ(s.fn_undo_flags_idx[35], 0x0u);
+		CHECK_EQ(s.fn_redo_mtime_idx[35], s.si_redo_mtime_idx[34]);
+		CHECK_EQ(s.fn_undo_mtime_idx[35], s.si_undo_mtime_idx[34]);
+		CHECK_EQ(s.si_undo_mtime_idx[34], s.si_undo_mtime_idx[32]);
+		CHECK_EQ(s.fn_undo_mtime_idx[35], s.fn_undo_mtime_idx[33]);
+		CHECK_EQ(s.redo_op[36], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[37], LOP_ForgetTransaction);
+		/* The extend's 10 ([38..47]): two opens, the pairs
 		 * + sizes (the expand takes the hole path, so the
-		 * file flips sparse — the $SI record at [41] carries
+		 * file flips sparse — the $SI record at [42] carries
 		 * that), the truncate's $FILE_NAME record with the
 		 * SPARSE flag in the redo, the setattr's $SI and
 		 * $FILE_NAME records, Commit, Forget. */
-		CHECK_EQ(s.redo_op[37], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[37], 0x18u);
 		CHECK_EQ(s.redo_op[38], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[38], 0x90u);
-		CHECK_EQ(s.redo_op[39], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[39], 0x18u);
-		CHECK_EQ(s.target_vcn[39], 6u);
-		CHECK_EQ(s.redo_op[40], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.target_attr[38], 0x18u);
+		CHECK_EQ(s.redo_op[39], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[39], 0x90u);
+		CHECK_EQ(s.redo_op[40], LOP_UpdateMappingPairs);
 		CHECK_EQ(s.target_attr[40], 0x18u);
-		CHECK_EQ(s.redo_op[41], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_vcn[40], 6u);
+		CHECK_EQ(s.redo_op[41], LOP_SetNewAttributeSizes);
 		CHECK_EQ(s.target_attr[41], 0x18u);
-		CHECK_EQ(s.target_vcn[41], 6u);
-		CHECK_EQ(s.redo_op[42], LOP_UpdateFileNameAllocation);
-		CHECK_EQ(s.target_attr[42], 0x90u);
-		CHECK_EQ(s.target_vcn[42], 0u);
-		CHECK_EQ(s.fn_redo_flags_idx[42], 0x200u);
-		CHECK_EQ(s.fn_undo_flags_idx[42], 0x0u);
-		CHECK_EQ(s.redo_op[43], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[43], 0x18u);
-		CHECK_EQ(s.target_vcn[43], 6u);
-		CHECK_EQ(s.redo_op[44], LOP_UpdateFileNameAllocation);
-		CHECK_EQ(s.target_attr[44], 0x90u);
-		CHECK_EQ(s.target_vcn[44], 0u);
-		CHECK_EQ(s.fn_redo_flags_idx[44], 0x200u);
-		CHECK_EQ(s.fn_undo_flags_idx[44], 0x0u);
-		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
-		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[42], 0x18u);
+		CHECK_EQ(s.target_vcn[42], 6u);
+		CHECK_EQ(s.si_redo_flags_idx[42], 0x200u);
+		CHECK_EQ(s.si_undo_flags_idx[42], 0x0u);
+		CHECK_EQ(s.redo_op[43], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[43], 0x90u);
+		CHECK_EQ(s.target_vcn[43], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[43], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[43], 0x0u);
+		CHECK_EQ(s.redo_op[44], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[44], 0x18u);
+		CHECK_EQ(s.target_vcn[44], 6u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[45], 0x90u);
+		CHECK_EQ(s.target_vcn[45], 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[45], 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[45], 0x0u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
 		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
 		/* The walker's $FILE_NAME data fields hold the last
-		 * such record ([44], the extend's setattr record):
+		 * such record ([45], the extend's setattr record):
 		 * redo 256 KiB, undo 64 KiB. */
 		CHECK_EQ(s.fn_redo_data, 256u * 1024u);
 		CHECK_EQ(s.fn_undo_data, 64u * 1024u);
@@ -15508,6 +15910,7 @@ int main(void)
 	test_cwrite_convert_unjournaled();
 	test_setattr_journaled();
 	test_setattr_filename_times_journaled();
+	test_truncate_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();
 	test_setattr_size_joins();
 	test_setattr_in_root_journaled();

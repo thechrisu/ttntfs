@@ -8200,6 +8200,16 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 
 /* ---- truncate/extend (Phase 3) ------------------------------------------ */
 
+/* Forward declarations (round 102, G36): si_build and stage_si_36
+ * live in the setattr section below, but the truncate class
+ * snapshots and stages its $SI times with them. */
+static void si_build(struct inode *vi, struct ntfs_inode *ni, u8 out[36]);
+static int stage_si_36(struct ntfs_volume *vol, ntfs_log_txn_t *t,
+		       const u8 si_old[36], u16 si_attr_off,
+		       u16 si_value_off, struct ntfs_inode *ni,
+		       const struct mft_record *mrec,
+		       u64 vcn, u16 cluster_off, u64 page_lcn);
+
 struct ntfs_journal_truncate {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
@@ -8228,6 +8238,17 @@ struct ntfs_journal_truncate {
 	u32 si_flags_old;
 	u16 si_attr_off;
 	u16 si_value_off;
+	/* The $STANDARD_INFORMATION's first 36 bytes (four times +
+	 * file_attributes) as they stood at begin, built from
+	 * in-memory state (round 102, sweep G36) — the same rule
+	 * the setattr class's si_old follows. The mapped $SI
+	 * record's bytes lag behind the log (they are only
+	 * refreshed at inode writeback), so a mapped snapshot's
+	 * undo would restore the pre-previous times. The stage
+	 * journals the times from here, and the $FILE_NAME dup
+	 * takes its times from here too (times_old) instead of
+	 * the entry's. */
+	u8 si_old[36];
 	/* The parent $FILE_NAME's allocated size as it stood at begin.
 	 * It is NOT snap.alloc: for a sparse/compressed file the
 	 * parent carries ni->itype.compressed.size (the real clusters),
@@ -8312,6 +8333,12 @@ static int truncate_snapshot(struct ntfs_volume *vol,
 			t->si_value_off =
 				le16_to_cpu(si->data.resident.value_offset);
 			t->si_flags_old = le32_to_cpu(ni->flags);
+			/* Round 102 (G36): the full 36-byte $SI
+			 * snapshot, from in-memory state — the same
+			 * rule as the flags above and as the setattr
+			 * class. The mapped bytes lag behind the log,
+			 * so they must not source the undo. */
+			si_build(VFS_I(ni), ni, t->si_old);
 		}
 	}
 	/* The parent's allocated size as it stands: the compressed
@@ -8702,7 +8729,10 @@ static int stage_bitmap_range(struct ntfs_journal_truncate *t,
  * first 32 bytes) and @times_new (the current state's), and the
  * staged dup carries them instead of the entry's. A caller that
  * stages no $SI times passes NULL for both and keeps the entry's
- * times: the truncate class (its $SI staging covers flags only).
+ * times. Since round 102 (G36) every caller stages its $SI times
+ * — the truncate class included — so NULL/NULL is currently
+ * unexercised; it stays as the documented fallback for a future
+ * class that stages no $SI times.
  * Either way the ea/reparse byte still comes from the entry.
  */
 static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
@@ -8928,6 +8958,7 @@ static int stage_truncate_filename_one(struct ntfs_journal_truncate *t,
 {
 	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
+	u8 si_new[36];
 
 	if (NInoSparse(ni) || NInoCompressed(ni))
 		fn_alloc_new = ni->itype.compressed.size;
@@ -8936,14 +8967,21 @@ static int stage_truncate_filename_one(struct ntfs_journal_truncate *t,
 			data_attr->data.non_resident.allocated_size);
 	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
 	flags_new = le32_to_cpu(ni->flags);
-	/* No times: the truncate class stages no $SI times, so its
-	 * $FILE_NAME keeps the entry's (round 73, sweep C12 — a
-	 * follow-up for the truncate class's $SI-times staging). */
+	/* Round 102 (G36): the truncate class now stages its $SI
+	 * times, so the dup takes them from the snapshots — the
+	 * begin snapshot's first 32 bytes as the old times, the
+	 * current state's as the new — instead of the entry's,
+	 * which lags behind the log (round 73, sweep C12). The
+	 * new times are the same si_build the $SI stage just
+	 * staged, so the dup and the $SI agree after replay either
+	 * way; a loser's undo lands on the true pre-transaction
+	 * times, not the pre-previous ones the entry holds. */
+	si_build(VFS_I(ni), ni, si_new);
 	return stage_filename_dup(t->vol, t->t, ni, fn_attr,
 				  t->fn_alloc_old, t->snap.data,
 				  t->si_flags_old,
 				  fn_alloc_new, fn_data_new, flags_new,
-				  NULL, NULL,
+				  t->si_old, si_new,
 				  NULL);
 }
 
@@ -9112,40 +9150,26 @@ out_rl:
 		}
 	}
 
-	/* The $STANDARD_INFORMATION flags, when the resize flipped
-	 * them. The live driver writes ni->flags into the $SI at
-	 * inode sync, after this commit; the $DATA flag flips here,
-	 * in the mapped record, during the resize. Without a record
-	 * the replay leaves the $DATA sparse and the $SI not, and
-	 * libntfs-3g refuses the attribute ("corrupt attribute
-	 * flags (0x8000 <> 0x0)"). Stage only on change: a plain
-	 * resize leaves the flags alone. The $SI attribute must
-	 * still sit where begin found it; anything else aborts. */
-	if (le32_to_cpu(ni->flags) != t->si_flags_old) {
-		const struct attr_record *si;
-		u16 si_off = 0;
-		__le32 new_flags = ni->flags;
-		__le32 old_flags = cpu_to_le32(t->si_flags_old);
-
-		si = find_attr(mrec, AT_STANDARD_INFORMATION, NULL, 0, &si_off);
-		if (!si || si->non_resident || si_off != t->si_attr_off ||
-		    le16_to_cpu(si->data.resident.value_offset) !=
-			    t->si_value_off) {
-			err = -ENOENT;
-			goto out;
-		}
-		err = ntfs_log_txn_update_resident(
-			t->t, t->vol->log_mft_data_attr,
-			vcn, cluster_off, page_lcn,
-			si_off,
-			t->si_value_off +
-				offsetof(struct standard_information,
-					 file_attributes),
-			&new_flags, sizeof(new_flags),
-			&old_flags, sizeof(old_flags));
-		if (err)
-			goto out;
-	}
+	/* The $STANDARD_INFORMATION times + flags, when anything in
+	 * the 36 bytes changed (round 102, sweep G36). This replaces
+	 * the flags-only record the stage used to write: a resize
+	 * that flips the file sparse still stages the flags change
+	 * (now inside the 36 bytes, so the replay keeps the $DATA
+	 * and the $SI in agreement — without a record the replay
+	 * leaves the $DATA sparse and the $SI not, and libntfs-3g
+	 * refuses the attribute ("corrupt attribute flags (0x8000
+	 * <> 0x0)")), and a plain resize now stages the times the
+	 * truncate moved (mtime/ctime), which the flags-only record
+	 * never carried. The new times are already in memory: the
+	 * truncate bumps them before the stage (ntfs_truncate_vfs),
+	 * so si_build reads the post-resize state. Stage only on
+	 * change, and only while the $SI still sits where begin
+	 * found it — anything else aborts. */
+	err = stage_si_36(t->vol, t->t, t->si_old, t->si_attr_off,
+			  t->si_value_off, ni, mrec,
+			  vcn, cluster_off, page_lcn);
+	if (err)
+		goto out;
 
 	/* The parent's $FILE_NAME, last: its duplicated sizes and flags
 	 * must agree with the resized $DATA after the replay, whatever

@@ -2628,6 +2628,21 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 	err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
 	if (err)
 		goto out_fail;
+	/* Round 102 (G36): bump mtime/ctime BEFORE the stage, not
+	 * after the commit. The truncate stage journals the new
+	 * times from in-memory state (si_build), so the bump must
+	 * already have happened when it runs — a bump after the
+	 * stage would leave the staged $SI and $FILE_NAME records
+	 * carrying the pre-truncate times. The setters are plain
+	 * field writes (no locks), so running them under mrec_lock
+	 * is safe. The final state is unchanged: the joined path's
+	 * setattr_copy still overwrites these with its own
+	 * current_time afterwards, and the outer finish stages
+	 * from the same live state. On a resize failure (above)
+	 * the bump never runs, as before; on a staging abort
+	 * (below) it already ran, as before — the resize stands
+	 * unjournaled either way. */
+	inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
 	if (data_snapshotted) {
 		/* G52: the snapshot path stages the header change
 		 * as DeleteAttribute + CreateAttribute, which
@@ -2683,7 +2698,8 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 	}
 	mutex_unlock(&ni->mrec_lock);
 
-	inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
+	/* The mtime/ctime bump moved above the stage (round 102,
+	 * G36); it already ran on every path that reaches here. */
 	return 0;
 
 out_abort:
@@ -2721,7 +2737,8 @@ out_unlock:
 	if (err < 0)
 		return err;
 
-	inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
+	/* The mtime/ctime bump moved above the stage (round 102,
+	 * G36); it already ran on every path that reaches here. */
 	return 0;
 }
 
