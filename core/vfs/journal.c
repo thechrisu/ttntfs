@@ -11298,6 +11298,79 @@ static int stage_ea(struct ntfs_journal_ea *et,
 	return 0;
 }
 
+/*
+ * Stage the parent's $FILE_NAME update for an EA op: one
+ * UpdateFileNameRoot per $FILE_NAME in the file's record (hard links
+ * update every parent), mirroring stage_xattr_filename. The EA op
+ * changes no sizes, so the old sizes are the current ones; the
+ * times come from the $SI snapshots — old at begin, new now — the
+ * same in-memory rule as the $SI record itself, never from the
+ * entry, which lags behind the log (round 73, sweep C12); the old
+ * flags come from the begin snapshot's last four bytes. Round 104
+ * (G38, EA half): without this the EA transaction stages its $SI
+ * ctime bump with no $FILE_NAME record, so after replay the $SI
+ * times and the parent entry disagree and a loser-undo has no
+ * $FILE_NAME payload at all (probe_r104b: EA txn [55..60], SI36
+ * [56] with the new ctime, $EA pair [57][58], no FN record; live
+ * $SI ahead of the own $FILE_NAME after a synced op, T1 synced).
+ */
+static int stage_ea_filename(struct ntfs_journal_ea *et,
+			     struct ntfs_inode *ni,
+			     const struct mft_record *mrec)
+{
+	u64 fn_alloc, fn_data;
+	u32 flags_old, flags_new;
+	u8 si_new[36];
+	u16 off = le16_to_cpu(mrec->attrs_offset);
+	u32 used = le32_to_cpu(mrec->bytes_in_use);
+	int err = 0;
+
+	if (S_ISDIR(VFS_I(ni)->i_mode)) {
+		fn_alloc = 0;
+		fn_data = 0;
+	} else {
+		unsigned long flags;
+
+		read_lock_irqsave(&ni->size_lock, flags);
+		if (NInoSparse(ni) || NInoCompressed(ni))
+			fn_alloc = ni->itype.compressed.size;
+		else
+			fn_alloc = ni->allocated_size;
+		fn_data = ni->data_size;
+		read_unlock_irqrestore(&ni->size_lock, flags);
+	}
+	memcpy(&flags_old, et->si_old + 32, sizeof(flags_old));
+	flags_old = le32_to_cpu(flags_old);
+	flags_new = le32_to_cpu(ni->flags);
+	/* Round 73 (sweep C12): the dup's times come from the $SI
+	 * snapshots — old at begin, new now — the same in-memory
+	 * rule as the $SI record itself, never from the entry. */
+	si_build(VFS_I(ni), ni, si_new);
+	while (off + 8 <= used) {
+		const struct attr_record *at =
+			(const struct attr_record *)((const u8 *)mrec + off);
+		u32 len;
+
+		if (at->type == AT_END)
+			break;
+		len = le32_to_cpu(at->length);
+		if (len < 8 || off + len > used)
+			return -EINVAL;
+		if (at->type == AT_FILE_NAME) {
+			err = stage_filename_dup(et->vol, et->t, ni, at,
+						 fn_alloc, fn_data,
+						 flags_old,
+						 fn_alloc, fn_data,
+						 flags_new, et->si_old, si_new,
+						 NULL);
+			if (err)
+				return err;
+		}
+		off += len;
+	}
+	return err;
+}
+
 int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 			   struct ntfs_inode *ni,
 			   const struct mft_record *mrec)
@@ -11321,6 +11394,12 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	if (err)
 		goto out_abort;
 	err = stage_ea(et, ni, mrec, vcn, cluster_off, page_lcn);
+	if (err)
+		goto out_abort;
+	/* The parent's $FILE_NAME last, the setattr class's order:
+	 * the ctime bump moves $SI times, so the entry's times move
+	 * with them (round 104, G38). */
+	err = stage_ea_filename(et, ni, mrec);
 	if (err)
 		goto out_abort;
 	if (ntfs_log_txn_is_empty(t))

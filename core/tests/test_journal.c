@@ -487,6 +487,11 @@ struct rec_seen {
 	uint64_t fn_redo_ctime_idx[256], fn_undo_ctime_idx[256];
 	uint64_t fn_redo_atime_idx[256], fn_undo_atime_idx[256];
 	uint64_t fnupd_lsn;
+	/* Per-index UpdateResidentValue payload lengths, so a test
+	 * can tell two same-op records apart (the EA pair's
+	 * $EA_INFORMATION 8-byte update from its $EA value update).
+	 * Round 104, sweep G38. */
+	uint16_t redo_len_idx[256], undo_len_idx[256];
 	/* SetNewAttributeSizes: the $DATA size from redo/undo. */
 	uint64_t sizes_redo_data, sizes_undo_data;
 	uint64_t sizes_redo_total;
@@ -680,6 +685,8 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 	s->target_attr[s->n] = r->target_attr;
 	s->target_vcn[s->n] = r->target_vcn;
 	s->record_off[s->n] = r->record_off;
+	s->redo_len_idx[s->n] = r->redo ? r->redo_len : 0;
+	s->undo_len_idx[s->n] = r->undo ? r->undo_len : 0;
 	if (fn_name_len == 0)
 		set_fn_name("j.txt");
 	if (r->redo_op == LOP_CreateAttribute && r->redo && r->redo_len >= fn_name_len) {
@@ -7842,15 +7849,17 @@ static void test_setattr_journaled(void)
 		CHECK_EQ(s.target_attr[48], 0u);
 		/* The $SI record (the 36-byte one, at [38]) names the
 		 * new mtime/atime and the READONLY flag, and undoes to
-		 * the create's times and flags. crtime and ctime are
-		 * untouched by this call, so redo and undo agree. */
+		 * the create's times and flags. crtime is untouched by
+		 * this call, so redo and undo agree on it; ctime
+		 * MOVES — the mode change bumps it (round 104, sweep
+		 * G38) — so the redo is later than the undo. */
 		CHECK_EQ(s.si_redo_mtime, ntfs_time(1577934245LL, 0));
 		CHECK_EQ(s.si_undo_mtime, ntfs_time(old.mtime.sec, old.mtime.nsec));
 		CHECK_EQ(s.si_redo_atime, ntfs_time(1577934245LL, 0));
 		CHECK_EQ(s.si_undo_atime, ntfs_time(old.atime.sec, old.atime.nsec));
 		CHECK_EQ(s.si_redo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
 		CHECK_EQ(s.si_undo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
-		CHECK_EQ(s.si_redo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_undo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.si_undo_flags, old.file_attributes);
@@ -7879,8 +7888,8 @@ static void test_setattr_journaled(void)
 			 ntfs_time(old.crtime.sec, old.crtime.nsec));
 		CHECK_EQ(s.fn_undo_crtime_idx[44],
 			 ntfs_time(old.crtime.sec, old.crtime.nsec));
-		CHECK_EQ(s.fn_redo_ctime_idx[44],
-			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fn_redo_ctime_idx[44], s.si_redo_ctime);
+		CHECK(s.fn_redo_ctime_idx[44] > s.fn_undo_ctime_idx[44]);
 		CHECK_EQ(s.fn_undo_ctime_idx[44],
 			 ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.fnupd_lsn, s.lsn[44]);
@@ -8774,6 +8783,606 @@ static void test_xattr_filename_times_journaled(void)
 	unlink(snap2);
 }
 
+/* ---- 15b. CHMOD (the live §2.2 ACL write path) stages $FILE_NAME ---- */
+
+/*
+ * Round 104 (sweep G38, ACL half): a mode-only chmod bumps ctime
+ * (the upstream VFS setattr_copy rule, added in ntfs_setattr next
+ * to the FLAGS branch's ctime bump), and the setattr class stages
+ * the $SI 36 bytes and the $FILE_NAME record for it. Before the
+ * fix the chmod bumped no ctime at all (probe_r104b: the chmod
+ * transaction carried only the $LXMOD $EA update, $SI ctime stayed
+ * at create time), so there were no times to stage. The live phase
+ * pins $SI == own $FILE_NAME == parent entry after a synced chmod
+ * (ctime moved off create-time ctime, mtime/atime still T1,
+ * crtime untouched) and the mode reading back 0600; the journal
+ * phase pins the 59-record walk (setup 41 + baseline 5 +
+ * baseline-sync 2 + T1 5 + chmod 6: Open, $SI, $EA $LXMOD, $FILE_NAME,
+ * Commit, Forget); the replay pins $SI and the parent entry
+ * agreeing on the chmod's new ctime, the own $FILE_NAME at its
+ * pre-crash on-disk ctime (the round-73 boundary), the mode 0600,
+ * ntfsck clean, second replay a no-op.
+ */
+static void test_chmod_filename_times_journaled(void)
+{
+	char live[1024], orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
+	struct ntfs_attr sa;
+	uint64_t ino = 0, sub_ino = 0, size = 0;
+	uint64_t si_cr, si_mt, si_ct, si_at, fn_cr, fn_mt, fn_ct, fn_at;
+	uint64_t e_cr, e_mt, e_ct, e_at, t0_fn_ct = 0;
+	int err;
+
+	(void)at;
+	printf("test_chmod_filename_times_journaled\n");
+	scratch_path(live, sizeof(live), "chftlive");
+	scratch_path(orig, sizeof(orig), "chftorig");
+	scratch_path(snap, sizeof(snap), "chftsnap");
+	scratch_path(snap1, sizeof(snap1), "chftsnap1");
+	scratch_path(snap2, sizeof(snap2), "chftsnap2");
+	if (make_image(live) != 0 || make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_chmod_filename_times_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: setup, baseline utimens to T0, utimens to T1,
+	 * sync, chmod 0644 -> 0600, sync, unmount. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	CHECK_EQ(old.mode & 0777u, 0644u);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;	/* 2021-06-07 08:09:10 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mode = 0100600;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(live); unlink(orig); return; }
+
+	/* On disk after the sync: $SI, the file's own $FILE_NAME and
+	 * the parent entry's dup all carry the chmod's new ctime —
+	 * mtime/atime still T1, crtime untouched. An exact ctime
+	 * value is not pinned (it is current_time), so the three
+	 * are pinned to agree with each other and to have moved
+	 * off the create-time ctime. The mode reads back 0600. */
+	CHECK_EQ(read_record_times(live, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_mt, fn_mt);
+	CHECK_EQ(si_ct, fn_ct);
+	CHECK(si_ct != ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(live, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	memset(&at, 0, sizeof(at));
+	CHECK_EQ(attr_after_mount(live, "sub", "j.txt", &at), 0);
+	CHECK_EQ(at.mode & 0777u, 0600u);
+	CHECK_EQ(size_after_mount(live, "sub", "j.txt", &size), 0);
+	CHECK_EQ(size, 256u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(live), 0);
+	unlink(live);
+
+	/* Journal phase: the same setup, the same T0 baseline and
+	 * the same T1 utimens, but NO sync before the snapshot —
+	 * what a crash at this instant leaves. The chmod joins
+	 * nothing: it is its own setattr-class transaction. */
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Capture the on-disk own-$FILE_NAME ctime right after the
+	 * T0 sync: it is the pre-crash value the replay phase pins
+	 * the replayed copy against. It is NOT pinned against
+	 * old.ctime: the in-memory ctime advances by the wall time
+	 * of the T0 utimens in the test binary (round 103), while
+	 * standalone probes of the identical flow measure +0.
+	 * The mechanism is unpinned — the replay pin below is the
+	 * property that matters: replay leaves the own $FILE_NAME
+	 * ctime exactly as the crash left it. */
+	{
+		uint64_t a, b, c, dd, e, ff, g, h;
+
+		CHECK_EQ(read_record_times(orig, ino, &a, &b, &c, &dd,
+					   &e, &ff, &g, &h), 0);
+		t0_fn_ct = g;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	memset(&sa, 0, sizeof(sa));
+	sa.mode = 0100600;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the setup's 41, the baseline's 5, the baseline
+	 * sync's 2 DeleteDirtyClusters, the T1 setattr's 5 — as in
+	 * test_xattr_filename_times_journaled — then the chmod's 6
+	 * (open + the chmod's $SI + the $LXMOD $EA update + the
+	 * chmod's $FILE_NAME + Commit + Forget) = 59. No dumps, no
+	 * DeleteDirtyClusters after the chmod: no sync. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 59);
+	if (s.n == 59) {
+		/* The T1 setattr's records anchor the baseline:
+		 * its $SI redoes to T1 and undoes to T0, and its
+		 * $FILE_NAME does the same. */
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.si_redo_mtime_idx[49], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[49], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.redo_op[50], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.target_vcn[50], 6u);
+		CHECK_EQ(s.fn_redo_mtime_idx[50], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[50], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
+		/* The chmod's records. The $SI at [54] is the
+		 * ctime bump (redo ctime now, undo the T1-time
+		 * ctime; mtime/atime do not move); the $EA record
+		 * at [55] is the $LXMOD rewrite (60 bytes, mode
+		 * 0644 -> 0600); the $FILE_NAME at [56] is the
+		 * fix: without it the walk holds 58 records and
+		 * the parent entry keeps the T1-time ctime while
+		 * $SI carries now. */
+		CHECK_EQ(s.redo_op[53], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[53], 0x18u);
+		CHECK_EQ(s.target_vcn[53], 0u);
+		CHECK_EQ(s.redo_op[54], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[54], 0x18u);
+		CHECK_EQ(s.target_vcn[54], 8u);
+		CHECK_EQ(s.si_redo_mtime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK(s.si_redo_ctime_idx[54] > s.si_undo_ctime_idx[54]);
+		CHECK_EQ(s.si_redo_atime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_atime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_redo_crtime_idx[54],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_undo_crtime_idx[54],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.redo_op[55], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[55], 0x18u);
+		CHECK_EQ(s.target_vcn[55], 8u);
+		CHECK_EQ(s.redo_len_idx[55], 60u);
+		CHECK_EQ(s.undo_len_idx[55], 60u);
+		CHECK_EQ(s.ea_lxmod_redo, 0100600u);
+		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
+		CHECK_EQ(s.redo_op[56], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[56], 0x18u);
+		CHECK_EQ(s.target_vcn[56], 6u);
+		/* The chmod's $FILE_NAME carries the same times
+		 * as its $SI: redo the chmod's new ctime, undo
+		 * the T1-time ctime; mtime/atime do not move. */
+		CHECK_EQ(s.fn_redo_mtime_idx[56], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[56], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_ctime_idx[56], s.si_redo_ctime_idx[54]);
+		CHECK_EQ(s.fn_undo_ctime_idx[56], s.si_undo_ctime_idx[54]);
+		CHECK_EQ(s.fn_redo_atime_idx[56], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_atime_idx[56], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_crtime_idx[56],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[56],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.redo_op[57], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[58], LOP_ForgetTransaction);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[56]);
+	}
+
+	/* Replay the crash snapshot: the chmod redoes. $SI and the
+	 * parent entry's dup carry the chmod's new ctime (pinned
+	 * by agreement, not by value); the file's own $FILE_NAME
+	 * still reads the baseline's T0 — it is not journaled,
+	 * and the live writeback never ran (round 73 boundary).
+	 * The mode reads back 0600. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(read_record_times(snap1, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_mt, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_ct, t0_fn_ct);
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(snap1, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK(si_ct != ntfs_time(old.ctime.sec, old.ctime.nsec));
+	memset(&at, 0, sizeof(at));
+	CHECK_EQ(attr_after_mount(snap1, "sub", "j.txt", &at), 0);
+	CHECK_EQ(at.mode & 0777u, 0600u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+/* ---- 15c. EA-HANDLER set stages $FILE_NAME ------------------------------ */
+
+/*
+ * Round 104 (sweep G38, EA half): the VFS xattr handler's $EA path
+ * stages the $FILE_NAME record for its ctime bump
+ * (stage_ea_filename in ntfs_journal_ea_finish), and the handler
+ * sets FileNameDirty next to the bump (ea.c out:). Before the fix
+ * the EA transaction staged its $SI ctime bump and the $EA pair
+ * with no $FILE_NAME record (probe_r104b), and the live path left
+ * $SI ahead of the parent entry after a clean unmount. The live
+ * phase pins $SI == own $FILE_NAME == parent entry after a synced
+ * EA set (ctime moved off create-time ctime, mtime/atime still
+ * T1, crtime untouched) and the EA reading back; the journal
+ * phase pins the 60-record walk (setup 41 + baseline 5 +
+ * baseline-sync 2 + T1 5 + EA 7: Open, $SI, $EA_INFORMATION, $EA,
+ * $FILE_NAME, Commit, Forget); the replay pins $SI and the parent
+ * entry agreeing on the EA set's new ctime, the own $FILE_NAME at
+ * its pre-crash on-disk ctime (the round-73 boundary), the EA
+ * reading back, ntfsck clean, second replay a no-op.
+ */
+static void test_ea_filename_times_journaled(void)
+{
+	char live[1024], orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
+	struct ntfs_attr sa;
+	uint64_t ino = 0, sub_ino = 0, size = 0;
+	uint64_t si_cr, si_mt, si_ct, si_at, fn_cr, fn_mt, fn_ct, fn_at;
+	uint64_t e_cr, e_mt, e_ct, e_at, t0_fn_ct = 0;
+	char buf[64];
+	size_t len = 0;
+	int err;
+
+	(void)at;
+	printf("test_ea_filename_times_journaled\n");
+	scratch_path(live, sizeof(live), "eaf_live");
+	scratch_path(orig, sizeof(orig), "eaf_orig");
+	scratch_path(snap, sizeof(snap), "eaf_snap");
+	scratch_path(snap1, sizeof(snap1), "eaf_snap1");
+	scratch_path(snap2, sizeof(snap2), "eaf_snap2");
+	if (make_image(live) != 0 || make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_ea_filename_times_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: setup, baseline utimens to T0, utimens to T1,
+	 * sync, EA set user.a, sync, unmount. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;	/* 2021-06-07 08:09:10 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ea_set(f, "user.a", "abc", 3);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(live); unlink(orig); return; }
+
+	/* On disk after the sync: $SI, the file's own $FILE_NAME and
+	 * the parent entry's dup all carry the EA set's new ctime —
+	 * mtime/atime still T1, crtime untouched. An exact ctime
+	 * value is not pinned (it is current_time), so the three
+	 * are pinned to agree with each other and to have moved
+	 * off the create-time ctime. The EA reads back. */
+	CHECK_EQ(read_record_times(live, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_mt, fn_mt);
+	CHECK_EQ(si_ct, fn_ct);
+	CHECK(si_ct != ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(live, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(ea_after_mount(live, "sub", "j.txt", "user.a",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 3u);
+	CHECK_EQ(memcmp(buf, "abc", 3), 0);
+	CHECK_EQ(size_after_mount(live, "sub", "j.txt", &size), 0);
+	CHECK_EQ(size, 256u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(live), 0);
+	unlink(live);
+
+	/* Journal phase: the same setup, the same T0 baseline and
+	 * the same T1 utimens, but NO sync before the snapshot —
+	 * what a crash at this instant leaves. The EA set joins
+	 * nothing: it is its own EA-class transaction. */
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Capture the on-disk own-$FILE_NAME ctime right after the
+	 * T0 sync: it is the pre-crash value the replay phase pins
+	 * the replayed copy against (round 103, same note). */
+	{
+		uint64_t a, b, c, dd, e, ff, g, h;
+
+		CHECK_EQ(read_record_times(orig, ino, &a, &b, &c, &dd,
+					   &e, &ff, &g, &h), 0);
+		t0_fn_ct = g;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	err = ea_set(f, "user.a", "abc", 3);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the setup's 41, the baseline's 5, the baseline
+	 * sync's 2 DeleteDirtyClusters, the T1 setattr's 5 — as in
+	 * test_xattr_filename_times_journaled — then the EA set's 7
+	 * (open + the EA set's $SI + $EA_INFORMATION + $EA + the
+	 * EA set's $FILE_NAME + Commit + Forget) = 60. No dumps, no
+	 * DeleteDirtyClusters after the EA set: no sync. */
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 60);
+	if (s.n == 60) {
+		/* The T1 setattr's records anchor the baseline:
+		 * its $SI redoes to T1 and undoes to T0, and its
+		 * $FILE_NAME does the same. */
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[48], 0x18u);
+		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[49], 0x18u);
+		CHECK_EQ(s.si_redo_mtime_idx[49], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[49], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.redo_op[50], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[50], 0x18u);
+		CHECK_EQ(s.target_vcn[50], 6u);
+		CHECK_EQ(s.fn_redo_mtime_idx[50], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[50], ntfs_time(1577934245LL, 0));
+		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
+		/* The EA set's records. The $SI at [54] is the
+		 * ctime bump (redo ctime now, undo the T1-time
+		 * ctime; mtime/atime do not move); [55] is the
+		 * $EA_INFORMATION update (8 bytes) and [56] the
+		 * $EA value update (60 -> 80 bytes, the new entry);
+		 * the $FILE_NAME at [57] is the fix: without it
+		 * the walk holds 59 records and the parent entry
+		 * keeps the T1-time ctime while $SI carries now. */
+		CHECK_EQ(s.redo_op[53], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[53], 0x18u);
+		CHECK_EQ(s.target_vcn[53], 0u);
+		CHECK_EQ(s.redo_op[54], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[54], 0x18u);
+		CHECK_EQ(s.target_vcn[54], 8u);
+		CHECK_EQ(s.si_redo_mtime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_mtime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK(s.si_redo_ctime_idx[54] > s.si_undo_ctime_idx[54]);
+		CHECK_EQ(s.si_redo_atime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_undo_atime_idx[54], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.si_redo_crtime_idx[54],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.si_undo_crtime_idx[54],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.redo_op[55], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[55], 0x18u);
+		CHECK_EQ(s.target_vcn[55], 8u);
+		CHECK_EQ(s.redo_len_idx[55], 8u);
+		CHECK_EQ(s.undo_len_idx[55], 8u);
+		CHECK_EQ(s.redo_op[56], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[56], 0x18u);
+		CHECK_EQ(s.target_vcn[56], 8u);
+		CHECK_EQ(s.redo_len_idx[56], 80u);
+		CHECK_EQ(s.undo_len_idx[56], 60u);
+		CHECK_EQ(s.redo_op[57], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[57], 0x18u);
+		CHECK_EQ(s.target_vcn[57], 6u);
+		/* The EA set's $FILE_NAME carries the same times
+		 * as its $SI: redo the EA set's new ctime, undo
+		 * the T1-time ctime; mtime/atime do not move. */
+		CHECK_EQ(s.fn_redo_mtime_idx[57], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_mtime_idx[57], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_ctime_idx[57], s.si_redo_ctime_idx[54]);
+		CHECK_EQ(s.fn_undo_ctime_idx[57], s.si_undo_ctime_idx[54]);
+		CHECK_EQ(s.fn_redo_atime_idx[57], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_undo_atime_idx[57], ntfs_time(1623053350LL, 0));
+		CHECK_EQ(s.fn_redo_crtime_idx[57],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.fn_undo_crtime_idx[57],
+			 ntfs_time(old.crtime.sec, old.crtime.nsec));
+		CHECK_EQ(s.redo_op[58], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[59], LOP_ForgetTransaction);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[57]);
+	}
+
+	/* Replay the crash snapshot: the EA set redoes. $SI and the
+	 * parent entry's dup carry the EA set's new ctime (pinned
+	 * by agreement, not by value); the file's own $FILE_NAME
+	 * still reads the baseline's T0 — it is not journaled,
+	 * and the live writeback never ran (round 73 boundary).
+	 * The EA reads back. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(read_record_times(snap1, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), 0);
+	CHECK_EQ(si_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(si_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(fn_mt, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_at, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(fn_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(fn_ct, t0_fn_ct);
+	CHECK_EQ(si_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK_EQ(read_index_dup_times(snap1, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, si_mt);
+	CHECK_EQ(e_ct, si_ct);
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_cr, ntfs_time(old.crtime.sec, old.crtime.nsec));
+	CHECK(si_ct != ntfs_time(old.ctime.sec, old.ctime.nsec));
+	CHECK_EQ(ea_after_mount(snap1, "sub", "j.txt", "user.a",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 3u);
+	CHECK_EQ(memcmp(buf, "abc", 3), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
 /* ---- 16. SIZE + MODE in one call is one transaction --------------------- */
 
 /*
@@ -8925,17 +9534,20 @@ static void test_setattr_sd_alloc_journaled(void)
 	/* The walk: find the chmod's transaction by scanning back
 	 * from the last Commit. Its shape is Open + $SI-52..56 +
 	 * $SDS SetNewAttributeSizes + $SDH AddIndexEntryRoot +
-	 * $SII AddIndexEntryRoot + $EA UpdateResidentValue + Commit
+	 * $SII AddIndexEntryRoot + the chmod's $SI-36 + $EA
+	 * UpdateResidentValue + the chmod's $FILE_NAME + Commit
 	 * + Forget, then the sync's DeleteDirtyClusters records.
 	 * The $SDS sizes record is the copy-2 write landing past the
 	 * fresh image's data_size (0x400FC): the entry at 0x40100
 	 * grows it to 0x40178 (entry length 120).
-	 * There is deliberately NO $SI-36 and NO $FILE_NAME record:
-	 * a mode-only chmod changes no times, and the READONLY flag
-	 * does not move (0644 -> 0600 both leave it clear), so
-	 * stage_si_36 and stage_filename_dup skip the identical
-	 * values — the utimens' transaction shows the same skip for
-	 * $FILE_NAME. */
+	 * The chmod DOES stage a $SI-36 and a $FILE_NAME record:
+	 * the mode change bumps ctime (round 104, sweep G38), so
+	 * the $SI carries the new ctime and the $FILE_NAME carries
+	 * it too. The READONLY flag still does not move (0644 ->
+	 * 0600 both leave it clear). The $SI-36 lands after the
+	 * $SDS/$SDH/$SII records (the sd_alloc hook stages first)
+	 * and the $FILE_NAME lands after the $EA record (the
+	 * setattr class's order). */
 	CHECK_EQ(walk_log(snap, &s), 0);
 	c = -1;
 	for (i = s.n - 1; i >= 0; i--) {
@@ -8944,40 +9556,42 @@ static void test_setattr_sd_alloc_journaled(void)
 			break;
 		}
 	}
-	CHECK_MSG(c >= 6, "no chmod Commit in the walk (n=%d)", s.n);
-	if (c >= 6) {
+	CHECK_MSG(c >= 8, "no chmod Commit in the walk (n=%d)", s.n);
+	if (c >= 8) {
 		CHECK_EQ(s.redo_op[c], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[c - 1], LOP_UpdateResidentValue);
-		CHECK_EQ(s.redo_op[c - 2], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[c - 3], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[c - 4], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[c - 5], LOP_UpdateResidentValue);
-		CHECK_EQ(s.redo_op[c - 6], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[c - 1], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[c - 2], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[c - 3], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[c - 4], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[c - 5], LOP_AddIndexEntryRoot);
+		CHECK_EQ(s.redo_op[c - 6], LOP_SetNewAttributeSizes);
+		CHECK_EQ(s.redo_op[c - 7], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[c - 8], LOP_OpenNonresidentAttribute);
 		/* target_attr is the open-attribute-table offset
 		 * (logfile_layout.h) — its absolute value varies with
 		 * the table's history, but every record in this
 		 * transaction targets the same open, $MFT:$DATA. */
-		for (i = c - 6; i <= c - 1; i++)
-			CHECK_EQ(s.target_attr[i], s.target_attr[c - 6]);
+		for (i = c - 8; i <= c - 1; i++)
+			CHECK_EQ(s.target_attr[i], s.target_attr[c - 8]);
 		CHECK_EQ(s.redo_op[c + 1], LOP_ForgetTransaction);
 		/* The $SI 52..56 record: redo 258, undo 256 — the
 		 * only 4-byte UpdateResidentValue in this txn. */
 		CHECK_EQ(s.res_redo, 258u);
 		CHECK_EQ(s.res_undo, 256u);
-		CHECK_EQ(s.res_lsn, s.lsn[c - 5]);
+		CHECK_EQ(s.res_lsn, s.lsn[c - 7]);
 		/* The $EA record carries the new $LXMOD. */
 		CHECK_EQ(s.ea_lxmod_redo, 0100600u);
 		CHECK_EQ(s.ea_lxmod_undo, 0100644u);
-		CHECK_EQ(s.ea_lsn, s.lsn[c - 1]);
+		CHECK_EQ(s.ea_lsn, s.lsn[c - 2]);
 		/* Both index entries target $Secure's record, not
 		 * the file's: their vcn matches the $SDS sizes
 		 * record's and differs from the $SI record's. */
 		CHECK_EQ(s.add_index_root_count, 2);
 		CHECK(s.add_vcn[0] == s.add_vcn[1]);
-		CHECK(s.add_vcn[0] == s.target_vcn[c - 4]);
-		CHECK(s.add_vcn[0] != s.target_vcn[c - 5]);
-		CHECK_EQ(s.add_lsn[0], s.lsn[c - 3]);
-		CHECK_EQ(s.add_lsn[1], s.lsn[c - 2]);
+		CHECK(s.add_vcn[0] == s.target_vcn[c - 6]);
+		CHECK(s.add_vcn[0] != s.target_vcn[c - 7]);
+		CHECK_EQ(s.add_lsn[0], s.lsn[c - 5]);
+		CHECK_EQ(s.add_lsn[1], s.lsn[c - 4]);
 		/* $SDH first (key = le32 hash + le32 258), $SII second
 		 * (key = le32 258): the $SDH insert grows its root and
 		 * shifts the $SII attribute, so the $SDH record must be
@@ -8998,17 +9612,19 @@ static void test_setattr_sd_alloc_journaled(void)
 		 * 0x400FC (end of the last entry); the copy-2 write at
 		 * 0x40100 grows it to 0x40178 (entry length 120). */
 		CHECK_EQ(s.sizes_count, 1);
-		CHECK_EQ(s.sizes_lsn, s.lsn[c - 4]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[c - 6]);
 		CHECK_EQ(s.sizes_redo_data, 0x40178u);
 		CHECK_EQ(s.sizes_undo_data, 0x400FCu);
-		/* No $SI-36 and no $FILE_NAME in the chmod's
-		 * transaction: the only 36-byte record is the
-		 * utimens', which predates the chmod's Open, and
-		 * the only UpdateFileNameRoot is the utimens' too
-		 * (round 73, sweep C12: a pure-times setattr now
-		 * stages one, redo new times / undo old). */
-		CHECK(s.si_lsn < s.lsn[c - 6]);
-		CHECK(s.fnupd_lsn < s.lsn[c - 6]);
+		/* The chmod's $SI-36 (at c-3) and $FILE_NAME (at
+		 * c-1): the mode change's ctime bump, redo now /
+		 * undo the create-time ctime, the two records in
+		 * agreement (round 104, sweep G38). The utimens'
+		 * $SI-36 and $FILE_NAME predate the chmod's Open. */
+		CHECK_EQ(s.si_lsn, s.lsn[c - 3]);
+		CHECK(s.si_redo_ctime_idx[c - 3] > s.si_undo_ctime_idx[c - 3]);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[c - 1]);
+		CHECK_EQ(s.fn_redo_ctime_idx[c - 1], s.si_redo_ctime_idx[c - 3]);
+		CHECK_EQ(s.fn_undo_ctime_idx[c - 1], s.si_undo_ctime_idx[c - 3]);
 		/* The tail after the Forget is only the sync's
 		 * DeleteDirtyClusters records. */
 		for (i = c + 2; i < s.n; i++)
@@ -9464,8 +10080,10 @@ static void test_setattr_in_root_journaled(void)
 		CHECK_EQ(s.target_attr[33], 0u);
 		/* The $SI record (the 36-byte one, at [28]) names the
 		 * new mtime/atime and the READONLY flag, and undoes to
-		 * the create's times and flags. crtime and ctime are
-		 * untouched by this call, so redo and undo agree. */
+		 * the create's times and flags. crtime is untouched by
+		 * this call, so redo and undo agree on it; ctime
+		 * MOVES — the mode change bumps it (round 104, sweep
+		 * G38) — so the redo is later than the undo. */
 		CHECK_EQ(s.si_redo_mtime, ntfs_time(1577934245LL, 0));
 		CHECK_EQ(s.si_undo_mtime, ntfs_time(old.mtime.sec, old.mtime.nsec));
 		/* atime is not touched by this call (MODE | MTIME
@@ -9474,7 +10092,7 @@ static void test_setattr_in_root_journaled(void)
 		CHECK_EQ(s.si_undo_atime, ntfs_time(old.atime.sec, old.atime.nsec));
 		CHECK_EQ(s.si_redo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
 		CHECK_EQ(s.si_undo_crtime, ntfs_time(old.crtime.sec, old.crtime.nsec));
-		CHECK_EQ(s.si_redo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_undo_ctime, ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x1u);
 		CHECK_EQ(s.si_undo_flags, old.file_attributes);
@@ -9502,8 +10120,8 @@ static void test_setattr_in_root_journaled(void)
 			 ntfs_time(old.crtime.sec, old.crtime.nsec));
 		CHECK_EQ(s.fn_undo_crtime_idx[30],
 			 ntfs_time(old.crtime.sec, old.crtime.nsec));
-		CHECK_EQ(s.fn_redo_ctime_idx[30],
-			 ntfs_time(old.ctime.sec, old.ctime.nsec));
+		CHECK_EQ(s.fn_redo_ctime_idx[30], s.si_redo_ctime);
+		CHECK(s.fn_redo_ctime_idx[30] > s.fn_undo_ctime_idx[30]);
 		CHECK_EQ(s.fn_undo_ctime_idx[30],
 			 ntfs_time(old.ctime.sec, old.ctime.nsec));
 		CHECK_EQ(s.fnupd_lsn, s.lsn[30]);
@@ -11929,14 +12547,17 @@ out:
  * whole, the $EA value growing (the xattr-proven length-change
  * path). The walk: the root mkdir's 22 records, the create's 13,
  * the sync's six DeleteDirtyClusters records, the EA
- * transaction's 6 records (one open — $MFT:$DATA — the $SI ctime
- * record, the $EA_INFORMATION record, the $EA record, Commit,
- * Forget, with no dumps), plus the sync's one
- * DeleteDirtyClusters record. The create's records are NOT gone:
- * the mkdir's commit checkpointed, but oldest_lsn stays at the
- * mkdir's first open. No $Bitmap record: a resident $EA allocates
- * no clusters. No $FILE_NAME record: EA sizes are not in the
- * parent's dup. */
+ * transaction's 7 records (one open — $MFT:$DATA — the $SI ctime
+ * record, the $EA_INFORMATION record, the $EA record, the
+ * $FILE_NAME record, Commit, Forget, with no dumps), plus the
+ * sync's two DeleteDirtyClusters records (the parent's page is
+ * flushed now the $FILE_NAME record dirties it). The create's
+ * records are NOT gone: the mkdir's commit checkpointed, but
+ * oldest_lsn stays at the mkdir's first open. No $Bitmap record:
+ * a resident $EA allocates no clusters. The $FILE_NAME record is
+ * the ctime bump's (round 104, sweep G38): the EA set bumps
+ * ctime, so the parent's dup carries the new ctime; the sizes
+ * still do not move. */
 
 static void test_ea_replace_journaled(void)
 {
@@ -11984,8 +12605,8 @@ static void test_ea_replace_journaled(void)
 
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 48);
-	if (s.n == 48) {
+	CHECK_EQ(s.n, 50);
+	if (s.n == 50) {
 		/* The root mkdir's 22. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -12045,9 +12666,10 @@ static void test_ea_replace_journaled(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The EA replace's 6: one open + three
+		/* The EA replace's 7: one open + three
 		 * UpdateResidentValue records ($SI, $EA_INFORMATION,
-		 * $EA value) + Commit + Forget, with no dumps. */
+		 * $EA value) + the $FILE_NAME record + Commit +
+		 * Forget, with no dumps. */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[41], 0x18u);
 		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
@@ -12056,17 +12678,29 @@ static void test_ea_replace_journaled(void)
 		CHECK_EQ(s.target_attr[43], 0x18u);
 		CHECK_EQ(s.redo_op[44], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[44], 0x18u);
-		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
-		/* The sync's flush notification: one
-		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[47], 0u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.target_vcn[45], 6u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
+		/* The sync's flush notification: two
+		 * DeleteDirtyClusters records, with target attribute
+		 * 0 — the file's page and the parent's page. */
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
+		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[49], 0u);
 		/* The $SI record (at [42]) names a later ctime than
 		 * the create's — the handler's success path only bumps
 		 * ctime — and undoes to the create's ctime. */
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_lsn, s.lsn[42]);
+		/* The $FILE_NAME record (at [45]) carries the same
+		 * ctime as the $SI record: redo the EA set's new
+		 * ctime, undo the create's ctime (round 104). */
+		CHECK_EQ(s.fnupd_lsn, s.lsn[45]);
+		CHECK_EQ(s.fn_redo_ctime_idx[45], s.si_redo_ctime_idx[42]);
+		CHECK_EQ(s.fn_undo_ctime_idx[45], s.si_undo_ctime_idx[42]);
 		/* The $EA_INFORMATION record (at [43]) carries the
 		 * new stream length as its ea_query_length and undoes
 		 * to the $LX*-only length; both agree with the $EA
@@ -12187,12 +12821,14 @@ static void test_ea_replace_grow_journaled(void)
 
 	/* The walk: the root mkdir's 22 records, the create's 13,
 	 * the sync's six DeleteDirtyClusters records, then the set's
-	 * 6 (one open + three UpdateResidentValue records + Commit +
-	 * Forget, with no dumps), then the replace transaction's 6
-	 * (one open + three UpdateResidentValue records + Commit +
-	 * Forget, with no dumps), plus the sync's one
-	 * DeleteDirtyClusters record. The create's records are NOT
-	 * gone: the sync after the create (in truncate_setup)
+	 * 7 (one open + three UpdateResidentValue records + the
+	 * $FILE_NAME record + Commit + Forget, with no dumps), then
+	 * the replace transaction's 7 (one open + three
+	 * UpdateResidentValue records + the $FILE_NAME record +
+	 * Commit + Forget, with no dumps), plus the sync's two
+	 * DeleteDirtyClusters records (the parent's page is flushed
+	 * now the $FILE_NAME records dirty it). The create's records
+	 * are NOT gone: the sync after the create (in truncate_setup)
 	 * flushed the $MFT folios and the bitmap folio and the flush
 	 * notification (Phase 4 step 2) retired the create's dirty
 	 * pages, but retirement alone does not move oldest_lsn —
@@ -12203,8 +12839,8 @@ static void test_ea_replace_grow_journaled(void)
 	 * live. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 54);
-	if (s.n == 54) {
+	CHECK_EQ(s.n, 57);
+	if (s.n == 57) {
 		/* The root mkdir's 22. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -12264,8 +12900,8 @@ static void test_ea_replace_grow_journaled(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The set's 6: one open + $SI + $EA_INFORMATION +
-		 * $EA value + Commit + Forget. */
+		/* The set's 7: one open + $SI + $EA_INFORMATION +
+		 * $EA value + $FILE_NAME + Commit + Forget. */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[41], 0x18u);
 		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
@@ -12274,28 +12910,36 @@ static void test_ea_replace_grow_journaled(void)
 		CHECK_EQ(s.target_attr[43], 0x18u);
 		CHECK_EQ(s.redo_op[44], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[44], 0x18u);
-		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
-		/* The replace's 6: one open + $SI + $EA_INFORMATION +
-		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[47], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[47], 0x18u);
-		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.target_vcn[45], 6u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
+		/* The replace's 7: one open + $SI + $EA_INFORMATION +
+		 * $EA value + $FILE_NAME + Commit + Forget. */
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[48], 0x18u);
 		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[49], 0x18u);
 		CHECK_EQ(s.redo_op[50], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[50], 0x18u);
-		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
-		/* The sync's flush notification: one
-		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[53], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[53], 0u);
-		/* The value record (at [50]) carries the new stream
+		CHECK_EQ(s.redo_op[51], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[51], 0x18u);
+		CHECK_EQ(s.redo_op[52], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[52], 0x18u);
+		CHECK_EQ(s.target_vcn[52], 6u);
+		CHECK_EQ(s.redo_op[53], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[54], LOP_ForgetTransaction);
+		/* The sync's flush notification: two
+		 * DeleteDirtyClusters records, with target attribute 0. */
+		CHECK_EQ(s.redo_op[55], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[55], 0u);
+		CHECK_EQ(s.redo_op[56], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[56], 0u);
+		/* The value record (at [51]) carries the new stream
 		 * whole ("abcdef") and undoes to the old stream whole
 		 * ("abc"); the lengths differ, the length-change path. */
-		CHECK_EQ(s.ea_value_lsn, s.lsn[50]);
+		CHECK_EQ(s.ea_value_lsn, s.lsn[51]);
 		CHECK_EQ(s.ea_value_redo_len, 84u);
 		CHECK_EQ(s.ea_value_undo_len, 80u);
 		{
@@ -12322,7 +12966,7 @@ static void test_ea_replace_grow_journaled(void)
 			CHECK(!undo_has_new);
 			CHECK(undo_has_old);
 		}
-		CHECK_EQ(s.ea_info_lsn, s.lsn[49]);
+		CHECK_EQ(s.ea_info_lsn, s.lsn[50]);
 		CHECK_EQ(s.ea_info_redo_query, 84u);
 		CHECK_EQ(s.ea_info_undo_query, 80u);
 	}
@@ -12398,12 +13042,14 @@ static void test_ea_remove_journaled(void)
 
 	/* The walk: the root mkdir's 22 records, the create's 13,
 	 * the sync's six DeleteDirtyClusters records, then the set's
-	 * 6 (one open + three UpdateResidentValue records + Commit +
-	 * Forget, with no dumps), then the remove transaction's 6
-	 * (one open + three UpdateResidentValue records + Commit +
-	 * Forget, with no dumps), plus the sync's one
-	 * DeleteDirtyClusters record. The create's records are NOT
-	 * gone: the sync after the create (in truncate_setup)
+	 * 7 (one open + three UpdateResidentValue records + the
+	 * $FILE_NAME record + Commit + Forget, with no dumps), then
+	 * the remove transaction's 7 (one open + three
+	 * UpdateResidentValue records + the $FILE_NAME record +
+	 * Commit + Forget, with no dumps), plus the sync's two
+	 * DeleteDirtyClusters records (the parent's page is flushed
+	 * now the $FILE_NAME records dirty it). The create's records
+	 * are NOT gone: the sync after the create (in truncate_setup)
 	 * flushed the $MFT folios and the bitmap folio and the flush
 	 * notification (Phase 4 step 2) retired the create's dirty
 	 * pages, but retirement alone does not move oldest_lsn —
@@ -12414,8 +13060,8 @@ static void test_ea_remove_journaled(void)
 	 * live. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 54);
-	if (s.n == 54) {
+	CHECK_EQ(s.n, 57);
+	if (s.n == 57) {
 		/* The root mkdir's 22. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -12475,8 +13121,8 @@ static void test_ea_remove_journaled(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The set's 6: one open + $SI + $EA_INFORMATION +
-		 * $EA value + Commit + Forget. */
+		/* The set's 7: one open + $SI + $EA_INFORMATION +
+		 * $EA value + $FILE_NAME + Commit + Forget. */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[41], 0x18u);
 		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
@@ -12485,29 +13131,37 @@ static void test_ea_remove_journaled(void)
 		CHECK_EQ(s.target_attr[43], 0x18u);
 		CHECK_EQ(s.redo_op[44], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[44], 0x18u);
-		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
-		/* The remove's 6: one open + $SI + $EA_INFORMATION +
-		 * $EA value + Commit + Forget. */
-		CHECK_EQ(s.redo_op[47], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[47], 0x18u);
-		CHECK_EQ(s.redo_op[48], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.target_vcn[45], 6u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
+		/* The remove's 7: one open + $SI + $EA_INFORMATION +
+		 * $EA value + $FILE_NAME + Commit + Forget. */
+		CHECK_EQ(s.redo_op[48], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[48], 0x18u);
 		CHECK_EQ(s.redo_op[49], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[49], 0x18u);
 		CHECK_EQ(s.redo_op[50], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[50], 0x18u);
-		CHECK_EQ(s.redo_op[51], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[52], LOP_ForgetTransaction);
-		/* The sync's flush notification: one
-		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[53], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[53], 0u);
-		/* The value record (at [50]) carries the $LX*-only
+		CHECK_EQ(s.redo_op[51], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[51], 0x18u);
+		CHECK_EQ(s.redo_op[52], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[52], 0x18u);
+		CHECK_EQ(s.target_vcn[52], 6u);
+		CHECK_EQ(s.redo_op[53], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[54], LOP_ForgetTransaction);
+		/* The sync's flush notification: two
+		 * DeleteDirtyClusters records, with target attribute 0. */
+		CHECK_EQ(s.redo_op[55], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[55], 0u);
+		CHECK_EQ(s.redo_op[56], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[56], 0u);
+		/* The value record (at [51]) carries the $LX*-only
 		 * stream (no "user.a") and undoes to the stream with
 		 * "user.a"; the remove's record matches because its
 		 * undo carries the name. */
-		CHECK_EQ(s.ea_value_lsn, s.lsn[50]);
+		CHECK_EQ(s.ea_value_lsn, s.lsn[51]);
 		CHECK_EQ(s.ea_value_redo_len, 60u);
 		CHECK_EQ(s.ea_value_undo_len, 80u);
 		{
@@ -12525,7 +13179,7 @@ static void test_ea_remove_journaled(void)
 			CHECK(!redo_has);
 			CHECK(undo_has);
 		}
-		CHECK_EQ(s.ea_info_lsn, s.lsn[49]);
+		CHECK_EQ(s.ea_info_lsn, s.lsn[50]);
 		CHECK_EQ(s.ea_info_redo_query, 60u);
 		CHECK_EQ(s.ea_info_undo_query, 80u);
 	}
@@ -12853,8 +13507,11 @@ static void test_ea_in_root_journaled(void)
 		}
 	}
 
-	/* An EA on the root file journals: only its own record is
-	 * touched, no parent $FILE_NAME. */
+	/* An EA on the root file journals: its own record plus the
+	 * $FILE_NAME record for its entry in the root's index
+	 * (round 104, sweep G38 — the EA set's ctime bump). The
+	 * entry lives in the root's $INDEX_ALLOCATION (round 98),
+	 * and the $FILE_NAME record targets it there. */
 	err = ea_set(f, "user.a", "abc", 3);
 	CHECK_EQ(err, 0);
 	if (!err)
@@ -12869,14 +13526,16 @@ static void test_ea_in_root_journaled(void)
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	/* The walk holds the root create's 21 records, the sync's
-	 * five DeleteDirtyClusters records, the EA transaction's 6
+	 * five DeleteDirtyClusters records, the EA transaction's 8
 	 * records (no dumps — its commit does not checkpoint at the
 	 * 128 default, the create's already wrote one), plus the
-	 * sync's one DeleteDirtyClusters record. */
+	 * sync's one DeleteDirtyClusters record. The EA transaction
+	 * opens twice: the file's $MFT:$DATA and the root's
+	 * $INDEX_ALLOCATION, which the $FILE_NAME record targets. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 33);
-	if (s.n == 33) {
+	CHECK_EQ(s.n, 35);
+	if (s.n == 35) {
 		/* The root create's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -12912,37 +13571,65 @@ static void test_ea_in_root_journaled(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The EA's 6: one open + three UpdateResidentValue
-		 * records ($SI, $EA_INFORMATION, $EA value) + Commit
-		 * + Forget, with no dumps. */
+		/* The EA's 8: two opens (the file's $MFT:$DATA and
+		 * the root's $INDEX_ALLOCATION) + three
+		 * UpdateResidentValue records ($SI, $EA_INFORMATION,
+		 * $EA value) + the $FILE_NAME record + Commit +
+		 * Forget, with no dumps. */
 		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[26], 0x18u);
-		CHECK_EQ(s.redo_op[27], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[27], 0x18u);
+		CHECK_EQ(s.target_vcn[26], 0u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x90u);
+		CHECK_EQ(s.target_vcn[27], 0u);
 		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[28], 0x18u);
 		CHECK_EQ(s.redo_op[29], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[29], 0x18u);
-		CHECK_EQ(s.redo_op[30], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[31], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[30], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.redo_op[31], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[31], 0x90u);
+		CHECK_EQ(s.target_vcn[31], 0u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		/* The sync's flush notification: one
-		 * DeleteDirtyClusters record after the Forget. */
-		CHECK_EQ(s.redo_op[32], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[32], 0u);
+		 * DeleteDirtyClusters record after the Forget — the
+		 * file's page; the $INDEX_ALLOCATION block is written
+		 * synchronously by the live refresh
+		 * (ntfs_icx_ib_sync_write), not via writeback, so it
+		 * emits no DeleteDirtyClusters record. */
+		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[34], 0u);
 		CHECK_EQ(s.ea_value_redo_len, 80u);
 		CHECK_EQ(s.ea_value_undo_len, 60u);
 		CHECK_EQ(s.ea_info_redo_query, 80u);
 		CHECK_EQ(s.ea_info_undo_query, 60u);
+		/* The $FILE_NAME record (at [31]) carries the same
+		 * ctime as the $SI record: redo the EA set's new
+		 * ctime, undo the create's ctime (round 104). */
+		CHECK_EQ(s.fnupd_lsn, s.lsn[31]);
+		CHECK_EQ(s.fn_redo_ctime_idx[31], s.si_redo_ctime_idx[28]);
+		CHECK_EQ(s.fn_undo_ctime_idx[31], s.si_undo_ctime_idx[28]);
 	}
 
-	/* Replay: nothing redoes — every record targets the file's
-	 * own record and is skipped on its MR_LSN stamp. */
+	/* Replay: everything redoes nothing except the $FILE_NAME
+	 * record. The EA transaction's own-record records are
+	 * skipped on their MR_LSN stamp, but the $FILE_NAME record
+	 * targets an $INDEX_ALLOCATION block, which carries no
+	 * MR_LSN to skip against — so replay re-applies it (one
+	 * record, one cluster), the round-98 precedent
+	 * (test_setattr_in_root_journaled redoes exactly 1 too).
+	 * The redo is a fixed-byte write of the parent entry,
+	 * idempotent: the live refresh already wrote the entry
+	 * synchronously at the sync, and the EA reads back and
+	 * ntfsck is clean. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.records_redone, 1u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.clusters_written, 1u);
 
 	/* The value reads back after a remount. */
 	CHECK_EQ(ea_after_mount(snap1, NULL, "r.txt", "user.a",
@@ -13015,21 +13702,22 @@ static void test_ea_failed_set_unjournaled(void)
 
 	/* The walk: the root mkdir's 22 records, the create's 13,
 	 * the sync's six DeleteDirtyClusters records, then the one
-	 * successful set's 6 (one open + three UpdateResidentValue
-	 * records + Commit + Forget, with no dumps), plus the sync's
-	 * one DeleteDirtyClusters record. The create's records are
-	 * NOT gone: the sync after the create (in truncate_setup)
-	 * flushed the $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's dirty
-	 * pages, but retirement alone does not move oldest_lsn —
-	 * only a checkpoint does, and at the 128 default the set's
+	 * successful set's 7 (one open + three UpdateResidentValue
+	 * records + the $FILE_NAME record + Commit + Forget, with
+	 * no dumps), plus the sync's two DeleteDirtyClusters
+	 * records. The create's records are NOT gone: the sync
+	 * after the create (in truncate_setup) flushed the $MFT
+	 * folios and the bitmap folio and the flush notification
+	 * (Phase 4 step 2) retired the create's dirty pages, but
+	 * retirement alone does not move oldest_lsn — only a
+	 * checkpoint does, and at the 128 default the set's
 	 * commit does not checkpoint, so oldest_lsn stays at the
 	 * mkdir's first open (its first-commit checkpoint). The
 	 * failed set added nothing. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 48);
-	if (s.n == 48) {
+	CHECK_EQ(s.n, 50);
+	if (s.n == 50) {
 		/* The root mkdir's 22. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -13089,8 +13777,8 @@ static void test_ea_failed_set_unjournaled(void)
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The set's 6: one open + $SI + $EA_INFORMATION +
-		 * $EA value + Commit + Forget. */
+		/* The set's 7: one open + $SI + $EA_INFORMATION +
+		 * $EA value + $FILE_NAME + Commit + Forget. */
 		CHECK_EQ(s.redo_op[41], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[41], 0x18u);
 		CHECK_EQ(s.redo_op[42], LOP_UpdateResidentValue);
@@ -13099,12 +13787,17 @@ static void test_ea_failed_set_unjournaled(void)
 		CHECK_EQ(s.target_attr[43], 0x18u);
 		CHECK_EQ(s.redo_op[44], LOP_UpdateResidentValue);
 		CHECK_EQ(s.target_attr[44], 0x18u);
-		CHECK_EQ(s.redo_op[45], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[46], LOP_ForgetTransaction);
-		/* The sync's flush notification: one
-		 * DeleteDirtyClusters record, with target attribute 0. */
-		CHECK_EQ(s.redo_op[47], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[47], 0u);
+		CHECK_EQ(s.redo_op[45], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.target_attr[45], 0x18u);
+		CHECK_EQ(s.target_vcn[45], 6u);
+		CHECK_EQ(s.redo_op[46], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
+		/* The sync's flush notification: two
+		 * DeleteDirtyClusters records, with target attribute 0. */
+		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[48], 0u);
+		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[49], 0u);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios
@@ -16274,6 +16967,8 @@ int main(void)
 	test_setattr_filename_times_journaled();
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
+	test_chmod_filename_times_journaled();
+	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();
 	test_setattr_size_joins();
 	test_setattr_in_root_journaled();

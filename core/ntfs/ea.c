@@ -1273,6 +1273,17 @@ out:
 	 * metadata. */
 	if (!err) {
 		inode_set_ctime_current(inode);
+		/* Round 104 (sweep G38, EA half): the ctime bump
+		 * moves $SI times, so the $FILE_NAME times move
+		 * with them — without this the live path leaves
+		 * $SI ahead of the parent entry after a clean
+		 * unmount (probe_r104b, T1 synced), and the staged
+		 * $FILE_NAME record's target page is never flushed
+		 * so replay redoes it even on a synced snapshot
+		 * (the round-103 EA-half symptoms, same shape).
+		 * The flags path above already sets the flag when
+		 * the flags change; this covers the $EA path. */
+		NInoSetFileNameDirty(ni);
 		mark_inode_dirty(inode);
 	}
 	if (et) {

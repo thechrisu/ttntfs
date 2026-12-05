@@ -358,6 +358,25 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 			}
 		}
 	}
+	/* Round 104 (sweep G38, ACL half): a mode change bumps
+	 * ctime, the upstream VFS setattr_copy rule and the
+	 * FLAGS branch's pattern above. Without it a mode-only
+	 * chmod left $SI ctime at create time (probe_r104b) and
+	 * the setattr class staged no $SI/$FILE_NAME times at
+	 * all — the chmod transaction carried only the $LXMOD
+	 * $EA update. ntfs_vfs_setattr already sets FileNameDirty
+	 * when ATTR_CTIME is in ia_valid, and the setattr class
+	 * already stages the times, so the bump is the whole fix
+	 * for this path. A chmod to the same mode bumps nothing.
+	 * UID/GID stay no-ops under noowners (accepted and
+	 * ignored above), so they bump nothing either. */
+	if ((valid & NTFS_SETATTR_MODE) &&
+	    ((attr->mode & ~S_IFMT) != (vi->i_mode & ~S_IFMT))) {
+		if (!(ia.ia_valid & ATTR_CTIME)) {
+			ia.ia_valid |= ATTR_CTIME;
+			ia.ia_ctime = current_time(vi);
+		}
+	}
 	if (valid & NTFS_SETATTR_CRTIME) {
 		ni->i_crtime = ts_in(attr->crtime);
 		NInoSetFileNameDirty(ni);
