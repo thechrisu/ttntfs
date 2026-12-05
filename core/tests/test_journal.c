@@ -9114,6 +9114,472 @@ out:
 	unlink(snap2);
 }
 
+/* ---- 18c. extending an empty resident file journals (round 99, G52) -- */
+
+static void test_extend_empty_resident_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	char orig2[1024], snapc[1024], snapc1[1024], snapc2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old;
+	uint64_t size = 0;
+	int err;
+
+	printf("test_extend_empty_resident_journaled\n");
+	scratch_path(orig, sizeof(orig), "reorig");
+	scratch_path(snap, sizeof(snap), "resnap");
+	scratch_path(snap1, sizeof(snap1), "resnap1");
+	scratch_path(snap2, sizeof(snap2), "resnap2");
+	scratch_path(orig2, sizeof(orig2), "re2orig");
+	scratch_path(snapc, sizeof(snapc), "re2snap");
+	scratch_path(snapc1, sizeof(snapc1), "re2snap1");
+	scratch_path(snapc2, sizeof(snapc2), "re2snap2");
+	if (make_image(orig) != 0 || make_image(orig2) != 0) {
+		fprintf(stderr, "SKIP test_extend_empty_resident_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(orig2); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+
+	/* An empty file in the volume root: its entry lands in the
+	 * root's $INDEX_ALLOCATION block. The create's 21 records
+	 * plus the sync's five DeleteDirtyClusters: 26. */
+	err = ntfs_create(root, "r.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 26);
+	unlink(snap);
+
+	/* Extend 0 -> 64 KiB: the resident $DATA converts to
+	 * non-resident (hole run, no clusters allocated). Round 98
+	 * measured this staging nothing at all (s.n stuck at 26);
+	 * round 99 stages it as DeleteAttribute + CreateAttribute
+	 * of the $DATA header, with the $SI (SPARSE flag) and the
+	 * parent's $FILE_NAME (sizes 0 -> 64 KiB). */
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	/* The create's 26 (21 + the first sync's five
+	 * DeleteDirtyClusters) + the extend's 8 (two opens, $SI,
+	 * Delete + Create of $DATA, $FILE_NAME, Commit, Forget)
+	 * + the second sync's one DeleteDirtyClusters. */
+	CHECK_EQ(s.n, 35);
+	if (s.n == 35) {
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x90u);
+		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[28], 0x18u);
+		CHECK_EQ(s.target_vcn[28], 6u);
+		CHECK_EQ(s.redo_op[29], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[29], 0x18u);
+		CHECK_EQ(s.target_vcn[29], 6u);
+		CHECK_EQ(s.record_off[29], 336u);
+		CHECK_EQ(s.redo_op[30], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.record_off[30], 336u);
+		CHECK_EQ(s.redo_op[31], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[31], 0x90u);
+		CHECK_EQ(s.target_vcn[31], 0u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[34], 0u);
+		/* The $SI record (36-byte, at [28]) flips SPARSE on. */
+		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x200u);
+		CHECK_EQ(s.si_undo_flags, old.file_attributes);
+		CHECK_EQ(s.si_lsn, s.lsn[28]);
+		/* The $DATA pair (at [29]/[30]): the old attribute
+		 * is resident, the new one non-resident and sparse.
+		 * data_create_hits is 2: the create's own $DATA
+		 * CreateAttribute plus the extend's; the lsn/flags
+		 * pins below refer to the last, the extend's. */
+		CHECK_EQ(s.data_delete_hits, 1);
+		CHECK_EQ(s.data_delete_nonres, 0u);
+		CHECK_EQ(s.data_delete_lsn, s.lsn[29]);
+		CHECK_EQ(s.data_create_hits, 2);
+		CHECK_EQ(s.data_create_nonres, 1u);
+		CHECK_EQ(s.data_create_flags, 0x8000u);
+		CHECK_EQ(s.data_create_lsn, s.lsn[30]);
+		/* The $FILE_NAME record (at [31]): sizes 0 -> 64 KiB,
+		 * SPARSE on, times from the entry. */
+		CHECK_EQ(s.fn_redo_data, 64u * 1024u);
+		CHECK_EQ(s.fn_undo_data, 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[31], old.file_attributes | 0x200u);
+		CHECK_EQ(s.fn_undo_flags_idx[31], old.file_attributes);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[31]);
+	}
+
+	/* Replay the synced snapshot: only the $FILE_NAME record
+	 * redoes — the $SI/$DATA records skip on the commit-stamped
+	 * MR_LSN. The file is 64 KiB and ntfsck is clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(size_after_mount(snap1, NULL, "r.txt", &size), 0);
+	CHECK_EQ(size, 64u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+
+	/* Crash snapshot: a second image, create + sync to flush the
+	 * create, then the extend with NO sync — copy while still
+	 * mounted, so the on-disk record is the old empty resident
+	 * form and the log carries the extend. Replay must redo the
+	 * $SI, the $DATA Delete + Create and the $FILE_NAME records
+	 * and land the file at 64 KiB. */
+	dev = ntfs_bdev_open_path(orig2, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(orig2); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	err = ntfs_create(root, "r.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out2;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ntfs_truncate(f, 64 * 1024);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out2;
+	/* Crash snapshot: copy while still mounted, before any sync
+	 * flushes the converted record. */
+	CHECK_EQ(copy_file(orig2, snapc), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(orig2); unlink(snapc); return; }
+
+	CHECK_EQ(copy_file(snapc, snapc1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapc1, &an), 0);
+	CHECK_EQ(an.records_redone, 4u);
+	CHECK_EQ(an.mft_records_written, 1u);
+	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(size_after_mount(snapc1, NULL, "r.txt", &size), 0);
+	CHECK_EQ(size, 64u * 1024u);
+	CHECK_EQ(run_ntfsck_clean(snapc1), 0);
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snapc1, snapc2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapc2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(run_ntfsck_clean(snapc2), 0);
+
+	unlink(orig);
+	unlink(orig2);
+	unlink(snapc);
+	unlink(snapc1);
+	unlink(snapc2);
+	return;
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(orig2);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out2:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(orig2);
+	unlink(snapc);
+	unlink(snapc1);
+	unlink(snapc2);
+}
+
+/* ---- 18d. a stay-resident extend journals the same way (round 99, G52) */
+
+static void test_extend_stay_resident_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], snap2[1024];
+	char orig2[1024], snapc[1024], snapc1[1024], snapc2[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct rec_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old;
+	uint64_t size = 0;
+	int err;
+
+	printf("test_extend_stay_resident_journaled\n");
+	scratch_path(orig, sizeof(orig), "sreorig");
+	scratch_path(snap, sizeof(snap), "sresnap");
+	scratch_path(snap1, sizeof(snap1), "sresnap1");
+	scratch_path(snap2, sizeof(snap2), "sresnap2");
+	scratch_path(orig2, sizeof(orig2), "sre2orig");
+	scratch_path(snapc, sizeof(snapc), "sre2snap");
+	scratch_path(snapc1, sizeof(snapc1), "sre2snap1");
+	scratch_path(snapc2, sizeof(snapc2), "sre2snap2");
+	if (make_image(orig) != 0 || make_image(orig2) != 0) {
+		fprintf(stderr, "SKIP test_extend_stay_resident_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(orig2); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+
+	/* An empty file in the volume root: the create's 26. */
+	err = ntfs_create(root, "r.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+	CHECK_EQ(walk_log(snap, &s), 0);
+	CHECK_EQ(s.n, 26);
+	unlink(snap);
+
+	/* Extend 0 -> 100 bytes: the value still fits the record,
+	 * so the $DATA stays resident — but the snapshot path stages
+	 * the growth as DeleteAttribute + CreateAttribute of the
+	 * resident record all the same (the new bytes are zeroed in
+	 * the record by ntfs_resident_attr_value_resize). */
+	err = ntfs_truncate(f, 100);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(walk_log(snap, &s), 0);
+	/* The create's 26 + the extend's 8 + the second sync's
+	 * one DeleteDirtyClusters: 35. */
+	CHECK_EQ(s.n, 35);
+	if (s.n == 35) {
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x18u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x90u);
+		CHECK_EQ(s.redo_op[28], LOP_UpdateResidentValue);
+		CHECK_EQ(s.target_attr[28], 0x18u);
+		CHECK_EQ(s.target_vcn[28], 6u);
+		CHECK_EQ(s.redo_op[29], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[29], 0x18u);
+		CHECK_EQ(s.target_vcn[29], 6u);
+		CHECK_EQ(s.redo_op[30], LOP_CreateAttribute);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_UpdateFileNameAllocation);
+		CHECK_EQ(s.target_attr[31], 0x90u);
+		CHECK_EQ(s.target_vcn[31], 0u);
+		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[34], 0u);
+		/* The $SI record (36-byte, at [28]): times move, the
+		 * flags do not (no SPARSE flip on a resident file). */
+		CHECK_EQ(s.si_redo_flags, old.file_attributes);
+		CHECK_EQ(s.si_undo_flags, old.file_attributes);
+		CHECK_EQ(s.si_lsn, s.lsn[28]);
+		/* The $DATA pair (at [29]/[30]): resident both sides.
+		 * data_create_hits is 2: the create's own $DATA
+		 * CreateAttribute plus the extend's; the lsn pin
+		 * below refers to the last, the extend's. */
+		CHECK_EQ(s.data_delete_hits, 1);
+		CHECK_EQ(s.data_delete_nonres, 0u);
+		CHECK_EQ(s.data_delete_lsn, s.lsn[29]);
+		CHECK_EQ(s.data_create_hits, 2);
+		CHECK_EQ(s.data_create_nonres, 0u);
+		CHECK_EQ(s.data_create_lsn, s.lsn[30]);
+		/* The $FILE_NAME record (at [31]): sizes 0 -> 100. */
+		CHECK_EQ(s.fn_redo_data, 100u);
+		CHECK_EQ(s.fn_undo_data, 0u);
+		CHECK_EQ(s.fn_redo_flags_idx[31], old.file_attributes);
+		CHECK_EQ(s.fn_undo_flags_idx[31], old.file_attributes);
+		CHECK_EQ(s.fnupd_lsn, s.lsn[31]);
+	}
+
+	/* Replay the synced snapshot: only the $FILE_NAME record
+	 * redoes. The file is 100 bytes and ntfsck is clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(size_after_mount(snap1, NULL, "r.txt", &size), 0);
+	CHECK_EQ(size, 100u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+
+	/* Crash snapshot: second image, create + sync, extend with
+	 * NO sync, copy while still mounted. */
+	dev = ntfs_bdev_open_path(orig2, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(orig2); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(orig2); return; }
+	err = ntfs_create(root, "r.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out2;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	err = ntfs_truncate(f, 100);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out2;
+	CHECK_EQ(copy_file(orig2, snapc), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(orig2); unlink(snapc); return; }
+
+	CHECK_EQ(copy_file(snapc, snapc1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapc1, &an), 0);
+	CHECK_EQ(an.records_redone, 4u);
+	CHECK_EQ(an.mft_records_written, 1u);
+	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(size_after_mount(snapc1, NULL, "r.txt", &size), 0);
+	CHECK_EQ(size, 100u);
+	CHECK_EQ(run_ntfsck_clean(snapc1), 0);
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snapc1, snapc2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snapc2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(an.mft_records_written, 0u);
+	CHECK_EQ(an.clusters_written, 0u);
+	CHECK_EQ(an.transactions_committed, 0u);
+	CHECK_EQ(an.transactions_active, 0u);
+	CHECK_EQ(run_ntfsck_clean(snapc2), 0);
+
+	unlink(orig);
+	unlink(orig2);
+	unlink(snapc);
+	unlink(snapc1);
+	unlink(snapc2);
+	return;
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(orig2);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out2:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(orig);
+	unlink(orig2);
+	unlink(snapc);
+	unlink(snapc1);
+	unlink(snapc2);
+}
+
 /* ---- 19. a small resident xattr journals ------------------------------ */
 
 static void test_xattr_create_journaled(void)
@@ -15046,6 +15512,8 @@ int main(void)
 	test_setattr_size_joins();
 	test_setattr_in_root_journaled();
 	test_truncate_in_root_journaled();
+	test_extend_empty_resident_journaled();
+	test_extend_stay_resident_journaled();
 	test_xattr_create_journaled();
 	test_xattr_replace_journaled();
 	test_xattr_big_create_journaled();

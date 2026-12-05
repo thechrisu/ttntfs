@@ -2512,6 +2512,39 @@ int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 	return err;
 }
 
+/*
+ * G52: does the live run list hold any really allocated cluster?
+ * The resident-extend snapshot path stages the $DATA header change
+ * as DeleteAttribute + CreateAttribute, which carries the new sizes
+ * and pairs but no $Bitmap delta — so a resize that allocated real
+ * clusters (a non-empty resident value copied out, or sparse
+ * disabled) must stay unjournaled. Hole runs (LCN_HOLE) and delayed
+ * allocation (LCN_DELALLOC) are both negative and allocate nothing.
+ * A missing runlist (a file that stayed resident) allocates nothing
+ * either. The caller holds mrec_lock; the truncate stage takes the
+ * runlist read lock under it the same way.
+ */
+static bool truncate_allocated_clusters(struct ntfs_inode *ni)
+{
+	struct runlist_element *rl;
+	bool allocated = false;
+	size_t i = 0;
+
+	down_read(&ni->runlist.lock);
+	rl = ni->runlist.rl;
+	if (rl) {
+		while (rl[i].length) {
+			if (rl[i].lcn >= 0) {
+				allocated = true;
+				break;
+			}
+			i++;
+		}
+	}
+	up_read(&ni->runlist.lock);
+	return allocated;
+}
+
 int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 		      struct ntfs_journal_setattr *st)
 {
@@ -2519,6 +2552,10 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 	struct ntfs_volume *vol = ni->vol;
 	struct ntfs_journal_truncate *jt = NULL;
 	struct mft_record *mrec = NULL;
+	/* G52: the $DATA bytes were snapshotted into the outer
+	 * setattr transaction (resident $DATA at begin), so the
+	 * outer finish can stage the header change. */
+	bool data_snapshotted = false;
 	int err;
 
 	/*
@@ -2548,9 +2585,35 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 		 * the outer transaction must not commit the parent's
 		 * $FILE_NAME with the new sizes while the resize
 		 * itself is unlogged. Mark it unjournaled either
-		 * way; the resize still stands. */
+		 * way; the resize still stands.
+		 *
+		 * G52: a resident $DATA on a regular file (no
+		 * attribute list, not compressed/encrypted) is the
+		 * one exception, and only for an extend — snapshot
+		 * the $DATA record bytes into the outer transaction
+		 * before the resize, so the finish can stage the
+		 * header change as DeleteAttribute + CreateAttribute
+		 * (the round-60 B6 pattern, which already stages a
+		 * resident->non-resident conversion on an empty
+		 * file). Shrinks keep today's unjournaled behavior:
+		 * the gate is deliberately extend-only, so no
+		 * shrink shape changes behavior without its own
+		 * verification. Any other unjournalable shape, or a
+		 * snapshot failure, marks the outer transaction
+		 * unjournaled exactly as before. */
 		if (err || !jt) {
-			ntfs_journal_setattr_mark_truncate_unjournaled(st);
+			if (!err && new_size > i_size &&
+			    S_ISREG(vi->i_mode) &&
+			    !NInoNonResident(ni) && !ni->attr_list &&
+			    !NInoCompressed(ni) && !NInoEncrypted(ni)) {
+				err = ntfs_journal_setattr_snapshot_data(st, ni);
+				if (err)
+					ntfs_journal_setattr_mark_truncate_unjournaled(st);
+				else
+					data_snapshotted = true;
+			} else {
+				ntfs_journal_setattr_mark_truncate_unjournaled(st);
+			}
 			jt = NULL;
 		}
 	} else {
@@ -2565,6 +2628,21 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 	err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
 	if (err)
 		goto out_fail;
+	if (data_snapshotted) {
+		/* G52: the snapshot path stages the header change
+		 * as DeleteAttribute + CreateAttribute, which
+		 * carries the new sizes and pairs but no $Bitmap
+		 * delta. If the resize allocated real clusters (a
+		 * non-empty resident value copied out, or sparse
+		 * disabled), the bits are unstaged — mark the
+		 * outer transaction unjournaled and let the resize
+		 * stand unlogged, as before. A hole-only runlist
+		 * (the empty-file extend) or no runlist at all (a
+		 * file that stayed resident) allocates nothing and
+		 * stays journaled. */
+		if (truncate_allocated_clusters(ni))
+			ntfs_journal_setattr_mark_truncate_unjournaled(st);
+	}
 	if (jt) {
 		/*
 		 * Stage the resize's records from the live record,
