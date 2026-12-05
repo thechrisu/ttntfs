@@ -5676,6 +5676,381 @@ out_nofsck:
 	unlink(scratch);
 }
 
+/* ---- G39: stale-copy ia_open at ntfs_index_rm_node / ntfs_index_next - */
+/* Walk icx->ir (valid after a successful lookup) and copy the first two
+ * real NODE separators' keys (NODE without END; the reparent stub is
+ * NODE|END with no key). Returns the number of real separators. */
+static int c13_root_medians(struct ntfs_index_context *icx, u8 *med1,
+			    u32 *med1_len, u8 *med2, u32 *med2_len)
+{
+	struct index_root *ir = icx->ir;
+	struct index_header *ih;
+	u8 *p, *end;
+	int nodes = 0;
+
+	if (!ir)
+		return -1;
+	ih = &ir->index;
+	p = (u8 *)ih + le32_to_cpu(ih->entries_offset);
+	end = (u8 *)ih + le32_to_cpu(ih->index_length);
+	while (p < end) {
+		struct index_entry *ie = (struct index_entry *)p;
+		u16 len = le16_to_cpu(ie->length);
+		u16 klen = le16_to_cpu(ie->key_length);
+		u16 fl = le16_to_cpu(ie->flags);
+
+		if (len < 16 || p + len > end)
+			break;
+		if ((fl & le16_to_cpu(INDEX_ENTRY_NODE)) &&
+		    !(fl & le16_to_cpu(INDEX_ENTRY_END))) {
+			nodes++;
+			if (nodes == 1 && klen <= 72) {
+				memcpy(med1, &ie->key, klen);
+				*med1_len = klen;
+			}
+			if (nodes == 2 && klen <= 72) {
+				memcpy(med2, &ie->key, klen);
+				*med2_len = klen;
+			}
+		}
+		if (fl & le16_to_cpu(INDEX_ENTRY_END))
+			break;
+		p += len;
+	}
+	return nodes;
+}
+
+/*
+ * test_quota_o_g39_stale_ia_open: round 105 (G39). Round 74 proved the
+ * attribute inode's copy of $Quota's record lacks AT_INDEX_ALLOCATION
+ * after ntfs_ia_add (the base copy has it, the attr copy does not) and
+ * fixed the five reparent/bitmap sites with ntfs_icx_base_ni(); the
+ * two ntfs_ia_open(icx, icx->idx_ni) sites were deliberately left
+ * unchanged. This test proves they bite.
+ *
+ * Shape (measured by probe_r105a on the same image and insert
+ * sequence): 125 SIDs S-1-5-21-111-222-N spill $O to a 3-level tree,
+ * the root holding two real NODE separators (medians) plus the
+ * END|NODE stub. ntfs_ia_add opens the IA inode right after the
+ * spill, so it sits in the inode cache and later ia_open calls hit
+ * the cache and never consult the stale copy ("safe by luck"). The
+ * defect needs the IA inode evicted from the LRU (cap 4096) and a
+ * fresh rm/next with ia_ni == NULL: ia_open then reads the stale attr
+ * copy, finds no AT_INDEX_ALLOCATION, and returns a non-NULL
+ * zero-size IA inode, so ntfs_ib_read fails (rm -> -1, next ->
+ * ERR_PTR(-EIO)).
+ *
+ * Phase A: spill to two medians; pin the discriminator (base copy has
+ * AT_INDEX_ALLOCATION, attr copy does not) and save both median keys.
+ * Phase B (cached): next from median1 walks into median2's child; rm
+ * of median2 succeeds. Both pass on the unfixed tree too.
+ * Phase C (evicted): fresh ctx (ia_ni NULL); confirm the IA inode is
+ * cached, create 5000 files in the root (the LRU caps at 4096 and the
+ * IA inode entered it first, so it is evicted), assert ilookup5_nowait
+ * finds no IA inode, then next from median1 and rm of median1. On the
+ * unfixed tree next returns ERR_PTR(-EIO) and rm returns -1.
+ * Phase D: remount; both removed medians are gone entirely
+ * (rm_node replaces the separator with its successor and deletes the
+ * successor from the leaf), the successors are the new root
+ * separators, and the last inserted SID is still found; ntfsck clean.
+ */
+static void test_quota_o_g39_stale_ia_open(void)
+{
+	static const u8 auth_nt[6] = { 0, 0, 0, 0, 0, 5 };
+	struct vol v;
+	struct inode *dir_vi, *quota_vi, *ir_vi;
+	struct ntfs_index_context *icx;
+	struct ntfs_name *name = NULL;
+	u64 mref;
+	u8 sid[24], ie_buf[256];
+	u8 med1[72], med2[72], last_sid[24];
+	u32 med1_len = 0, med2_len = 0, last_len;
+	u32 subs[4] = { 21, 111, 222, 0 };
+	int i, n, nodes = 0, rc;
+
+	printf("test_quota_o_g39_stale_ia_open\n");
+	if (copy_fixture("quota-o-g39") != 0) {
+		fprintf(stderr, "SKIP test_quota_o_g39_stale_ia_open: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) { unlink(scratch); return; }
+
+	/* Open $Extend/$Quota, as in test_quota_o_sid_collation. */
+	dir_vi = ((struct ntfs_volume_handle_test *)v.vol)->vol->extend_ino;
+	CHECK_MSG(dir_vi != NULL, "$Extend inode is NULL on the fixture");
+	if (!dir_vi)
+		goto out;
+	mutex_lock_nested(&NTFS_I(dir_vi)->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	mref = ntfs_lookup_inode_by_name(NTFS_I(dir_vi), c13_quota_name, 6, &name);
+	mutex_unlock(&NTFS_I(dir_vi)->mrec_lock);
+	kfree(name);
+	if (IS_ERR_MREF(mref)) {
+		CHECK_MSG(0, "$Quota not found in $Extend");
+		goto out;
+	}
+	quota_vi = ntfs_iget(((struct ntfs_volume_handle_test *)v.vol)->sb,
+			     MREF(mref));
+	if (IS_ERR(quota_vi)) {
+		CHECK_MSG(0, "ntfs_iget($Quota) failed");
+		goto out;
+	}
+	ir_vi = ntfs_attr_iget(quota_vi, AT_INDEX_ROOT, c13_quota_o_name, 2);
+	if (IS_ERR(ir_vi)) {
+		CHECK_MSG(0, "ntfs_attr_iget($O) failed");
+		iput(quota_vi);
+		goto out;
+	}
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), c13_quota_o_name, 2);
+	if (!icx) {
+		CHECK_MSG(0, "ntfs_index_ctx_get($O) failed");
+		iput(ir_vi);
+		iput(quota_vi);
+		goto out;
+	}
+
+	/* Phase A: spill $O to two real medians in the root. */
+	mutex_lock(&NTFS_I(quota_vi)->mrec_lock);
+	for (n = 1; n <= 400 && nodes < 2; n++) {
+		int len;
+
+		subs[3] = n;
+		len = c13_sid_build(sid, 1, auth_nt, subs, 4);
+		c13_quota_o_build(ie_buf, sid, len, 1000 + n);
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_ie_add(icx, (struct index_entry *)ie_buf);
+		CHECK_MSG(rc == 0, "insert SID %d into $O returned %d", n, rc);
+		if (rc)
+			break;
+		if (n % 25 == 0) {
+			len = c13_sid_build(sid, 1, auth_nt,
+					    (u32[]){ 21, 111, 222, 1 }, 4);
+			ntfs_index_ctx_reinit(icx);
+			rc = ntfs_index_lookup(sid, len, icx);
+			if (rc == 0)
+				nodes = c13_root_medians(icx, med1, &med1_len,
+							 med2, &med2_len);
+		}
+	}
+	mutex_unlock(&NTFS_I(quota_vi)->mrec_lock);
+	CHECK_MSG(nodes == 2,
+		  "$O root holds %d real medians after %d inserts, want 2",
+		  nodes, n - 1);
+	if (nodes != 2)
+		goto out_ctx;
+	/* The last inserted SID must survive the whole test. */
+	last_len = c13_sid_build(last_sid, 1, auth_nt,
+				 (u32[]){ 21, 111, 222, (u32)(n - 1) }, 4);
+	/* Discriminator (round 74): the base copy has
+	 * AT_INDEX_ALLOCATION, the attribute inode's copy does not. */
+	CHECK_MSG(ntfs_attr_exist(NTFS_I(ir_vi)->ext.base_ntfs_ino,
+				  AT_INDEX_ALLOCATION, c13_quota_o_name, 2) == 1,
+		  "base copy lacks AT_INDEX_ALLOCATION after the spill");
+	CHECK_MSG(ntfs_attr_exist(NTFS_I(ir_vi),
+				  AT_INDEX_ALLOCATION, c13_quota_o_name, 2) == 0,
+		  "attr copy has AT_INDEX_ALLOCATION after the spill (not stale)");
+
+	/* Phase B (cached): next from median1, rm of median2. */
+	mutex_lock(&NTFS_I(quota_vi)->mrec_lock);
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med1, med1_len, icx);
+	CHECK_MSG(rc == 0, "lookup median1 (cached) returned %d", rc);
+	if (rc == 0) {
+		struct index_entry *next = ntfs_index_next(icx->entry, icx);
+
+		CHECK_MSG(!IS_ERR(next),
+			  "ntfs_index_next (cached) returned ERR_PTR(%ld)",
+			  (long)(IS_ERR(next) ? PTR_ERR(next) : 0));
+		CHECK_MSG(next != NULL, "ntfs_index_next (cached) returned NULL");
+	}
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med2, med2_len, icx);
+	CHECK_MSG(rc == 0, "lookup median2 (cached) returned %d", rc);
+	if (rc == 0) {
+		rc = ntfs_index_rm(icx);
+		CHECK_MSG(rc == 0,
+			  "ntfs_index_rm median2 (cached) returned %d", rc);
+	}
+	mutex_unlock(&NTFS_I(quota_vi)->mrec_lock);
+
+	/* Phase C (evicted): fresh ctx, IA inode evicted from the LRU. */
+	ntfs_index_ctx_put(icx);
+	icx = NULL;
+	{
+		struct ntfs_attr_internal na;
+		struct inode *ia_vi;
+
+		na.mft_no = NTFS_I(quota_vi)->mft_no;
+		na.type = AT_INDEX_ALLOCATION;
+		na.name = c13_quota_o_name;
+		na.name_len = 2;
+		ia_vi = ilookup5_nowait(((struct ntfs_volume_handle_test *)v.vol)->sb,
+					na.mft_no, ntfs_test_inode, &na);
+		CHECK_MSG(ia_vi != NULL, "IA inode not cached after the spill");
+		if (ia_vi)
+			iput(ia_vi);
+	}
+	/* Create files in the root: the LRU caps at 4096 and the IA inode
+	 * entered it before all of them, so it is evicted. No IA-inode
+	 * touch in this loop. */
+	for (i = 0; i < 5000; i++) {
+		char fname[16];
+		ntfs_inode_t *fi;
+		int err;
+
+		snprintf(fname, sizeof(fname), "g39f%05d", i);
+		err = ntfs_create(v.root, fname, 0100644, &fi);
+		if (err) {
+			CHECK_MSG(0, "create %s returned %d", fname, err);
+			break;
+		}
+		ntfs_inode_put(fi);
+	}
+	{
+		struct ntfs_attr_internal na;
+		struct inode *ia_vi;
+
+		na.mft_no = NTFS_I(quota_vi)->mft_no;
+		na.type = AT_INDEX_ALLOCATION;
+		na.name = c13_quota_o_name;
+		na.name_len = 2;
+		ia_vi = ilookup5_nowait(((struct ntfs_volume_handle_test *)v.vol)->sb,
+					na.mft_no, ntfs_test_inode, &na);
+		CHECK_MSG(ia_vi == NULL,
+			  "IA inode still cached after 5000 creates (not evicted)");
+		if (ia_vi)
+			iput(ia_vi);
+	}
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), c13_quota_o_name, 2);
+	if (!icx) {
+		CHECK_MSG(0, "ntfs_index_ctx_get($O) failed in phase C");
+		goto out_ir;
+	}
+	mutex_lock(&NTFS_I(quota_vi)->mrec_lock);
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med1, med1_len, icx);
+	CHECK_MSG(rc == 0, "lookup median1 (evicted) returned %d", rc);
+	if (rc == 0) {
+		struct index_entry *next = ntfs_index_next(icx->entry, icx);
+
+		CHECK_MSG(!IS_ERR(next),
+			  "ntfs_index_next (evicted) returned ERR_PTR(%ld)",
+			  (long)(IS_ERR(next) ? PTR_ERR(next) : 0));
+		CHECK_MSG(next != NULL, "ntfs_index_next (evicted) returned NULL");
+	}
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med1, med1_len, icx);
+	CHECK_MSG(rc == 0, "lookup median1 for rm (evicted) returned %d", rc);
+	if (rc == 0) {
+		rc = ntfs_index_rm(icx);
+		CHECK_MSG(rc == 0,
+			  "ntfs_index_rm median1 (evicted) returned %d", rc);
+	}
+	mutex_unlock(&NTFS_I(quota_vi)->mrec_lock);
+	ntfs_index_ctx_put(icx);
+	icx = NULL;
+
+	/* Phase D: remount; both removed medians are gone entirely
+	 * (rm_node replaces the separator with its successor and deletes
+	 * the successor from the leaf), the successors are the new root
+	 * separators, and the last inserted SID is still found. */
+	vol_down(&v);
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		CHECK_MSG(0, "remount after G39 rm failed");
+		goto out_nofsck;
+	}
+	dir_vi = ((struct ntfs_volume_handle_test *)v.vol)->vol->extend_ino;
+	CHECK_MSG(dir_vi != NULL, "$Extend inode is NULL after remount");
+	if (!dir_vi)
+		goto out;
+	mutex_lock_nested(&NTFS_I(dir_vi)->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	mref = ntfs_lookup_inode_by_name(NTFS_I(dir_vi), c13_quota_name, 6, &name);
+	mutex_unlock(&NTFS_I(dir_vi)->mrec_lock);
+	kfree(name);
+	if (IS_ERR_MREF(mref)) {
+		CHECK_MSG(0, "$Quota not found in $Extend after remount");
+		goto out;
+	}
+	quota_vi = ntfs_iget(((struct ntfs_volume_handle_test *)v.vol)->sb,
+			     MREF(mref));
+	if (IS_ERR(quota_vi)) {
+		CHECK_MSG(0, "ntfs_iget($Quota) failed after remount");
+		goto out;
+	}
+	ir_vi = ntfs_attr_iget(quota_vi, AT_INDEX_ROOT, c13_quota_o_name, 2);
+	if (IS_ERR(ir_vi)) {
+		CHECK_MSG(0, "ntfs_attr_iget($O) failed after remount");
+		iput(quota_vi);
+		goto out;
+	}
+	icx = ntfs_index_ctx_get(NTFS_I(ir_vi), c13_quota_o_name, 2);
+	if (!icx) {
+		CHECK_MSG(0, "ntfs_index_ctx_get($O) failed after remount");
+		iput(ir_vi);
+		iput(quota_vi);
+		goto out;
+	}
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med1, med1_len, icx);
+	CHECK_MSG(rc == -ENOENT,
+		  "lookup median1 after remount returned %d, want -ENOENT", rc);
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(med2, med2_len, icx);
+	CHECK_MSG(rc == -ENOENT,
+		  "lookup median2 after remount returned %d, want -ENOENT", rc);
+	/* The successors were promoted to root separators by the rms. */
+	{
+		u8 s42[24], s84[24];
+		u32 l42, l84;
+
+		l42 = c13_sid_build(s42, 1, auth_nt,
+				    (u32[]){ 21, 111, 222, 42 }, 4);
+		l84 = c13_sid_build(s84, 1, auth_nt,
+				    (u32[]){ 21, 111, 222, 84 }, 4);
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_index_lookup(s42, l42, icx);
+		CHECK_MSG(rc == 0, "lookup successor 42 after remount returned %d", rc);
+		if (rc == 0) {
+			CHECK_MSG(icx->is_in_root,
+				  "successor 42 not in the root after remount");
+			CHECK_MSG(icx->entry->flags & INDEX_ENTRY_NODE,
+				  "successor 42 not a NODE entry after remount");
+		}
+		ntfs_index_ctx_reinit(icx);
+		rc = ntfs_index_lookup(s84, l84, icx);
+		CHECK_MSG(rc == 0, "lookup successor 84 after remount returned %d", rc);
+		if (rc == 0) {
+			CHECK_MSG(icx->is_in_root,
+				  "successor 84 not in the root after remount");
+			CHECK_MSG(icx->entry->flags & INDEX_ENTRY_NODE,
+				  "successor 84 not a NODE entry after remount");
+		}
+	}
+	ntfs_index_ctx_reinit(icx);
+	rc = ntfs_index_lookup(last_sid, last_len, icx);
+	CHECK_MSG(rc == 0, "lookup last SID after remount returned %d", rc);
+	ntfs_index_ctx_put(icx);
+	iput(ir_vi);
+	iput(quota_vi);
+out:
+	vol_down(&v);
+	fsck_clean("quota-o-g39");
+	unlink(scratch);
+	return;
+out_nofsck:
+	vol_down(&v);
+	unlink(scratch);
+	return;
+out_ir:
+	iput(ir_vi);
+	iput(quota_vi);
+	goto out;
+out_ctx:
+	ntfs_index_ctx_put(icx);
+	iput(ir_vi);
+	iput(quota_vi);
+	goto out;
+}
+
 /* ---- D15: mrec_lock ABBA in rename ----------------------------------- */
 /*
  * test_rename_abba: upstream eb94f5a41a19, "ntfs: fix mrec_lock ABBA
@@ -6296,6 +6671,7 @@ int main(void)
 	test_ea_pair_teardown();
 	test_mft_free_records_track_extension();
 	test_quota_o_sid_collation();
+	test_quota_o_g39_stale_ia_open();
 	test_rename_abba();
 	test_resident_iomap_race();
 	printf("%d checks, %d failures\n", checks, failures);

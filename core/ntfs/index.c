@@ -2015,7 +2015,7 @@ static int ntfs_index_rm_node(struct ntfs_index_context *icx)
 	ntfs_debug("Entering\n");
 
 	if (!icx->ia_ni) {
-		icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+		icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
 		if (!icx->ia_ni)
 			return -EINVAL;
 	}
@@ -2154,6 +2154,20 @@ int ntfs_index_rm(struct ntfs_index_context *icx)
 		if (ret)
 			goto err_out;
 	}
+
+	/*
+	 * G39 (round 105): ntfs_index_rm is the low-level remove; its
+	 * only in-tree caller that marked the record dirty was the
+	 * directory wrapper ntfs_index_remove(). Direct callers (the
+	 * $O quota index, the $O object-id index, the $R reparse index)
+	 * got no dirty-mark, so the remove was lost if the record had
+	 * been flushed clean since it was last dirtied (e.g. by a
+	 * checkpoint during heavy creates) -- the entry reappeared after
+	 * remount. Mark it here so every caller is covered; the extra
+	 * mark in ntfs_index_remove() is harmless (idempotent).
+	 */
+	if (icx->actx)
+		mark_mft_record_dirty(icx->actx->ntfs_ino);
 
 	return 0;
 err_out:
@@ -2342,7 +2356,8 @@ struct index_entry *ntfs_index_next(struct index_entry *ie, struct ntfs_index_co
 		/* walk down if it has a subnode */
 		if (flags & INDEX_ENTRY_NODE) {
 			if (!ictx->ia_ni) {
-				ictx->ia_ni = ntfs_ia_open(ictx, ictx->idx_ni);
+				ictx->ia_ni = ntfs_ia_open(ictx,
+						       ntfs_icx_base_ni(ictx));
 				if (!ictx->ia_ni)
 					return ERR_PTR(-EIO);
 			}
