@@ -2302,6 +2302,16 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	}
 	if (!err) {
 		inode_set_ctime_current(vi);
+		/* Round 103 (sweep G37): the ctime bump moves $SI
+		 * times, so the $FILE_NAME times must follow at the
+		 * next writeback — the same flag ntfs_vfs_setattr
+		 * sets for SIZE|MTIME|CTIME|ATIME. Without it the
+		 * live path leaves $SI ahead of the parent entry
+		 * after a clean unmount, and the staged $FILE_NAME
+		 * record's target page is never flushed, so replay
+		 * redoes it even on a synced snapshot. This closes
+		 * the EA half of G38; the ACL half stays open. */
+		NInoSetFileNameDirty(ni);
 		mark_inode_dirty(vi);
 	}
 	if (xt) {
@@ -2393,6 +2403,11 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 		iput(avi);
 		if (!err) {
 			inode_set_ctime_current(vi);
+			/* Round 103 (sweep G37): see ntfs_setxattr
+			 * above — the ctime bump must mark the
+			 * $FILE_NAME dirty or the live path leaves
+			 * $SI ahead of the parent entry. */
+			NInoSetFileNameDirty(ni);
 			mark_inode_dirty(vi);
 		}
 	}
