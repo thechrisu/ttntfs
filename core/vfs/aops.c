@@ -503,6 +503,45 @@ static int ntfs_write_folio(struct address_space *mapping, struct folio *folio)
 		folio_redirty_for_writepage(NULL, folio);
 		return 0;
 	}
+	/*
+	 * PORT: WAL gate (docs/JOURNAL-DESIGN.md Phase 2), round 100
+	 * (G53). The volume $Bitmap folio carries the bits the
+	 * transaction just set or cleared; while the transaction is
+	 * open its SetBits/ClearBits records are not durable yet, so
+	 * the folio must not reach the disk — the background writer
+	 * flushed it mid-transaction (round-100 probe: two hits in
+	 * one loaded test_crash run), putting a mid-transaction
+	 * bitmap on disk ahead of the log, and a crash cut before
+	 * the commit then left old pairs over a bitmap the log
+	 * cannot repair ("inode 32 references cluster 2560/2608,
+	 * $Bitmap marks free, after replay"). Defer it — re-dirty
+	 * and return 0, the next writeback picks it up — exactly
+	 * like the $MFT:$BITMAP folio above.
+	 */
+	if (ni->mft_no == FILE_Bitmap && ni->type == AT_DATA &&
+	    atomic_read(&ni->vol->log_txn_open) > 0) {
+		folio_redirty_for_writepage(NULL, folio);
+		return 0;
+	}
+	/*
+	 * PORT: WAL gate (docs/JOURNAL-DESIGN.md Phase 2), round 100
+	 * (G53, second site). An $INDEX_ALLOCATION folio carries the
+	 * index blocks the transaction just split or reparented; while
+	 * the transaction is open its split records are not durable
+	 * yet, so the folio must not reach the disk — the background
+	 * writer flushed root $INDEX_ALLOCATION folios mid-transaction
+	 * (round-100 probe: eight hits in one loaded test_journal run),
+	 * and the flush notification then appended DeleteDirtyClusters
+	 * ahead of the transaction's own records, shifting the
+	 * test_journal exact-walk pins (land 6). Defer it — re-dirty
+	 * and return 0, the next writeback picks it up — exactly like
+	 * the $MFT:$BITMAP and volume $Bitmap folios above.
+	 */
+	if (ni->type == AT_INDEX_ALLOCATION &&
+	    atomic_read(&ni->vol->log_txn_open) > 0) {
+		folio_redirty_for_writepage(NULL, folio);
+		return 0;
+	}
 	if (ni->type != AT_INDEX_ALLOCATION) {
 		if (NInoEncrypted(ni))
 			return -EOPNOTSUPP;
