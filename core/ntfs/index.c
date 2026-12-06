@@ -2002,6 +2002,122 @@ out:
 	return ret;
 }
 
+/*
+ * ntfs_index_separator_successor - find the entry live rm_node will
+ * promote into a deleted separator's slot (round 110)
+ * @icx:		context positioned at a NODE entry in an
+ *			$INDEX_ALLOCATION block (from ntfs_index_lookup)
+ * @leaf_vcn:		(out) vcn of the block holding the successor
+ * @leaf_off:		(out) byte offset of the successor in that block
+ * @leaf_entry:		(out) the successor entry as it sits in the leaf
+ * @promoted:		(out) the successor as a separator (leaf entry
+ *			plus an appended VCN slot holding the deleted
+ *			entry's subvcn, NODE flag set)
+ *
+ * Mirrors ntfs_index_rm_node's descent, read-only: the next entry's
+ * child, down first entries until a leaf. The caller (the unlink
+ * journal staging) turns the result into log records — a delete of
+ * the successor from its leaf block and an add of the promoted
+ * separator at the deleted entry's offset — so the replay re-derives
+ * the promotion instead of rebuilding the parent block from stale
+ * records that still carry the deleted separator.
+ *
+ * Returns -ENOENT when the entry is not a separator in an
+ * $INDEX_ALLOCATION block, -EIO when the descent finds an empty
+ * block (as the live removal does), -ENOMEM on allocation failure,
+ * and -ENOSPC when the live removal would restructure the tree
+ * beyond what entry records can describe: the promoted entry would
+ * split the parent (the live -EAGAIN path, whose retry would move
+ * the staged offsets), or the successor is its leaf's only entry
+ * (the live removal frees the leaf via ntfs_index_rm_leaf). Both
+ * abort staging; the unlink proceeds unjournaled, as for any other
+ * unstageable shape. The caller owns @leaf_entry and @promoted on
+ * success and must kfree them; they are NULL on error.
+ */
+int ntfs_index_separator_successor(struct ntfs_index_context *icx,
+				   s64 *leaf_vcn, u16 *leaf_off,
+				   struct index_entry **leaf_entry,
+				   struct index_entry **promoted)
+{
+	struct index_block *ib = NULL;
+	struct index_entry *ie_succ, *ie;
+	s64 vcn;
+	int ret;
+
+	if (!icx || !icx->ib || !icx->entry ||
+	    !(icx->entry->flags & INDEX_ENTRY_NODE) || icx->is_in_root)
+		return -ENOENT;
+	if (!icx->ia_ni) {
+		icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
+		if (!icx->ia_ni)
+			return -EINVAL;
+	}
+	ib = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!ib)
+		return -ENOMEM;
+
+	ie_succ = ntfs_ie_get_next(icx->entry);
+descend:
+	vcn = ntfs_ie_get_vcn(ie_succ);
+	ret = ntfs_ib_read(icx, vcn, ib);
+	if (ret)
+		goto out;
+	ie_succ = ntfs_ie_get_first(&ib->index);
+	if ((ib->index.flags & NODE_MASK) == INDEX_NODE)
+		goto descend;
+	if (ntfs_ih_zero_entry(&ib->index)) {
+		ret = -EIO;
+		ntfs_error(icx->idx_ni->vol->sb, "Empty index block");
+		goto out;
+	}
+	if (ntfs_ih_one_entry(&ib->index)) {
+		/* The live removal frees this leaf; unstageable. */
+		ret = -ENOSPC;
+		goto out;
+	}
+
+	/* The promoted separator: the successor plus a VCN slot
+	 * holding the deleted separator's subvcn (as rm_node builds
+	 * it — ntfs_ie_add_vcn also sets the NODE flag). */
+	ie = ntfs_ie_dup(ie_succ);
+	if (!ie) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = ntfs_ie_add_vcn(&ie);
+	if (ret)
+		goto out2;
+	ntfs_ie_set_vcn(ie, ntfs_ie_get_vcn(icx->entry));
+	if (le16_to_cpu(ie->length) > le16_to_cpu(icx->entry->length)) {
+		u32 new_size = le32_to_cpu(icx->ib->index.index_length) +
+			(le16_to_cpu(ie->length) -
+			 le16_to_cpu(icx->entry->length));
+
+		if (new_size > le32_to_cpu(icx->ib->index.allocated_size)) {
+			/* The live removal splits the parent; the
+			 * staged offsets would go stale on its retry. */
+			ret = -ENOSPC;
+			goto out2;
+		}
+	}
+	*leaf_vcn = vcn;
+	*leaf_off = (u16)((u8 *)ie_succ - (u8 *)ib);
+	/* The leaf form is the promoted entry without its VCN slot. */
+	*leaf_entry = ntfs_ie_dup_novcn(ie);
+	if (!*leaf_entry) {
+		ret = -ENOMEM;
+		goto out2;
+	}
+	*promoted = ie;
+	ie = NULL;
+	ret = 0;
+out2:
+	kfree(ie);
+out:
+	kvfree(ib);
+	return ret;
+}
+
 static int ntfs_index_rm_node(struct ntfs_index_context *icx)
 {
 	int entry_pos, pindex;

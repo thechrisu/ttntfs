@@ -1566,8 +1566,18 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 		default:
 			return INCOHERENT(r, "unexpected mft op %u", op);
 		}
-		if (a->lsn)
-			lf_put64(rec + MR_LSN, a->lsn);
+		/* Round 109: the MR_LSN is a high-water mark — never
+		 * stamp it backwards (same as the index-block LSN
+		 * above: an old record replayed against a block the
+		 * live path already flushed past it must not drag
+		 * the watermark back and re-open younger records
+		 * to re-application). */
+		if (a->lsn) {
+			uint64_t cur_lsn = lf_get64(rec + MR_LSN);
+
+			if (a->lsn > cur_lsn)
+				lf_put64(rec + MR_LSN, a->lsn);
+		}
 		m->dirty = true;
 		m->bad = false;
 		switch (op) {
@@ -1634,14 +1644,60 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			}
 			deprotected = true;
 		}
+		/* Round 109: the block LSN is a high-water mark.
+		 * Save it before the op runs: a payload write (a
+		 * split's UpdateNonresidentValue, or an index op)
+		 * can overwrite the LSN field with a stale/zero
+		 * value, and stamping only the record LSN afterwards
+		 * would leave it below the on-disk LSN. The delete's
+		 * skip check (lsn_already_applied) then fails and the
+		 * delete re-applies onto the already-flushed block,
+		 * excising the entry now at that offset. Keep
+		 * max(pre-op, record). */
+		uint64_t old_ib_lsn = 0;
+
+		if (oa->type == ATTR_TYPE_INDEX_ALLOCATION &&
+		    lf_get32(ib) == LFS_MAGIC_INDX)
+			old_ib_lsn = lf_get64(ib + IB_LSN);
 
 		switch (op) {
 		case LOP_UpdateNonresidentValue:
+			/* Round 109: an UpdateNonresidentValue on an
+			 * $INDEX_ALLOCATION block is a block write (a
+			 * split laying down the post-split block). It must
+			 * skip when the block already reflects it, or it
+			 * overwrites newer disk content — e.g. a separator
+			 * a later live delete promoted into the block —
+			 * with stale split-time bytes, and the promoted
+			 * entry is lost because no log record re-adds it
+			 * as a separator. (buf is the block start; ib is
+			 * buf + roff, the update location.) */
+			if (oa->type == ATTR_TYPE_INDEX_ALLOCATION &&
+			    lf_get32(buf) == LFS_MAGIC_INDX &&
+			    lsn_already_applied(buf, a->lsn)) {
+				free(buf);
+				return plan_skip(r, a->lsn, op, a->undo,
+						 "index block already at or past lsn");
+			}
 			if (lco < cbo + roff + dlen) {
 				free(buf);
 				return INCOHERENT(r, "UpdateNonresidentValue: overflow");
 			}
 			memcpy(buf + roff, data, dlen);
+			/* Round 109: preserve the block LSN across the
+			 * payload write (see old_ib_lsn above): the
+			 * split's payload can carry a stale/zero LSN,
+			 * and the stamp below only runs for the index-op
+			 * case. Keep max(pre-op, record) before the
+			 * re-protect, or the delete's skip check fails. */
+			if (oa->type == ATTR_TYPE_INDEX_ALLOCATION &&
+			    lf_get32(ib) == LFS_MAGIC_INDX && a->lsn) {
+				uint64_t cur_lsn = lf_get64(ib + IB_LSN);
+				uint64_t want = old_ib_lsn > a->lsn ? old_ib_lsn : a->lsn;
+
+				if (want > cur_lsn)
+					lf_put64(ib + IB_LSN, want);
+			}
 			/*
 			 * Protect whenever the RESULT is an index block, not only
 			 * when one arrived from disk.
@@ -1735,6 +1791,37 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 					esize = lf_get16(e + IE_LENGTH);
 					if (!esize || e + esize > hdr + used)
 						goto bad_ib;
+					/* Round 109: the delete is offset-based,
+					 * so it is not idempotent — if the block
+					 * already reflects the delete (post-commit
+					 * flush + crash), the entry now at this
+					 * offset is a different one (a recreated
+					 * file, or the successor the live rm
+					 * promoted into a removed separator's
+					 * slot) and re-applying excises it. The
+					 * undo payload carries the deleted entry
+					 * bytes; compare before deleting and skip
+					 * when they differ. The LSN check above
+					 * cannot be relied on here: the live
+					 * delete's IB_LSN stamp goes through a
+					 * pwrite that the index-context sync-write
+					 * can clobber, so the disk LSN can predate
+					 * the delete. */
+					{
+						uint16_t uoff =
+							lf_get16(a->lr + NR_UNDO_OFFSET);
+						uint16_t ulen =
+							lf_get16(a->lr + NR_UNDO_LENGTH);
+
+						if (ulen && ulen == esize &&
+						    uoff + ulen <= a->rec_len &&
+						    memcmp(e, a->lr + uoff, ulen)) {
+							free(buf);
+							return plan_skip(r, a->lsn,
+									 op, a->undo,
+									 "index entry at offset differs from deleted entry");
+						}
+					}
 					memmove(e, e + esize, (size_t)(hdr + used - (e + esize)));
 					lf_put32(hdr + IH_INDEX_LENGTH, used - esize);
 					break;
@@ -1766,8 +1853,24 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 					goto bad_ib;
 				}
 			}
-			if (a->lsn)
-				lf_put64(ib + IB_LSN, a->lsn);
+		/* Round 109: the LSN is a high-water mark — never stamp
+		 * it backwards. The redo pass replays records in LSN
+		 * order, but the dirty-page table can span records
+		 * older than the on-disk block (an $INDEX_ALLOCATION
+		 * flush emits no DDC, so its DPT entry pins first_lsn
+		 * back to the first create). Replaying those old Adds
+		 * stamped the block with their (older) LSNs, driving
+		 * it backwards past the delete's LSN, so the delete's
+		 * skip check (lsn_already_applied) failed and it
+		 * re-applied onto the already-flushed block, excising
+		 * the entry now at that offset. Stamp the max. */
+		if (a->lsn) {
+			uint64_t cur_lsn = lf_get64(ib + IB_LSN);
+			uint64_t want = old_ib_lsn > a->lsn ? old_ib_lsn : a->lsn;
+
+			if (want > cur_lsn)
+				lf_put64(ib + IB_LSN, want);
+		}
 			if (lfs_fixup_pre_write(ib, bytes - roff, LFS_SECTOR_SIZE)) {
 bad_ib:
 				free(buf);

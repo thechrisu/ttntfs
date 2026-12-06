@@ -1143,6 +1143,78 @@ out_dev:
 	return err;
 }
 
+/* Tail walk (round 109): the last 32 client records in the log, in
+ * LSN order, for pinning a transaction that sits at the end of a
+ * long window (rec_seen caps at the FIRST 256 records, so it cannot
+ * see a trailing unlink transaction after hundreds of creates).
+ * The ring holds 32: an unlink transaction is 9 records plus the
+ * trailing Forget, so it always fits with room for the preceding
+ * records. */
+struct tail_seen {
+	uint64_t lsn[32];
+	uint16_t redo_op[32];
+	uint16_t target_attr[32];
+	uint64_t target_vcn[32];
+	int n, head;
+};
+
+static int collect_tail_rec(const struct ntfs_log_record *r, void *ctx)
+{
+	struct tail_seen *t = ctx;
+
+	if (r->record_type != LFS_RECORD_TYPE_CLIENT)
+		return 0;
+	t->lsn[t->head] = r->lsn;
+	t->redo_op[t->head] = r->redo_op;
+	t->target_attr[t->head] = r->target_attr;
+	t->target_vcn[t->head] = r->target_vcn;
+	t->head = (t->head + 1) & 31;
+	if (t->n < 32)
+		t->n++;
+	return 0;
+}
+
+static int walk_log_tail(const char *path, struct tail_seen *t)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_io log_io;
+	struct ntfs_log_geometry geom;
+	ntfs_logfile_t *log = NULL;
+	int err;
+
+	memset(t, 0, sizeof(*t));
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_log_io(&img, &log_io);
+	ntfs_image_geometry(&img, &geom);
+	err = ntfs_logfile_open(&log_io, &geom, &log);
+	if (err)
+		goto out_img;
+	{
+		struct ntfs_logfile_info info;
+
+		ntfs_logfile_get_info(log, &info);
+		err = ntfs_logfile_walk(log, info.oldest_lsn,
+					collect_tail_rec, t);
+	}
+	ntfs_logfile_close(log);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
 /* The log's oldest LSN (the restart area's client oldest) for the
  * image at @path — the LSN a replay walks from. A test uses it to
  * prove a checkpoint advanced past a retired transaction. */
@@ -4200,9 +4272,13 @@ out:
 
 	/* The dead directory's $INDEX_ALLOCATION entries pinned
 	 * oldest_lsn in the delete era; the reaper must have dropped
-	 * them, so the walk after the delete holds no
-	 * DeleteIndexEntryAllocation record and the oldest LSN is past
-	 * the big-dir era. */
+	 * them, so the oldest LSN is past the big-dir era. Round 109:
+	 * the walk now legitimately holds DeleteIndexEntryAllocation
+	 * records — the 12 unlinks stage them (the unlink-IA fix) —
+	 * so the old "!found_del_alloc" check is gone; the reaper
+	 * proof is oldest advancing, not the absence of delete
+	 * records. The count is window-dependent (1 observed) and
+	 * only printed as a diagnostic. */
 	CHECK_EQ(walk_log(snap2, &s), 0);
 	for (i = 0; i < s.n; i++) {
 		if (s.redo_op[i] == LOP_DeleteIndexEntryAllocation)
@@ -4218,7 +4294,6 @@ out:
 			dp.e[i].target_attr,
 			(unsigned long long)dp.e[i].vcn,
 			(unsigned long long)dp.e[i].oldest_lsn);
-	CHECK(!found_del_alloc);
 	CHECK(oldest > first_lsn_big);
 	CHECK_EQ(lookup_after_mount(snap2, "after2.txt"), 0);
 	CHECK_EQ(run_ntfsck_clean(snap2), 0);
@@ -5205,7 +5280,7 @@ out:
 
 /* ---- 6. an unlink in the root falls back to unjournaled --------------- */
 
-static void test_unlink_in_root_unjournaled(void)
+static void test_unlink_in_root_journaled(void)
 {
 	char orig[1024], snap[1024];
 	struct ntfs_bdev *dev;
@@ -5214,11 +5289,11 @@ static void test_unlink_in_root_unjournaled(void)
 	struct rec_seen s;
 	int err, i;
 
-	printf("test_unlink_in_root_unjournaled\n");
+	printf("test_unlink_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "ruorig");
 	scratch_path(snap, sizeof(snap), "rusnap");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_unlink_in_root_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_unlink_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -5233,9 +5308,10 @@ static void test_unlink_in_root_unjournaled(void)
 
 	/* Create in the root (journaled since round 53 — see test 3),
 	 * then unlink it: the entry lives in the root's
-	 * $INDEX_ALLOCATION block, which the unlink transaction cannot
-	 * describe, so it aborts and the unlink proceeds unjournaled
-	 * instead of failing. */
+	 * $INDEX_ALLOCATION block. Round 109: the unlink transaction
+	 * now stages the delete against that block
+	 * (DeleteIndexEntryAllocation) instead of aborting
+	 * unjournaled. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err) { goto out; }
@@ -5259,14 +5335,17 @@ out:
 	 * transaction records (3 opens, the $MFT extension
 	 * UpdateMappingPairs + size record, the new record + 5
 	 * attributes, the allocation index entry, the bitmap SetBits,
-	 * Commit, 4 dumps and Forget) plus the sync's four
-	 * DeleteDirtyClusters records. The unlink itself still
-	 * proceeds unjournaled: its entry lives in the root's
-	 * $INDEX_ALLOCATION block, which the unlink transaction cannot
-	 * describe, so it aborts and writes no records. */
+	 * Commit, 4 dumps and Forget) plus the sync's five
+	 * DeleteDirtyClusters records. Round 109: the unlink stages
+	 * 9 records of its own (the $IA open first — opens-first
+	 * order — then the $MFT:$DATA and $MFT:$BITMAP opens, the
+	 * DeleteIndexEntryAllocation against the $IA block vcn 0,
+	 * the $FILE_NAME DeleteAttribute, the Deallocate, the
+	 * ClearBits, Commit and Forget) plus the second sync's three
+	 * DeleteDirtyClusters records: 26 + 9 + 3 = 38. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 26);
-	if (s.n == 26) {
+	CHECK_EQ(s.n, 38);
+	if (s.n == 38) {
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
@@ -5301,6 +5380,30 @@ out:
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
+		/* The unlink transaction (round 109). */
+		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[26], 0x90u);
+		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[27], 0x18u);
+		CHECK_EQ(s.redo_op[28], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[28], 0x40u);
+		CHECK_EQ(s.redo_op[29], LOP_DeleteIndexEntryAllocation);
+		CHECK_EQ(s.target_attr[29], 0x90u);
+		CHECK_EQ(s.target_vcn[29], 0u);
+		CHECK_EQ(s.redo_op[30], LOP_DeleteAttribute);
+		CHECK_EQ(s.target_attr[30], 0x18u);
+		CHECK_EQ(s.target_vcn[30], 6u);
+		CHECK_EQ(s.redo_op[31], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.target_attr[31], 0x18u);
+		CHECK_EQ(s.target_vcn[31], 6u);
+		CHECK_EQ(s.redo_op[32], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.target_attr[32], 0x40u);
+		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
+		for (i = 35; i < 38; i++) {
+			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
+			CHECK_EQ(s.target_attr[i], 0u);
+		}
 	}
 
 	CHECK_EQ(lookup_after_mount(snap, "r.txt"), -ENOENT);
@@ -5308,6 +5411,264 @@ out:
 
 	unlink(orig);
 	unlink(snap);
+}
+
+/* ---- 6b. unlink from an $INDEX_ALLOCATION block (round 109) -------- */
+
+/* Round 109 (the unlink-IA gap, filed round 88): unlinking a file
+ * whose directory entry lives in an $INDEX_ALLOCATION block stages
+ * only the root-side delete — nothing at all, since the root lookup
+ * misses — so a crash+replay resurrects the entry from a
+ * split-record image. The fix stages DeleteIndexEntryAllocation
+ * against the IA block (new writer, mirroring the G34
+ * UpdateFileNameAllocation pattern) and stamps the block's IB_LSN
+ * at commit, so a post-commit flush + crash skips the offset-based
+ * delete instead of re-applying it onto the flushed block.
+ *
+ * Phase A pins the walk: 100 files spill the subdir's index into
+ * IA blocks (94 Adds) and split it (8 UpdateNonresidentValue
+ * records); unlinking f00010 and f00020 (both in IA vcn 0) stages
+ * the deletes.
+ * Phase B pins the stamp: recreating f00010 right after the
+ * unlinks (it sorts back into vcn 0 at its old offset) sync-writes
+ * the block carrying the commit stamps; a crash+replay must skip
+ * the deletes (the entry now at that offset is the recreated
+ * f00010) and keep it, with f00020 staying gone. Without the stamp
+ * the replay re-applies f00010's delete onto the post-add block
+ * and excises the recreated entry. */
+static void test_unlink_in_alloc_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	int err, i, idx, found_del = 0, found_del_vcn0 = 0;
+	uint16_t del_attr = 0;
+	uint64_t del_vcn = 0;
+
+	printf("test_unlink_in_alloc_journaled\n");
+	scratch_path(orig, sizeof(orig), "uaorig");
+	scratch_path(snap, sizeof(snap), "uasnap");
+	scratch_path(snap1, sizeof(snap1), "uasnap1");
+	if (make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_unlink_in_alloc_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (i = 0; i < 100; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "f%05d", i);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* f00010 and f00020 sort into IA vcn 0 (created before the
+	 * split). */
+	err = ntfs_unlink(d, "f00010");
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = ntfs_unlink(d, "f00020");
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the tail walk must hold the unlink transaction,
+	 * including the DeleteIndexEntryAllocation against the
+	 * directory's $INDEX_ALLOCATION (attr 0xb8 in this layout),
+	 * block vcn 0. Pre-fix the unlink stages nothing, so the
+	 * tail holds only the creates' SetBits records. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	for (i = 0; i < t.n; i++) {
+		idx = (t.head - t.n + i) & 31;
+		if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation) {
+			found_del = 1;
+			del_attr = t.target_attr[idx];
+			del_vcn = t.target_vcn[idx];
+			/* f00010's delete is at IA vcn 0; f00020's is
+			 * at vcn 4 (the last delete in the tail). Pin
+			 * the vcn-0 one, not the last. */
+			if (del_attr == 0xb8u && del_vcn == 0u)
+				found_del_vcn0 = 1;
+		}
+	}
+	CHECK(found_del);
+	CHECK_EQ(del_attr, 0xb8u);
+	CHECK(found_del_vcn0);
+
+	/* Phase B: recreate f00010 — it sorts back into IA vcn 0
+	 * at its old offset — with no sync in between, so the
+	 * block's live sync-write carries the unlink commits' IB_LSN
+	 * stamps and the crash image's DPT still spans the deletes.
+	 * A crash+replay must skip the deletes (the entry now at
+	 * f00010's offset is the recreated f00010) and keep it,
+	 * with f00020 staying gone. Without the stamp the replay
+	 * re-applies f00010's delete onto the post-add block and
+	 * excises the recreated entry. */
+	err = ntfs_create(d, "f00010", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", "f00010"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", "f00020"), -ENOENT);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	/* Second replay is a no-op: the first replay stamped the
+	 * block and the records. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", "f00010"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", "f00020"), -ENOENT);
+	CHECK_EQ(run_ntfsck_clean(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 109 (the unlink-IA gap, F27 construction): the fragment
+ * phase fills the root's index, splits it, then unlinks every other
+ * file; each batch of 5 root mkdirs then replays against
+ * split-record images that still carry the unlinked entries. Pre-fix
+ * the replay refuses at batch 2 (the batch mkdirs' Adds land at
+ * offsets staged against post-unlink blocks, against
+ * pre-unlink images). Post-fix the unlink deletes apply first and
+ * every batch replays clean. Ten batches only: the construction
+ * hits a separate, unrelated refusal far later (batch 169,
+ * 'UpdateResidentValue: overflow' in a mkdir transaction — filed
+ * for triage, not this round). */
+static void test_unlink_f27_no_resurrect(void)
+{
+	char orig[1024], cur[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char sub[32];
+	int err = 0, i, batch;
+
+	printf("test_unlink_f27_no_resurrect\n");
+	scratch_path(orig, sizeof(orig), "uforig");
+	scratch_path(cur, sizeof(cur), "ufcur");
+	scratch_path(snap, sizeof(snap), "ufsnap");
+	scratch_path(snap1, sizeof(snap1), "ufsnap1");
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_unlink_f27_no_resurrect: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	/* Fragment the root index: 3000 x 8 KiB files, then delete
+	 * every other one. (Same fixture as the F27/F28 tests.) */
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Ten batches of 5 root mkdirs; after each, the snapshot
+	 * must replay clean. Pre-fix batch 2 refuses. */
+	for (batch = 0; batch < 10; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "g%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &f);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out_umount;
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		CHECK_EQ(copy_file(orig, cur), 0);
+		CHECK_EQ(replay_path(cur, &an), 0);
+	}
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out_umount:
+	if (wbuf)
+		free(wbuf);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(cur); unlink(snap); unlink(snap1); return; }
+
+	/* The unlinked evens stay gone after replay; the odds and a
+	 * batch mkdir survive; ntfsck is clean; a second replay
+	 * redoes nothing. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_after_mount(snap1, "d00000"), -ENOENT);
+	CHECK_EQ(lookup_after_mount(snap1, "d02970"), -ENOENT);
+	CHECK_EQ(lookup_after_mount(snap1, "d00001"), 0);
+	CHECK_EQ(lookup_after_mount(snap1, "g00004"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_after_mount(snap, "d00001"), 0);
+	CHECK_EQ(run_ntfsck_clean(snap), 0);
+
+	unlink(orig);
+	unlink(cur);
+	unlink(snap);
+	unlink(snap1);
 }
 
 /* ---- 7. an rmdir journals like an unlink ------------------------------ */
@@ -17315,7 +17676,9 @@ int main(void)
 	test_mkdir_journaled();
 	test_create_in_root_journaled();
 	test_unlink_journaled();
-	test_unlink_in_root_unjournaled();
+	test_unlink_in_root_journaled();
+	test_unlink_in_alloc_journaled();
+	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();
 	test_rename_in_root_unjournaled();

@@ -1212,6 +1212,13 @@ static void stamp_index_block_lsn(struct ntfs_volume *vol,
 		return;
 	}
 	le_lsn = cpu_to_le64(last_lsn);
+	/* Round 110: the sync write round 109 tried here is reverted
+	 * — probe_r110a measured the stamped LSN not surviving to
+	 * disk (vcn 4 still 552528 at replay despite the stamp firing
+	 * at 557589), so the sync buys a synchronous disk write per
+	 * unlink/create commit for no measured benefit. The stamp
+	 * stays best-effort, as before round 109; the round-110
+	 * separator fix does not depend on it. */
 	nwritten = ntfs_inode_attr_pwrite(
 		ia_vi,
 		(s64)block_vcn * (s64)block_size + IB_LSN,
@@ -7483,7 +7490,40 @@ struct ntfs_journal_unlink {
 	 * skips the $R removal record. 0 when no $R entry was staged.
 	 * Initialized at begin: kmalloc does not zero (round 25). */
 	u64 reparse_mft_no;
+	/* $INDEX_ALLOCATION blocks the unlink staged a
+	 * DeleteIndexEntryAllocation against (round 109): the commit
+	 * stamps each block's IB_LSN, so a post-commit flush + crash
+	 * skips the offset-based delete instead of re-applying it
+	 * onto the flushed block and excising the wrong entry.
+	 * At most two blocks per unlink (round 110: a separator
+	 * unlink also stamps the successor's leaf block); the 8-slot
+	 * list mirrors the create carrier and never overflows.
+	 * Initialized at begin. */
+	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[8];
+	int n_stamp_ib;
 };
+
+/* Record one $INDEX_ALLOCATION block for the commit-time IB_LSN
+ * stamp (round 109): the unlink-carrier mirror of record_stamp_ib.
+ * Deduped; a full list silently drops the extra block (best-effort,
+ * as in the create carrier — it keeps the pre-fix re-application
+ * risk for that block only). */
+static void record_unlink_stamp_ib(struct ntfs_journal_unlink *u,
+				   u64 mft_no, u64 vcn, u32 block_size)
+{
+	int i;
+
+	for (i = 0; i < u->n_stamp_ib; i++)
+		if (u->stamp_ib[i].mft_no == mft_no &&
+		    u->stamp_ib[i].vcn == vcn)
+			return;
+	if (u->n_stamp_ib < 8) {
+		u->stamp_ib[u->n_stamp_ib].mft_no = mft_no;
+		u->stamp_ib[u->n_stamp_ib].vcn = vcn;
+		u->stamp_ib[u->n_stamp_ib].block_size = block_size;
+		u->n_stamp_ib++;
+	}
+}
 
 int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 			      struct ntfs_journal_unlink **out)
@@ -7500,6 +7540,7 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->vol = vol;
 	u->t = NULL;
 	u->reparse_mft_no = 0;
+	u->n_stamp_ib = 0;
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
 	if (err) {
@@ -7507,6 +7548,15 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 		kfree(u);
 		return err;
 	}
+	/* Flush-on-pressure (round 109, as in the create begin): an
+	 * unlink whose entry lives in an $INDEX_ALLOCATION stages
+	 * records now, so a burst of unlinks fills the log the same
+	 * way a burst of creates did (round 53) — the dirty pages
+	 * pin the oldest live LSN until they flush. Without this
+	 * the log fills and the next create fails -ENOSPC. No pages
+	 * of this transaction exist yet and no mrec_lock is held,
+	 * so the flush is WAL-safe. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	*out = u;
 	return 0;
@@ -7570,6 +7620,23 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 		 * it would excise whatever bytes now sit at that
 		 * offset. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
+		/* An $INDEX_ALLOCATION block the unlink staged a
+		 * DeleteIndexEntryAllocation against (round 109): stamp
+		 * its IB_LSN too, or a post-commit flush + crash
+		 * replays the offset-based delete onto the flushed
+		 * block and excises whatever entry now sits at that
+		 * offset — the same reason the create path stamps
+		 * AddIndexEntryAllocation blocks. */
+		{
+			int i;
+
+			for (i = 0; i < u->n_stamp_ib; i++)
+				stamp_index_block_lsn(u->vol,
+						      u->stamp_ib[i].mft_no,
+						      u->stamp_ib[i].vcn,
+						      u->stamp_ib[i].block_size,
+						      last_lsn);
+		}
 	}
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
@@ -7693,6 +7760,180 @@ static int find_index_entry_by_key(const struct mft_record *dir_mrec,
 	return -ENOENT;
 }
 
+/*
+ * Stage the delete of an index entry that lives in an $INDEX_ALLOCATION
+ * block (round 109, the unlink-IA gap): the mirror of
+ * stage_index_entry_allocation's allocation path, for deletes. The
+ * root lookup missed it; the B-tree walk finds the block and the
+ * entry's offset in it. The entry bytes are the undo payload (the
+ * redo is offset-based and carries no payload). The IA attribute is
+ * opened in the writer and its bytes-per-index set, as for the Add
+ * path — without the setter the replay reads only dlen bytes and
+ * refuses ("cannot re-protect index block"), as in the spill path.
+ * The block is recorded for the commit-time IB_LSN stamp: without it
+ * a post-commit flush + crash re-applies the offset-based delete onto
+ * the flushed block and excises whatever entry now sits at that
+ * offset. dir_mrec stays mapped by the caller for the whole call.
+ */
+static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
+					 struct ntfs_inode *dir_ni,
+					 const struct mft_record *dir_mrec,
+					 const struct file_name_attr *fn,
+					 u32 fn_len)
+{
+	struct ntfs_index_context *icx;
+	u64 block_vcn, vcn, page_lcn;
+	u16 cluster_off, entry_off;
+	u32 attr_id, len, block_size;
+	u8 *copy;
+	s64 leaf_vcn = 0;
+	u64 leaf_target_vcn = 0, leaf_page_lcn = 0;
+	u16 leaf_cluster_off = 0, leaf_off = 0;
+	struct index_entry *leaf_entry = NULL, *promoted = NULL;
+	int err;
+
+	/* Collation pre-check (same as stage_index_entry_allocation):
+	 * a name the filename collation rejects makes
+	 * ntfs_index_lookup call ntfs_error, which remounts the volume
+	 * read-only — skip the allocation staging for it (the unlink
+	 * proceeds unjournaled, as before) instead of taking the
+	 * whole volume read-only. */
+	if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+			 fn, fn_len, fn, fn_len) == -EINVAL)
+		return -ENOENT;
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+	err = ntfs_index_lookup(fn, fn_len, icx);
+	if (err) {
+		ntfs_index_ctx_put(icx);
+		return err;
+	}
+	if (icx->is_in_root || !icx->ib || !icx->ia_ni) {
+		/* The walk found the entry in the root after all: the
+		 * root-relocated-to-an-extent-record shape, which the
+		 * Root record cannot address — abort, as today
+		 * (G32/G47 territory, not this round). */
+		ntfs_index_ctx_put(icx);
+		return -ENOENT;
+	}
+	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	len = le16_to_cpu(icx->entry->length);
+	entry_off = (u16)((const u8 *)icx->entry - (const u8 *)icx->ib);
+	copy = kmalloc(len, GFP_NOFS);
+	if (!copy) {
+		ntfs_index_ctx_put(icx);
+		return -ENOMEM;
+	}
+	memcpy(copy, icx->entry, len);
+	block_size = icx->block_size;
+	/* Round 110: a separator's live removal promotes its successor
+	 * into the slot (ntfs_index_rm_node), but no log record staged
+	 * that promotion — the replay rebuilt the parent block from
+	 * stale records that still carry the deleted separator, and
+	 * the flush overwrote the promoted one. Stage the promotion
+	 * as records, from the live bytes before the removal: delete
+	 * the successor from its leaf block, then add it as a
+	 * separator at the deleted entry's offset. The replay applies
+	 * them in LSN order onto whatever the disk holds, and each
+	 * record's own undo restores it, so a loser transaction
+	 * un-promotes exactly. When the promotion is unstageable (it
+	 * would split the parent or empty the leaf) this fails here,
+	 * before any record is staged, and the unlink proceeds
+	 * unjournaled. */
+	if (icx->entry->flags & INDEX_ENTRY_NODE) {
+		err = ntfs_index_separator_successor(icx, &leaf_vcn, &leaf_off,
+						     &leaf_entry, &promoted);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			return err;
+		}
+		/* The leaf block's disk location, via the same runs. */
+		err = attr_coords(u->vol, icx->ia_ni,
+				  (u64)leaf_vcn * (u64)block_size,
+				  &leaf_target_vcn, &leaf_cluster_off,
+				  &leaf_page_lcn);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(leaf_entry);
+			kfree(promoted);
+			return err;
+		}
+	}
+	/* The block's disk location, via the $INDEX_ALLOCATION runs. */
+	err = attr_coords(u->vol, icx->ia_ni,
+			  block_vcn * (u64)block_size,
+			  &vcn, &cluster_off, &page_lcn);
+	if (err) {
+		ntfs_index_ctx_put(icx);
+		kfree(copy);
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
+	 * staged record has a target the replay can resolve. */
+	err = ntfs_log_writer_open_attr(u->vol->log_writer,
+					AT_INDEX_ALLOCATION,
+					dir_ni->mft_no,
+					le16_to_cpu(dir_mrec->sequence_number),
+					I30, 4, &attr_id);
+	ntfs_index_ctx_put(icx);
+	if (err) {
+		kfree(copy);
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	err = ntfs_log_writer_set_bytes_per_index(u->vol->log_writer,
+						  attr_id, block_size);
+	if (err) {
+		kfree(copy);
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
+						   vcn, cluster_off, page_lcn,
+						   0, entry_off,
+						   copy, len);
+	kfree(copy);
+	if (err)
+		goto out_promotion;
+	if (promoted) {
+		/* Round 110: the staged promotion (see above) — the
+		 * successor leaves its leaf, then re-appears as the
+		 * separator at the deleted entry's offset. */
+		err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
+							   leaf_target_vcn,
+							   leaf_cluster_off,
+							   leaf_page_lcn,
+							   0, leaf_off,
+							   leaf_entry,
+							   le16_to_cpu(leaf_entry->length));
+		if (err)
+			goto out_promotion;
+		err = ntfs_log_txn_add_index_allocation(u->t, attr_id,
+							vcn, cluster_off, page_lcn,
+							0, entry_off,
+							promoted,
+							le16_to_cpu(promoted->length));
+		if (err)
+			goto out_promotion;
+		record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn,
+				       block_size);
+	}
+	if (!err)
+		record_unlink_stamp_ib(u, dir_ni->mft_no, block_vcn,
+				       block_size);
+out_promotion:
+	kfree(leaf_entry);
+	kfree(promoted);
+	return err;
+}
+
 int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 				    struct ntfs_inode *dir_ni,
 				    const struct file_name_attr *fn,
@@ -7714,6 +7955,16 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 		return -ENOENT;
 	err = find_index_entry_by_key(dir_mrec, fn, fn_len, &attr_off,
 				      &entry_off, &len, &e);
+	if (err == -ENOENT) {
+		/* Round 109: the entry is not in the root — it lives
+		 * in an $INDEX_ALLOCATION block. Stage the delete
+		 * against that block. Any failure here aborts the
+		 * transaction and the unlink proceeds unjournaled,
+		 * as before. */
+		err = stage_unlink_index_allocation(u, dir_ni, dir_mrec,
+						    fn, fn_len);
+		goto out;
+	}
 	if (err)
 		goto out;
 	copy = kmalloc(len, GFP_NOFS);

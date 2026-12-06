@@ -484,6 +484,30 @@ int ntfs_log_txn_delete_index_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				   uint64_t page_lcn, uint16_t record_off,
 				   uint16_t attr_off, const void *entry,
 				   uint32_t entry_len);
+/*
+ * DeleteIndexEntryAllocation (round 109): the mirror of
+ * DeleteIndexEntryRoot for an entry that lives in an $INDEX_ALLOCATION
+ * block at @target_vcn in the $INDEX_ALLOCATION attribute @mft_attr.
+ * The redo removes the entry at @attr_off (empty payload: the replay
+ * reads the entry's length from the block); the undo is
+ * AddIndexEntryAllocation with the entry bytes in @entry, re-inserted
+ * at the same offset. @record_off is the block's offset in the read
+ * buffer (0: the block starts the buffer), as for
+ * AddIndexEntryAllocation. The caller must stamp the block's IB_LSN
+ * at commit: the redo is offset-based, so a post-commit flush + crash
+ * would otherwise re-apply it onto the flushed block and excise
+ * whatever entry now sits at that offset (the same reason the create
+ * path stamps AddIndexEntryAllocation blocks).
+ */
+int ntfs_log_txn_delete_index_allocation(ntfs_log_txn_t *t,
+					 uint32_t mft_attr,
+					 uint64_t target_vcn,
+					 uint16_t cluster_off,
+					 uint64_t page_lcn,
+					 uint16_t record_off,
+					 uint16_t attr_off,
+					 const void *entry,
+					 uint32_t entry_len);
 int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				 uint64_t target_vcn, uint16_t cluster_off,
 				 uint64_t page_lcn, uint16_t record_off,

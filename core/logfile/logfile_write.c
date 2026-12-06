@@ -1911,6 +1911,32 @@ int ntfs_log_txn_delete_index_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 		       (uint16_t)entry_len);
 }
 
+/*
+ * DeleteIndexEntryAllocation: the mirror of delete_index_root for an
+ * entry in an $INDEX_ALLOCATION block (round 109, the unlink-IA gap):
+ * the redo deletes the entry at @attr_off in the block at @target_vcn
+ * (empty redo payload — the replay reads the entry's length from the
+ * block), the undo re-adds the entry bytes at the same offset.
+ */
+int ntfs_log_txn_delete_index_allocation(ntfs_log_txn_t *t,
+					 uint32_t mft_attr,
+					 uint64_t target_vcn,
+					 uint16_t cluster_off,
+					 uint64_t page_lcn,
+					 uint16_t record_off,
+					 uint16_t attr_off,
+					 const void *entry,
+					 uint32_t entry_len)
+{
+	if (!entry || !entry_len || entry_len > 0xffff)
+		return -EINVAL;
+	return txn_add(t, LOP_DeleteIndexEntryAllocation,
+		       LOP_AddIndexEntryAllocation,
+		       mft_attr, 1, record_off, attr_off, cluster_off,
+		       target_vcn, &page_lcn, NULL, 0, entry,
+		       (uint16_t)entry_len);
+}
+
 int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				 uint64_t target_vcn, uint16_t cluster_off,
 				 uint64_t page_lcn, uint16_t record_off,

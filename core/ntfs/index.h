@@ -104,6 +104,10 @@ struct ntfs_inode *ntfs_ia_open(struct ntfs_index_context *icx, struct ntfs_inod
 struct index_entry *ntfs_index_walk_down(struct index_entry *ie, struct ntfs_index_context *ictx);
 struct index_entry *ntfs_index_next(struct index_entry *ie, struct ntfs_index_context *ictx);
 int ntfs_index_rm(struct ntfs_index_context *icx);
+int ntfs_index_separator_successor(struct ntfs_index_context *icx,
+				   s64 *leaf_vcn, u16 *leaf_off,
+				   struct index_entry **leaf_entry,
+				   struct index_entry **promoted);
 void ntfs_index_ctx_reinit(struct ntfs_index_context *icx);
 int ntfs_ie_add(struct ntfs_index_context *icx, struct index_entry *ie);
 int ntfs_icx_ib_sync_write(struct ntfs_index_context *icx);
