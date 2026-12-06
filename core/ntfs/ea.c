@@ -529,6 +529,50 @@ int ntfs_ea_remove_lxmod_vfs(struct inode *vi)
 }
 
 /*
+ * Test hook: strip all the WSL $LX* EAs from a file, tearing the
+ * $EA / $EA_INFORMATION pair down entirely when the last entry
+ * goes (upstream 41e1cf4ec10d). The VFS handler gates $LX* names
+ * for every caller through it (ntfs_is_reserved_lxattr), so the
+ * tests cannot remove them through it; this calls the same
+ * ntfs_set_ea() removal the handler uses, under the same
+ * mrec_lock, and deliberately bypasses the handler's reserved-name
+ * gate and its journal transaction (the test unmounts cleanly
+ * afterwards, which flushes the dirty record). A file with no pair
+ * is the state Windows leaves for files without EAs, and it is
+ * what the G61 first-extension test needs: an EA set on it
+ * CREATES the pair via ntfs_attr_add. Returns 0 or the first
+ * non-ENODATA errno (-ENODATA per entry is ignored: an entry may
+ * not exist).
+ */
+int ntfs_ea_strip_wsl_vfs(struct inode *vi)
+{
+	static const char *const names[] = {
+		"$LXUID", "$LXGID", "$LXMOD", "$LXDEV",
+	};
+	size_t i;
+	int err = 0;
+
+	mutex_lock(&NTFS_I(vi)->mrec_lock);
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		int r;
+
+		/* A removal on a pair-less file would CREATE the
+		 * entry (ntfs_set_ea falls into create_ea_info ->
+		 * alloc_new_ea when no pair exists, and adds a
+		 * zero-length entry for the name instead of failing
+		 * -ENODATA) — so stop once the pair is gone. */
+		if (!ntfs_ea_pair_exists_vfs(vi))
+			break;
+		r = ntfs_set_ea(vi, names[i], strlen(names[i]), NULL, 0,
+				XATTR_REPLACE, NULL);
+		if (r && r != -ENODATA && !err)
+			err = r;
+	}
+	mutex_unlock(&NTFS_I(vi)->mrec_lock);
+	return err;
+}
+
+/*
  * Check for the presence of an EA "$LXDEV" (used by WSL)
  * and return its value as a device address
  */

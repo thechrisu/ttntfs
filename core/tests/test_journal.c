@@ -2519,6 +2519,20 @@ static int ea_get(ntfs_inode_t *f, const char *name, void *buf, size_t size)
 	return h->get(h, NULL, (struct inode *)f, name, buf, size);
 }
 
+/* Round 115, G61: the $EA test hook in core/ntfs/ea.c (the same
+ * local-declaration pattern as test_links.c for
+ * ntfs_ea_remove_lxmod_vfs). ntfs_ea_strip_wsl_vfs removes the
+ * $LX* entries the driver writes at create, leaving a file with
+ * no $EA pair — the state Windows leaves for files without EAs,
+ * and the only way to build one in a test, since the handler
+ * rejects $LX* names for unprivileged callers. It breaks out
+ * once the pair is gone, so it never creates a zero-length entry
+ * (the removal-on-a-pair-less-file shape, filed for triage).
+ * ntfs_ea_pair_exists_vfs reports the pair's presence (bit 1 =
+ * $EA, bit 2 = $EA_INFORMATION). */
+int ntfs_ea_strip_wsl_vfs(struct inode *vi);
+int ntfs_ea_pair_exists_vfs(struct inode *vi);
+
 /* Mount @path, read the EA @name off @file (@parent NULL and @file
  * NULL means the root directory itself; @parent NULL and @file set
  * means a file in the root) into @buf (@bufsz bytes, @len_out the
@@ -9310,6 +9324,10 @@ struct xattr_ext_seen {
 	/* Current (in-progress) transaction. */
 	int cur_init, cur_del, cur_list_create, cur_ads_ext_create;
 	int cur_upd_nonres, cur_setbits;
+	/* Round 115, G61: the base record's Deallocate in a
+	 * whole-record replacement (G40a) — the EA extension
+	 * stages Deallocate+Initialize for the base, not Deletes. */
+	int cur_dealloc;
 	/* Round 111, G58: the listed-file xattr/EA shapes. upd_res
 	 * counts every UpdateResidentValue; ads_create counts a
 	 * CreateAttribute whose redo payload is a $DATA attribute
@@ -9331,6 +9349,7 @@ struct xattr_ext_seen {
 	/* Last committed transaction (snapshot at Commit). */
 	int last_init, last_del, last_list_create, last_ads_ext_create;
 	int last_upd_nonres, last_setbits;
+	int last_dealloc;
 	int last_upd_res, last_ads_create, last_upd_fnroot, last_ads_del;
 	int last_ea_create;
 	int last_upd_fnalloc;
@@ -9346,6 +9365,7 @@ struct xattr_ext_seen {
 	 * transaction, not the extension one. */
 	int prev_init, prev_del, prev_list_create, prev_ads_ext_create;
 	int prev_upd_nonres, prev_setbits;
+	int prev_dealloc;
 	int prev_upd_res, prev_ads_create, prev_upd_fnroot, prev_ads_del;
 	int prev_ea_create;
 	int prev_upd_fnalloc;
@@ -9370,6 +9390,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->prev_ads_ext_create = s->last_ads_ext_create;
 		s->prev_upd_nonres = s->last_upd_nonres;
 		s->prev_setbits = s->last_setbits;
+		s->prev_dealloc = s->last_dealloc;
 		s->prev_upd_res = s->last_upd_res;
 		s->prev_ads_create = s->last_ads_create;
 		s->prev_upd_fnroot = s->last_upd_fnroot;
@@ -9389,6 +9410,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->last_ads_ext_create = s->cur_ads_ext_create;
 		s->last_upd_nonres = s->cur_upd_nonres;
 		s->last_setbits = s->cur_setbits;
+		s->last_dealloc = s->cur_dealloc;
 		s->last_upd_res = s->cur_upd_res;
 		s->last_ads_create = s->cur_ads_create;
 		s->last_upd_fnroot = s->cur_upd_fnroot;
@@ -9405,12 +9427,22 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->cur_init = s->cur_del = s->cur_list_create = 0;
 		s->cur_ads_ext_create = s->cur_upd_nonres = 0;
 		s->cur_setbits = 0;
+		s->cur_dealloc = 0;
 		s->cur_upd_res = s->cur_ads_create = 0;
 		s->cur_upd_fnroot = s->cur_ads_del = 0;
 		s->cur_ea_create = 0;
 		s->cur_upd_fnalloc = 0;
 		s->cur_init_vcn = 0;
 		s->cur_init_coff = 0;
+		return 0;
+	}
+	if (r->redo_op == LOP_DeallocateFileRecordSegment) {
+		/* Round 115, G61: the base record's Deallocate in
+		 * a whole-record replacement (G40a) — the base
+		 * Deallocate + Initialize pair, no Deletes. */
+		if (r->target_vcn == s->base_vcn &&
+		    r->cluster_off == s->base_coff)
+			s->cur_dealloc++;
 		return 0;
 	}
 	if (r->redo_op == LOP_InitializeFileRecordSegment) {
@@ -9728,6 +9760,242 @@ static void test_xattr_mft_extension_journaled(void)
 	unlink(live);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* ---- 15a3. EA $MFT EXTENSION (round 115, G61) ---- */
+
+/*
+ * Round 115 (sweep G61): an $MFT extension triggered by the $EA
+ * handler — the $EA pair CREATE on a file whose base record is
+ * already full — is journaled by the EA class. Before the fix the
+ * extension transaction aborted (the finish refused any list at
+ * stage without had_list) and the extension reached disk only in
+ * memory, unjournaled: a crash in that window lost the EA
+ * (user.e0, -ENODATA after replay) while ntfsck stayed silent —
+ * the same silent-data-loss shape as round 107, in the EA
+ * handler's own transaction.
+ *
+ * The fixture (measured by the round-115 probe): a fresh file's
+ * $LX* entries are stripped (the test hook), leaving no $EA
+ * pair; $MFT is pre-grown past the extent record (create +
+ * delete a dummy file — $MFT never shrinks, so the EA op then
+ * allocates the extent without growing $MFT, which the class
+ * does not stage and must abort D7 on instead); 11 named ADS
+ * xattrs of 16 bytes fill the base record (used 984, free 40,
+ * no list); then the $EA pair create (user.e0, 16 bytes) forces
+ * the extension: $FILE_NAME/$SD/unnamed-$DATA/a0-a5+a10 move to
+ * the extent, $SI/a6-a9/$EA_INFORMATION stay in the base, and
+ * the $EA pair splits ($EA_INFORMATION in the base, $EA in the
+ * extent).
+ *
+ * The walk pins the extension transaction (the last committed
+ * one — the test stops there) by counts: two Initializes (the
+ * extent, then the base), one Deallocate (the base, G40a
+ * whole-record replacement — no Deletes, no list CreateAttr,
+ * the pair rides the Initializes), one list-value update, two
+ * SetBits ($MFT:$BITMAP for the new record, volume $Bitmap for
+ * the list's cluster), one $SI update, one $FILE_NAME update.
+ * The live EA state is pinned via record bytes and post-replay
+ * survival via a fresh mount (ea_after_mount), not a same-mount
+ * ea_get: the live ea_get fails -EIO after the pair moves — the
+ * cached $EA attribute inode is stale (filed for triage).
+ */
+static void test_ea_mft_extension_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, ext_mft = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i, k;
+	static const char aval[16] = "AAAAAAAAAAAAAAAA";
+
+	printf("test_ea_mft_extension_journaled\n");
+	scratch_path(live, sizeof(live), "eaextlive");
+	scratch_path(snap, sizeof(snap), "eaextsnap");
+	scratch_path(snap1, sizeof(snap1), "eaextsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_ea_mft_extension_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	CHECK(ino > 16);
+	/* Strip the WSL $LX* entries: the file must have no $EA
+	 * pair. Growing $EA alone never forces an extension (it
+	 * converts to non-resident first) — the extension-forcing
+	 * EA op is the pair CREATE via ntfs_attr_add on a full
+	 * record. */
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	/* Pre-grow $MFT past the extent record (see the header):
+	 * create + delete a dummy file, then sync so the grown
+	 * $MFT is on disk in the crash snapshot. */
+	err = ntfs_create(d, "grow.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(g);
+	g = NULL;
+	err = ntfs_unlink(d, "grow.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	/* Fill the base record with 11 named ADS xattrs of 16
+	 * bytes (measured: used 984, free 40, no list — the pair
+	 * create's ~88 bytes cannot fit). */
+	for (i = 0; i < 11; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (err)
+		goto out;
+	/* The pair create forces the extension. */
+	err = ea_set(f, "user.e0", aval, sizeof(aval));
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: user.e0
+	 * reads back via a fresh mount (the live ea_get is
+	 * unreliable here — the stale attr-inode finding). */
+	CHECK_EQ(ea_after_mount(live, "sub", "f.txt", "user.e0",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the extension
+	 * one (the test stops there). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 2);
+	ext_mft = (s.last_init_vcn * s.cluster_size +
+		   s.last_init_coff * 512) / s.mft_record_size;
+	CHECK(ext_mft > 16);
+	CHECK(ext_mft != ino);
+	/* G40a whole-record replacement of the base: one
+	 * Deallocate + the second Initialize; no Deletes, no list
+	 * CreateAttribute, and no pair CreateAttributes — both
+	 * halves ride the Initializes. */
+	CHECK_EQ(s.last_dealloc, 1);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+	/* The list's non-resident value update. */
+	CHECK_EQ(s.last_upd_nonres, 1);
+	/* The extension transaction's two SetBits: the $MFT:$BITMAP
+	 * bit for the new record, and the volume-$Bitmap bit for
+	 * the list's cluster. */
+	CHECK_EQ(s.last_setbits, 2);
+	{
+		int ext_bit = 0, vol_bits = 0;
+		uint32_t vol_bit = 0;
+		uint16_t vol_attr = 0, ext_attr = 0;
+
+		for (k = 0; k < s.last_setbits && k < 4; k++) {
+			if (s.last_setbits_bit[k] == (uint32_t)ext_mft) {
+				ext_bit++;
+				ext_attr = s.last_setbits_attr[k];
+			} else {
+				vol_bits++;
+				vol_bit = s.last_setbits_bit[k];
+				vol_attr = s.last_setbits_attr[k];
+			}
+		}
+		CHECK_EQ(ext_bit, 1);
+		CHECK_EQ(vol_bits, 1);
+		CHECK(vol_bit != (uint32_t)ext_mft);
+		CHECK(vol_attr != ext_attr);
+	}
+	/* The $SI update and the parent $FILE_NAME update. */
+	CHECK_EQ(s.last_upd_res, 1);
+	CHECK_EQ(s.last_upd_fnroot, 1);
+
+	/* Replay the crash snapshot: user.e0 survives (it lives
+	 * only in the new record — this proves the list + extent
+	 * contents survived), as does user.a0. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(ea_after_mount(snap1, "sub", "f.txt", "user.e0",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(memcmp(buf, aval, 16), 0);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	unlink(live);
 }
 
 /* ---- 15a2. G58: xattr on a file that ALREADY has an $ATTRIBUTE_LIST ---- */
@@ -18783,6 +19051,7 @@ int main(void)
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
+	test_ea_mft_extension_journaled();
 	test_xattr_listed_file_journaled();
 	test_xattr_listed_remove_journaled();
 	test_ea_listed_file_journaled();
