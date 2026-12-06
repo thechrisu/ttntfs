@@ -6630,6 +6630,330 @@ out:
 	unlink(scratch);
 }
 
+/* ---- G44: direct ADS read/write under the base record lock ----------- */
+/*
+ * test_direct_ads_race: G44 (round 108, docs/G44-DIRECT-ADS-LOCK-DESIGN.md).
+ * resident_read()/resident_write() took the attribute inode's own
+ * mrec_lock for a named $DATA stream, a distinct mutex the link/unlink
+ * writers never take — so a direct ADS read/write raced the same
+ * record memmove the D16 folio fix closes. The test forces the
+ * interleaving with the ntfs_test_lock_hook rendezvous (same machinery
+ * as test_resident_iomap_race): the reader thread reads a 384-byte
+ * resident named stream ("user.stream", created by the public
+ * ntfs_setxattr, which stores xattrs as named $DATA) through
+ * ntfs_getxattr and pauses at the
+ * "resident_read_direct" hook — after the lookup, immediately before
+ * the memcpy — while the unlink thread unlinks the file's second name,
+ * which removes one $FILE_NAME attribute and memmoves the $DATA value
+ * down by that record. Without the fix the memcpy reads shifted bytes
+ * (first byte 96, want 0); with the fix the unlink blocks on the base
+ * record's lock until the copy finishes, so the bytes are exact and
+ * the unlinker is provably still blocked when the reader proceeds.
+ * The write phase mirrors it: the writer thread replaces the stream
+ * with a distinct pattern through ntfs_setxattr and pauses at the
+ * "resident_write_direct" hook, while a second unlink runs; without
+ * the fix the write lands at the pre-move offset and the read-back is
+ * a mix of the old and new patterns. The stream is 384 bytes on
+ * purpose (same record-size reasoning as test_resident_iomap_race:
+ * the base record stays under 1024 bytes with both $FILE_NAMEs in
+ * it). A 15 s join watchdog _exits(1) on a deadlock, as in round 77.
+ */
+#define ADS_HOOK_WAIT_S 3
+#define ADS_JOIN_WAIT_S 15
+#define ADS_LEN 384
+#define ADS_NAME "user.stream"
+
+static pthread_mutex_t ads_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ads_cv = PTHREAD_COND_INITIALIZER;
+static int ads_hook_in;		/* hook-pauser reached the hook */
+static int ads_hook_done;		/* hook-pauser thread finished */
+static int ads_unlink_started;		/* unlink thread entered */
+static int ads_unlink_done;		/* unlink thread finished */
+static int ads_unlink_rc;
+static int ads_unlink_blocked;		/* unlinker still blocked at proceed */
+static int ads_hook_no_unlink;		/* unlinker never started in time */
+
+static void ads_wait_for(int *flag)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ADS_HOOK_WAIT_S;
+	while (!*flag) {
+		if (pthread_cond_timedwait(&ads_cv, &ads_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+}
+
+static void ads_hook(const char *site)
+{
+	if (strcmp(site, "resident_read_direct") != 0 &&
+	    strcmp(site, "resident_write_direct") != 0)
+		return;
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_in = 1;
+	pthread_cond_broadcast(&ads_cv);
+	ads_wait_for(&ads_unlink_started);
+	if (!ads_unlink_started) {
+		ads_hook_no_unlink = 1;
+		pthread_mutex_unlock(&ads_mu);
+		return;
+	}
+	ads_wait_for(&ads_unlink_done);
+	ads_unlink_blocked = !ads_unlink_done;
+	pthread_mutex_unlock(&ads_mu);
+}
+
+struct ads_arg {
+	ntfs_inode_t *root;
+	ntfs_inode_t *f;
+	u8 *out;
+	const u8 *wpat;
+	int rc;
+	const char *unlink_name;
+};
+
+static void *ads_read_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	size_t len = 0;
+	int n;
+
+	n = ntfs_getxattr(a->f, ADS_NAME, a->out, ADS_LEN, &len);
+	a->rc = (n == 0 && len == ADS_LEN) ? 0 : (n ? n : -EIO);
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_done = 1;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+/* The ADS name as UTF-16, built the way c13_quota_o_name is. */
+static __le16 ads_uname[] = {
+	cpu_to_le16('u'), cpu_to_le16('s'), cpu_to_le16('e'),
+	cpu_to_le16('r'), cpu_to_le16('.'), cpu_to_le16('s'),
+	cpu_to_le16('t'), cpu_to_le16('r'), cpu_to_le16('e'),
+	cpu_to_le16('a'), cpu_to_le16('m'), 0
+};
+
+static void *ads_write_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	struct inode *ads_vi;
+	ssize_t n;
+
+	/* Direct ntfs_write on the ADS inode (opened via ntfs_attr_iget,
+	 * which layout.h/inode.h already declare for this file).
+	 * Unlike ntfs_setxattr it begins no journal transaction (the
+	 * cwrite begin in do_write is compressed-only), so the unlinker
+	 * is not serialized behind the writer's transaction and the race
+	 * is exposed: on the unfixed tree resident_write takes the ADS's
+	 * own mrec_lock, which the unlinker never takes, so the unlink
+	 * completes mid-write and the memcpy lands at the stale offset. */
+	ads_vi = ntfs_attr_iget((struct inode *)a->f, AT_DATA, ads_uname,
+				(u32)(sizeof(ads_uname) /
+				      sizeof(ads_uname[0]) - 1));
+	if (IS_ERR(ads_vi)) {
+		a->rc = -ENOENT;
+		goto done;
+	}
+	n = ntfs_write((ntfs_inode_t *)ads_vi, a->wpat, ADS_LEN, 0);
+	a->rc = (n == (ssize_t)ADS_LEN) ? 0 : (int)n;
+	iput(ads_vi);
+done:
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_done = 1;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+static void *ads_unlink_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	int rc;
+
+	pthread_mutex_lock(&ads_mu);
+	ads_unlink_started = 1;
+	pthread_cond_broadcast(&ads_cv);
+	ads_wait_for(&ads_hook_in);
+	pthread_mutex_unlock(&ads_mu);
+	rc = ntfs_unlink(a->root, a->unlink_name);
+	pthread_mutex_lock(&ads_mu);
+	ads_unlink_done = 1;
+	ads_unlink_rc = rc;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+static void ads_join_both(pthread_t th_h, pthread_t th_u, const char *phase)
+{
+	struct timespec ts;
+	bool done = false;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ADS_JOIN_WAIT_S;
+	pthread_mutex_lock(&ads_mu);
+	while (!(ads_hook_done && ads_unlink_done)) {
+		if (pthread_cond_timedwait(&ads_cv, &ads_mu, &ts) ==
+		    ETIMEDOUT)
+			break;
+	}
+	done = ads_hook_done && ads_unlink_done;
+	pthread_mutex_unlock(&ads_mu);
+	ntfs_test_lock_hook = NULL;
+	if (!done) {
+		fprintf(stderr,
+			"FAIL test_direct_ads_race (%s): deadlock — hook done=%d unlink done=%d\n",
+			phase, ads_hook_done, ads_unlink_done);
+		checks++;
+		failures++;
+		fprintf(stderr, "%d checks, %d failures\n", checks, failures);
+		fflush(stderr);
+		_exit(1);
+	}
+	pthread_join(th_h, NULL);
+	pthread_join(th_u, NULL);
+}
+
+static void ads_reset(void)
+{
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_in = ads_hook_done = 0;
+	ads_unlink_started = ads_unlink_done = 0;
+	ads_unlink_rc = 0;
+	ads_unlink_blocked = 0;
+	ads_hook_no_unlink = 0;
+	pthread_mutex_unlock(&ads_mu);
+}
+
+static void test_direct_ads_race(void)
+{
+	struct vol v;
+	ntfs_inode_t *f = NULL;
+	static u8 pattern_a[ADS_LEN];
+	static u8 pattern_b[ADS_LEN];
+	u8 out[ADS_LEN];
+	struct ads_arg a;
+	pthread_t th_h = 0, th_u = 0;
+	int rc, i, first_diff = -1;
+
+	printf("test_direct_ads_race\n");
+	for (i = 0; i < ADS_LEN; i++) {
+		pattern_a[i] = (u8)i;
+		pattern_b[i] = (u8)(255 - i);
+	}
+	if (copy_fixture("ads-race") != 0) {
+		fprintf(stderr, "SKIP test_direct_ads_race: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_direct_ads_race: mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "v", 0100644, &f) == 0);
+	if (!f)
+		goto out;
+	CHECK(ntfs_setxattr(f, ADS_NAME, pattern_a, ADS_LEN, 0) == 0);
+	/* Sanity: the stream reads back exact before the race. */
+	memset(out, 0, sizeof(out));
+	{
+		size_t len = 0;
+
+		CHECK(ntfs_getxattr(f, ADS_NAME, out, ADS_LEN, &len) == 0);
+		CHECK(len == ADS_LEN);
+	}
+	CHECK_MSG(memcmp(out, pattern_a, ADS_LEN) == 0,
+		  "ads: setup read-back is not the written pattern");
+	CHECK(ntfs_link(f, v.root, "v2") == 0);
+
+	/* ---- read phase: ntfs_getxattr vs unlink("v2") ---- */
+	ads_reset();
+	memset(out, 0, sizeof(out));
+	a = (struct ads_arg){ v.root, f, out, NULL, -1, "v2" };
+	ntfs_test_lock_hook = ads_hook;
+	rc = pthread_create(&th_h, NULL, ads_read_thread, &a);
+	CHECK_MSG(rc == 0, "ads: pthread_create reader: %d", rc);
+	rc = pthread_create(&th_u, NULL, ads_unlink_thread, &a);
+	CHECK_MSG(rc == 0, "ads: pthread_create unlinker: %d", rc);
+	if (!th_h || !th_u) {
+		ntfs_test_lock_hook = NULL;
+		goto out_put;
+	}
+	ads_join_both(th_h, th_u, "read");
+	CHECK_MSG(ads_hook_in,
+		  "ads: hook never fired — read did not reach resident_read");
+	CHECK_MSG(!ads_hook_no_unlink,
+		  "ads: unlinker never started — race not exercised");
+	CHECK_MSG(a.rc == 0, "ads: reader returned %d", a.rc);
+	CHECK_MSG(ads_unlink_rc == 0, "ads: unlink returned %d",
+		  ads_unlink_rc);
+	CHECK_MSG(ads_unlink_blocked,
+		  "ads: unlink completed before the copy — reader not serialized");
+	for (i = 0; i < ADS_LEN; i++) {
+		if (out[i] != pattern_a[i]) {
+			first_diff = i;
+			break;
+		}
+	}
+	CHECK_MSG(first_diff < 0,
+		  "ads: torn read — out[%d] = %u, want %u",
+		  first_diff, out[first_diff], pattern_a[first_diff]);
+
+	/* ---- write phase: ntfs_setxattr vs unlink("v3") ---- */
+	CHECK(ntfs_link(f, v.root, "v3") == 0);
+	ads_reset();
+	th_h = th_u = 0;
+	a = (struct ads_arg){ v.root, f, out, pattern_b, -1, "v3" };
+	ntfs_test_lock_hook = ads_hook;
+	rc = pthread_create(&th_h, NULL, ads_write_thread, &a);
+	CHECK_MSG(rc == 0, "ads: pthread_create writer: %d", rc);
+	rc = pthread_create(&th_u, NULL, ads_unlink_thread, &a);
+	CHECK_MSG(rc == 0, "ads: pthread_create unlinker: %d", rc);
+	if (!th_h || !th_u) {
+		ntfs_test_lock_hook = NULL;
+		goto out_put;
+	}
+	ads_join_both(th_h, th_u, "write");
+	CHECK_MSG(ads_hook_in,
+		  "ads: hook never fired — write did not reach resident_write");
+	CHECK_MSG(!ads_hook_no_unlink,
+		  "ads: unlinker never started — race not exercised");
+	CHECK_MSG(a.rc == 0, "ads: writer returned %d", a.rc);
+	CHECK_MSG(ads_unlink_rc == 0, "ads: unlink returned %d",
+		  ads_unlink_rc);
+	CHECK_MSG(ads_unlink_blocked,
+		  "ads: unlink completed before the copy — writer not serialized");
+	/* Read the stream back: it must be exactly pattern B. */
+	memset(out, 0, sizeof(out));
+	{
+		size_t len = 0;
+
+		CHECK(ntfs_getxattr(f, ADS_NAME, out, ADS_LEN, &len) == 0);
+		CHECK(len == ADS_LEN);
+	}
+	first_diff = -1;
+	for (i = 0; i < ADS_LEN; i++) {
+		if (out[i] != pattern_b[i]) {
+			first_diff = i;
+			break;
+		}
+	}
+	CHECK_MSG(first_diff < 0,
+		  "ads: torn write — out[%d] = %u, want %u",
+		  first_diff, out[first_diff], pattern_b[first_diff]);
+out_put:
+	if (f)
+		ntfs_inode_put(f);
+out:
+	vol_down(&v);
+	fsck_clean("ads-race");
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -6674,6 +6998,7 @@ int main(void)
 	test_quota_o_g39_stale_ia_open();
 	test_rename_abba();
 	test_resident_iomap_race();
+	test_direct_ads_race();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

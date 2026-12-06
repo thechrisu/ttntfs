@@ -1070,7 +1070,16 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	/*
+	 * G44 (round 108, docs/G44-DIRECT-ADS-LOCK-DESIGN.md): the
+	 * lock is the BASE record's. For a named $DATA stream ni is
+	 * an attribute inode whose own mrec_lock is a distinct mutex
+	 * the link/unlink writers never take, so a direct ADS read
+	 * raced the same memmove the D16 folio fix closes. Blocking:
+	 * the callers hold only i_rwsem (do_read/do_write), so no
+	 * mrec_lock is held at the call.
+	 */
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -1093,12 +1102,18 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 		goto put;
 	}
 	ret = min_t(size_t, count, attr_len - pos);
+	/* G44 test hook (see vfs.h): the test rendezvous here,
+	 * after the lookup, with attr_len computed and before the
+	 * copy — a writer's unlink memmove must not interleave
+	 * with the memcpy. Mirrors the D16 "resident_read" hook. */
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("resident_read_direct");
 	memcpy(buf, (u8 *)ctx->attr +
 	       le16_to_cpu(ctx->attr->data.resident.value_offset) + pos, ret);
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	return ret;
 }
 
@@ -1625,7 +1640,8 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	/* G44 (round 108): same base-record lock as resident_read. */
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -1647,6 +1663,11 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 		ret = -EIO;
 		goto put;
 	}
+	/* G44 test hook (see vfs.h): the test rendezvous here,
+	 * after the lookup and before the copy — a writer's unlink
+	 * memmove must not interleave with the memcpy. */
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("resident_write_direct");
 	memcpy((u8 *)ctx->attr + le16_to_cpu(ctx->attr->data.resident.value_offset) + pos,
 	       buf, count);
 	mark_mft_record_dirty(ctx->ntfs_ino);
@@ -1654,7 +1675,7 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	/* The cached view of the value (folio 0) is stale now. */
 	if (ret > 0)
 		invalidate_inode_pages2_range(vi->i_mapping, 0, 0);

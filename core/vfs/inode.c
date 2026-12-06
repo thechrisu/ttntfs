@@ -3930,24 +3930,57 @@ s64 ntfs_inode_attr_pread(struct inode *vi, s64 pos, s64 count, u8 *buf)
 	if (!count)
 		return 0;
 
-	mutex_lock(&ni->mrec_lock);
+	/*
+	 * G44 (round 108, docs/G44-DIRECT-ADS-LOCK-DESIGN.md): the
+	 * residency peek is lock-free. The non-resident path reads
+	 * through the page cache, serialized by folio locks (D16),
+	 * so it takes no mrec_lock at all — taking one here
+	 * deadlocked against readdir (dir lock held) and the
+	 * journal snapshot paths, both of which pread a
+	 * non-resident $INDEX_ALLOCATION. The resident branch
+	 * takes the lock below and re-clamps i_size under it.
+	 */
 	isize = i_size_read(vi);
-	if (pos > isize) {
-		mutex_unlock(&ni->mrec_lock);
+	if (pos > isize)
 		return -EINVAL;
-	}
 	if (pos + count > isize)
 		count = isize - pos;
 
 	if (!NInoNonResident(ni)) {
+		struct ntfs_inode *base_ni, *lock_ni;
 		struct ntfs_attr_search_ctx *ctx;
 		u8 *attr;
 
-		ctx = ntfs_attr_get_search_ctx(ni->ext.base_ntfs_ino, NULL);
+		/*
+	 * G44: for a named $DATA stream the lock is the base
+	 * record's — the attribute inode's own mrec_lock is a
+	 * distinct mutex the link/unlink writers never take.
+	 * Blocking: the caller audit (design doc §3) shows no
+	 * path holds the base lock across a $DATA pread. Metadata
+	 * attributes keep the attribute inode's own lock: their
+	 * callers (EA handler, $BITMAP, $OBJECT_ID) hold the base
+	 * record's lock across the read, so retargeting them
+	 * needs the _locked variants — filed as a follow-up,
+	 * not folded in here.
+	 */
+		base_ni = ni->ext.base_ntfs_ino;
+		lock_ni = (ni->type == AT_DATA) ? base_ni : ni;
+		mutex_lock(&lock_ni->mrec_lock);
+		/* Re-clamp under the lock: a concurrent truncate may
+	 * have shrunk the attribute since the lock-free peek. */
+		isize = i_size_read(vi);
+		if (pos > isize) {
+			mutex_unlock(&lock_ni->mrec_lock);
+			return -EINVAL;
+		}
+		if (pos + count > isize)
+			count = isize - pos;
+
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
 		if (!ctx) {
 			ntfs_error(vi->i_sb, "Failed to get attr search ctx");
 			err = -ENOMEM;
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&lock_ni->mrec_lock);
 			goto out;
 		}
 
@@ -3956,18 +3989,29 @@ s64 ntfs_inode_attr_pread(struct inode *vi, s64 pos, s64 count, u8 *buf)
 		if (err) {
 			ntfs_error(vi->i_sb, "Failed to look up attr %#x", ni->type);
 			ntfs_attr_put_search_ctx(ctx);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&lock_ni->mrec_lock);
 			goto out;
+		}
+
+		if (ctx->attr->non_resident) {
+			/*
+			 * Converted under us (the lock-free peek saw
+			 * the pre-conversion flag); fall through to
+			 * the folio loop instead of copying from a
+			 * non-resident header.
+			 */
+			ntfs_attr_put_search_ctx(ctx);
+			mutex_unlock(&lock_ni->mrec_lock);
+			goto folio_loop;
 		}
 
 		attr = (u8 *)ctx->attr + le16_to_cpu(ctx->attr->data.resident.value_offset);
 		memcpy(buf, (u8 *)attr + pos, count);
 		ntfs_attr_put_search_ctx(ctx);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&lock_ni->mrec_lock);
 		return count;
 	}
-	mutex_unlock(&ni->mrec_lock);
-
+folio_loop:
 	index = pos >> PAGE_SHIFT;
 	do {
 		/* Update @index and get the next folio. */
