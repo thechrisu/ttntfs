@@ -10864,6 +10864,261 @@ out:
 	unlink(snap2);
 }
 
+/* ---- 15a. CWRITE SPILL (round 116, G62) ---- */
+
+/*
+ * Round 116 (sweep G62): a compressed write that spills $DATA to a
+ * new extent record — the combined extension+growth shape. The
+ * fixture mirrors probe_r116a shape F on this exact image: two
+ * waves of 1-cluster fillers, every other one deleted, leave the
+ * free space as isolated singles; a compressed file then takes 8
+ * setup writes of one compression unit (64 KiB) of incompressible
+ * data (128 runs, pairs_len 392, record free 96, no list). One
+ * more 256 KiB write (4 units) at off 524288 grows the pairs by
+ * ~190 bytes past the free space, so the whole $DATA moves to a
+ * new extent record (vcn 0..191, pairs_len 584, data_size
+ * 786432). Before the fix the finish aborted (the $DATA was
+ * absent from the base, off != snap.attr_off) and the write
+ * proceeded unjournaled: the burst staged no UpdMapPairs /
+ * SetSizes, the replay redid 0 records, and the file reverted to
+ * its pre-write size (524288) with the tail lost. After the fix
+ * the spill is staged as whole-record replacement of the base
+ * (Deallocate+Initialize) + Initialize per new extent + the
+ * $MFT:$BITMAP SetBits + the parent's $FILE_NAME, and the tail
+ * survives crash+replay.
+ */
+/* Forward: defined with the compressed-write tests below. */
+static int cwrite_set_compressed(ntfs_inode_t *h);
+static void cwrite_fill_random(unsigned char *p, size_t n, unsigned seed);
+
+static void test_cwrite_spill_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, size = 0;
+	uint8_t *wbuf = NULL, *rbuf = NULL, *ebuf = NULL;
+	char name[32];
+	int err, i, j, nfill = 0;
+	int runs = 0, plen = 0;
+	uint64_t hvcn = 0, dsize = 0;
+	const uint32_t cs = 4096;
+	const uint64_t meas_off = 8ULL * 64 * 1024;
+	const uint64_t meas_len = 256 * 1024;
+	const uint64_t new_size = meas_off + meas_len;
+
+	printf("test_cwrite_spill_journaled\n");
+	scratch_path(live, sizeof(live), "cwspilllive");
+	scratch_path(snap, sizeof(snap), "cwspillsnap");
+	scratch_path(snap1, sizeof(snap1), "cwspillsnap1");
+	scratch_path(snap2, sizeof(snap2), "cwspillsnap2");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_cwrite_spill_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev)
+		return;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	wbuf = malloc(cs);
+	rbuf = malloc((size_t)meas_len);
+	ebuf = malloc((size_t)meas_len);
+	if (!wbuf || !rbuf || !ebuf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memset(wbuf, 'W', cs);
+
+	/* The target first, then the fragmentation fillers in the
+	 * root (the probe's order). */
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+
+	/* Phase 1: two-wave fragmentation. 1-cluster fillers until
+	 * ENOSPC, then delete every other one, leaving isolated
+	 * free singles. */
+	for (i = 0; i < 2; i++) {
+		int wfill = 0;
+
+		for (j = 0; j < 4000; j++) {
+			snprintf(name, sizeof(name), "g%d_%04d", i, j);
+			err = ntfs_create(root, name, 0100644, &fill);
+			if (err)
+				break;
+			if (ntfs_write(fill, wbuf, cs, 0) != (ssize_t)cs) {
+				ntfs_inode_put(fill);
+				fill = NULL;
+				ntfs_unlink(root, name);
+				err = 0;
+				break;
+			}
+			ntfs_inode_put(fill);
+			fill = NULL;
+			wfill++;
+		}
+		nfill += wfill;
+		for (j = 0; j < wfill; j += 2) {
+			snprintf(name, sizeof(name), "g%d_%04d", i, j);
+			err = ntfs_unlink(root, name);
+			if (err)
+				goto out;
+		}
+	}
+	CHECK(nfill > 2000);
+
+	/* Mark the file compressed. */
+	err = cwrite_set_compressed(f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+
+	/* Phase 2: setup writes, one compression unit (64 KiB) at a
+	 * time with incompressible data — 8 units, 512 KiB. The
+	 * measured write must be the op that splits the pairs, not
+	 * a setup write. */
+	{
+		uint8_t *ubuf = malloc(64 * 1024);
+
+		if (!ubuf) {
+			err = -ENOMEM;
+			goto out;
+		}
+		for (i = 0; i < 8; i++) {
+			cwrite_fill_random(ubuf, 64 * 1024,
+					   (unsigned)((uint64_t)i * 64 * 1024 + 1));
+			if (ntfs_write(f, ubuf, 64 * 1024,
+				       (uint64_t)i * 64 * 1024) != 64 * 1024) {
+				free(ubuf);
+				err = -EIO;
+				goto out;
+			}
+		}
+		free(ubuf);
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* On disk after the sync: 128 runs, dsize 524288, pairs
+	 * 392. This pins the fixture reproduced; if the layout ever
+	 * drifts the test fails here, loudly, instead of passing on
+	 * a non-spilling write. */
+	CHECK_EQ(read_data_pairs(live, ino, &runs, &hvcn, &dsize, &plen), 0);
+	CHECK_EQ(runs, 128);
+	CHECK_EQ(hvcn, 128u);
+	CHECK_EQ(dsize, 8ULL * 64 * 1024);
+	CHECK_EQ(plen, 392);
+
+	/* Phase 3: the measured write — 4 compression units
+	 * (256 KiB) of incompressible data in ONE ntfs_write call
+	 * (one cwrite transaction). Its 64 clusters land on
+	 * singles, growing the pairs past the free space in the
+	 * base record, so the whole $DATA moves to a new extent. */
+	cwrite_fill_random(rbuf, (size_t)meas_len, (unsigned)(meas_off + 1));
+	if (ntfs_write(f, rbuf, (size_t)meas_len, meas_off) != (ssize_t)meas_len) {
+		err = -EIO;
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The walk: the last committed transaction is the spill
+	 * one. Init=2 (one extent + the base replacement),
+	 * Dealloc=1 (the base), SetBits=65 (64 single-cluster
+	 * allocations + the $MFT:$BITMAP bit for the new record),
+	 * $FILE_NAME=1 (UpdateFileNameRoot — the entry lives in
+	 * the small sub directory), and no UpdMapPairs / SetSizes
+	 * / UpdNonres / UpdRes / Deletes / list Create / ADS
+	 * records — the spill rides whole-record replacement, not
+	 * the base-chunk pairs/sizes ops. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
+	CHECK_EQ(s.last_setbits, 65);
+	CHECK_EQ(s.last_upd_fnroot, 1);
+	CHECK_EQ(s.last_upd_fnalloc, 0);
+	CHECK_EQ(s.last_upd_nonres, 0);
+	CHECK_EQ(s.last_upd_res, 0);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+
+	/* Replay the crash snapshot: the file reads back whole at
+	 * the new size, the tail matching the bytes written. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(size_after_mount(snap1, "sub", "f.txt", &size), 0);
+	CHECK_EQ(size, new_size);
+	CHECK_EQ(content_after_mount(snap1, "sub", "f.txt", ebuf,
+				     (size_t)meas_len, meas_off), 0);
+	cwrite_fill_random(rbuf, (size_t)meas_len, (unsigned)(meas_off + 1));
+	CHECK(memcmp(ebuf, rbuf, (size_t)meas_len) == 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	free(wbuf);
+	free(rbuf);
+	free(ebuf);
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (fill)
+		ntfs_inode_put(fill);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	free(wbuf);
+	free(rbuf);
+	free(ebuf);
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
 /* ---- 15b. CHMOD (the live §2.2 ACL write path) stages $FILE_NAME ---- */
 
 /*
@@ -19057,6 +19312,7 @@ int main(void)
 	test_ea_listed_file_journaled();
 	test_setattr_listed_file_journaled();
 	test_truncate_spill_journaled();
+	test_cwrite_spill_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();
