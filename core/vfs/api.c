@@ -2383,9 +2383,10 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 * 36 bytes and the ADS as they stand before this call. A
 	 * begin failure is not a setxattr failure — the driver set
 	 * xattrs unjournaled for years — so warn and proceed
-	 * unjournaled with xt NULL. An attribute list, a symlink,
-	 * a special file or no writer also begins NULL and proceeds
-	 * unjournaled.
+	 * unjournaled with xt NULL. A symlink, a special file or
+	 * no writer begins NULL and proceeds unjournaled; a file
+	 * with an $ATTRIBUTE_LIST begins normally since round 111
+	 * (G58), and only a second extension in the op aborts.
 	 */
 	err = ntfs_journal_xattr_begin(vol, ni, uname, ulen, &xt);
 	if (err) {
@@ -2396,9 +2397,11 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	}
 	/* Round 107, G42: the extent count before the mutation, the
 	 * force-write trigger's begin side. Read under the inode
-	 * lock with the record stable; the begin already returned
-	 * NULL for a file with a list (G58), so a nonzero count at
-	 * finish means this op allocated an extent. */
+	 * lock with the record stable; a nonzero delta at finish
+	 * means this op allocated an extent (the count is a delta,
+	 * so pre-existing extents do not trip it — round 111, G58
+	 * journals listed files, and the begin no longer returns
+	 * NULL for them). */
 	extents_before = ntfs_count_extents(ni);
 
 	avi = ntfs_attr_iget(vi, AT_DATA, uname, ulen);

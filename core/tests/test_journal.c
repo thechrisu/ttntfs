@@ -9171,6 +9171,16 @@ struct xattr_ext_seen {
 	/* Current (in-progress) transaction. */
 	int cur_init, cur_del, cur_list_create, cur_ads_ext_create;
 	int cur_upd_nonres, cur_setbits;
+	/* Round 111, G58: the listed-file xattr/EA shapes. upd_res
+	 * counts every UpdateResidentValue; ads_create counts a
+	 * CreateAttribute whose redo payload is a $DATA attribute
+	 * targeting the base record; upd_fnroot counts
+	 * UpdateFileNameRoot; ads_del counts a DeleteAttribute whose
+	 * redo payload is a $DATA attribute targeting the base
+	 * record; ea_create counts a CreateAttribute whose redo
+	 * payload is $EA_INFORMATION/$EA targeting the base record. */
+	int cur_upd_res, cur_ads_create, cur_upd_fnroot, cur_ads_del;
+	int cur_ea_create;
 	uint64_t cur_init_vcn;
 	uint16_t cur_init_coff;
 	uint32_t cur_setbits_bit[4];
@@ -9178,6 +9188,8 @@ struct xattr_ext_seen {
 	/* Last committed transaction (snapshot at Commit). */
 	int last_init, last_del, last_list_create, last_ads_ext_create;
 	int last_upd_nonres, last_setbits;
+	int last_upd_res, last_ads_create, last_upd_fnroot, last_ads_del;
+	int last_ea_create;
 	uint64_t last_init_vcn;
 	uint16_t last_init_coff;
 	uint32_t last_setbits_bit[4];
@@ -9190,6 +9202,8 @@ struct xattr_ext_seen {
 	 * transaction, not the extension one. */
 	int prev_init, prev_del, prev_list_create, prev_ads_ext_create;
 	int prev_upd_nonres, prev_setbits;
+	int prev_upd_res, prev_ads_create, prev_upd_fnroot, prev_ads_del;
+	int prev_ea_create;
 	uint64_t prev_init_vcn;
 	uint16_t prev_init_coff;
 	uint32_t prev_setbits_bit[4];
@@ -9211,6 +9225,11 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->prev_ads_ext_create = s->last_ads_ext_create;
 		s->prev_upd_nonres = s->last_upd_nonres;
 		s->prev_setbits = s->last_setbits;
+		s->prev_upd_res = s->last_upd_res;
+		s->prev_ads_create = s->last_ads_create;
+		s->prev_upd_fnroot = s->last_upd_fnroot;
+		s->prev_ads_del = s->last_ads_del;
+		s->prev_ea_create = s->last_ea_create;
 		s->prev_init_vcn = s->last_init_vcn;
 		s->prev_init_coff = s->last_init_coff;
 		memcpy(s->prev_setbits_bit, s->last_setbits_bit,
@@ -9224,6 +9243,11 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->last_ads_ext_create = s->cur_ads_ext_create;
 		s->last_upd_nonres = s->cur_upd_nonres;
 		s->last_setbits = s->cur_setbits;
+		s->last_upd_res = s->cur_upd_res;
+		s->last_ads_create = s->cur_ads_create;
+		s->last_upd_fnroot = s->cur_upd_fnroot;
+		s->last_ads_del = s->cur_ads_del;
+		s->last_ea_create = s->cur_ea_create;
 		s->last_init_vcn = s->cur_init_vcn;
 		s->last_init_coff = s->cur_init_coff;
 		memcpy(s->last_setbits_bit, s->cur_setbits_bit,
@@ -9234,6 +9258,9 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->cur_init = s->cur_del = s->cur_list_create = 0;
 		s->cur_ads_ext_create = s->cur_upd_nonres = 0;
 		s->cur_setbits = 0;
+		s->cur_upd_res = s->cur_ads_create = 0;
+		s->cur_upd_fnroot = s->cur_ads_del = 0;
+		s->cur_ea_create = 0;
 		s->cur_init_vcn = 0;
 		s->cur_init_coff = 0;
 		return 0;
@@ -9248,8 +9275,25 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 	}
 	if (r->redo_op == LOP_DeleteAttribute) {
 		if (r->target_vcn == s->base_vcn &&
-		    r->cluster_off == s->base_coff)
+		    r->cluster_off == s->base_coff) {
 			s->cur_del++;
+			/* Round 111: the UNDO payload is the deleted
+			 * attribute's bytes (a DeleteAttribute stages
+			 * redo NULL/0 and undo = the attribute, its
+			 * CreateAttribute inverse); its first 4 bytes
+			 * are the type. A $DATA delete is the removed
+			 * ADS. */
+			if (r->undo && r->undo_len >= 4) {
+				const uint8_t *p = r->undo;
+				uint32_t type = (uint32_t)p[0] |
+					((uint32_t)p[1] << 8) |
+					((uint32_t)p[2] << 16) |
+					((uint32_t)p[3] << 24);
+
+				if (type == 0x80)
+					s->cur_ads_del++;
+			}
+		}
 		return 0;
 	}
 	if (r->redo_op == LOP_CreateAttribute) {
@@ -9276,7 +9320,27 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 			    r->target_vcn == s->cur_init_vcn &&
 			    r->cluster_off == s->cur_init_coff)
 				s->cur_ads_ext_create++;
+			/* Round 111: a $DATA CreateAttribute targeting
+			 * the BASE record is a plain ADS create on a
+			 * listed file; an $EA_INFORMATION/$EA one is
+			 * the $EA pair being created. */
+			if (type == 0x80 &&
+			    r->target_vcn == s->base_vcn &&
+			    r->cluster_off == s->base_coff)
+				s->cur_ads_create++;
+			if ((type == 0xd0 || type == 0xe0) &&
+			    r->target_vcn == s->base_vcn &&
+			    r->cluster_off == s->base_coff)
+				s->cur_ea_create++;
 		}
+		return 0;
+	}
+	if (r->redo_op == LOP_UpdateResidentValue) {
+		s->cur_upd_res++;
+		return 0;
+	}
+	if (r->redo_op == LOP_UpdateFileNameRoot) {
+		s->cur_upd_fnroot++;
 		return 0;
 	}
 	if (r->redo_op == LOP_UpdateNonresidentValue) {
@@ -9378,16 +9442,21 @@ static void test_xattr_mft_extension_journaled(void)
 	}
 
 	/* Live phase: the round-103 setup (sub/j.txt, 256 KiB),
-	 * then 12 ADS xattrs of 16 bytes. The $ATTRIBUTE_LIST
+	 * then 10 ADS xattrs of 16 bytes. The $ATTRIBUTE_LIST
 	 * grows past the base record at the 10th xattr (user.a9,
 	 * measured by the round-107 probe): an extent record is
 	 * allocated and $FILE_NAME/$SD/unnamed-$DATA/user.a0-a5
-	 * move to it. */
+	 * move to it. The test stops at the extension: the two
+	 * xattrs after it (user.a10/a11) land on the now-listed
+	 * file, and since round 111 (G58) they are journaled too,
+	 * so keeping them would shift last/prev off the extension
+	 * transaction. Their coverage lives in
+	 * test_xattr_listed_file_journaled. */
 	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
 	CHECK_EQ(err, 0);
 	if (err) { unlink(live); return; }
 	CHECK(ino > 16);
-	for (i = 0; i < 12; i++) {
+	for (i = 0; i < 10; i++) {
 		char aname[32];
 
 		snprintf(aname, sizeof(aname), "user.a%d", i);
@@ -9424,8 +9493,7 @@ static void test_xattr_mft_extension_journaled(void)
 	CHECK_EQ(len, 16u);
 
 	/* The walk: the last committed transaction is the extension
-	 * one (the two xattrs after it are unjournaled under G58,
-	 * so they stage nothing; the force-write's flush records
+	 * one (the test stops there; the force-write's flush records
 	 * trail uncommitted and are ignored). */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
@@ -9487,9 +9555,9 @@ static void test_xattr_mft_extension_journaled(void)
 
 	/* Replay the crash snapshot: user.a9 survives (it lives
 	 * only in the new record — this proves the list + extent
-	 * contents survived), as do a0/a8. a10/a11 are NOT
-	 * asserted: they are G58 (unjournaled xattr on a file
-	 * with a list). */
+	 * contents survived), as do a0/a8. (user.a10/a11 do not exist
+	 * here — the test stops at the extension; they are covered by
+	 * test_xattr_listed_file_journaled.) */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
@@ -9501,6 +9569,410 @@ static void test_xattr_mft_extension_journaled(void)
 				   buf, sizeof(buf), &len), 0);
 	CHECK_EQ(len, 16u);
 	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a8",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* ---- 15a2. G58: xattr on a file that ALREADY has an $ATTRIBUTE_LIST ---- */
+
+/*
+ * Round 111 (sweep G58): ntfs_journal_xattr_begin returned NULL by
+ * design for a file with an $ATTRIBUTE_LIST, so xattr operations on
+ * such a file staged zero log records. Round 107 (G42) staged the
+ * $MFT extension for the FIRST extension only; a file that already
+ * had a list still returned NULL. The fix stages the op on a listed
+ * file: the $SI times, the $DATA Delete+Create, and — the part the
+ * first fix attempt missed — the $ATTRIBUTE_LIST value update
+ * (stage_list_value_update). Without the list update the replayed
+ * ADS are unreachable: the CreateAttr redos apply, but the list
+ * still lacks the new entry and lookup through the list misses
+ * them (probe_r111a: a10/a11 survive as record bytes but getxattr
+ * returns -ENOATTR after replay). The non-resident list also needs
+ * its header's data_size / initialized_size staged (the value
+ * update alone leaves the header short, and load_attribute_list()
+ * rejects the truncated, shifted value as corrupt).
+ *
+ * Fixture: the round-107 setup (sub/j.txt, 256 KiB), 12 ADS of 16
+ * bytes. The list grows past the base record at the 10th xattr
+ * (user.a9); a10 and a11 land on the now-listed file. The walk pins
+ * the a11 create: $SI + list-header UpdateResidentValue (2), the
+ * list-value UpdateNonresidentValue (1), the ADS CreateAttribute
+ * targeting the base record (1), no UpdateFileNameRoot (the
+ * $FILE_NAME lives in the extent — G59, base-only staging), no
+ * Initialize / Delete / list-Create / extent-ADS-create / SetBits.
+ * The replay pins a10/a11 surviving and ntfsck clean.
+ */
+static void test_xattr_listed_file_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_xattr_listed_file_journaled\n");
+	scratch_path(live, sizeof(live), "xlistlive");
+	scratch_path(snap, sizeof(snap), "xlistsnap");
+	scratch_path(snap1, sizeof(snap1), "xlistsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_xattr_listed_file_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries a10/a11 on disk. */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a10",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the a11 create,
+	 * the previous one the a10 create — both plain ADS creates on
+	 * a listed file (the list value + header updates ride along). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 0);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_ads_create, 1);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_ads_del, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+	CHECK_EQ(s.last_setbits, 0);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_init, 0);
+	CHECK_EQ(s.prev_del, 0);
+	CHECK_EQ(s.prev_list_create, 0);
+	CHECK_EQ(s.prev_ads_ext_create, 0);
+	CHECK_EQ(s.prev_upd_res, 2);
+	CHECK_EQ(s.prev_upd_nonres, 1);
+	CHECK_EQ(s.prev_ads_create, 1);
+	CHECK_EQ(s.prev_upd_fnroot, 0);
+	CHECK_EQ(s.prev_ads_del, 0);
+	CHECK_EQ(s.prev_ea_create, 0);
+	CHECK_EQ(s.prev_setbits, 0);
+
+	/* Replay the crash snapshot: a10/a11 survive (they are
+	 * journaled now — before the fix they staged nothing and
+	 * were lost), as do a0/a9. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a10",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/*
+ * Round 111 (sweep G58), removal half: removexattr on a listed file
+ * was unjournaled too — and worse than a lost removal. The op's ADS
+ * is gone from the live record, so stage_xattr_converted_attr_clusters
+ * aborted the transaction (-ENOENT: the begin-time resident attribute
+ * is missing at stage), and the whole transaction staged nothing.
+ * The removal is therefore invisible to the log, and a LATER
+ * transaction's staged offsets are computed against the live record
+ * (a11 absent) while the replay reconstructs a record with a11
+ * present — the $EA UpdateResidentValue then fails check_if_attr
+ * ("bad offset") and the whole replay fails -22 (probe_r111a
+ * defect 3, diagnosed via probe_r111b: "UpdateResidentValue: bad
+ * offset"). The fix skips the op's ADS in the converted-clusters
+ * walk (a removed resident attribute holds no clusters) and stages
+ * the list-value + header shrink after the DeleteAttr (the Delete's
+ * begin-time offset is valid only against the pre-shrink layout).
+ *
+ * Fixture as test A, then removexattr user.a11. The walk pins the
+ * removal: $SI + list-header UpdateResidentValue (2), the
+ * list-value UpdateNonresidentValue (1), the ADS DeleteAttribute
+ * (1, targeting the base), no Create, no $FILE_NAME root update.
+ * The replay pins a11 staying removed and a10 present, ntfsck clean.
+ */
+static void test_xattr_listed_remove_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_xattr_listed_remove_journaled\n");
+	scratch_path(live, sizeof(live), "xlistrmlive");
+	scratch_path(snap, sizeof(snap), "xlistrmsnap");
+	scratch_path(snap1, sizeof(snap1), "xlistrmsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_xattr_listed_remove_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (!err)
+		err = ntfs_removexattr(f, "user.a11");
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the removal on disk. */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a10",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), -ENOATTR);
+
+	/* The walk: the last committed transaction is the removal,
+	 * the previous one the a11 create. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 0);
+	CHECK_EQ(s.last_del, 1);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_ads_create, 0);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_ads_del, 1);
+	CHECK_EQ(s.last_ea_create, 0);
+	CHECK_EQ(s.last_setbits, 0);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_upd_res, 2);
+	CHECK_EQ(s.prev_upd_nonres, 1);
+	CHECK_EQ(s.prev_ads_create, 1);
+	CHECK_EQ(s.prev_ads_del, 0);
+
+	/* Replay the crash snapshot: a11 stays removed (the removal
+	 * is journaled now — before the fix it staged nothing and
+	 * a11 came back), a10 present. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a10",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), -ENOATTR);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/*
+ * Round 111 (sweep G58), EA-handler half: ntfs_journal_ea_begin had
+ * the identical `if (ni->attr_list) return 0;`, so an $EA-handler set
+ * on a listed file staged zero log records. The fix mirrors the
+ * xattr class (the pair resolves through the live list; a second
+ * extension aborts). This test exercises the EA UPDATE path: the
+ * fixture's $EA pair pre-exists (created at file creation), so
+ * ea_set user.a "abc" updates the pair in place — three
+ * UpdateResidentValue records ($SI, $EA_INFORMATION, $EA), no
+ * CreateAttribute, no list change. A true $EA-pair CREATE on a
+ * listed file (list grows by two entries, needs the list-value
+ * update before stage_ea) is a separate shape and is filed as a
+ * follow-up; it needs a fixture without a pre-existing pair.
+ *
+ * Fixture as test A, then ea_set user.a "abc". The walk pins the EA
+ * transaction (upd_res 3, ea_create 0, upd_fnroot 0); the replay
+ * pins the EA value "abc" surviving and ntfsck clean.
+ */
+static void test_ea_listed_file_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_ea_listed_file_journaled\n");
+	scratch_path(live, sizeof(live), "ealistlive");
+	scratch_path(snap, sizeof(snap), "ealistsnap");
+	scratch_path(snap1, sizeof(snap1), "ealistsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_ea_listed_file_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (!err)
+		err = ea_set(f, "user.a", "abc", 3);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the EA value and a10/a11 on disk. */
+	CHECK_EQ(ea_after_mount(live, "sub", "j.txt", "user.a",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 3u);
+	CHECK(memcmp(buf, "abc", 3) == 0);
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the EA update
+	 * (three UpdateResidentValue records, no CreateAttribute —
+	 * the pair pre-exists), the previous one the a11 create. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 0);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_upd_res, 3);
+	CHECK_EQ(s.last_upd_nonres, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_ads_del, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+	CHECK_EQ(s.last_setbits, 0);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_upd_res, 2);
+	CHECK_EQ(s.prev_upd_nonres, 1);
+	CHECK_EQ(s.prev_ads_create, 1);
+
+	/* Replay the crash snapshot: the EA value survives (it was
+	 * unjournaled before the fix) and a10/a11 survive. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(ea_after_mount(snap1, "sub", "j.txt", "user.a",
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 3u);
+	CHECK(memcmp(buf, "abc", 3) == 0);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a10",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a11",
 				   buf, sizeof(buf), &len), 0);
 	CHECK_EQ(len, 16u);
 	CHECK_EQ(run_ntfsck_clean(snap1), 0);
@@ -17697,6 +18169,9 @@ int main(void)
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
+	test_xattr_listed_file_journaled();
+	test_xattr_listed_remove_journaled();
+	test_ea_listed_file_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();

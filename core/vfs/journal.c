@@ -1352,11 +1352,16 @@ int ntfs_journal_create_init(struct ntfs_journal_txn *t,
  * which the live record does not: the replay's link-count bump keys
  * on it. Returns -ENOENT when the attribute is not in the base
  * record (it went to an extent). */
-static int stage_create_attr(ntfs_log_txn_t *t, struct ntfs_volume *vol,
-			     struct ntfs_inode *ni,
-			     const struct mft_record *mrec,
-			     __le32 type, const __le16 *name, u8 name_len,
-			     bool index_flag)
+/* Round 111, G58: CreateAttribute against an explicit record
+ * number — the attribute may live in an extent, not the base
+ * record, so the coordinates come from @mft_no, not ni->mft_no.
+ * stage_create_attr is a wrapper with ni->mft_no; all pre-existing
+ * callers are unchanged. */
+static int stage_create_attr_at(ntfs_log_txn_t *t, struct ntfs_volume *vol,
+				u64 mft_no,
+				const struct mft_record *mrec,
+				__le32 type, const __le16 *name, u8 name_len,
+				bool index_flag)
 {
 	const struct attr_record *a;
 	u16 off = 0;
@@ -1389,13 +1394,23 @@ static int stage_create_attr(ntfs_log_txn_t *t, struct ntfs_volume *vol,
 		if (!c->non_resident)
 			c->data.resident.flags |= RESIDENT_ATTR_IS_INDEXED;
 	}
-	err = mft_coords(vol, ni->mft_no, &vcn, &cluster_off, &page_lcn);
+	err = mft_coords(vol, mft_no, &vcn, &cluster_off, &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_create_attr(t, vol->log_mft_data_attr,
 					       vcn, cluster_off, page_lcn,
 					       off, copy, len);
 	kfree(copy);
 	return err;
+}
+
+static int stage_create_attr(ntfs_log_txn_t *t, struct ntfs_volume *vol,
+			     struct ntfs_inode *ni,
+			     const struct mft_record *mrec,
+			     __le32 type, const __le16 *name, u8 name_len,
+			     bool index_flag)
+{
+	return stage_create_attr_at(t, vol, ni->mft_no, mrec,
+				    type, name, name_len, index_flag);
 }
 
 int ntfs_journal_create_attr(struct ntfs_journal_txn *t,
@@ -10677,6 +10692,17 @@ struct ntfs_journal_xattr {
 	 * that lives in an extent instead of aborting on it.
 	 * False at begin (kzalloc). */
 	bool ext_staged;
+	/* Round 111, G58: the file already had a list at begin.
+	 * had_list: ni->attr_list was non-NULL at begin.
+	 * list_old/list_old_len: a copy of the begin-time list
+	 * bytes (the second-extension detector and the list-value
+	 * update's old image). ads_mft: the record holding the
+	 * ADS at begin (base record or an extent, full mref), or
+	 * 0 when the ADS was absent. All zeroed by kzalloc. */
+	bool had_list;
+	u8 *list_old;
+	u32 list_old_len;
+	u64 ads_mft;
 };
 
 static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
@@ -10692,6 +10718,120 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 	kfree(xt->rec_old);
 	xt->rec_old = NULL;
 	xt->rec_old_len = 0;
+	kfree(xt->list_old);
+	xt->list_old = NULL;
+	xt->list_old_len = 0;
+}
+
+/* find_list_mft is defined later in the file (round 107, G42);
+ * the forward declaration keeps xattr_snapshot_ads compiling. */
+static int find_list_mft(struct ntfs_inode *ni, __le32 type,
+			 const __le16 *name, u8 name_len, u64 lowest_vcn,
+			 u64 *mref_out);
+
+/*
+ * Round 111, G58: snapshot the ADS at begin, wherever it lives.
+ * Resolves the ADS through the live $ATTRIBUTE_LIST when the file
+ * has one (base record or an extent mapped with
+ * map_extent_mft_record), else from the base record. Fills
+ * xt->ads_present / ads_attr_off / ads_old / ads_old_len /
+ * ads_snap / old_rl / old_count and xt->ads_mft (the record
+ * holding it, full mref, or 0 when absent). Absent is not an
+ * error (a create). Returns 0 or -errno (a begin failure — the
+ * op then proceeds unjournaled).
+ */
+static int xattr_snapshot_ads(struct ntfs_journal_xattr *xt,
+			      struct ntfs_inode *ni,
+			      const struct mft_record *mrec)
+{
+	struct ntfs_volume *vol = xt->vol;
+	const struct attr_record *a;
+	u16 ads_off = 0;
+	u64 mref;
+	int err = 0;
+
+	if (ni->attr_list) {
+		err = find_list_mft(ni, AT_DATA, xt->uname, xt->ulen,
+				    0, &mref);
+		if (err)
+			return 0;	/* absent: a create */
+		if (MREF(mref) != ni->mft_no) {
+			struct ntfs_inode *ext_ni = NULL;
+			struct mft_record *em;
+
+			em = map_extent_mft_record(ni, mref, &ext_ni);
+			if (IS_ERR(em))
+				return PTR_ERR(em);
+			a = find_attr(em, AT_DATA, xt->uname, xt->ulen,
+				      &ads_off);
+			if (a) {
+				u32 alen = le32_to_cpu(a->length);
+
+				xt->ads_present = true;
+				xt->ads_attr_off = ads_off;
+				xt->ads_mft = mref;
+				xt->ads_old = kmemdup(a, alen, GFP_KERNEL);
+				if (!xt->ads_old) {
+					unmap_extent_mft_record(ext_ni);
+					return -ENOMEM;
+				}
+				xt->ads_old_len = alen;
+				if (a->non_resident) {
+					err = snapshot_mft_attr(
+						em, AT_DATA, xt->uname,
+						xt->ulen, (u64)-1,
+						&xt->ads_snap);
+					if (err) {
+						unmap_extent_mft_record(
+							ext_ni);
+						return err;
+					}
+					xt->old_rl =
+						ntfs_mapping_pairs_decompress(
+							vol, a, NULL,
+							&xt->old_count);
+					if (IS_ERR(xt->old_rl)) {
+						err = PTR_ERR(xt->old_rl);
+						xt->old_rl = NULL;
+						unmap_extent_mft_record(
+							ext_ni);
+						return err;
+					}
+				}
+			}
+			unmap_extent_mft_record(ext_ni);
+			return 0;
+		}
+	}
+	a = find_attr(mrec, AT_DATA, xt->uname, xt->ulen, &ads_off);
+	if (!a)
+		return 0;	/* absent: a create */
+	{
+		u32 alen = le32_to_cpu(a->length);
+
+		xt->ads_present = true;
+		xt->ads_attr_off = ads_off;
+		xt->ads_mft = (u64)ni->mft_no;
+		xt->ads_old = kmemdup(a, alen, GFP_KERNEL);
+		if (!xt->ads_old)
+			return -ENOMEM;
+		xt->ads_old_len = alen;
+		if (a->non_resident) {
+			err = snapshot_mft_attr(mrec, AT_DATA, xt->uname,
+						xt->ulen, (u64)-1,
+						&xt->ads_snap);
+			if (err)
+				return err;
+			xt->old_rl = ntfs_mapping_pairs_decompress(
+				vol, a, NULL, &xt->old_count);
+			if (IS_ERR(xt->old_rl)) {
+				err = PTR_ERR(xt->old_rl);
+				xt->old_rl = NULL;
+				return err;
+			}
+		}
+	}
+	return 0;
 }
 
 int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
@@ -10709,11 +10849,12 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	if (!vol->log_writer || !(S_ISREG(VFS_I(ni)->i_mode) ||
 				  S_ISDIR(VFS_I(ni)->i_mode)))
 		return 0;
-	/* An attribute list means the ADS may live in an extent, not
-	 * in the base record — begin cannot tell "absent" from "in an
-	 * extent", so this op proceeds unjournaled. */
-	if (ni->attr_list)
-		return 0;
+	/* Round 111, G58: a list no longer begins NULL. The ADS
+	 * may live in an extent, not in the base record — the
+	 * snapshot helper resolves it through the list, and the
+	 * finish stages against whichever record holds it. Only a
+	 * second extension in the op aborts (see
+	 * stage_xattr_mft_extension). */
 	xt = kzalloc(sizeof(*xt), GFP_KERNEL);
 	if (!xt)
 		return -ENOMEM;
@@ -10723,6 +10864,16 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	if (!xt->uname) {
 		err = -ENOMEM;
 		goto out_free;
+	}
+	if (ni->attr_list) {
+		xt->had_list = true;
+		xt->list_old = kmemdup(ni->attr_list,
+				       ni->attr_list_size, GFP_KERNEL);
+		if (!xt->list_old) {
+			err = -ENOMEM;
+			goto out_free;
+		}
+		xt->list_old_len = ni->attr_list_size;
 	}
 	/* The $SI snapshot is in-memory state, the setattr form:
 	 * the mapped record's $SI bytes lag behind the log — the
@@ -10751,32 +10902,14 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	xt->si_attr_off = si_off;
 	xt->si_value_off =
 		le16_to_cpu(si->data.resident.value_offset);
-	a = find_attr(m, AT_DATA, uname, ulen, &ads_off);
-	if (a) {
-		u32 alen = le32_to_cpu(a->length);
-
-		xt->ads_present = true;
-		xt->ads_attr_off = ads_off;
-		xt->ads_old = kmemdup(a, alen, GFP_KERNEL);
-		if (!xt->ads_old) {
-			err = -ENOMEM;
-			goto out_unmap;
-		}
-		xt->ads_old_len = alen;
-		if (a->non_resident) {
-			err = snapshot_mft_attr(m, AT_DATA, uname, ulen,
-						(u64)-1, &xt->ads_snap);
-			if (err)
-				goto out_unmap;
-			xt->old_rl = ntfs_mapping_pairs_decompress(
-				vol, a, NULL, &xt->old_count);
-			if (IS_ERR(xt->old_rl)) {
-				err = PTR_ERR(xt->old_rl);
-				xt->old_rl = NULL;
-				goto out_unmap;
-			}
-		}
-	}
+	/* Round 111, G58: snapshot the ADS wherever it lives
+	 * (base record or an extent, resolved through the list).
+	 * Absent is a create, not an error. */
+	err = xattr_snapshot_ads(xt, ni, m);
+	if (err)
+		goto out_unmap;
+	(void)ads_off;
+	(void)a;
 	/* Round 107, G42: copy the base record's used bytes, before
 	 * the mutation. The record is already mapped for the $SI/ADS
 	 * snapshots above; the finish diffs this copy against the
@@ -10872,6 +11005,47 @@ void ntfs_journal_xattr_abort(struct ntfs_journal_xattr *xt)
 	kfree(xt);
 }
 
+/*
+ * Round 111, G58: stamp MR_LSN into the file's extent records
+ * (the commit's last LSN, as for the base record), so a
+ * post-commit flush + crash skips the staged records instead of
+ * re-applying them. Factored from the xattr commit's inline loop
+ * (round 107, G42); the EA commit previously stamped only the
+ * base record. Best-effort: a missed stamp is harmless (the redos
+ * are unconditional overwrites of the same bytes), and a map
+ * failure on a record that exists cannot fail the commit.
+ */
+static void stamp_mr_lsn_extents(struct ntfs_inode *ni, u64 last_lsn)
+{
+	size_t off = 0;
+
+	if (!ni->attr_list)
+		return;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+		u64 mref;
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+
+		if (elen < 26)
+			break;
+		mref = le64_to_cpu(e->mft_reference);
+		if (MREF(mref) == ni->mft_no) {
+			off += elen;
+			continue;
+		}
+		em = map_extent_mft_record(ni, mref, &ext_ni);
+		if (!IS_ERR(em)) {
+			em->lsn = cpu_to_le64(last_lsn);
+			mark_mft_record_dirty(ext_ni);
+			unmap_extent_mft_record(ext_ni);
+		}
+		off += elen;
+	}
+}
+
 static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
 				     struct ntfs_inode *ni)
 {
@@ -10895,43 +11069,10 @@ static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
-		/* Round 107, G42: stamp the new extent records too
-		 * (the commit's last LSN, as for the base record),
-		 * so a post-commit flush + crash skips the staged
-		 * Initialize instead of re-applying it. Best-effort:
-		 * the Initialize redo is an unconditional overwrite
-		 * of the same bytes, so a missed stamp is harmless.
-		 * A map failure on a record that exists cannot fail
-		 * the commit. */
-		if (!err && ni->attr_list) {
-			size_t off = 0;
-
-			while (off + 26 <= ni->attr_list_size) {
-				const struct attr_list_entry *e =
-					(const struct attr_list_entry *)
-					(ni->attr_list + off);
-				u16 elen = le16_to_cpu(e->length);
-				u64 mref;
-				struct ntfs_inode *ext_ni = NULL;
-				struct mft_record *em;
-
-				if (elen < 26)
-					break;
-				mref = le64_to_cpu(e->mft_reference);
-				if (MREF(mref) == ni->mft_no) {
-					off += elen;
-					continue;
-				}
-				em = map_extent_mft_record(ni, mref,
-							&ext_ni);
-				if (!IS_ERR(em)) {
-					em->lsn = cpu_to_le64(last_lsn);
-					mark_mft_record_dirty(ext_ni);
-					unmap_extent_mft_record(ext_ni);
-				}
-				off += elen;
-			}
-		}
+		/* Round 111, G58: stamp the extent records too
+		 * (factored helper, also used by the EA commit). */
+		if (!err)
+			stamp_mr_lsn_extents(ni, last_lsn);
 	}
 	atomic_dec(&xt->vol->log_txn_open);
 	mutex_unlock(&xt->vol->log_txn_lock);
@@ -11086,6 +11227,22 @@ static int find_list_mft(struct ntfs_inode *ni, __le32 type,
  * record when there is no list, else through the live list
  * (base or extent). Returns 0 or -errno (abort).
  */
+/*
+ * Round 111, G58: is @a the op's own ADS? Identified by type
+ * AT_DATA and the begin-time name (xt->uname / xt->ulen); ulen > 0
+ * so the unnamed $DATA never matches.
+ */
+static bool xattr_is_op_ads(struct ntfs_journal_xattr *xt,
+			    const struct attr_record *a)
+{
+	if (!xt->ulen || a->type != AT_DATA)
+		return false;
+	if (a->name_length != xt->ulen)
+		return false;
+	return !memcmp((const u8 *)a + le16_to_cpu(a->name_offset),
+		       xt->uname, (size_t)xt->ulen * 2);
+}
+
 static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
 					       struct ntfs_inode *ni,
 					       const struct mft_record *mrec)
@@ -11127,8 +11284,21 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
 							 a->name_offset)),
 						    a->name_length, 0,
 						    &mref);
-				if (err)
+				if (err) {
+					/* Round 111, G58: a removal.
+					 * The op's own ADS is gone from
+					 * the live list by design — that
+					 * is what a removal looks like,
+					 * not an inconsistency. Skip it;
+					 * any other missing attribute
+					 * still aborts. */
+					if (xattr_is_op_ads(xt, a)) {
+						err = 0;
+						off += (u16)alen;
+						continue;
+					}
 					break;
+				}
 				if (MREF(mref) == base_mft) {
 					la = find_attr(mrec, a->type,
 						       (const __le16 *)
@@ -11168,6 +11338,18 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
 					       a->name_length, &la_off);
 			}
 			if (!la) {
+				/* Round 111, G58: a removal. The op's
+				 * own ADS is gone from the live record
+				 * by design — skip it. (The list
+				 * branch's extent case aborts inside
+				 * its own branch: there the list entry
+				 * exists, so a missing attribute is a
+				 * real inconsistency, never a
+				 * removal.) */
+				if (xattr_is_op_ads(xt, a)) {
+					off += (u16)alen;
+					continue;
+				}
 				err = -ENOENT;
 				break;
 			}
@@ -11229,6 +11411,59 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
  * and the SetBits last, the create class's order. Returns 0 (staged,
  * or no list created) or -errno (abort the transaction).
  */
+/*
+ * Round 111, G58: does the live $ATTRIBUTE_LIST name a non-base
+ * record that the begin-time list did not? Shared second-extension
+ * detector: a new extent in an op that began with a list is a
+ * second extension, which this class does not stage (the
+ * resident-list value growth + non-resident list pairs/SetBits
+ * machinery is a follow-up). Returns true when a non-base entry
+ * in the live list is absent from @list_old (NULL/0 length means
+ * no list at begin — every non-base entry is then new).
+ */
+static bool list_has_new_extent(struct ntfs_inode *ni,
+				const u8 *list_old, u32 list_old_len)
+{
+	size_t off = 0;
+
+	if (!ni->attr_list)
+		return false;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+		u64 mref;
+		bool found = false;
+		size_t ooff = 0;
+
+		if (elen < 26)
+			break;
+		mref = le64_to_cpu(e->mft_reference);
+		if (MREF(mref) == ni->mft_no) {
+			off += elen;
+			continue;
+		}
+		while (list_old && ooff + 26 <= list_old_len) {
+			const struct attr_list_entry *oe =
+				(const struct attr_list_entry *)
+				(list_old + ooff);
+			u16 oelen = le16_to_cpu(oe->length);
+
+			if (oelen < 26)
+				break;
+			if (le64_to_cpu(oe->mft_reference) == mref) {
+				found = true;
+				break;
+			}
+			ooff += oelen;
+		}
+		if (!found)
+			return true;
+		off += elen;
+	}
+	return false;
+}
+
 static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 				     struct ntfs_inode *ni,
 				     const struct mft_record *mrec)
@@ -11262,6 +11497,22 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 		    mft_ni->attr_list_size != xt->mft_list_len) {
 						return -EAGAIN;
 		}
+	}
+	/* Round 111, G58: the file already had a list at begin.
+	 * A new extent in this op is a SECOND extension — this
+	 * class does not stage it. Abort (D7): the op-end
+	 * force-write in ntfs_setxattr makes the extension
+	 * durable, and the flag forces the $MFT layout to disk at
+	 * the next begin. No new extent means the list grew no
+	 * record: nothing to stage here (the list VALUE update, for
+	 * the added/removed entry, is staged by the finish). */
+	if (xt->had_list) {
+		if (list_has_new_extent(ni, xt->list_old,
+					xt->list_old_len)) {
+			vol->mft_ext_unjournaled = true;
+			return -EAGAIN;
+		}
+		return 0;
 	}
 	nstaged_before = ntfs_log_txn_nstaged(t);
 	/* Collect the new extent records: distinct non-base
@@ -11509,10 +11760,16 @@ static int stage_xattr_ads_extent_bitmap(struct ntfs_journal_xattr *xt,
  * class owns those, and a compressed ADS's value bytes are not
  * what the record shows.
  */
+/* @ads_mft is the record holding the ADS at stage (base record
+ * or an extent, full mref): the CreateAttribute stages use it for
+ * their coordinates (round 111, G58 — the ADS may live in an
+ * extent). @mrec is that record's bytes; @vcn/@cluster_off/
+ * @page_lcn are its coordinates. */
 static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			   struct ntfs_inode *ni,
 			   const struct mft_record *mrec,
 			   const struct attr_record *a, u16 ads_off,
+			   u64 ads_mft,
 			   u64 vcn, u16 cluster_off, u64 page_lcn)
 {
 	struct ntfs_volume *vol = xt->vol;
@@ -11555,8 +11812,9 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			}
 			return stage_xattr_ads_extent_bitmap(xt, ni, mref);
 		}
-		err = stage_create_attr(t, vol, ni, mrec, AT_DATA,
-					xt->uname, xt->ulen, false);
+		err = stage_create_attr_at(t, vol, MREF(ads_mft), mrec,
+					 AT_DATA, xt->uname, xt->ulen,
+					 false);
 		if (err)
 			return err;
 		if (a->non_resident) {
@@ -11681,8 +11939,9 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			xt->ads_attr_off, xt->ads_old, xt->ads_old_len);
 		if (err)
 			return err;
-		err = stage_create_attr(t, vol, ni, mrec, AT_DATA,
-					xt->uname, xt->ulen, false);
+		err = stage_create_attr_at(t, vol, MREF(ads_mft), mrec,
+					 AT_DATA, xt->uname, xt->ulen,
+					 false);
 		if (err)
 			return err;
 		if (old->non_resident) {
@@ -11831,6 +12090,164 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 }
 
 /*
+ * Stage the $ATTRIBUTE_LIST value update for a file that already had
+ * a list at begin (round 111, G58): the op added or removed one
+ * attribute, so the list value changed by one entry. Without this
+ * record the replayed attributes are unreachable — the CreateAttr
+ * redos apply, but the list still lacks the new entry and lookup
+ * through the list misses them (probe_r111a: a10/a11 survive as
+ * record bytes but getxattr returns -ENOATTR after replay).
+ *
+ * Resident list: one UpdateResidentValue (old = begin-time list,
+ * new = live list) at the list attribute's offset in the base
+ * record. Non-resident list: one UpdateNonresidentValue with a
+ * real undo, over the clusters the value spans (the G40b pattern:
+ * open the attribute in the writer, new = live bytes, old =
+ * begin-time bytes). Aborts (D7, -ENOENT) if either length exceeds
+ * 0xffff or the non-resident value grew into clusters the attribute
+ * does not already have allocated — new clusters would need SetBits
+ * plus mapping-pairs staging this class does not do (pairs unchanged
+ * is the allocated-size check: runs only grow by appending, so a
+ * value that fits the existing allocation needs no new clusters).
+ * The update covers max(old, new) clusters so the undo's old bytes
+ * are fully within the staged range on a shrink.
+ *
+ * The non-resident branch also stages the list attribute header's
+ * data_size / initialized_size (one same-length 16-byte
+ * UpdateResidentValue at data.non_resident.data_size, 0x30, in the
+ * base record): the value update does not touch the header, so
+ * without it the replayed list's header stays short, the loader
+ * reads a truncated, shifted value, and load_attribute_list()
+ * rejects it as corrupt (probe measured ntfsck exit 4, "Corrupt
+ * attribute list, mft = 32"; G40b carries the header in its
+ * whole-record replacement instead — this class stages no record
+ * replacement, so the header goes here). Same-length, so it shifts
+ * nothing and is order-free against the ADS stage.
+ *
+ * Ordering (load-bearing, measured from the replay's offset trust):
+ * the list sits before the ADS in the record (type 0x20 < 0x80), so
+ * a GROWN list must be staged BEFORE the ADS CreateAttr (the
+ * Create's live offset is valid only against the post-update
+ * layout), and a SHRUNK list must be staged AFTER the ADS
+ * DeleteAttr (the Delete's begin-time offset is valid only against
+ * the pre-update layout). The caller selects by staging this
+ * before or after the attribute stage. The $SI stage is order-free
+ * (same-length, and $SI precedes the list). Returns 0 (staged, or
+ * no change) or -errno (abort the transaction).
+ */
+static int stage_xattr_list_update(struct ntfs_volume *vol,
+				   ntfs_log_txn_t *t,
+				   struct ntfs_inode *ni,
+				   const struct mft_record *mrec,
+				   u64 vcn, u16 cluster_off, u64 page_lcn,
+				   const u8 *old_list, u32 old_len)
+{
+	const u8 *new_list = ni->attr_list;
+	u32 new_len = ni->attr_list_size;
+	const struct attr_record *la;
+	u16 la_off = 0;
+	int err;
+
+	if (!new_list || !old_list)
+		return -ENOENT;
+	if (new_len == old_len &&
+	    !memcmp(new_list, old_list, new_len))
+		return 0;
+	if (new_len > 0xffff || old_len > 0xffff)
+		return -ENOENT;
+	/* The $ATTRIBUTE_LIST attribute itself always lives in the
+	 * base record. */
+	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+	if (!la)
+		return -ENOENT;
+	if (!la->non_resident) {
+		u16 voff =
+			le16_to_cpu(la->data.resident.value_offset);
+
+		return ntfs_log_txn_update_resident(
+			t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			la_off, voff,
+			new_list, (u16)new_len,
+			old_list, (u16)old_len);
+	}
+	{
+		u32 cs = vol->cluster_size;
+		u64 alloc = le64_to_cpu(
+			la->data.non_resident.allocated_size);
+		u32 alloc_ncl = (u32)((alloc + cs - 1) / cs);
+		u32 old_ncl = (old_len + cs - 1) / cs;
+		u32 new_ncl = (new_len + cs - 1) / cs;
+		u32 ncl = old_ncl > new_ncl ? old_ncl : new_ncl;
+		u32 attr_id = 0;
+		struct runlist_element *rl;
+		size_t count = 0;
+		u64 *page_lcns;
+		u32 i, n;
+
+		if (!alloc_ncl || new_ncl > alloc_ncl)
+			return -ENOENT;
+		err = ntfs_log_writer_open_attr(
+			vol->log_writer, AT_ATTRIBUTE_LIST,
+			ni->mft_no,
+			le16_to_cpu(mrec->sequence_number),
+			NULL, 0, &attr_id);
+		if (err)
+			return -ENOENT;
+		rl = ntfs_mapping_pairs_decompress(vol, la, NULL,
+						   &count);
+		if (IS_ERR(rl))
+			return PTR_ERR(rl);
+		page_lcns = kmalloc_array(ncl, sizeof(u64),
+					  GFP_KERNEL);
+		if (!page_lcns) {
+			kvfree(rl);
+			return -ENOMEM;
+		}
+		n = 0;
+		for (i = 0; rl[i].length && n < ncl; i++) {
+			u32 j;
+
+			if (rl[i].lcn < 0)
+				continue;
+			for (j = 0; j < rl[i].length && n < ncl; j++)
+				page_lcns[n++] = (u64)rl[i].lcn + j;
+		}
+		kvfree(rl);
+		if (n < ncl) {
+			kfree(page_lcns);
+			return -ENOENT;
+		}
+		err = ntfs_log_txn_update_nonresident_undo(
+			t, attr_id, 0, 0, page_lcns, (u16)ncl, 0, 0,
+			new_list, (u16)new_len,
+			old_list, (u16)old_len);
+		kfree(page_lcns);
+		if (err)
+			return err;
+		/* The header's data_size / initialized_size: the
+		 * value update leaves them short. Same-length
+		 * 16-byte UpdateResidentValue, order-free. */
+		{
+			__le64 new_hdr[2], old_hdr[2];
+
+			new_hdr[0] = cpu_to_le64(new_len);
+			new_hdr[1] = cpu_to_le64(new_len);
+			old_hdr[0] = cpu_to_le64(old_len);
+			old_hdr[1] = cpu_to_le64(old_len);
+			return ntfs_log_txn_update_resident(
+				t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				la_off,
+				offsetof(struct attr_record,
+					 data.non_resident.data_size),
+				new_hdr, sizeof(new_hdr),
+				old_hdr, sizeof(old_hdr));
+		}
+	}
+}
+
+/*
  * Stage the parent's $FILE_NAME update for an xattr op: one
  * UpdateFileNameRoot per $FILE_NAME in the file's record (hard links
  * update every parent), mirroring stage_setattr_filename. The xattr
@@ -11901,6 +12318,97 @@ static int stage_xattr_filename(struct ntfs_journal_xattr *xt,
 	return err;
 }
 
+/*
+ * Round 111, G58: stage the ADS for a file that already had a list
+ * at begin. Resolves the ADS's record through the live list (base
+ * or an extent) for a create/update, or against the begin-time
+ * record for a removal. A list entry that exists but whose
+ * attribute is not in the record is a real inconsistency, never a
+ * removal. Returns 0 or -errno (abort).
+ */
+static int stage_xattr_ads_listed(struct ntfs_journal_xattr *xt,
+				  struct ntfs_inode *ni,
+				  const struct mft_record *mrec,
+				  u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	struct ntfs_volume *vol = xt->vol;
+	u64 mref;
+	int err;
+
+	if (!find_list_mft(ni, AT_DATA, xt->uname, xt->ulen, 0, &mref)) {
+		/* ADS present in the live list. */
+		if (MREF(mref) == ni->mft_no) {
+			const struct attr_record *a;
+			u16 ads_off = 0;
+
+			a = find_attr(mrec, AT_DATA, xt->uname, xt->ulen,
+				      &ads_off);
+			if (!a)
+				return -ENOENT;
+			return stage_xattr_ads(xt, ni, mrec, a, ads_off,
+					       mref, vcn, cluster_off,
+					       page_lcn);
+		} else {
+			struct ntfs_inode *ext_ni = NULL;
+			struct mft_record *em;
+			const struct attr_record *a;
+			u16 ads_off = 0;
+			u64 evcn, epage_lcn;
+			u16 ecluster_off;
+
+			em = map_extent_mft_record(ni, mref, &ext_ni);
+			if (IS_ERR(em))
+				return PTR_ERR(em);
+			err = mft_coords(vol, MREF(mref), &evcn,
+					 &ecluster_off, &epage_lcn);
+			if (err) {
+				unmap_extent_mft_record(ext_ni);
+				return err;
+			}
+			a = find_attr(em, AT_DATA, xt->uname, xt->ulen,
+				      &ads_off);
+			if (!a) {
+				unmap_extent_mft_record(ext_ni);
+				return -ENOENT;
+			}
+			err = stage_xattr_ads(xt, ni, em, a, ads_off,
+					      mref, evcn, ecluster_off,
+					      epage_lcn);
+			unmap_extent_mft_record(ext_ni);
+			return err;
+		}
+	}
+	/* ADS absent from the live list. */
+	if (!xt->ads_present)
+		return -ENOENT;
+	/* A removal: stage against the begin-time record. */
+	if (MREF(xt->ads_mft) == ni->mft_no) {
+		return stage_xattr_ads(xt, ni, mrec, NULL, 0,
+				       xt->ads_mft, vcn, cluster_off,
+				       page_lcn);
+	} else {
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+		u64 evcn, epage_lcn;
+		u16 ecluster_off;
+
+		em = map_extent_mft_record(ni, xt->ads_mft, &ext_ni);
+		if (IS_ERR(em))
+			return PTR_ERR(em);
+		err = mft_coords(vol, MREF(xt->ads_mft), &evcn,
+				 &ecluster_off, &epage_lcn);
+		if (err) {
+			unmap_extent_mft_record(ext_ni);
+			return err;
+		}
+		err = stage_xattr_ads(xt, ni, em, NULL, 0,
+				      xt->ads_mft, evcn, ecluster_off,
+				      epage_lcn);
+		unmap_extent_mft_record(ext_ni);
+		return err;
+	}
+}
+
 int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 			      struct ntfs_inode *ni,
 			      const struct mft_record *mrec)
@@ -11947,11 +12455,49 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 			  vcn, cluster_off, page_lcn);
 	if (err)
 		goto out_abort;
-	a = find_attr(mrec, AT_DATA, xt->uname, xt->ulen, &ads_off);
-	err = stage_xattr_ads(xt, ni, mrec, a, ads_off,
-			      vcn, cluster_off, page_lcn);
+	/* Round 111, G58: when the file already had a list at
+	 * begin and the list GREW (a create), the list-value update
+	 * goes BEFORE the ADS CreateAttr — the Create's live offset
+	 * is valid only against the post-update layout (the list
+	 * sits before the ADS, type 0x20 < 0x80). A shrunk list
+	 * goes AFTER the ADS DeleteAttr (below). */
+	if (xt->had_list &&
+	    ni->attr_list_size > xt->list_old_len) {
+		err = stage_xattr_list_update(vol, t, ni, mrec,
+					      vcn, cluster_off, page_lcn,
+					      xt->list_old,
+					      xt->list_old_len);
+		if (err)
+			goto out_abort;
+	}
+	if (xt->had_list) {
+		err = stage_xattr_ads_listed(xt, ni, mrec,
+					     vcn, cluster_off, page_lcn);
+	} else {
+		a = find_attr(mrec, AT_DATA, xt->uname, xt->ulen,
+			      &ads_off);
+		err = stage_xattr_ads(xt, ni, mrec, a, ads_off,
+				      (u64)ni->mft_no,
+				      vcn, cluster_off, page_lcn);
+	}
 	if (err)
 		goto out_abort;
+	/* Round 111, G58: a SHRUNK list (a removal) goes AFTER the
+	 * ADS DeleteAttr — the Delete's begin-time offset is valid
+	 * only against the pre-update layout. A same-size change
+	 * goes after too. */
+	if (xt->had_list &&
+	    (ni->attr_list_size < xt->list_old_len ||
+	     (ni->attr_list_size == xt->list_old_len &&
+	      memcmp(ni->attr_list, xt->list_old,
+		     ni->attr_list_size) != 0))) {
+		err = stage_xattr_list_update(vol, t, ni, mrec,
+					      vcn, cluster_off, page_lcn,
+					      xt->list_old,
+					      xt->list_old_len);
+		if (err)
+			goto out_abort;
+	}
 	/* The parent's $FILE_NAME last, the setattr class's order:
 	 * the ctime bump moves $SI times, so the entry's times move
 	 * with them (round 103, G37). */
@@ -11997,6 +12543,18 @@ struct ntfs_journal_ea {
 	u16 ea_attr_off;
 	u8 *ea_old;		/* kmalloc'd copy of the attribute record */
 	u32 ea_old_len;
+	/* Round 111, G58: the file already had a list at begin.
+	 * had_list: ni->attr_list was non-NULL at begin.
+	 * list_old/list_old_len: a copy of the begin-time list
+	 * bytes. ea_mft: the single record holding the pair at
+	 * begin (base or an extent, full mref), or 0 when the pair
+	 * was absent — a half-pair or split pair at begin means no
+	 * transaction, so the pair is always in one record here.
+	 * All zeroed by the begin's explicit init. */
+	bool had_list;
+	u8 *list_old;
+	u32 list_old_len;
+	u64 ea_mft;
 };
 
 static void ea_free_snapshot(struct ntfs_journal_ea *et)
@@ -12005,6 +12563,96 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	et->ea_info_old = NULL;
 	kfree(et->ea_old);
 	et->ea_old = NULL;
+	kfree(et->list_old);
+	et->list_old = NULL;
+	et->list_old_len = 0;
+}
+
+/*
+ * Round 111, G58: snapshot one $EA-pair attribute at begin,
+ * wherever it lives. Resolves it through the live $ATTRIBUTE_LIST
+ * when the file has one (base record or an extent mapped with
+ * map_extent_mft_record), else from the base record. Fills
+ * *present_out / *attr_off_out / *old_out / *old_len_out and
+ * *mref_out (the record holding it, full mref, or 0 when absent).
+ * Absent is not an error. Returns 0 (ok), 1 (cannot describe — a
+ * non-resident attribute or a wrong-length $EA_INFORMATION; the
+ * caller proceeds unjournaled), or -errno (a real begin failure).
+ */
+static int ea_snapshot_attr(struct ntfs_journal_ea *et,
+			    struct ntfs_inode *ni,
+			    const struct mft_record *mrec,
+			    __le32 type,
+			    bool *present_out, u16 *attr_off_out,
+			    u8 **old_out, u32 *old_len_out,
+			    u64 *mref_out)
+{
+	const struct attr_record *a;
+	u16 off = 0;
+
+	*present_out = false;
+	*attr_off_out = 0;
+	*old_out = NULL;
+	*old_len_out = 0;
+	*mref_out = 0;
+	if (ni->attr_list) {
+		u64 mref;
+
+		if (find_list_mft(ni, type, NULL, 0, 0, &mref))
+			return 0;	/* absent */
+		if (MREF(mref) != ni->mft_no) {
+			struct ntfs_inode *ext_ni = NULL;
+			struct mft_record *em;
+
+			em = map_extent_mft_record(ni, mref, &ext_ni);
+			if (IS_ERR(em))
+				return PTR_ERR(em);
+			a = find_attr(em, type, NULL, 0, &off);
+			if (a) {
+				u32 alen = le32_to_cpu(a->length);
+
+				if (a->non_resident ||
+				    (type == AT_EA_INFORMATION &&
+				     le16_to_cpu(
+					a->data.resident.value_length) !=
+					    sizeof(struct ea_information))) {
+					unmap_extent_mft_record(ext_ni);
+					return 1;
+				}
+				*old_out = kmemdup(a, alen, GFP_NOFS);
+				if (!*old_out) {
+					unmap_extent_mft_record(ext_ni);
+					return -ENOMEM;
+				}
+				*present_out = true;
+				*attr_off_out = off;
+				*old_len_out = alen;
+				*mref_out = mref;
+			}
+			unmap_extent_mft_record(ext_ni);
+			return 0;
+		}
+	}
+	a = find_attr(mrec, type, NULL, 0, &off);
+	if (!a)
+		return 0;	/* absent */
+	{
+		u32 alen = le32_to_cpu(a->length);
+
+		if (a->non_resident ||
+		    (type == AT_EA_INFORMATION &&
+		     le16_to_cpu(a->data.resident.value_length) !=
+			    sizeof(struct ea_information)))
+			return 1;
+		*old_out = kmemdup(a, alen, GFP_NOFS);
+		if (!*old_out)
+			return -ENOMEM;
+		*present_out = true;
+		*attr_off_out = off;
+		*old_len_out = alen;
+		*mref_out = (u64)ni->mft_no;
+	}
+	return 0;
 }
 
 int ntfs_journal_ea_begin(struct ntfs_volume *vol,
@@ -12024,12 +12672,10 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	 * their $EA, if any, is a foreign-volume artifact. */
 	if (!S_ISREG(vi->i_mode) && !S_ISDIR(vi->i_mode))
 		return 0;
-	/* An attribute list means the $EA pair may live in an
-	 * extent, not in the base record — begin cannot tell
-	 * "absent" from "in an extent", so this op proceeds
-	 * unjournaled. */
-	if (ni->attr_list)
-		return 0;
+	/* Round 111, G58: a list no longer begins NULL. The $EA
+	 * pair may live in an extent — the snapshot helper resolves
+	 * it through the list. Only a second extension in the op
+	 * aborts (see ntfs_journal_ea_finish). */
 	et = kmalloc(sizeof(*et), GFP_NOFS);
 	if (!et)
 		return -ENOMEM;
@@ -12048,6 +12694,20 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->ea_attr_off = 0;
 	et->ea_old = NULL;
 	et->ea_old_len = 0;
+	et->had_list = false;
+	et->list_old = NULL;
+	et->list_old_len = 0;
+	et->ea_mft = 0;
+	if (ni->attr_list) {
+		et->had_list = true;
+		et->list_old = kmemdup(ni->attr_list,
+				       ni->attr_list_size, GFP_NOFS);
+		if (!et->list_old) {
+			err = -ENOMEM;
+			goto out_free;
+		}
+		et->list_old_len = ni->attr_list_size;
+	}
 	/* The $SI snapshot is in-memory state: the mapped record
 	 * lags behind the log, and a mapped snapshot's undo would
 	 * restore the pre-previous state. */
@@ -12077,46 +12737,41 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		et->si_value_off =
 			le16_to_cpu(si->data.resident.value_offset);
 	}
+	/* Round 111, G58: snapshot the pair wherever it lives
+	 * (base record or an extent, resolved through the list).
+	 * A half-pair or a split pair at begin means no
+	 * transaction. */
 	{
-		const struct attr_record *ei, *ea;
-		u16 ei_off = 0, ea_off = 0;
+		u64 ei_mref = 0, ea_mref = 0;
+		int r;
 
-		ei = find_attr(m, AT_EA_INFORMATION, NULL, 0, &ei_off);
-		ea = find_attr(m, AT_EA, NULL, 0, &ea_off);
-		if (!!ei != !!ea)
+		r = ea_snapshot_attr(et, ni, m, AT_EA_INFORMATION,
+				     &et->ea_info_present,
+				     &et->ea_info_attr_off,
+				     &et->ea_info_old,
+				     &et->ea_info_old_len, &ei_mref);
+		if (r == 1)
 			goto out_nonresident;
-		if (ei) {
-			u32 alen;
-
-			if (ei->non_resident ||
-			    le16_to_cpu(ei->data.resident.value_length) !=
-				    sizeof(struct ea_information))
-				goto out_nonresident;
-			alen = le32_to_cpu(ei->length);
-			et->ea_info_old = kmemdup(ei, alen, GFP_NOFS);
-			if (!et->ea_info_old) {
-				err = -ENOMEM;
-				goto out_unmap;
-			}
-			et->ea_info_old_len = alen;
-			et->ea_info_attr_off = ei_off;
-			et->ea_info_present = true;
+		if (r) {
+			err = r;
+			goto out_unmap;
 		}
-		if (ea) {
-			u32 alen;
-
-			if (ea->non_resident)
-				goto out_nonresident;
-			alen = le32_to_cpu(ea->length);
-			et->ea_old = kmemdup(ea, alen, GFP_NOFS);
-			if (!et->ea_old) {
-				err = -ENOMEM;
-				goto out_unmap;
-			}
-			et->ea_old_len = alen;
-			et->ea_attr_off = ea_off;
-			et->ea_present = true;
+		r = ea_snapshot_attr(et, ni, m, AT_EA,
+				     &et->ea_present, &et->ea_attr_off,
+				     &et->ea_old, &et->ea_old_len,
+				     &ea_mref);
+		if (r == 1)
+			goto out_nonresident;
+		if (r) {
+			err = r;
+			goto out_unmap;
 		}
+		if (!!et->ea_info_present != !!et->ea_present)
+			goto out_nonresident;
+		if (et->ea_info_present &&
+		    ei_mref != ea_mref)
+			goto out_nonresident;
+		et->ea_mft = et->ea_info_present ? ei_mref : 0;
 	}
 	unmap_mft_record(ni);
 	mutex_lock(&vol->log_txn_lock);
@@ -12182,6 +12837,10 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
+		/* Round 111, G58: stamp the extent records too
+		 * (the pair may live in one). */
+		if (!err)
+			stamp_mr_lsn_extents(ni, last_lsn);
 	}
 	atomic_dec(&et->vol->log_txn_open);
 	mutex_unlock(&et->vol->log_txn_lock);
@@ -12209,9 +12868,14 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
  *   - a half-pair at either end, or a non-resident $EA at stage:
  *     -ENOENT (refusing to guess).
  */
+/* @ea_mft is the record holding the pair at stage (base record
+ * or an extent, full mref): the CreateAttribute stages use it for
+ * their coordinates (round 111, G58). @mrec is that record's
+ * bytes; @vcn/@cluster_off/@page_lcn are its coordinates. */
 static int stage_ea(struct ntfs_journal_ea *et,
 		    struct ntfs_inode *ni,
 		    const struct mft_record *mrec,
+		    u64 ea_mft,
 		    u64 vcn, u16 cluster_off, u64 page_lcn)
 {
 	const struct attr_record *ei, *ea;
@@ -12227,12 +12891,13 @@ static int stage_ea(struct ntfs_journal_ea *et,
 			return -ENOENT;
 		/* The pair was created by this op: stage both as
 		 * CreateAttributes, $EA_INFORMATION first. */
-		err = stage_create_attr(et->t, et->vol, ni, mrec,
-					AT_EA_INFORMATION, NULL, 0, false);
+		err = stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
+					   mrec, AT_EA_INFORMATION, NULL, 0,
+					   false);
 		if (err)
 			return err;
-		return stage_create_attr(et->t, et->vol, ni, mrec,
-					 AT_EA, NULL, 0, false);
+		return stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
+					    mrec, AT_EA, NULL, 0, false);
 	}
 	if (!ei && !ea) {
 		/* The pair was removed by this op: stage both as
@@ -12389,6 +13054,88 @@ static int stage_ea_filename(struct ntfs_journal_ea *et,
 	return err;
 }
 
+/*
+ * Round 111, G58: stage the $EA pair for a file that already had a
+ * list at begin. Resolves the pair's live record through the list:
+ * both halves in one record (base or an extent) stage against it;
+ * a split pair aborts; a removal stages against the begin-time
+ * record; a half-pair stages against the present half's record so
+ * stage_ea sees it and aborts. Returns 0 or -errno (abort).
+ */
+static int stage_ea_listed(struct ntfs_journal_ea *et,
+			   struct ntfs_inode *ni,
+			   const struct mft_record *mrec,
+			   u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	struct ntfs_volume *vol = et->vol;
+	u64 ei_mref = 0, ea_mref = 0;
+	int err;
+
+	if (find_list_mft(ni, AT_EA_INFORMATION, NULL, 0, 0, &ei_mref))
+		ei_mref = 0;
+	if (find_list_mft(ni, AT_EA, NULL, 0, 0, &ea_mref))
+		ea_mref = 0;
+	if (ei_mref && ea_mref && ei_mref != ea_mref)
+		return -ENOENT;	/* split pair */
+	if (ei_mref || ea_mref) {
+		u64 mref = ei_mref ? ei_mref : ea_mref;
+
+		if (MREF(mref) == ni->mft_no) {
+			return stage_ea(et, ni, mrec, mref,
+					vcn, cluster_off, page_lcn);
+		} else {
+			struct ntfs_inode *ext_ni = NULL;
+			struct mft_record *em;
+			u64 evcn, epage_lcn;
+			u16 ecluster_off;
+
+			em = map_extent_mft_record(ni, mref, &ext_ni);
+			if (IS_ERR(em))
+				return PTR_ERR(em);
+			err = mft_coords(vol, MREF(mref), &evcn,
+					 &ecluster_off, &epage_lcn);
+			if (err) {
+				unmap_extent_mft_record(ext_ni);
+				return err;
+			}
+			err = stage_ea(et, ni, em, mref,
+				       evcn, ecluster_off, epage_lcn);
+			unmap_extent_mft_record(ext_ni);
+			return err;
+		}
+	}
+	/* Both absent: a removal. Stage against the begin-time
+	 * record (et->ea_mft), or the base record when the pair was
+	 * absent at begin too (stage_ea then returns 0 — the pair
+	 * was never there). */
+	if (!et->ea_mft)
+		return stage_ea(et, ni, mrec, (u64)ni->mft_no,
+				vcn, cluster_off, page_lcn);
+	if (MREF(et->ea_mft) == ni->mft_no) {
+		return stage_ea(et, ni, mrec, et->ea_mft,
+				vcn, cluster_off, page_lcn);
+	} else {
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+		u64 evcn, epage_lcn;
+		u16 ecluster_off;
+
+		em = map_extent_mft_record(ni, et->ea_mft, &ext_ni);
+		if (IS_ERR(em))
+			return PTR_ERR(em);
+		err = mft_coords(vol, MREF(et->ea_mft), &evcn,
+				 &ecluster_off, &epage_lcn);
+		if (err) {
+			unmap_extent_mft_record(ext_ni);
+			return err;
+		}
+		err = stage_ea(et, ni, em, et->ea_mft,
+			       evcn, ecluster_off, epage_lcn);
+		unmap_extent_mft_record(ext_ni);
+		return err;
+	}
+}
+
 int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 			   struct ntfs_inode *ni,
 			   const struct mft_record *mrec)
@@ -12398,6 +13145,24 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	u64 vcn, page_lcn;
 	u16 cluster_off;
 	int err;
+
+	/* Round 111, G58: the extension check first. Any list at
+	 * finish without had_list means the EA op created the list
+	 * — a first extension in the EA class (G61, not staged
+	 * here): abort. A new extent with had_list is a second
+	 * extension: abort too. The EA path has NO op-end
+	 * force-write, so the flag is the durability net in both
+	 * cases — it forces the $MFT layout to disk at the next
+	 * begin. */
+	if (!et->had_list && ni->attr_list) {
+		vol->mft_ext_unjournaled = true;
+		goto out_abort;
+	}
+	if (et->had_list &&
+	    list_has_new_extent(ni, et->list_old, et->list_old_len)) {
+		vol->mft_ext_unjournaled = true;
+		goto out_abort;
+	}
 
 	err = mft_coords(vol, ni->mft_no, &vcn, &cluster_off,
 			 &page_lcn);
@@ -12411,9 +13176,45 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 			  vcn, cluster_off, page_lcn);
 	if (err)
 		goto out_abort;
-	err = stage_ea(et, ni, mrec, vcn, cluster_off, page_lcn);
+	/* Round 111, G58: a pair CREATE grows the list by two
+	 * entries — the list-value update goes BEFORE stage_ea
+	 * (the Creates' live offsets are valid only against the
+	 * post-update layout). A pair REMOVE shrinks it — after
+	 * stage_ea (below). An update leaves the list unchanged. */
+	if (et->had_list &&
+	    ni->attr_list_size > et->list_old_len) {
+		err = stage_xattr_list_update(vol, t, ni, mrec,
+					      vcn, cluster_off, page_lcn,
+					      et->list_old,
+					      et->list_old_len);
+		if (err)
+			goto out_abort;
+	}
+	if (et->had_list) {
+		err = stage_ea_listed(et, ni, mrec,
+				      vcn, cluster_off, page_lcn);
+	} else {
+		err = stage_ea(et, ni, mrec, (u64)ni->mft_no,
+			       vcn, cluster_off, page_lcn);
+	}
 	if (err)
 		goto out_abort;
+	/* Round 111, G58: a SHRUNK list (a pair removal) goes
+	 * AFTER stage_ea — the Deletes' begin-time offsets are
+	 * valid only against the pre-update layout. A same-size
+	 * change goes after too. */
+	if (et->had_list &&
+	    (ni->attr_list_size < et->list_old_len ||
+	     (ni->attr_list_size == et->list_old_len &&
+	      memcmp(ni->attr_list, et->list_old,
+		     ni->attr_list_size) != 0))) {
+		err = stage_xattr_list_update(vol, t, ni, mrec,
+					      vcn, cluster_off, page_lcn,
+					      et->list_old,
+					      et->list_old_len);
+		if (err)
+			goto out_abort;
+	}
 	/* The parent's $FILE_NAME last, the setattr class's order:
 	 * the ctime bump moves $SI times, so the entry's times move
 	 * with them (round 104, G38). */
