@@ -2212,6 +2212,120 @@ out:
 	return err;
 }
 
+/*
+ * Count the file's distinct extent records (round 107, G42):
+ * distinct non-base mft_reference values in ni->attr_list. Read
+ * under the inode lock with the record stable; a malformed list
+ * stops the count where it stands (the count is only a
+ * force-write trigger, so an undercount is a missed write, never
+ * a wrong one — the staging, not this count, is the journaling).
+ */
+static int ntfs_count_extents(struct ntfs_inode *ni)
+{
+	u64 seen[8];
+	int n = 0;
+	size_t off = 0;
+
+	if (!ni->attr_list)
+		return 0;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+		u64 mref;
+		int j;
+
+		if (elen < 26)
+			break;
+		mref = le64_to_cpu(e->mft_reference);
+		if (MREF(mref) != ni->mft_no) {
+			for (j = 0; j < n && j < 8; j++)
+				if (seen[j] == mref)
+					break;
+			if (j == n) {
+				if (n < 8)
+					seen[n] = mref;
+				n++;
+			}
+		}
+		off += elen;
+	}
+	return n;
+}
+
+/*
+ * Force an $MFT extension the op just allocated to disk (round
+ * 107, G42): the round-76 §7 record force-write, for the xattr
+ * class. Runs after the transaction closed and the locks are
+ * down, so the $MFT layout and the file's records flush
+ * synchronously: $MFT's $ATTRIBUTE_LIST and $DATA/$BITMAP first
+ * (the new record's $MFT slot), then the file's records (base +
+ * all extents, __ntfs_write_inode writes every attached record),
+ * then the $MFT:$BITMAP bits, then the block device. Best-effort:
+ * a failure marks vol->mft_ext_unjournaled so the next journaled
+ * begin retries the $MFT sync, and the records stay dirty for
+ * later writeback. Harmless on the committed path (replay skips
+ * the staged records via MR_LSN); it is the only durability for
+ * the aborted and unjournaled cases, where the extension exists
+ * in memory only. The caller holds no lock and no transaction is
+ * open (the WAL gate is down).
+ */
+static void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
+					     struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	int err = 0;
+
+	ntfs_journal_sync_mft_list_layout(vol);
+	/* Round 107, G42 (D7 order): the file's $ATTRIBUTE_LIST
+	 * data pages first — a non-resident list's value lives in
+	 * clusters the record does not carry, and writing the
+	 * record first would leave it pointing at stale clusters
+	 * (measured: load_attribute_list() corrupt, inode EIO).
+	 * A resident list has no data pages (no-op). If the list
+	 * exists but its inode cannot be opened or its pages
+	 * cannot be flushed, fail closed: skip the record write
+	 * entirely (the extension stays in memory, the
+	 * pre-extension on-disk state) and let the next begin
+	 * retry the sync. */
+	if (ni->attr_list) {
+		struct inode *attr_vi;
+
+		attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, NULL, 0);
+		if (IS_ERR(attr_vi)) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+		err = filemap_write_and_wait(attr_vi->i_mapping);
+		iput(attr_vi);
+		if (err) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+	}
+	err = __ntfs_write_inode(vi, 1);
+	if (!err)
+		err = write_inode_now(vol->mftbmp_ino, 1);
+	/* Round 107, G42: the volume $Bitmap too. A moved
+	 * attribute that became non-resident in the extension
+	 * (the $SD's cluster) holds a cluster whose bit the
+	 * force-write must land — the record is already on disk
+	 * pointing at it, and the log's SetBits only reaches it
+	 * on replay. Measured: without this the pre-replay crash
+	 * image failed ntfsck (cluster 2624 set in the live
+	 * bitmap, clear on disk). The lcnbmp_lock is the file.c
+	 * shape for flushing the volume bitmap. */
+	if (!err) {
+		down_write(&vol->lcnbmp_lock);
+		err = write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
+	if (!err)
+		sync_blockdev(vol->sb->s_bdev);
+	if (err)
+		vol->mft_ext_unjournaled = true;
+}
+
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {
@@ -2221,6 +2335,7 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	__le16 *uname;
 	struct ntfs_journal_xattr *xt = NULL;
 	int ulen, err = 0;
+	int extents_before = 0;
 
 	if (!h || (!buf && size))
 		return -EINVAL;
@@ -2258,6 +2373,12 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 			   err);
 		err = 0;
 	}
+	/* Round 107, G42: the extent count before the mutation, the
+	 * force-write trigger's begin side. Read under the inode
+	 * lock with the record stable; the begin already returned
+	 * NULL for a file with a list (G58), so a nonzero count at
+	 * finish means this op allocated an extent. */
+	extents_before = ntfs_count_extents(ni);
 
 	avi = ntfs_attr_iget(vi, AT_DATA, uname, ulen);
 	if (!IS_ERR(avi)) {
@@ -2362,6 +2483,19 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		mutex_unlock(&ni->mrec_lock);
 	}
 	inode_unlock(vi);
+	/* Round 107, G42: the op allocated an extent record — force
+	 * the extension to disk. The staging (when the transaction
+	 * committed) is the atomic mechanism; this write is the only
+	 * durability for the aborted and unjournaled cases, where
+	 * the extension exists in memory only. Runs after the
+	 * transaction closed and the locks are down (the WAL gate is
+	 * down, __ntfs_write_inode takes mrec_lock itself), whether
+	 * the op committed, aborted or ran unjournaled and
+	 * regardless of err — the extension stands in memory either
+	 * way. Harmless on the committed path (replay skips via
+	 * MR_LSN). */
+	if (ntfs_count_extents(ni) > extents_before)
+		ntfs_setxattr_force_write_extent(vol, vi);
 free:
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;

@@ -8783,6 +8783,372 @@ static void test_xattr_filename_times_journaled(void)
 	unlink(snap2);
 }
 
+/* ---- 15a2. XATTR $MFT EXTENSION (round 107, G42) ---- */
+
+/*
+ * Round 107 (sweep G42): an $MFT extension triggered by a non-create
+ * path — a file's $ATTRIBUTE_LIST growing until an extent record is
+ * allocated — is journaled by the xattr class. Before the fix the
+ * extension transaction aborted (the ADS had moved to the extent
+ * record, so the ADS stage returned -ENOENT) and the extension
+ * reached disk only via the op-end force-write, unjournaled: a
+ * crash in that window lost the ADS that triggered the extension
+ * (user.a9, -ENOATTR after replay) while ntfsck stayed silent.
+ *
+ * The walk pins the extension transaction (the last committed one
+ * in the crash snapshot's log) by counts, not by exact indices:
+ * the first burst transaction can be checkpoint-retired, and the
+ * test_journal total varies run to run. Record 32 vs 33 share
+ * target_vcn 8 (1024-byte records, 4096-byte clusters), so the
+ * pins use (target_vcn, cluster_off) pairs, and the vcns are
+ * computed from the image geometry, never hardcoded.
+ */
+struct xattr_ext_seen {
+	uint32_t cluster_size, mft_record_size;
+	uint64_t base_vcn;
+	uint16_t base_coff;
+	/* Current (in-progress) transaction. */
+	int cur_init, cur_del, cur_list_create, cur_ads_ext_create;
+	int cur_upd_nonres, cur_setbits;
+	uint64_t cur_init_vcn;
+	uint16_t cur_init_coff;
+	uint32_t cur_setbits_bit[4];
+	uint16_t cur_setbits_attr[4];
+	/* Last committed transaction (snapshot at Commit). */
+	int last_init, last_del, last_list_create, last_ads_ext_create;
+	int last_upd_nonres, last_setbits;
+	uint64_t last_init_vcn;
+	uint16_t last_init_coff;
+	uint32_t last_setbits_bit[4];
+	uint16_t last_setbits_attr[4];
+	int last_seen;
+	/* The committed transaction before the last (snapshot at
+	 * Commit, shifted from last). The $SD's cluster bit is
+	 * staged there: the $SD becomes non-resident one op before
+	 * the extension, so its SetBits lands in the previous
+	 * transaction, not the extension one. */
+	int prev_init, prev_del, prev_list_create, prev_ads_ext_create;
+	int prev_upd_nonres, prev_setbits;
+	uint64_t prev_init_vcn;
+	uint16_t prev_init_coff;
+	uint32_t prev_setbits_bit[4];
+	uint16_t prev_setbits_attr[4];
+	int prev_seen;
+};
+
+static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
+{
+	struct xattr_ext_seen *s = ctx;
+
+	if (r->record_type != LFS_RECORD_TYPE_CLIENT)
+		return 0;
+	if (r->redo_op == LOP_CommitTransaction) {
+		/* Shift last -> prev, then snapshot current -> last. */
+		s->prev_init = s->last_init;
+		s->prev_del = s->last_del;
+		s->prev_list_create = s->last_list_create;
+		s->prev_ads_ext_create = s->last_ads_ext_create;
+		s->prev_upd_nonres = s->last_upd_nonres;
+		s->prev_setbits = s->last_setbits;
+		s->prev_init_vcn = s->last_init_vcn;
+		s->prev_init_coff = s->last_init_coff;
+		memcpy(s->prev_setbits_bit, s->last_setbits_bit,
+		       sizeof(s->prev_setbits_bit));
+		memcpy(s->prev_setbits_attr, s->last_setbits_attr,
+		       sizeof(s->prev_setbits_attr));
+		s->prev_seen = s->last_seen;
+		s->last_init = s->cur_init;
+		s->last_del = s->cur_del;
+		s->last_list_create = s->cur_list_create;
+		s->last_ads_ext_create = s->cur_ads_ext_create;
+		s->last_upd_nonres = s->cur_upd_nonres;
+		s->last_setbits = s->cur_setbits;
+		s->last_init_vcn = s->cur_init_vcn;
+		s->last_init_coff = s->cur_init_coff;
+		memcpy(s->last_setbits_bit, s->cur_setbits_bit,
+		       sizeof(s->last_setbits_bit));
+		memcpy(s->last_setbits_attr, s->cur_setbits_attr,
+		       sizeof(s->last_setbits_attr));
+		s->last_seen = 1;
+		s->cur_init = s->cur_del = s->cur_list_create = 0;
+		s->cur_ads_ext_create = s->cur_upd_nonres = 0;
+		s->cur_setbits = 0;
+		s->cur_init_vcn = 0;
+		s->cur_init_coff = 0;
+		return 0;
+	}
+	if (r->redo_op == LOP_InitializeFileRecordSegment) {
+		if (!s->cur_init) {
+			s->cur_init_vcn = r->target_vcn;
+			s->cur_init_coff = r->cluster_off;
+		}
+		s->cur_init++;
+		return 0;
+	}
+	if (r->redo_op == LOP_DeleteAttribute) {
+		if (r->target_vcn == s->base_vcn &&
+		    r->cluster_off == s->base_coff)
+			s->cur_del++;
+		return 0;
+	}
+	if (r->redo_op == LOP_CreateAttribute) {
+		if (r->redo && r->redo_len >= 4) {
+			const uint8_t *p = r->redo;
+			uint32_t type = (uint32_t)p[0] |
+				((uint32_t)p[1] << 8) |
+				((uint32_t)p[2] << 16) |
+				((uint32_t)p[3] << 24);
+
+			/* The list's CreateAttribute: type 0x20,
+			 * targeting the base record. */
+			if (type == 0x20 &&
+			    r->target_vcn == s->base_vcn &&
+			    r->cluster_off == s->base_coff)
+				s->cur_list_create++;
+			/* An ADS CreateAttribute targeting the
+			 * extent: the new ADS rides the Initialize
+			 * instead, so this must stay 0. The
+			 * Initialize precedes the CreateAttrs in
+			 * the transaction, so its coordinates are
+			 * known by the time one is seen. */
+			if (type == 0x80 && s->cur_init > 0 &&
+			    r->target_vcn == s->cur_init_vcn &&
+			    r->cluster_off == s->cur_init_coff)
+				s->cur_ads_ext_create++;
+		}
+		return 0;
+	}
+	if (r->redo_op == LOP_UpdateNonresidentValue) {
+		s->cur_upd_nonres++;
+		return 0;
+	}
+	if (r->redo_op == LOP_SetBitsInNonresidentBitMap && r->redo &&
+	    r->redo_len >= BR_SIZE) {
+		const uint8_t *p = r->redo;
+		int k = s->cur_setbits;
+
+		if (k < 4) {
+			s->cur_setbits_bit[k] =
+				(uint32_t)p[BR_BITMAP_OFF] |
+				((uint32_t)p[BR_BITMAP_OFF + 1] << 8) |
+				((uint32_t)p[BR_BITMAP_OFF + 2] << 16) |
+				((uint32_t)p[BR_BITMAP_OFF + 3] << 24);
+			s->cur_setbits_attr[k] = r->target_attr;
+		}
+		s->cur_setbits++;
+		return 0;
+	}
+	return 0;
+}
+
+/* Walk the log of the image at @path (read-only) with
+ * collect_xattr_ext_rec, from the oldest LSN. The base record's
+ * (vcn, cluster_off) are computed from @base_mft and the image
+ * geometry; the geometry is kept in @s for the extent-number
+ * derivation. Mirrors walk_log_ext's open/walk. */
+static int walk_log_xattr_ext(const char *path, uint64_t base_mft,
+			      struct xattr_ext_seen *s)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_io log_io;
+	struct ntfs_log_geometry geom;
+	ntfs_logfile_t *log = NULL;
+	int err;
+
+	memset(s, 0, sizeof(*s));
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_log_io(&img, &log_io);
+	ntfs_image_geometry(&img, &geom);
+	s->cluster_size = geom.cluster_size;
+	s->mft_record_size = geom.mft_record_size;
+	s->base_vcn = (base_mft * geom.mft_record_size) / geom.cluster_size;
+	s->base_coff = (uint16_t)(((base_mft * geom.mft_record_size) %
+				   geom.cluster_size) / 512);
+	err = ntfs_logfile_open(&log_io, &geom, &log);
+	if (err)
+		goto out_img;
+	{
+		struct ntfs_logfile_info info;
+
+		ntfs_logfile_get_info(log, &info);
+		err = ntfs_logfile_walk(log, info.oldest_lsn,
+					collect_xattr_ext_rec, s);
+	}
+	ntfs_logfile_close(log);
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+static void test_xattr_mft_extension_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, ext_mft = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i, k;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_xattr_mft_extension_journaled\n");
+	scratch_path(live, sizeof(live), "xextlive");
+	scratch_path(snap, sizeof(snap), "xextsnap");
+	scratch_path(snap1, sizeof(snap1), "xextsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_xattr_mft_extension_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: the round-103 setup (sub/j.txt, 256 KiB),
+	 * then 12 ADS xattrs of 16 bytes. The $ATTRIBUTE_LIST
+	 * grows past the base record at the 10th xattr (user.a9,
+	 * measured by the round-107 probe): an extent record is
+	 * allocated and $FILE_NAME/$SD/unnamed-$DATA/user.a0-a5
+	 * move to it. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: user.a9
+	 * reads back (it lives only in the new extent record). */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the extension
+	 * one (the two xattrs after it are unjournaled under G58,
+	 * so they stage nothing; the force-write's flush records
+	 * trail uncommitted and are ignored). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 1);
+	ext_mft = (s.last_init_vcn * s.cluster_size +
+		   s.last_init_coff * 512) / s.mft_record_size;
+	CHECK(ext_mft > 16);
+	CHECK(ext_mft != ino);
+	/* The moved set: $FILE_NAME, $SECURITY_DESCRIPTOR,
+	 * unnamed $DATA, user.a0-a5. */
+	CHECK_EQ(s.last_del, 9);
+	CHECK_EQ(s.last_list_create, 1);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	/* The list's non-resident value update (D4 creation form). */
+	CHECK_EQ(s.last_upd_nonres, 1);
+	/* The extension transaction's two SetBits: the $MFT:$BITMAP
+	 * bit for the new record, and the volume-$Bitmap bit for
+	 * the list's cluster. The $SD's cluster bit is NOT here:
+	 * the $SD became non-resident one op earlier (measured
+	 * round 107: at the 9th ADS, before the extension), so its
+	 * SetBits lands in the previous transaction. */
+	CHECK_EQ(s.last_setbits, 2);
+	{
+		int ext_bit = 0, vol_bits = 0;
+		uint32_t vol_bit = 0;
+		uint16_t vol_attr = 0, ext_attr = 0;
+
+		for (k = 0; k < s.last_setbits && k < 4; k++) {
+			if (s.last_setbits_bit[k] == (uint32_t)ext_mft) {
+				ext_bit++;
+				ext_attr = s.last_setbits_attr[k];
+			} else {
+				vol_bits++;
+				vol_bit = s.last_setbits_bit[k];
+				vol_attr = s.last_setbits_attr[k];
+			}
+		}
+		CHECK_EQ(ext_bit, 1);
+		CHECK_EQ(vol_bits, 1);
+		CHECK(vol_attr != ext_attr);
+		/* The previous transaction (the 9th ADS, i=8) is a
+		 * plain ADS create plus the $SD's conversion: no
+		 * Initialize, no Deletes, no list, no list-value
+		 * update — and exactly one SetBits, the $SD's
+		 * cluster, on the volume bitmap, a different cluster
+		 * from the list's. Without that bit the replayed
+		 * image fails ntfsck. */
+		CHECK(s.prev_seen);
+		CHECK_EQ(s.prev_init, 0);
+		CHECK_EQ(s.prev_del, 0);
+		CHECK_EQ(s.prev_list_create, 0);
+		CHECK_EQ(s.prev_ads_ext_create, 0);
+		CHECK_EQ(s.prev_upd_nonres, 0);
+		CHECK_EQ(s.prev_setbits, 1);
+		CHECK(s.prev_setbits_bit[0] != (uint32_t)ext_mft);
+		CHECK(s.prev_setbits_bit[0] != vol_bit);
+		CHECK(s.prev_setbits_attr[0] == vol_attr);
+	}
+
+	/* Replay the crash snapshot: user.a9 survives (it lives
+	 * only in the new record — this proves the list + extent
+	 * contents survived), as do a0/a8. a10/a11 are NOT
+	 * asserted: they are G58 (unjournaled xattr on a file
+	 * with a list). */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a8",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* ---- 15b. CHMOD (the live §2.2 ACL write path) stages $FILE_NAME ---- */
 
 /*
@@ -16967,6 +17333,7 @@ int main(void)
 	test_setattr_filename_times_journaled();
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
+	test_xattr_mft_extension_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();

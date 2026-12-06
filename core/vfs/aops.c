@@ -569,17 +569,27 @@ static int ntfs_write_folio(struct address_space *mapping, struct folio *folio)
 	 * completion). Only journaled metadata notifies: $MFT:$BITMAP
 	 * and $Bitmap:$DATA (AT_BITMAP covers the first; the second is
 	 * the $Bitmap base inode, type AT_DATA, so it needs the
-	 * mft_no check) and $INDEX_ALLOCATION folios. File data folios
-	 * never notify (data is not journaled); resident-attribute
-	 * folios only copy bytes into the in-memory MFT record, which
-	 * is gated at its $MFT folio. The whole folio is the written
-	 * range: the writer covers everything the allocation spans,
-	 * and the hook skips any vcn with no LCN (a hole past the
-	 * allocation, e.g. a folio tail). Runs while the folio is
-	 * still locked. No-op when journaling is inactive or nothing
-	 * matches; errors are dropped — retirement is best-effort.
+	 * mft_no check) and $INDEX_ALLOCATION folios, and
+	 * $ATTRIBUTE_LIST folios. File data folios never notify
+	 * (data is not journaled); resident-attribute folios only
+	 * copy bytes into the in-memory MFT record, which is gated
+	 * at its $MFT folio. The list's value IS journaled — a
+	 * non-resident list's bytes are staged as an
+	 * UpdateNonresidentValue (round 67 F27, round 107 G42) —
+	 * so its DPT entry must retire when the folio flushes:
+	 * without it first_lsn pins at the value record, the log
+	 * fills during a burst of creates, and appends fail
+	 * -ENOSPC (round 107, mft_coalesce: the list-value
+	 * UpdNonresVal alone reproduced it). The whole folio is
+	 * the written range: the writer covers everything the
+	 * allocation spans, and the hook skips any vcn with no LCN
+	 * (a hole past the allocation, e.g. a folio tail). Runs
+	 * while the folio is still locked. No-op when journaling
+	 * is inactive or nothing matches; errors are dropped —
+	 * retirement is best-effort.
 	 */
 	if (ni->type == AT_BITMAP || ni->type == AT_INDEX_ALLOCATION ||
+	    ni->type == AT_ATTRIBUTE_LIST ||
 	    (ni->mft_no == FILE_Bitmap && ni->type == AT_DATA))
 		ntfs_journal_notify_flushed(ni->vol, ni, folio_pos(folio),
 					    PAGE_SIZE);

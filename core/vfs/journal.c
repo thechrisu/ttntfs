@@ -10396,6 +10396,36 @@ struct ntfs_journal_xattr {
 	struct mft_attr_snapshot ads_snap;
 	struct runlist_element *old_rl;
 	size_t old_count;
+	/* $MFT begin state (round 107, G42): the $MFT $DATA/$BITMAP
+	 * sizes and $MFT's $ATTRIBUTE_LIST length as they stood at
+	 * begin. The finish compares them against the live values:
+	 * any growth means the op extended $MFT itself, whose
+	 * sizes/pairs the xattr class does not stage — the
+	 * transaction aborts (D7) and the op-end force-write makes
+	 * the extension durable instead. */
+	s64 mft_data_alloc, mft_data_size;
+	s64 mft_bmp_alloc, mft_bmp_size;
+	u32 mft_list_len;
+	/* The file's base record bytes as they stood at begin (a
+	 * copy of the used bytes): the finish diffs them against
+	 * the live $ATTRIBUTE_LIST to find the attributes the op
+	 * moved to a new extent record, and stages their
+	 * DeleteAttribute records with the begin-time offset and
+	 * bytes. The $SI bytes in the copy lag (round 72, C11) but
+	 * $SI never moves, so it is never in the moved set. */
+	u8 *rec_old;
+	u32 rec_old_len;
+	/* Extension records staged by this transaction (round 76
+	 * shape): when the finish aborts after staging any, the
+	 * abort marks vol->mft_ext_unjournaled so the next
+	 * journaled begin forces the $MFT layout to disk first.
+	 * Zeroed by kzalloc at begin. */
+	u32 mft_ext_nstaged;
+	/* The extension staging ran (the file gained a list and
+	 * the staging described it): the ADS stage skips an ADS
+	 * that lives in an extent instead of aborting on it.
+	 * False at begin (kzalloc). */
+	bool ext_staged;
 };
 
 static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
@@ -10408,6 +10438,9 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 	xt->ads_old = NULL;
 	kfree(xt->uname);
 	xt->uname = NULL;
+	kfree(xt->rec_old);
+	xt->rec_old = NULL;
+	xt->rec_old_len = 0;
 }
 
 int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
@@ -10493,11 +10526,61 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 			}
 		}
 	}
+	/* Round 107, G42: copy the base record's used bytes, before
+	 * the mutation. The record is already mapped for the $SI/ADS
+	 * snapshots above; the finish diffs this copy against the
+	 * live $ATTRIBUTE_LIST to find the attributes the op moved
+	 * to a new extent record. A copy failure is a begin failure
+	 * (the op proceeds unjournaled, as for any snapshot
+	 * failure). */
+	{
+		u32 used = le32_to_cpu(m->bytes_in_use);
+
+		if (used < (u32)le16_to_cpu(m->attrs_offset) + 8 ||
+		    used > vol->mft_record_size) {
+			err = -EIO;
+			goto out_unmap;
+		}
+		xt->rec_old = kmemdup(m, used, GFP_KERNEL);
+		if (!xt->rec_old) {
+			err = -ENOMEM;
+			goto out_unmap;
+		}
+		xt->rec_old_len = used;
+	}
+	/* Round 107, G42: snapshot $MFT's sizes and list length,
+	 * the growth check's begin side. Read without the $MFT
+	 * lock: the values only change on $MFT growth, and any
+	 * imprecision fails closed (a spurious abort). */
+	{
+		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+
+		xt->mft_data_alloc = mft_ni->allocated_size;
+		xt->mft_data_size = mft_ni->data_size;
+		xt->mft_bmp_alloc = bmp_ni->allocated_size;
+		xt->mft_bmp_size = bmp_ni->data_size;
+		xt->mft_list_len = mft_ni->attr_list_size;
+	}
 	unmap_mft_record(ni);
 	/* Raise the WAL gate and start the transaction. The lock
 	 * serializes whole transactions; the gate holds the file's
 	 * record (and $Bitmap) off the disk until the commit. */
 	mutex_lock(&vol->log_txn_lock);
+	/* Round 107, G42: a previous op aborted after staging an
+	 * $MFT extension (or its force-write failed), so the
+	 * extension is in memory only — neither journaled nor on
+	 * disk. Force the $MFT layout to disk now, before this
+	 * transaction snapshots or allocates: the round-76
+	 * begin-sync, mirrored from ntfs_journal_create_begin.
+	 * Runs under log_txn_lock with no mrec_lock held and no
+	 * transaction open (the WAL gate is down). Best-effort: a
+	 * failure leaves the flag set for the next begin to
+	 * retry. */
+	if (vol->mft_ext_unjournaled) {
+		ntfs_journal_sync_mft_list_layout(vol);
+		vol->mft_ext_unjournaled = false;
+	}
 	err = ntfs_log_txn_begin(vol->log_writer, &xt->t);
 	if (err) {
 		ntfs_error(vol->sb,
@@ -10522,6 +10605,15 @@ void ntfs_journal_xattr_abort(struct ntfs_journal_xattr *xt)
 {
 	if (!xt)
 		return;
+	/* Round 107, G42: when the finish staged an $MFT extension
+	 * and then aborted (a later stage site failed), the
+	 * extension is in memory only — neither journaled nor on
+	 * disk. Mark it so the next journaled begin forces the
+	 * $MFT layout to disk before snapshotting; the op-end
+	 * force-write in ntfs_setxattr covers the file's records.
+	 * The round-76 create_abort shape. */
+	if (xt->mft_ext_nstaged)
+		xt->vol->mft_ext_unjournaled = true;
 	(void)ntfs_log_txn_abort(xt->t);
 	atomic_dec(&xt->vol->log_txn_open);
 	mutex_unlock(&xt->vol->log_txn_lock);
@@ -10552,11 +10644,609 @@ static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
+		/* Round 107, G42: stamp the new extent records too
+		 * (the commit's last LSN, as for the base record),
+		 * so a post-commit flush + crash skips the staged
+		 * Initialize instead of re-applying it. Best-effort:
+		 * the Initialize redo is an unconditional overwrite
+		 * of the same bytes, so a missed stamp is harmless.
+		 * A map failure on a record that exists cannot fail
+		 * the commit. */
+		if (!err && ni->attr_list) {
+			size_t off = 0;
+
+			while (off + 26 <= ni->attr_list_size) {
+				const struct attr_list_entry *e =
+					(const struct attr_list_entry *)
+					(ni->attr_list + off);
+				u16 elen = le16_to_cpu(e->length);
+				u64 mref;
+				struct ntfs_inode *ext_ni = NULL;
+				struct mft_record *em;
+
+				if (elen < 26)
+					break;
+				mref = le64_to_cpu(e->mft_reference);
+				if (MREF(mref) == ni->mft_no) {
+					off += elen;
+					continue;
+				}
+				em = map_extent_mft_record(ni, mref,
+							&ext_ni);
+				if (!IS_ERR(em)) {
+					em->lsn = cpu_to_le64(last_lsn);
+					mark_mft_record_dirty(ext_ni);
+					unmap_extent_mft_record(ext_ni);
+				}
+				off += elen;
+			}
+		}
 	}
 	atomic_dec(&xt->vol->log_txn_open);
 	mutex_unlock(&xt->vol->log_txn_lock);
 	xattr_free_snapshot(xt);
 	kfree(xt);
+	return err;
+}
+
+/*
+ * Stage a non-resident $ATTRIBUTE_LIST's value bytes (round 107,
+ * G42): the list's clusters from the live pairs, the whole live
+ * list value (ni->attr_list) as a non-resident value update, and
+ * the $Bitmap SetBits for the list's clusters. The creation form
+ * (no list at begin): the Noop undo is correct because the list
+ * CreateAttr's own undo deletes the attribute after it, and the
+ * SetBits undo frees the clusters — the stale bytes are left
+ * unreferenced. The caller stages the list's CreateAttr first:
+ * the pairs must precede the value at replay (D4). Returns 0 or
+ * -errno (abort). Caps: the value fits one update (u16) and at
+ * most 64 clusters — a single op's list is a few hundred bytes;
+ * more aborts (D7).
+ */
+static int stage_xattr_list_value(struct ntfs_journal_xattr *xt,
+				  struct ntfs_inode *ni,
+				  const struct mft_record *mrec,
+				  const struct attr_record *la)
+{
+	struct ntfs_volume *vol = xt->vol;
+	ntfs_log_txn_t *t = xt->t;
+	struct runlist_element *rl = NULL;
+	size_t count = 0, i;
+	u64 *page_lcns = NULL;
+	u64 ncl;
+	u32 attr_id = 0;
+	int err;
+
+	if (!ni->attr_list || !ni->attr_list_size ||
+	    ni->attr_list_size > 0xffff) {
+				return -EAGAIN;
+	}
+	ncl = (ni->attr_list_size + (u32)vol->cluster_size - 1) >>
+		vol->cluster_size_bits;
+	if (ncl == 0 || ncl > 64) {
+				return -EAGAIN;
+	}
+	rl = ntfs_mapping_pairs_decompress(vol, la, NULL, &count);
+	if (IS_ERR(rl)) {
+				return -EAGAIN;
+	}
+	page_lcns = kmalloc_array(ncl, sizeof(*page_lcns), GFP_NOFS);
+	if (!page_lcns) {
+		kvfree(rl);
+		return -ENOMEM;
+	}
+	for (i = 0; i < ncl; i++) {
+		s64 lcn = ntfs_rl_vcn_to_lcn(rl, (s64)i);
+
+		if (lcn < 0) {
+						kfree(page_lcns);
+			kvfree(rl);
+			return -EAGAIN;
+		}
+		page_lcns[i] = (u64)lcn;
+	}
+	kvfree(rl);
+	err = ntfs_log_writer_open_attr(vol->log_writer,
+					AT_ATTRIBUTE_LIST, ni->mft_no,
+					le16_to_cpu(mrec->sequence_number),
+					NULL, 0, &attr_id);
+	if (!err)
+		err = ntfs_log_txn_update_nonresident(
+			t, attr_id, 0, 0, page_lcns, (u16)ncl, 0, 0,
+			ni->attr_list, (u16)ni->attr_list_size);
+	kfree(page_lcns);
+	if (err) {
+				return err;
+	}
+	/* The $Bitmap bits for the list's clusters. */
+	rl = ntfs_mapping_pairs_decompress(vol, la, NULL, &count);
+	if (IS_ERR(rl)) {
+				return -EAGAIN;
+	}
+	for (i = 0; rl[i].length; i++) {
+		if (rl[i].lcn < 0)
+			continue;
+		err = stage_bitmap_range_txn(vol, t, (u64)rl[i].lcn,
+					     rl[i].length, true);
+		if (err)
+			break;
+	}
+	kvfree(rl);
+	return err;
+}
+
+/*
+ * Find the record holding one attribute of @ni: scan the live
+ * $ATTRIBUTE_LIST for the (type, name, lowest_vcn) entry and return
+ * its mft_reference (full mref, sequence included) in @mref_out.
+ * Returns 0 or -ENOENT (no list, or no entry for it). The name is
+ * UTF-16LE, @name_len in UTF-16 units; a resident attribute's
+ * lowest_vcn is 0, a non-resident first segment's is its lowest
+ * vcn. Round 107, G42.
+ */
+static int find_list_mft(struct ntfs_inode *ni, __le32 type,
+			 const __le16 *name, u8 name_len, u64 lowest_vcn,
+			 u64 *mref_out)
+{
+	size_t off = 0;
+
+	if (!ni->attr_list)
+		return -ENOENT;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26)
+			break;
+		if (e->type == type && e->name_length == name_len &&
+		    le64_to_cpu(e->lowest_vcn) == lowest_vcn &&
+		    (name_len == 0 ||
+		     !memcmp((const u8 *)name, (const u8 *)e->name,
+			     (size_t)name_len * 2))) {
+			*mref_out = le64_to_cpu(e->mft_reference);
+			return 0;
+		}
+		off += elen;
+	}
+	return -ENOENT;
+}
+
+/*
+ * Stage the volume-$Bitmap SetBits for clusters an attribute gained
+ * by becoming non-resident during this xattr op (round 107, G42):
+ * the record bytes carry the new runs, but not the $Bitmap bits
+ * for the clusters they name. Measured: the $SECURITY_DESCRIPTOR
+ * was resident at begin and non-resident at finish (one cluster),
+ * and its bit never reached disk — the record referenced the
+ * cluster while the volume $Bitmap said it was free, and ntfsck
+ * failed the replayed image ("Cluster bitmap of fsck and disk are
+ * different"). The conversion happens when the record crowds
+ * (here at the 9th ADS, one op BEFORE the extension), so this
+ * runs for every xattr transaction, not just the extension one.
+ * The rule is begin-resident + live-non-resident: every cluster
+ * in the live runs is new in this transaction (a resident
+ * attribute holds none). An attribute already non-resident at
+ * begin holds pre-existing clusters — its bits were staged by
+ * the transaction that allocated them, so it is skipped here;
+ * a non-resident attribute that ALSO grew in this op is the
+ * setattr/truncate mapping-pairs half of G42 (filed follow-up),
+ * not the xattr class. The live attribute is found in the base
+ * record when there is no list, else through the live list
+ * (base or extent). Returns 0 or -errno (abort).
+ */
+static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
+					       struct ntfs_inode *ni,
+					       const struct mft_record *mrec)
+{
+	struct ntfs_volume *vol = xt->vol;
+	ntfs_log_txn_t *t = xt->t;
+	u64 base_mft = ni->mft_no;
+	u16 off;
+	u32 used;
+	int err = 0;
+
+	if (!xt->rec_old)
+		return 0;
+	off = le16_to_cpu(
+		((const struct mft_record *)xt->rec_old)->attrs_offset);
+	used = xt->rec_old_len;
+	while (!err && (u32)off + 8 <= used) {
+		const struct attr_record *a =
+			(const struct attr_record *)(xt->rec_old + off);
+		u32 alen = le32_to_cpu(a->length);
+		const struct attr_record *la = NULL;
+		struct ntfs_inode *ext_ni = NULL;
+		u16 la_off = 0;
+
+		if (a->type == AT_END)
+			break;
+		if (alen < 8 || off + alen > used)
+			return -EIO;
+		/* Only a resident-at-begin attribute can have gained
+		 * clusters in this op. */
+		if (!a->non_resident) {
+			if (ni->attr_list) {
+				u64 mref;
+
+				err = find_list_mft(ni, a->type,
+						    (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						    a->name_length, 0,
+						    &mref);
+				if (err)
+					break;
+				if (MREF(mref) == base_mft) {
+					la = find_attr(mrec, a->type,
+						       (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						       a->name_length,
+						       &la_off);
+				} else {
+					struct mft_record *em;
+
+					em = map_extent_mft_record(ni, mref,
+								   &ext_ni);
+					if (IS_ERR(em)) {
+						err = PTR_ERR(em);
+						break;
+					}
+					la = find_attr(em, a->type,
+						       (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						       a->name_length,
+						       &la_off);
+					if (!la) {
+						unmap_extent_mft_record(
+							ext_ni);
+						err = -ENOENT;
+						break;
+					}
+				}
+			} else {
+				la = find_attr(mrec, a->type,
+					       (const __le16 *)((const u8 *)a +
+							le16_to_cpu(
+							a->name_offset)),
+					       a->name_length, &la_off);
+			}
+			if (!la) {
+				err = -ENOENT;
+				break;
+			}
+			if (la->non_resident) {
+				struct runlist_element *rl;
+				size_t count = 0, i;
+
+				rl = ntfs_mapping_pairs_decompress(vol, la,
+								   NULL,
+								   &count);
+				if (ext_ni)
+					unmap_extent_mft_record(ext_ni);
+				if (IS_ERR(rl)) {
+					err = PTR_ERR(rl);
+					break;
+				}
+				for (i = 0; rl[i].length; i++) {
+					if (rl[i].lcn < 0)
+						continue;
+					err = stage_bitmap_range_txn(
+						vol, t, (u64)rl[i].lcn,
+						rl[i].length, true);
+					if (err)
+						break;
+				}
+				kvfree(rl);
+			} else if (ext_ni) {
+				unmap_extent_mft_record(ext_ni);
+			}
+		}
+		off += (u16)alen;
+	}
+	return err;
+}
+
+/*
+ * Stage the $MFT extension this xattr op allocated (round 107,
+ * G42): the new extent record's Initialize (its bytes as they
+ * stand at stage, moved attributes and new ADS included), the
+ * $MFT:$BITMAP SetBits for its record number, the DeleteAttribute
+ * records for the attributes the op moved out of the base record,
+ * and the $ATTRIBUTE_LIST's CreateAttribute in the base record.
+ * (The volume-$Bitmap SetBits for clusters a moved attribute
+ * gained by becoming non-resident live in
+ * stage_xattr_converted_attr_clusters, called from the finish
+ * for every xattr transaction — the conversion happens when the
+ * record crowds, one op before the extension, not in it.)
+ * The create class's staging (pairs + sizes + bitmap + Initialize),
+ * adapted: this class stages no $MFT sizes/pairs (it snapshots no
+ * $MFT segments), so a grown $MFT aborts the transaction (D7) and
+ * the op-end force-write makes the extension durable instead.
+ *
+ * Order inside the staging is load-bearing. The Deletes carry the
+ * begin-time offsets, which are valid only against the pre-list
+ * record, so they precede the list insertion; the list CreateAttribute
+ * precedes the $SI/ADS/$FILE_NAME stages the finish runs next, whose
+ * offsets were computed against the with-list record. The Initialize
+ * comes first (the record must exist before anything references it)
+ * and the SetBits last, the create class's order. Returns 0 (staged,
+ * or no list created) or -errno (abort the transaction).
+ */
+static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
+				     struct ntfs_inode *ni,
+				     const struct mft_record *mrec)
+{
+	struct ntfs_volume *vol = xt->vol;
+	ntfs_log_txn_t *t = xt->t;
+	u64 base_mft = ni->mft_no;
+	u32 nstaged_before;
+	u64 ext_mrefs[8];
+	int n_ext = 0, i;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err = 0;
+
+	if (!ni->attr_list)
+		return 0;
+	/* $MFT growth check: the class stages no $MFT sizes/pairs,
+	 * so a grown $MFT aborts (D7) instead of staging an
+	 * Initialize the replay cannot apply (its $MFT vcn is
+	 * described nowhere). The $MFT scalars are the begin
+	 * snapshot; any difference is a growth (a concurrent
+	 * unjournaled growth fails closed the same way). */
+	{
+		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+
+		if (mft_ni->allocated_size != xt->mft_data_alloc ||
+		    mft_ni->data_size != xt->mft_data_size ||
+		    bmp_ni->allocated_size != xt->mft_bmp_alloc ||
+		    bmp_ni->data_size != xt->mft_bmp_size ||
+		    mft_ni->attr_list_size != xt->mft_list_len) {
+						return -EAGAIN;
+		}
+	}
+	nstaged_before = ntfs_log_txn_nstaged(t);
+	/* Collect the new extent records: distinct non-base
+	 * mft_reference values in the live list. The begin had no
+	 * list (begin returns NULL when one exists), so every
+	 * non-base entry is new in this transaction. Cap 8: one op
+	 * allocates at most a handful; more aborts (D7). */
+	{
+		size_t off = 0;
+
+		while (off + 26 <= ni->attr_list_size) {
+			const struct attr_list_entry *e =
+				(const struct attr_list_entry *)
+				(ni->attr_list + off);
+			u16 elen = le16_to_cpu(e->length);
+			u64 mref;
+			int j;
+
+			if (elen < 26) {
+								return -EAGAIN;
+			}
+			mref = le64_to_cpu(e->mft_reference);
+			if (MREF(mref) != base_mft) {
+				for (j = 0; j < n_ext; j++)
+					if (ext_mrefs[j] == mref)
+						break;
+				if (j == n_ext) {
+					if (n_ext >= 8) {
+												return -EAGAIN;
+					}
+					ext_mrefs[n_ext++] = mref;
+				}
+			}
+			off += elen;
+		}
+	}
+	/* Initialize each new extent record with its bytes as they
+	 * stand now (moved attributes + the new ADS). The record is
+	 * mapped live through the FILE's base inode (round 94:
+	 * map_extent_mft_record(ni, mref) finds the extent inode
+	 * the move code attached to the base, with its live cached
+	 * copy — map_mft_seg_record instead maps through the $MFT
+	 * inode, misses the file's extent list and returns a fresh
+	 * copy of the just-formatted record, used=64) and unmapped
+	 * before staging. */
+	for (i = 0; i < n_ext && !err; i++) {
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+		u8 *copy;
+		u32 len;
+
+		err = 0;
+		em = map_extent_mft_record(ni, ext_mrefs[i], &ext_ni);
+		if (IS_ERR(em)) {
+			err = PTR_ERR(em);
+			break;
+		}
+		len = le32_to_cpu(em->bytes_in_use);
+		if (len < (u32)le16_to_cpu(em->attrs_offset) + 8 ||
+		    len > vol->mft_record_size) {
+			unmap_extent_mft_record(ext_ni);
+			err = -EIO;
+			break;
+		}
+		copy = kmalloc(len, GFP_NOFS);
+		if (!copy) {
+			unmap_extent_mft_record(ext_ni);
+			err = -ENOMEM;
+			break;
+		}
+		memcpy(copy, em, len);
+		unmap_extent_mft_record(ext_ni);
+		err = mft_coords(vol, MREF(ext_mrefs[i]), &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn, copy, len);
+		kfree(copy);
+	}
+	if (err) {
+				return err;
+	}
+	/* Deletes for the attributes the op moved out of the base
+	 * record: every attribute in the begin-time copy whose live
+	 * list entry now names another record. The begin-time offset
+	 * and bytes are the Delete's redo (the record as replay
+	 * sees it, after the earlier transactions' redos, matches
+	 * the begin-time layout — the same assumption the
+	 * removexattr Delete staging relies on). $SI never moves;
+	 * the new ADS was never in the copy. A moved attribute the
+	 * list no longer names cannot happen (moves never delete)
+	 * and aborts. */
+	if (xt->rec_old) {
+		u16 off = le16_to_cpu(
+			((const struct mft_record *)xt->rec_old)->attrs_offset);
+		u32 used = xt->rec_old_len;
+
+		err = mft_coords(vol, base_mft, &vcn, &cluster_off,
+				 &page_lcn);
+		while (!err && (u32)off + 8 <= used) {
+			const struct attr_record *a =
+				(const struct attr_record *)(xt->rec_old + off);
+			u32 alen = le32_to_cpu(a->length);
+			u64 mref;
+			u64 lowest_vcn = 0;
+
+			if (a->type == AT_END)
+				break;
+			if (alen < 8 || off + alen > used) {
+				err = -EIO;
+				break;
+			}
+			if (a->non_resident)
+				lowest_vcn = le64_to_cpu(
+					a->data.non_resident.lowest_vcn);
+			err = find_list_mft(ni, a->type,
+					    (const __le16 *)((const u8 *)a +
+						le16_to_cpu(a->name_offset)),
+					    a->name_length, lowest_vcn, &mref);
+			if (err)
+				break;
+			if (MREF(mref) != base_mft) {
+				err = ntfs_log_txn_delete_attr(
+					t, vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					off, a, alen);
+			}
+			off += (u16)alen;
+		}
+		if (err) {
+						return err;
+		}
+	}
+	/* The list itself: CreateAttribute in the base record.
+	 * A resident list's value rides the record. A
+	 * non-resident list's value lives in clusters the record
+	 * does not carry, so its bytes are staged as a
+	 * non-resident value update (the D4 shape, creation form:
+	 * the Noop undo is correct because the CreateAttr's own
+	 * undo deletes the attribute after it) plus the $Bitmap
+	 * SetBits for the list's clusters — the pairs must precede
+	 * the value at replay, so the CreateAttr comes first. A
+	 * freshly created list goes non-resident when it does not
+	 * fit the base record (measured round 107: 592 bytes). */
+	{
+		const struct attr_record *la;
+		u16 la_off = 0;
+
+		la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+		if (!la) {
+						return -EAGAIN;
+		}
+		err = stage_create_attr(t, vol, ni, mrec,
+					AT_ATTRIBUTE_LIST, NULL, 0, false);
+		if (err) {
+						return err;
+		}
+		if (la->non_resident) {
+			err = stage_xattr_list_value(xt, ni, mrec, la);
+			if (err) {
+								return err;
+			}
+		}
+	}
+	/* The $MFT:$BITMAP bit for each new record, last (the
+	 * create class's order): bitmap_coords maps an MFT-record
+	 * bit in $MFT:$BITMAP. */
+	for (i = 0; i < n_ext && !err; i++) {
+		err = bitmap_coords(vol, MREF(ext_mrefs[i]), &vcn,
+				    &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_set_bitmap(
+				t, vol->log_mft_bitmap_attr,
+				vcn, cluster_off, page_lcn,
+				(u32)MREF(ext_mrefs[i]), 1, true);
+	}
+	if (err) {
+				return err;
+	}
+	xt->mft_ext_nstaged = ntfs_log_txn_nstaged(t) - nstaged_before;
+	xt->ext_staged = true;
+	return 0;
+}
+
+/*
+ * Stage the volume-$Bitmap SetBits for an ADS that lives in an
+ * extent record (round 107, G42): the extension staging's
+ * Initialize carries the ADS's record bytes, but not the $Bitmap
+ * bits for the clusters a non-resident ADS holds — those are
+ * staged here, mirroring the create branch's non-resident
+ * handling. A resident ADS holds no clusters: nothing to stage.
+ * Returns 0 or -errno. The extent record is mapped live and
+ * unmapped before staging.
+ */
+static int stage_xattr_ads_extent_bitmap(struct ntfs_journal_xattr *xt,
+					 struct ntfs_inode *ni,
+					 u64 ext_mref)
+{
+	struct ntfs_volume *vol = xt->vol;
+	ntfs_log_txn_t *t = xt->t;
+	struct ntfs_inode *ext_ni = NULL;
+	struct mft_record *em;
+	const struct attr_record *a;
+	u16 off = 0;
+	struct runlist_element *rl;
+	size_t count = 0, i;
+	int err = 0;
+
+	/* Map through the FILE's base inode (round 94): the
+	 * extent inode the move code attached to it carries the
+	 * live record; map_mft_seg_record maps through $MFT and
+	 * returns a fresh copy of the just-formatted record. */
+	em = map_extent_mft_record(ni, ext_mref, &ext_ni);
+	if (IS_ERR(em)) {
+				return PTR_ERR(em);
+	}
+	a = find_attr(em, AT_DATA, xt->uname, xt->ulen, &off);
+	if (!a || !a->non_resident) {
+		if (!a)
+					unmap_extent_mft_record(ext_ni);
+		return a ? 0 : -ENOENT;
+	}
+	rl = ntfs_mapping_pairs_decompress(vol, a, NULL, &count);
+	unmap_extent_mft_record(ext_ni);
+	if (IS_ERR(rl))
+		return PTR_ERR(rl);
+	for (i = 0; rl[i].length; i++) {
+		if (rl[i].lcn < 0)
+			continue;
+		err = stage_bitmap_range_txn(vol, t, (u64)rl[i].lcn,
+					     rl[i].length, true);
+		if (err)
+			break;
+	}
+	kvfree(rl);
 	return err;
 }
 
@@ -10578,7 +11268,7 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 	ntfs_log_txn_t *t = xt->t;
 	int err;
 
-	if (!xt->ads_present && !a)
+	if (!xt->ads_present && !a && !xt->ext_staged)
 		return -ENOENT;
 	if (a && (a->flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED)))
 		return -ENOENT;
@@ -10592,6 +11282,28 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 	if (!xt->ads_present) {
 		/* Create: stage the final attribute bytes, plus the
 		 * clusters a non-resident create allocated. */
+		if (!a) {
+			/* Not in the base record: it lives in an
+			 * extent the extension staging just described
+			 * (its bytes ride the Initialize), so there is
+			 * nothing more to stage for the record itself —
+			 * only the clusters a non-resident ADS holds.
+			 * Without the extension staging this is a real
+			 * -ENOENT (the ADS is nowhere). */
+			u64 mref;
+
+			if (!xt->ext_staged) {
+								return -ENOENT;
+			}
+			if (find_list_mft(ni, AT_DATA, xt->uname,
+					  xt->ulen, 0, &mref)) {
+								return -ENOENT;
+			}
+			if (MREF(mref) == ni->mft_no) {
+								return -ENOENT;
+			}
+			return stage_xattr_ads_extent_bitmap(xt, ni, mref);
+		}
 		err = stage_create_attr(t, vol, ni, mrec, AT_DATA,
 					xt->uname, xt->ulen, false);
 		if (err)
@@ -10624,6 +11336,38 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		 * the clusters it held. */
 		size_t i;
 
+		if (xt->ext_staged) {
+			/* The ADS moved to an extent (a replace whose
+			 * resize moved it): the extension staging
+			 * already staged its Delete from the begin-time
+			 * record, and the Initialize carries its new
+			 * bytes. Only the $Bitmap delta remains: free
+			 * the old clusters, set the new ones. A true
+			 * removal has no list entry, so it falls
+			 * through to the Delete staging below. */
+			u64 mref;
+
+			if (!find_list_mft(ni, AT_DATA, xt->uname,
+					   xt->ulen, 0, &mref) &&
+			    MREF(mref) != ni->mft_no) {
+				if (xt->old_rl) {
+					for (i = 0; xt->old_rl[i].length;
+					     i++) {
+						if (xt->old_rl[i].lcn < 0)
+							continue;
+						err = stage_bitmap_range_txn(
+							vol, t,
+							(u64)xt->old_rl[i].lcn,
+							xt->old_rl[i].length,
+							false);
+						if (err)
+							return err;
+					}
+				}
+				return stage_xattr_ads_extent_bitmap(xt, ni,
+								     mref);
+			}
+		}
 		err = ntfs_log_txn_delete_attr(
 			t, vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
@@ -10923,6 +11667,29 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	if (err)
 		goto out_abort;
 
+	/* Round 107, G42: the $MFT extension first — the Initialize,
+	 * the moved attributes' Deletes and the $ATTRIBUTE_LIST's
+	 * CreateAttribute — before the $SI/ADS/$FILE_NAME stages,
+	 * whose offsets were computed against the with-list record.
+	 * The Deletes carry begin-time offsets, valid only before
+	 * the list insertion shifts later attributes at replay.
+	 * The extension staging is a no-op when the op created no
+	 * list. */
+	err = stage_xattr_mft_extension(xt, ni, mrec);
+	if (err)
+		goto out_abort;
+
+	/* Round 107, G42: the volume-$Bitmap SetBits for clusters
+	 * an attribute gained by becoming non-resident in this op
+	 * (the $SD's cluster — the conversion happens when the
+	 * record crowds, one op before the extension, so it runs
+	 * for every xattr transaction, not just the extension
+	 * one). Bitmap-only staging: order against the record
+	 * stages does not matter. */
+	err = stage_xattr_converted_attr_clusters(xt, ni, mrec);
+	if (err)
+		goto out_abort;
+
 	/* $SI first: the setxattr success path only bumps ctime. */
 	err = stage_si_36(vol, t, xt->si_old, xt->si_attr_off,
 			  xt->si_value_off, ni, mrec,
@@ -10945,7 +11712,7 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	return ntfs_journal_xattr_commit(xt, ni);
 
 out_abort:
-	ntfs_journal_xattr_abort(xt);
+		ntfs_journal_xattr_abort(xt);
 	return 0;
 }
 
