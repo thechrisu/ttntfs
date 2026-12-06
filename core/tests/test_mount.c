@@ -408,7 +408,7 @@ static void spc_close(struct ntfs_bdev *dev)
 static int mount_ro_counted(const char *path, uint64_t *past0, uint64_t *maxoff)
 {
 	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
-	struct ntfs_volume *vol = NULL;
+	ntfs_volume_t *vol = NULL;
 	struct ntfs_mount_options opts;
 	int err;
 

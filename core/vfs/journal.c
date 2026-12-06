@@ -4451,7 +4451,7 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 	u32 saved_nstaged;
 	int err;
 	u64 vcn, page_lcn;
-	u32 cluster_off;
+	u16 cluster_off;
 
 	/* (iv) Re-stage $MFT after the add: the pre-add call only
 	 * covered the new file's record; the extent record needs
