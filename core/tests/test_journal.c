@@ -1449,6 +1449,96 @@ out_dev:
 	return err;
 }
 
+/* Decode the unnamed non-resident $DATA's mapping pairs from the
+ * on-disk record at @path/@mft_no. Returns the run count, the
+ * total clusters covered (sum of run lengths), the data_size, and
+ * the pairs region length (len - mapping_pairs_offset). A hole run
+ * (offset length 0) counts as a run and contributes its length to
+ * the cluster total. Used by the G60 spill test to verify the
+ * $DATA's chunks cover the file's data_size after replay. */
+static int read_data_pairs(const char *path, uint64_t mft_no,
+			   int *runs_out, uint64_t *hvcn_out,
+			   uint64_t *dsize_out, int *plen_out)
+{
+	uint8_t *buf = NULL;
+	uint32_t rec_size = 0;
+	uint16_t off;
+	uint32_t used;
+	int err;
+
+	err = read_mft_record_raw(path, mft_no, &buf, &rec_size);
+	if (err)
+		return err;
+	off = (uint16_t)buf[0x14] | ((uint16_t)buf[0x15] << 8);
+	used = (uint32_t)buf[0x18] | ((uint32_t)buf[0x19] << 8) |
+		((uint32_t)buf[0x1a] << 16) | ((uint32_t)buf[0x1b] << 24);
+	err = -ENOENT;
+	while (off + 8 <= used) {
+		uint32_t type = (uint32_t)buf[off] |
+			((uint32_t)buf[off + 1] << 8) |
+			((uint32_t)buf[off + 2] << 16) |
+			((uint32_t)buf[off + 3] << 24);
+		uint32_t len = (uint32_t)buf[off + 4] |
+			((uint32_t)buf[off + 5] << 8) |
+			((uint32_t)buf[off + 6] << 16) |
+			((uint32_t)buf[off + 7] << 24);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			break;
+		}
+		if (type == 0x80 && buf[off + 8] == 1 && buf[off + 9] == 0) {
+			uint16_t poff = (uint16_t)buf[off + 32] |
+				((uint16_t)buf[off + 33] << 8);
+			uint64_t dsize = 0;
+			const uint8_t *p;
+			const uint8_t *end;
+			int runs = 0, i;
+			uint64_t vcn = 0;
+
+			for (i = 0; i < 8; i++)
+				dsize |= (uint64_t)buf[off + 48 + i] << (8 * i);
+			if (poff >= len) {
+				err = -EIO;
+				break;
+			}
+			p = buf + off + poff;
+			end = buf + off + len;
+			err = 0;
+			while (p < end && *p) {
+				int llen = *p & 0x0f;
+				int olen = (*p >> 4) & 0x0f;
+				uint64_t runlen = 0;
+
+				p++;
+				if (llen == 0 || llen > 8 || olen > 8 ||
+				    p + llen + olen > end) {
+					err = -EIO;
+					break;
+				}
+				for (i = 0; i < llen; i++)
+					runlen |= (uint64_t)p[i] << (8 * i);
+				p += llen + olen;
+				runs++;
+				vcn += runlen;
+			}
+			if (err)
+				break;
+			*runs_out = runs;
+			*hvcn_out = vcn;
+			*dsize_out = dsize;
+			*plen_out = (int)len - poff;
+			err = 0;
+			break;
+		}
+		off += (uint16_t)len;
+	}
+	free(buf);
+	return err;
+}
+
 /* Read a record's $SI times and its first $FILE_NAME's times from
  * the raw image at @path. The $SI value starts with the four times
  * (crtime +0, mtime +8, ctime +16, atime +24); the $FILE_NAME
@@ -2335,6 +2425,55 @@ static int xattr_after_mount(const char *path, const char *parent,
 out_d:
 	if (d && d != root)
 		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+out_vol:
+	ntfs_unmount(vol);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Mount the image at @path (read-only not required: the mount is
+ * on a throwaway copy), open @name in the root, and read @len bytes
+ * at @off into @buf, returning the file's size in @size_out. Used
+ * by the G60 spill test to verify the replayed file's data reads
+ * back at the new size (the $DATA chunks resolve through the
+ * replayed $ATTRIBUTE_LIST). */
+static int read_file_after_mount(const char *path, const char *name,
+				 uint64_t off, void *buf, size_t len,
+				 uint64_t *size_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_attr at;
+	int err;
+	ssize_t n;
+
+	if (!dev)
+		return -EIO;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err)
+		goto out_dev;
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out_vol;
+	err = ntfs_lookup(root, name, &f);
+	if (err)
+		goto out_root;
+	err = ntfs_getattr(f, &at);
+	if (err)
+		goto out_f;
+	if (size_out)
+		*size_out = at.size;
+	n = ntfs_read(f, buf, len, off);
+	if (n != (ssize_t)len)
+		err = -EIO;
+out_f:
+	if (f)
+		ntfs_inode_put(f);
+out_root:
 	if (root)
 		ntfs_inode_put(root);
 out_vol:
@@ -9181,6 +9320,10 @@ struct xattr_ext_seen {
 	 * payload is $EA_INFORMATION/$EA targeting the base record. */
 	int cur_upd_res, cur_ads_create, cur_upd_fnroot, cur_ads_del;
 	int cur_ea_create;
+	/* Round 114, G60: LOP_UpdateFileNameAllocation — the parent
+	 * $FILE_NAME dup when the entry lives in an $INDEX_ALLOCATION
+	 * (a large directory), as opposed to UpdateFileNameRoot. */
+	int cur_upd_fnalloc;
 	uint64_t cur_init_vcn;
 	uint16_t cur_init_coff;
 	uint32_t cur_setbits_bit[4];
@@ -9190,6 +9333,7 @@ struct xattr_ext_seen {
 	int last_upd_nonres, last_setbits;
 	int last_upd_res, last_ads_create, last_upd_fnroot, last_ads_del;
 	int last_ea_create;
+	int last_upd_fnalloc;
 	uint64_t last_init_vcn;
 	uint16_t last_init_coff;
 	uint32_t last_setbits_bit[4];
@@ -9204,6 +9348,7 @@ struct xattr_ext_seen {
 	int prev_upd_nonres, prev_setbits;
 	int prev_upd_res, prev_ads_create, prev_upd_fnroot, prev_ads_del;
 	int prev_ea_create;
+	int prev_upd_fnalloc;
 	uint64_t prev_init_vcn;
 	uint16_t prev_init_coff;
 	uint32_t prev_setbits_bit[4];
@@ -9230,6 +9375,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->prev_upd_fnroot = s->last_upd_fnroot;
 		s->prev_ads_del = s->last_ads_del;
 		s->prev_ea_create = s->last_ea_create;
+		s->prev_upd_fnalloc = s->last_upd_fnalloc;
 		s->prev_init_vcn = s->last_init_vcn;
 		s->prev_init_coff = s->last_init_coff;
 		memcpy(s->prev_setbits_bit, s->last_setbits_bit,
@@ -9248,6 +9394,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->last_upd_fnroot = s->cur_upd_fnroot;
 		s->last_ads_del = s->cur_ads_del;
 		s->last_ea_create = s->cur_ea_create;
+		s->last_upd_fnalloc = s->cur_upd_fnalloc;
 		s->last_init_vcn = s->cur_init_vcn;
 		s->last_init_coff = s->cur_init_coff;
 		memcpy(s->last_setbits_bit, s->cur_setbits_bit,
@@ -9261,6 +9408,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->cur_upd_res = s->cur_ads_create = 0;
 		s->cur_upd_fnroot = s->cur_ads_del = 0;
 		s->cur_ea_create = 0;
+		s->cur_upd_fnalloc = 0;
 		s->cur_init_vcn = 0;
 		s->cur_init_coff = 0;
 		return 0;
@@ -9341,6 +9489,10 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 	}
 	if (r->redo_op == LOP_UpdateFileNameRoot) {
 		s->cur_upd_fnroot++;
+		return 0;
+	}
+	if (r->redo_op == LOP_UpdateFileNameAllocation) {
+		s->cur_upd_fnalloc++;
 		return 0;
 	}
 	if (r->redo_op == LOP_UpdateNonresidentValue) {
@@ -10206,6 +10358,239 @@ static void test_setattr_listed_file_journaled(void)
 	CHECK_EQ(run_ntfsck_clean(snap2), 0);
 
 	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+}
+
+/* ---- 15a4. G60: truncate-extend that spills $DATA to extents ---- */
+
+/*
+ * Round 114 (sweep G60, the setattr/truncate half of G42): the
+ * truncate class staged nothing when a hole-extend spilled $DATA
+ * out of the base record — the stage aborted because $DATA was not
+ * stageable in its moved state (find_attr NULL, or off !=
+ * snap.attr_off after the shift), so after a crash+replay the
+ * extend was silently lost (probe_r114c: the transaction staged
+ * zero records, replay redone=0, the file reverted to its
+ * pre-extend size). The fix stages the spill as a whole-record
+ * replacement of the base (Deallocate + Initialize, the G40a
+ * pattern) plus Initialize for each new extent record, mirroring
+ * the xattr class's stage_xattr_mft_extension — and, since the
+ * spill's $ATTRIBUTE_LIST is itself non-resident here (224 bytes,
+ * base too full), its value via the shared stage_list_value.
+ *
+ * Fixture (probe_r114c): a 16 MiB image, the free space
+ * fragmented by 1-cluster fillers (every other deleted, leaving
+ * isolated singles), then 162 stride-1 writes of one cluster on
+ * the target — each adds a data run, no holes, the record filling
+ * to free=8 with the pairs at 488/488. The hole-extend to
+ * 667648 (163 clusters) flips the file sparse and spills: $FN/$SD
+ * move to extent 33, $DATA splits — chunk 1 (vcn 0, 159 runs)
+ * stays in the base, chunk 2 (vcn 159, 4 runs) moves to extent
+ * 35 — and the list goes non-resident. The walk pins the
+ * extension transaction (Init=3, SetBits=3, UpdNonres=1, $SI=1,
+ * $FILE_NAME=2 via UpdateFileNameAllocation — the root's index
+ * is large, so the entry lives in an $INDEX_ALLOCATION, not
+ * the root); the replay pins the base chunk intact (159 runs,
+ * dsize 667648) and the file reading back whole — cluster 0 and
+ * cluster 161 as written, the hole cluster 162 zeros — ntfsck
+ * clean, second replay a no-op. Without the fix the walk pins
+ * zero staged records and the replay reverts the file to 162
+ * clusters (the negative control).
+ */
+static void test_truncate_spill_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *fill = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, size = 0;
+	uint8_t *wbuf = NULL, *rbuf = NULL;
+	char name[32];
+	int err, i, nfill = 0;
+	int runs = 0, plen = 0;
+	uint64_t hvcn = 0, dsize = 0;
+	const uint32_t cs = 4096;
+	const uint64_t new_size = 163ULL * 4096;
+
+	printf("test_truncate_spill_journaled\n");
+	scratch_path(live, sizeof(live), "tspilllive");
+	scratch_path(snap, sizeof(snap), "tspillsnap");
+	scratch_path(snap1, sizeof(snap1), "tspillsnap1");
+	scratch_path(snap2, sizeof(snap2), "tspillsnap2");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_truncate_spill_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev)
+		return;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	wbuf = malloc(cs);
+	rbuf = malloc(cs);
+	if (!wbuf || !rbuf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memset(wbuf, 'W', cs);
+
+	/* Phase 1: fragment. 1-cluster fillers until ENOSPC, then
+	 * delete every other one, leaving isolated free singles. */
+	for (i = 0; i < 4000; i++) {
+		snprintf(name, sizeof(name), "g%04d", i);
+		err = ntfs_create(root, name, 0100644, &fill);
+		if (err)
+			break;
+		if (ntfs_write(fill, wbuf, cs, 0) != (ssize_t)cs) {
+			ntfs_inode_put(fill);
+			fill = NULL;
+			ntfs_unlink(root, name);
+			err = 0;
+			break;
+		}
+		ntfs_inode_put(fill);
+		fill = NULL;
+		nfill++;
+	}
+	CHECK(nfill > 2000);
+	for (i = 0; i < nfill; i += 2) {
+		snprintf(name, sizeof(name), "g%04d", i);
+		err = ntfs_unlink(root, name);
+		if (err)
+			goto out;
+	}
+
+	/* Phase 2: the target, 162 stride-1 writes (one cluster
+	 * each, contiguous vcns). Each allocates an isolated
+	 * single, so it adds one data run and no hole; the record
+	 * fills to free=8 with the pairs at 488/488 (measured by
+	 * probe_r114c on this exact image). */
+	err = ntfs_create(root, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	for (i = 0; i < 162; i++) {
+		if (ntfs_write(f, wbuf, cs, (uint64_t)i * cs) != (ssize_t)cs) {
+			err = -EIO;
+			goto out;
+		}
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* On disk after the sync: 162 runs, dsize 663552. This
+	 * pins the fixture reproduced; if the layout ever drifts
+	 * the test fails here, loudly, instead of passing on a
+	 * non-spilling extend. */
+	CHECK_EQ(read_data_pairs(live, ino, &runs, &hvcn, &dsize, &plen), 0);
+	CHECK_EQ(runs, 162);
+	CHECK_EQ(hvcn, 162u);
+	CHECK_EQ(dsize, 162ULL * 4096);
+	CHECK_EQ(plen, 488);
+
+	/* Phase 3: the hole-extend that spills. 667648 is 163
+	 * clusters: one more than the file, a hole at vcn 162. */
+	err = ntfs_truncate(f, new_size);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The walk: the last committed transaction is the
+	 * extension one. Init=3 (two extents + the base
+	 * replacement), SetBits=3 (the $MFT:$BITMAP bit per new
+	 * extent + the list cluster's volume-$Bitmap bit),
+	 * UpdNonres=1 (the non-resident list's value), $SI=1,
+	 * $FILE_NAME=2 (truncate + the joined setattr), and no
+	 * Deletes / list Create / ADS records — the spill rides
+	 * whole-record replacement, not Delete+Create. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 3);
+	CHECK_EQ(s.last_setbits, 3);
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_upd_res, 1);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnalloc, 2);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+
+	/* Replay the crash snapshot: the base $DATA chunk survives
+	 * intact (159 runs, dsize 667648 — the pairs are
+	 * byte-identical to the live ones, probe_r114c), and the
+	 * file reads back whole at the new size. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(read_data_pairs(snap1, ino, &runs, &hvcn, &dsize, &plen), 0);
+	CHECK_EQ(runs, 159);
+	CHECK_EQ(hvcn, 159u);
+	CHECK_EQ(dsize, new_size);
+	CHECK_EQ(plen, 480);
+	/* Cluster 0 and cluster 161 (the last data cluster, in the
+	 * extent chunk) read back as written; the hole cluster 162
+	 * reads back zeros. */
+	CHECK_EQ(read_file_after_mount(snap1, "f.txt", 0, rbuf, cs, &size), 0);
+	CHECK_EQ(size, new_size);
+	CHECK(memcmp(rbuf, wbuf, cs) == 0);
+	CHECK_EQ(read_file_after_mount(snap1, "f.txt", 161ULL * cs, rbuf, cs, &size), 0);
+	CHECK_EQ(size, new_size);
+	CHECK(memcmp(rbuf, wbuf, cs) == 0);
+	memset(wbuf, 0, cs);
+	CHECK_EQ(read_file_after_mount(snap1, "f.txt", 162ULL * cs, rbuf, cs, &size), 0);
+	CHECK_EQ(size, new_size);
+	CHECK(memcmp(rbuf, wbuf, cs) == 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	free(wbuf);
+	free(rbuf);
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	return;
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (fill)
+		ntfs_inode_put(fill);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	free(wbuf);
+	free(rbuf);
+	unlink(live);
 	unlink(snap);
 	unlink(snap1);
 	unlink(snap2);
@@ -18402,6 +18787,7 @@ int main(void)
 	test_xattr_listed_remove_journaled();
 	test_ea_listed_file_journaled();
 	test_setattr_listed_file_journaled();
+	test_truncate_spill_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();

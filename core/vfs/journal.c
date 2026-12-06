@@ -8529,6 +8529,22 @@ struct ntfs_journal_truncate {
 	 * is the set difference between this and the live run list. */
 	struct runlist_element *old_rl;
 	size_t old_count;
+	/* Round 114, G60: copy of the base record's used bytes at
+	 * begin, and $MFT's sizes + list length — the spill-staging
+	 * side. The record copy lets the stage find which attributes
+	 * moved to a new extent record (DeleteAttr at begin-time
+	 * offsets); the $MFT scalars are the growth check's begin
+	 * side (a grown $MFT aborts D7 — the same rule the xattr
+	 * class uses). */
+	u8 *rec_old;
+	u32 rec_old_len;
+	s64 mft_data_alloc, mft_data_size;
+	s64 mft_bmp_alloc, mft_bmp_size;
+	u32 mft_list_len;
+	/* Round 114, G60: the stage spilled $DATA to a new extent
+	 * record (first extension) and staged the extension. The
+	 * commit stamps MR_LSN into the extent records too. */
+	bool ext_staged;
 	/* Joined into an ambient setattr transaction (begin_in): the
 	 * log transaction, the gate and the lock belong to the outer
 	 * transaction, so abort/free must not touch them. */
@@ -8540,6 +8556,9 @@ static void free_truncate_snapshot(struct ntfs_journal_truncate *t)
 	if (!t)
 		return;
 	free_snapshot(&t->snap);
+	kfree(t->rec_old);
+	t->rec_old = NULL;
+	t->rec_old_len = 0;
 	kfree(t->old_rl);
 	t->old_rl = NULL;
 	t->old_count = 0;
@@ -8617,6 +8636,41 @@ static int truncate_snapshot(struct ntfs_volume *vol,
 		else
 			t->fn_alloc_old = t->snap.alloc;
 	}
+	/* Round 114, G60: copy the base record's used bytes, before
+	 * the mutation. The record is already mapped for the $DATA /
+	 * $SI snapshots above; the stage diffs this copy against the
+	 * live $ATTRIBUTE_LIST to find the attributes the resize
+	 * moved to a new extent record. A copy failure is a begin
+	 * failure (the op proceeds unjournaled, as for any snapshot
+	 * failure). */
+	if (!err) {
+		u32 used = le32_to_cpu(m->bytes_in_use);
+
+		if (used < (u32)le16_to_cpu(m->attrs_offset) + 8 ||
+		    used > vol->mft_record_size) {
+			err = -EIO;
+		} else {
+			t->rec_old = kmemdup(m, used, GFP_KERNEL);
+			if (!t->rec_old)
+				err = -ENOMEM;
+			else
+				t->rec_old_len = used;
+		}
+	}
+	/* Round 114, G60: snapshot $MFT's sizes and list length,
+	 * the growth check's begin side. Read without the $MFT
+	 * lock: the values only change on $MFT growth, and any
+	 * imprecision fails closed (a spurious abort). */
+	if (!err) {
+		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+
+		t->mft_data_alloc = mft_ni->allocated_size;
+		t->mft_data_size = mft_ni->data_size;
+		t->mft_bmp_alloc = bmp_ni->allocated_size;
+		t->mft_bmp_size = bmp_ni->data_size;
+		t->mft_list_len = mft_ni->attr_list_size;
+	}
 	unmap_mft_record(ni);
 	if (err)
 		return err;
@@ -8672,6 +8726,14 @@ int ntfs_journal_truncate_begin(struct ntfs_volume *vol,
 	t->snap_ok = false;
 	t->old_rl = NULL;
 	t->old_count = 0;
+	t->rec_old = NULL;
+	t->rec_old_len = 0;
+	t->mft_data_alloc = 0;
+	t->mft_data_size = 0;
+	t->mft_bmp_alloc = 0;
+	t->mft_bmp_size = 0;
+	t->mft_list_len = 0;
+	t->ext_staged = false;
 	t->joined = false;
 	err = truncate_snapshot(vol, ni, t);
 	if (err)
@@ -8789,6 +8851,14 @@ int ntfs_journal_truncate_begin_in(struct ntfs_journal_setattr *st,
 	t->snap_ok = false;
 	t->old_rl = NULL;
 	t->old_count = 0;
+	t->rec_old = NULL;
+	t->rec_old_len = 0;
+	t->mft_data_alloc = 0;
+	t->mft_data_size = 0;
+	t->mft_bmp_alloc = 0;
+	t->mft_bmp_size = 0;
+	t->mft_list_len = 0;
+	t->ext_staged = false;
 	t->joined = true;
 	err = truncate_snapshot(st->vol, ni, t);
 	if (err) {
@@ -9382,6 +9452,352 @@ static int stage_truncate_filename(struct ntfs_journal_truncate *t,
 					  flags_new, t->si_old, si_new);
 }
 
+/* find_list_mft is defined later in the file (round 107, G42);
+ * the forward declaration keeps the spill staging compiling. */
+static int find_list_mft(struct ntfs_inode *ni, __le32 type,
+			 const __le16 *name, u8 name_len, u64 lowest_vcn,
+			 u64 *mref_out);
+
+/* stage_list_value is defined later in the file (round 107, G42);
+ * the forward declaration keeps the spill staging compiling. */
+static int stage_list_value(struct ntfs_volume *vol, ntfs_log_txn_t *t,
+			    struct ntfs_inode *ni,
+			    const struct mft_record *mrec,
+			    const struct attr_record *la);
+
+/*
+ * Stage the $Bitmap delta for a resize: the clusters the resize
+ * freed or allocated, from the set difference of the begin-time
+ * and live run lists. Shared by the normal stage and the spill
+ * stage (round 114, G60) — both stage the delta first, before
+ * the pairs / extension records. Returns 0 or -errno.
+ */
+static int stage_truncate_bitmap_delta(struct ntfs_journal_truncate *t,
+				       struct ntfs_inode *ni)
+{
+	struct runlist_element *new_rl = NULL;
+	size_t new_count = 0, i;
+	struct lcn_range *freed = NULL, *allocd = NULL;
+	int n_freed, n_allocd;
+	int err = 0;
+
+	down_read(&ni->runlist.lock);
+	if (ni->runlist.rl) {
+		size_t n = 0;
+
+		while (ni->runlist.rl[n].length)
+			n++;
+		n++;
+		new_rl = kmalloc_array(n, sizeof(*new_rl), GFP_NOFS);
+		if (new_rl) {
+			memcpy(new_rl, ni->runlist.rl,
+			       n * sizeof(*new_rl));
+			new_count = n;
+		}
+	}
+	up_read(&ni->runlist.lock);
+	if (!new_rl)
+		return -ENOMEM;
+	/* Upper bound: one result range per input run. */
+	freed = kmalloc_array(t->old_count + new_count,
+			      sizeof(*freed), GFP_NOFS);
+	allocd = kmalloc_array(t->old_count + new_count,
+			       sizeof(*allocd), GFP_NOFS);
+	if (!freed || !allocd) {
+		err = -ENOMEM;
+		goto out;
+	}
+	n_freed = lcn_ranges_sub(t->old_rl, new_rl,
+				 freed, t->old_count + new_count);
+	n_allocd = lcn_ranges_sub(new_rl, t->old_rl,
+				  allocd, t->old_count + new_count);
+	if (n_freed < 0 || n_allocd < 0) {
+		err = -ENOSPC;
+		goto out;
+	}
+	for (i = 0; i < (size_t)n_freed && !err; i++)
+		err = stage_bitmap_range(t, freed[i].lcn,
+					 freed[i].len, false);
+	for (i = 0; i < (size_t)n_allocd && !err; i++)
+		err = stage_bitmap_range(t, allocd[i].lcn,
+					 allocd[i].len, true);
+out:
+	kfree(freed);
+	kfree(allocd);
+	kfree(new_rl);
+	return err;
+}
+
+/*
+ * Stage a first $MFT extension in the truncate class (round 114,
+ * G60): the resize spilled attributes out of the base record into
+ * a new extent record, and the stage must journal the spill
+ * instead of aborting — otherwise the extend proceeds unjournaled
+ * and a crash+replay loses it (probe_r114c: UpdMapPairs=0,
+ * SetSizes=0, replay redone=0, the file reverts to its pre-extend
+ * size). Two shapes, one staging: (a) $DATA itself left the base
+ * (find_attr NULL) — the extent's Initialize carries its new
+ * pairs and sizes; (b) $DATA stayed in the base but shifted
+ * ($FILE_NAME / $SD moved out, the list was inserted) — the
+ * stage's offset check would abort, and the pairs/sizes records
+ * cannot describe a moved attribute (their offset is only valid
+ * against one layout, and the undo would land at the wrong offset
+ * after the layout shifts back). Both stage as a whole-record
+ * replacement of the base (G40a: Deallocate with the begin-time
+ * bytes as undo, then Initialize with the live bytes as redo —
+ * which carries the new $DATA pairs/sizes, the list and the $SI)
+ * plus Initialize for each new extent record, mirroring
+ * stage_xattr_mft_extension (round 107) for the extent half. The
+ * $Bitmap delta for the resize's clusters is staged by the
+ * caller, first. A non-resident $ATTRIBUTE_LIST aborts D7
+ * (-EAGAIN) — this class stages no list-value record (the xattr
+ * class's stage_xattr_list_value is the shape for it, if a spill
+ * ever grows a non-resident list). A grown $MFT aborts D7 too.
+ * On any failure the caller aborts the transaction and the resize
+ * proceeds unjournaled; the mft_ext_unjournaled flag is set so
+ * the next create/xattr begin forces the $MFT layout to disk.
+ * Returns 0 or -errno.
+ */
+static int stage_truncate_mft_extension(struct ntfs_journal_truncate *t,
+					struct ntfs_inode *ni,
+					const struct mft_record *mrec)
+{
+	struct ntfs_volume *vol = t->vol;
+	ntfs_log_txn_t *txn = t->t;
+	u64 base_mft = ni->mft_no;
+	u64 ext_mrefs[8];
+	int n_ext = 0, i;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err = 0;
+	bool list_nonres = false;
+	const struct attr_record *list_attr = NULL;
+
+	if (!ni->attr_list || !t->rec_old)
+		return -ENOENT;
+	/* $MFT growth check (the xattr class's rule). */
+	{
+		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+
+		if (mft_ni->allocated_size != t->mft_data_alloc ||
+		    mft_ni->data_size != t->mft_data_size ||
+		    bmp_ni->allocated_size != t->mft_bmp_alloc ||
+		    bmp_ni->data_size != t->mft_bmp_size ||
+		    mft_ni->attr_list_size != t->mft_list_len) {
+			vol->mft_ext_unjournaled = true;
+			return -EAGAIN;
+		}
+	}
+	/* Collect the new extent records: distinct non-base
+	 * mft_reference values in the live list. The begin had no
+	 * list (begin returns NULL when one exists), so every
+	 * non-base entry is new in this transaction. Cap 8: one op
+	 * allocates at most a handful; more aborts (D7). */
+	{
+		size_t off = 0;
+
+		while (off + 26 <= ni->attr_list_size) {
+			const struct attr_list_entry *e =
+				(const struct attr_list_entry *)
+				(ni->attr_list + off);
+			u16 elen = le16_to_cpu(e->length);
+			u64 mref;
+			int j;
+
+			if (elen < 26) {
+				vol->mft_ext_unjournaled = true;
+				return -EAGAIN;
+			}
+			mref = le64_to_cpu(e->mft_reference);
+			if (MREF(mref) != base_mft) {
+				for (j = 0; j < n_ext; j++)
+					if (ext_mrefs[j] == mref)
+						break;
+				if (j == n_ext) {
+					if (n_ext >= 8) {
+						vol->mft_ext_unjournaled = true;
+						return -EAGAIN;
+					}
+					ext_mrefs[n_ext++] = mref;
+				}
+			}
+			off += elen;
+		}
+	}
+	if (n_ext == 0) {
+		/* A list exists but names no extent: nothing moved
+		 * out — a real inconsistency, not a spill. */
+		return -ENOENT;
+	}
+	/* The list itself: a non-resident list's value lives in
+	 * clusters the base record does not carry, so its value is
+	 * staged after the base Initialize (step 6 below), mirroring
+	 * the xattr class. Only a missing list aborts here. */
+	{
+		const struct attr_record *la;
+		u16 la_off = 0;
+
+		la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+		if (!la) {
+			vol->mft_ext_unjournaled = true;
+			return -EAGAIN;
+		}
+		list_nonres = la->non_resident;
+		list_attr = la;
+	}
+	/* Initialize each new extent record with its bytes as they
+	 * stand now (moved attributes + the new $DATA pairs/sizes
+	 * when $DATA moved). Mapped live through the FILE's base
+	 * inode (round 94). */
+	for (i = 0; i < n_ext && !err; i++) {
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+		u8 *copy;
+		u32 len;
+
+		err = 0;
+		em = map_extent_mft_record(ni, ext_mrefs[i], &ext_ni);
+		if (IS_ERR(em)) {
+			err = PTR_ERR(em);
+			break;
+		}
+		len = le32_to_cpu(em->bytes_in_use);
+		if (len < (u32)le16_to_cpu(em->attrs_offset) + 8 ||
+		    len > vol->mft_record_size) {
+			unmap_extent_mft_record(ext_ni);
+			err = -EIO;
+			break;
+		}
+		copy = kmalloc(len, GFP_NOFS);
+		if (!copy) {
+			unmap_extent_mft_record(ext_ni);
+			err = -ENOMEM;
+			break;
+		}
+		memcpy(copy, em, len);
+		unmap_extent_mft_record(ext_ni);
+		err = mft_coords(vol, MREF(ext_mrefs[i]), &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				txn, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn, copy, len);
+		kfree(copy);
+	}
+	if (err) {
+		vol->mft_ext_unjournaled = true;
+		return err;
+	}
+	/* Whole-record replacement of the base (G40a): Deallocate
+	 * with the begin-time bytes as undo, then Initialize with
+	 * the live bytes as redo. The live bytes carry the new
+	 * $DATA pairs/sizes (when $DATA stayed), the list, and the
+	 * $SI — no DeleteAttr / CreateAttr / pairs / sizes records
+	 * are staged for the base, so no record depends on an
+	 * offset the spill moved. */
+	err = mft_coords(vol, base_mft, &vcn, &cluster_off, &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_deallocate_record(
+			txn, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			(const u8 *)t->rec_old, t->rec_old_len);
+	if (!err)
+		err = ntfs_log_txn_init_record(
+			txn, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			(const u8 *)mrec, le32_to_cpu(mrec->bytes_in_use));
+	if (err) {
+		vol->mft_ext_unjournaled = true;
+		return err;
+	}
+	/* A non-resident list's value, after the base Initialize
+	 * (the pairs must precede the value at replay, D4) — the
+	 * xattr class's shape, via the shared stage_list_value. */
+	if (list_nonres) {
+		err = stage_list_value(vol, txn, ni, mrec, list_attr);
+		if (err) {
+			vol->mft_ext_unjournaled = true;
+			return err;
+		}
+	}
+	/* The $MFT:$BITMAP bit for each new record, last (the
+	 * create class's order). */
+	for (i = 0; i < n_ext && !err; i++) {
+		err = bitmap_coords(vol, MREF(ext_mrefs[i]), &vcn,
+				    &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_set_bitmap(
+				txn, vol->log_mft_bitmap_attr,
+				vcn, cluster_off, page_lcn,
+				(u32)MREF(ext_mrefs[i]), 1, true);
+	}
+	if (err) {
+		vol->mft_ext_unjournaled = true;
+		return err;
+	}
+	t->ext_staged = true;
+	return 0;
+}
+
+/*
+ * Stage a truncate whose $DATA spilled out of the base record
+ * (round 114, G60) — either shape (a) $DATA left the base or (b)
+ * $DATA stayed but shifted. The $Bitmap delta first, then the
+ * extension (stage_truncate_mft_extension: extent Initialize +
+ * whole-record replacement of the base), then the parent's
+ * $FILE_NAME. The $FILE_NAME dup takes the $DATA sizes from
+ * wherever $DATA lives now (base record for shape (b), extent
+ * record for shape (a)). No separate $SI record: the $SI rides
+ * the base replacement. Returns 0 or -errno (the caller aborts
+ * and the resize proceeds unjournaled).
+ */
+static int stage_truncate_spill(struct ntfs_journal_truncate *t,
+				struct ntfs_inode *ni,
+				const struct mft_record *mrec)
+{
+	const struct attr_record *da;
+	u16 da_off = 0;
+	int err;
+
+	err = stage_truncate_bitmap_delta(t, ni);
+	if (err)
+		return err;
+	err = stage_truncate_mft_extension(t, ni, mrec);
+	if (err)
+		return err;
+	/* The $FILE_NAME dup: $DATA sizes from wherever $DATA lives
+	 * now. The base record holds no $FILE_NAME any more (it
+	 * moved to the extent); stage_truncate_filename's base walk
+	 * finds nothing and stage_filename_dup_extents stages the
+	 * extent's entry. */
+	da = find_attr(mrec, AT_DATA, NULL, 0, &da_off);
+	if (da && da->non_resident)
+		return stage_truncate_filename(t, ni, mrec, da);
+	{
+		u64 data_mref = 0;
+		struct ntfs_inode *ext_ni = NULL;
+		struct mft_record *em;
+
+		err = find_list_mft(ni, AT_DATA, NULL, 0, 0, &data_mref);
+		if (err)
+			return err;
+		if (MREF(data_mref) == ni->mft_no)
+			return -ENOENT;
+		em = map_extent_mft_record(ni, data_mref, &ext_ni);
+		if (IS_ERR(em))
+			return PTR_ERR(em);
+		da = find_attr(em, AT_DATA, NULL, 0, &da_off);
+		if (!da || !da->non_resident) {
+			unmap_extent_mft_record(ext_ni);
+			return -ENOENT;
+		}
+		err = stage_truncate_filename(t, ni, mrec, da);
+		unmap_extent_mft_record(ext_ni);
+	}
+	return err;
+}
+
 int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 				struct ntfs_inode *ni,
 				const struct mft_record *mrec)
@@ -9396,8 +9812,17 @@ int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 	if (!t || !t->snap_ok)
 		return -ENOENT;
 	a = find_attr(mrec, AT_DATA, NULL, 0, &off);
-	if (!a || !a->non_resident)
+	if (!a || !a->non_resident) {
+		/* Round 114, G60: $DATA left the base record — the
+		 * resize spilled it (with $FILE_NAME / $SD) to a new
+		 * extent record. Stage the spill instead of aborting;
+		 * without it the extend proceeds unjournaled and a
+		 * crash+replay loses it. A file with no list at all
+		 * here is a conversion, not a spill — still -ENOENT. */
+		if (ni->attr_list)
+			return stage_truncate_spill(t, ni, mrec);
 		return -ENOENT;
+	}
 	len = le32_to_cpu(a->length);
 	pairs_off = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
 	/* The attribute itself must not have moved; the header fields
@@ -9405,9 +9830,19 @@ int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 	 * sparse, which inserts the 8-byte compressed_size field and
 	 * moves name_offset and mapping_pairs_offset by 8 (and sets
 	 * ATTR_IS_SPARSE) — the pairs record carries the old and new
-	 * header, so that flip is journaled, not a reason to abort. */
-	if (off != t->snap.attr_off)
+	 * header, so that flip is journaled, not a reason to abort.
+	 * But a move of the attribute itself (off != snap.attr_off)
+	 * is the spill shape (b): attributes moved out to a new
+	 * extent and the list was inserted, shifting $DATA within
+	 * the base. The pairs/sizes records cannot describe a moved
+	 * attribute, so stage the spill (whole-record replacement)
+	 * instead of aborting. A file with no list at all here is a
+	 * conversion, not a spill — still -ENOENT. */
+	if (off != t->snap.attr_off) {
+		if (ni->attr_list)
+			return stage_truncate_spill(t, ni, mrec);
 		return -ENOENT;
+	}
 	if (pairs_off >= len)
 		return -EIO;
 	err = mft_coords(t->vol, ni->mft_no,
@@ -9417,62 +9852,9 @@ int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 
 	/* The $Bitmap delta first: the clusters the resize freed or
 	 * allocated, from the set difference of the run lists. */
-	{
-		struct runlist_element *new_rl = NULL;
-		size_t new_count = 0, i;
-		struct lcn_range *freed = NULL, *allocd = NULL;
-		int n_freed, n_allocd;
-
-		down_read(&ni->runlist.lock);
-		if (ni->runlist.rl) {
-			size_t n = 0;
-
-			while (ni->runlist.rl[n].length)
-				n++;
-			n++;
-			new_rl = kmalloc_array(n, sizeof(*new_rl),
-					       GFP_NOFS);
-			if (new_rl) {
-				memcpy(new_rl, ni->runlist.rl,
-				       n * sizeof(*new_rl));
-				new_count = n;
-			}
-		}
-		up_read(&ni->runlist.lock);
-		if (!new_rl) {
-			err = -ENOMEM;
-			goto out;
-		}
-		/* Upper bound: one result range per input run. */
-		freed = kmalloc_array(t->old_count + new_count,
-				      sizeof(*freed), GFP_NOFS);
-		allocd = kmalloc_array(t->old_count + new_count,
-				       sizeof(*allocd), GFP_NOFS);
-		if (!freed || !allocd) {
-			err = -ENOMEM;
-			goto out_rl;
-		}
-		n_freed = lcn_ranges_sub(t->old_rl, new_rl,
-					 freed, t->old_count + new_count);
-		n_allocd = lcn_ranges_sub(new_rl, t->old_rl,
-					  allocd, t->old_count + new_count);
-		if (n_freed < 0 || n_allocd < 0) {
-			err = -ENOSPC;
-			goto out_rl;
-		}
-		for (i = 0; i < (size_t)n_freed && !err; i++)
-			err = stage_bitmap_range(t, freed[i].lcn,
-						 freed[i].len, false);
-		for (i = 0; i < (size_t)n_allocd && !err; i++)
-			err = stage_bitmap_range(t, allocd[i].lcn,
-						 allocd[i].len, true);
-out_rl:
-		kfree(freed);
-		kfree(allocd);
-		kfree(new_rl);
-		if (err)
-			goto out;
-	}
+	err = stage_truncate_bitmap_delta(t, ni);
+	if (err)
+		goto out;
 
 	/* The mapping pairs next, when they changed. */
 	if (len - pairs_off != t->snap.pairs_len ||
@@ -9544,6 +9926,11 @@ out:
 	return err;
 }
 
+/* stamp_mr_lsn_extents is defined later in the file (round 107,
+ * G42); the forward declaration keeps the truncate and setattr
+ * commits compiling (round 114, G60). */
+static void stamp_mr_lsn_extents(struct ntfs_inode *ni, u64 last_lsn);
+
 int ntfs_journal_truncate_commit(struct ntfs_journal_truncate *t,
 				 struct ntfs_inode *ni)
 {
@@ -9568,6 +9955,11 @@ int ntfs_journal_truncate_commit(struct ntfs_journal_truncate *t,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
+		/* Round 114, G60: stamp the extent records too — a
+		 * spilled $DATA's Initialize must not be re-applied by
+		 * a second replay. No-op when there is no list. */
+		if (!err)
+			stamp_mr_lsn_extents(ni, last_lsn);
 	}
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
@@ -10518,6 +10910,12 @@ static int ntfs_journal_setattr_commit(struct ntfs_journal_setattr *st,
 			mark_mft_record_dirty(ni);
 			unmap_mft_record(ni);
 		}
+		/* Round 114, G60: stamp the extent records too — a
+		 * joined truncate's spill stages an Initialize into a
+		 * new extent record, which must not be re-applied by a
+		 * second replay. No-op when there is no list. */
+		if (!err)
+			stamp_mr_lsn_extents(ni, last_lsn);
 		/* The $Secure half staged records into $Secure's
 		 * record: stamp it too, or a post-commit flush +
 		 * crash would replay the AddIndexEntryRoot records
@@ -11183,7 +11581,8 @@ static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
 
 /*
  * Stage a non-resident $ATTRIBUTE_LIST's value bytes (round 107,
- * G42): the list's clusters from the live pairs, the whole live
+ * G42; shared by the truncate class's spill staging, round 114
+ * G60): the list's clusters from the live pairs, the whole live
  * list value (ni->attr_list) as a non-resident value update, and
  * the $Bitmap SetBits for the list's clusters. The creation form
  * (no list at begin): the Noop undo is correct because the list
@@ -11195,13 +11594,11 @@ static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
  * most 64 clusters — a single op's list is a few hundred bytes;
  * more aborts (D7).
  */
-static int stage_xattr_list_value(struct ntfs_journal_xattr *xt,
-				  struct ntfs_inode *ni,
-				  const struct mft_record *mrec,
-				  const struct attr_record *la)
+static int stage_list_value(struct ntfs_volume *vol, ntfs_log_txn_t *t,
+			      struct ntfs_inode *ni,
+			      const struct mft_record *mrec,
+			      const struct attr_record *la)
 {
-	struct ntfs_volume *vol = xt->vol;
-	ntfs_log_txn_t *t = xt->t;
 	struct runlist_element *rl = NULL;
 	size_t count = 0, i;
 	u64 *page_lcns = NULL;
@@ -11772,7 +12169,7 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 						return err;
 		}
 		if (la->non_resident) {
-			err = stage_xattr_list_value(xt, ni, mrec, la);
+			err = stage_list_value(vol, t, ni, mrec, la);
 			if (err) {
 								return err;
 			}

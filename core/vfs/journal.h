@@ -481,10 +481,15 @@ void ntfs_journal_truncate_abort(struct ntfs_journal_truncate *t);
  * SetNewAttributeSizes when the sizes changed, an UpdateResidentValue
  * for the $SI flags when the resize flipped them, and an
  * UpdateFileNameRoot per $FILE_NAME for the parent's duplicated
- * sizes/flags. Returns -ENOENT when the $DATA cannot be staged (it
- * left the base record, or the resize converted it resident); the
- * caller then aborts and proceeds unjournaled — the resize stands,
- * it is just not logged. */
+ * sizes/flags. When the resize spilled $DATA out of the base record
+ * (first $MFT extension, round 114 G60) the spill is staged instead:
+ * Initialize for each new extent record, DeleteAttribute for the
+ * moved attributes, CreateAttribute for the $ATTRIBUTE_LIST, and
+ * SetBits for each new record's $MFT:$BITMAP bit. Returns -ENOENT
+ * when the $DATA cannot be staged (the resize converted it resident,
+ * or it left the base record with no list to explain it); the caller
+ * then aborts and proceeds unjournaled — the resize stands, it is
+ * just not logged. */
 int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 				struct ntfs_inode *ni,
 				const struct mft_record *mrec);
