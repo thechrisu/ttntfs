@@ -9602,9 +9602,10 @@ static void test_xattr_mft_extension_journaled(void)
  * (user.a9); a10 and a11 land on the now-listed file. The walk pins
  * the a11 create: $SI + list-header UpdateResidentValue (2), the
  * list-value UpdateNonresidentValue (1), the ADS CreateAttribute
- * targeting the base record (1), no UpdateFileNameRoot (the
- * $FILE_NAME lives in the extent — G59, base-only staging), no
- * Initialize / Delete / list-Create / extent-ADS-create / SetBits.
+ * targeting the base record (1), one UpdateFileNameRoot (the
+ * $FILE_NAME lives in the extent — staged by round 113, G59),
+ * no Initialize / Delete / list-Create / extent-ADS-create /
+ * SetBits.
  * The replay pins a10/a11 surviving and ntfsck clean.
  */
 static void test_xattr_listed_file_journaled(void)
@@ -9682,7 +9683,7 @@ static void test_xattr_listed_file_journaled(void)
 	CHECK_EQ(s.last_upd_res, 2);
 	CHECK_EQ(s.last_upd_nonres, 1);
 	CHECK_EQ(s.last_ads_create, 1);
-	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnroot, 1);
 	CHECK_EQ(s.last_ads_del, 0);
 	CHECK_EQ(s.last_ea_create, 0);
 	CHECK_EQ(s.last_setbits, 0);
@@ -9694,7 +9695,7 @@ static void test_xattr_listed_file_journaled(void)
 	CHECK_EQ(s.prev_upd_res, 2);
 	CHECK_EQ(s.prev_upd_nonres, 1);
 	CHECK_EQ(s.prev_ads_create, 1);
-	CHECK_EQ(s.prev_upd_fnroot, 0);
+	CHECK_EQ(s.prev_upd_fnroot, 1);
 	CHECK_EQ(s.prev_ads_del, 0);
 	CHECK_EQ(s.prev_ea_create, 0);
 	CHECK_EQ(s.prev_setbits, 0);
@@ -9745,7 +9746,8 @@ static void test_xattr_listed_file_journaled(void)
  * Fixture as test A, then removexattr user.a11. The walk pins the
  * removal: $SI + list-header UpdateResidentValue (2), the
  * list-value UpdateNonresidentValue (1), the ADS DeleteAttribute
- * (1, targeting the base), no Create, no $FILE_NAME root update.
+ * (1, targeting the base), no Create, one $FILE_NAME root update
+ * (the extent $FILE_NAME, round 113 G59).
  * The replay pins a11 staying removed and a10 present, ntfsck clean.
  */
 static void test_xattr_listed_remove_journaled(void)
@@ -9824,7 +9826,7 @@ static void test_xattr_listed_remove_journaled(void)
 	CHECK_EQ(s.last_upd_res, 2);
 	CHECK_EQ(s.last_upd_nonres, 1);
 	CHECK_EQ(s.last_ads_create, 0);
-	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnroot, 1);
 	CHECK_EQ(s.last_ads_del, 1);
 	CHECK_EQ(s.last_ea_create, 0);
 	CHECK_EQ(s.last_setbits, 0);
@@ -9832,6 +9834,7 @@ static void test_xattr_listed_remove_journaled(void)
 	CHECK_EQ(s.prev_upd_res, 2);
 	CHECK_EQ(s.prev_upd_nonres, 1);
 	CHECK_EQ(s.prev_ads_create, 1);
+	CHECK_EQ(s.prev_upd_fnroot, 1);
 	CHECK_EQ(s.prev_ads_del, 0);
 
 	/* Replay the crash snapshot: a11 stays removed (the removal
@@ -9950,7 +9953,7 @@ static void test_ea_listed_file_journaled(void)
 	CHECK_EQ(s.last_upd_res, 3);
 	CHECK_EQ(s.last_upd_nonres, 0);
 	CHECK_EQ(s.last_ads_create, 0);
-	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnroot, 1);
 	CHECK_EQ(s.last_ads_del, 0);
 	CHECK_EQ(s.last_ea_create, 0);
 	CHECK_EQ(s.last_setbits, 0);
@@ -9980,6 +9983,232 @@ static void test_ea_listed_file_journaled(void)
 	unlink(live);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* ---- 15a3. G59: setattr on a file whose $FILE_NAME is in an extent ---- */
+
+/*
+ * Round 113 (sweep G59): the five $FILE_NAME staging functions
+ * scanned only the base record, so a $FILE_NAME that moved to an
+ * extent record — the base crowded, e.g. after enough ADS (round
+ * 107: the $FILE_NAME moves to extent 33 at the 9th ADS) — was
+ * never staged, and the parent entry's times lagged one op behind
+ * $SI after crash+replay (probe_r113a: after 12 ADS the xattr and
+ * setattr transactions stage no $FILE_NAME record while $SI
+ * advances; after replay the parent entry's ctime is one op
+ * behind $SI, ntfsck-clean). The fix stages the $FILE_NAME from
+ * wherever it lives (stage_filename_dup_extents: the live
+ * $ATTRIBUTE_LIST walk, the round-111 find_list_mft pattern) in
+ * the truncate, setattr, xattr, EA and compressed-write classes.
+ *
+ * Fixture: the round-107 setup (sub/j.txt, 256 KiB), 12 ADS of 16
+ * bytes, then the round-73 T0/T1 utimens shape. The live phase pins
+ * the parent dup carrying T0 after a sync (and the base record
+ * holding no $FILE_NAME at all — read_record_times -ENOENT — so
+ * the test is not vacuous: a base $FILE_NAME would stage even
+ * without the fix). The walk pins the T1 setattr transaction: one
+ * $SI UpdateResidentValue, one UpdateFileNameRoot (the extent
+ * $FILE_NAME), no list/ADS/EA/SetBits records — and the same for
+ * the T0 setattr before it. The replay pins $SI and the parent
+ * entry's dup carrying T1 (without the fix the dup stays T0),
+ * ntfsck clean, second replay a no-op.
+ */
+static void test_setattr_listed_file_journaled(void)
+{
+	char live[1024], orig[1024], snap[1024], snap1[1024], snap2[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr old, at;
+	struct ntfs_attr sa;
+	uint64_t ino = 0, sub_ino = 0;
+	uint64_t e_cr, e_mt, e_ct, e_at;
+	uint64_t si_cr, si_mt, si_ct, si_at;
+	uint64_t fn_cr, fn_mt, fn_ct, fn_at;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_setattr_listed_file_journaled\n");
+	scratch_path(live, sizeof(live), "slistlive");
+	scratch_path(orig, sizeof(orig), "slistorig");
+	scratch_path(snap, sizeof(snap), "slistsnap");
+	scratch_path(snap1, sizeof(snap1), "slistsnap1");
+	scratch_path(snap2, sizeof(snap2), "slistsnap2");
+	if (make_image(live) != 0 || make_image(orig) != 0) {
+		fprintf(stderr, "SKIP test_setattr_listed_file_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: setup, 12 ADS (the $FILE_NAME moves to the
+	 * extent at the 10th), baseline utimens to T0, sync, unmount. */
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); unlink(orig); return; }
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;	/* 2020-01-02 03:04:05 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(live); unlink(orig); return; }
+
+	/* On disk after the sync: the base record holds $SI but no
+	 * $FILE_NAME (it lives in the extent), the parent entry's
+	 * dup carries T0, and the ADS survive. */
+	CHECK_EQ(read_record_times(live, ino, &si_cr, &si_mt, &si_ct, &si_at,
+				   &fn_cr, &fn_mt, &fn_ct, &fn_at), -ENOENT);
+	CHECK_EQ(read_index_dup_times(live, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(e_at, ntfs_time(1577934245LL, 0));
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	unlink(live);
+
+	/* Journal phase: the same setup, the same T0 baseline and
+	 * sync, then utimens to T1 with NO sync before the snapshot
+	 * — what a crash at this instant leaves. */
+	err = truncate_setup(orig, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	CHECK(ino > 16);
+	sub_ino = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_getattr(f, &old), 0);
+	for (i = 0; i < 12; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); return; }
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1577934245LL;
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1577934245LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	if (!err)
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.mtime.sec = 1623053350LL;	/* 2021-06-07 08:09:10 UTC */
+	sa.mtime.nsec = 0;
+	sa.atime.sec = 1623053350LL;
+	sa.atime.nsec = 0;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_MTIME | NTFS_SETATTR_ATIME);
+	CHECK_EQ(err, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* The walk: the last committed transaction is the T1 setattr,
+	 * the previous one the T0 setattr (the sync's flush records
+	 * trail uncommitted and are ignored). Each carries the $SI
+	 * UpdateResidentValue and one UpdateFileNameRoot — the extent
+	 * $FILE_NAME — and nothing else. Before the fix each carried
+	 * no UpdateFileNameRoot at all. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 0);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_upd_res, 1);
+	CHECK_EQ(s.last_upd_nonres, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	CHECK_EQ(s.last_upd_fnroot, 1);
+	CHECK_EQ(s.last_ads_del, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+	CHECK_EQ(s.last_setbits, 0);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_init, 0);
+	CHECK_EQ(s.prev_del, 0);
+	CHECK_EQ(s.prev_list_create, 0);
+	CHECK_EQ(s.prev_ads_ext_create, 0);
+	CHECK_EQ(s.prev_upd_res, 1);
+	CHECK_EQ(s.prev_upd_nonres, 0);
+	CHECK_EQ(s.prev_ads_create, 0);
+	CHECK_EQ(s.prev_upd_fnroot, 1);
+	CHECK_EQ(s.prev_ads_del, 0);
+	CHECK_EQ(s.prev_ea_create, 0);
+	CHECK_EQ(s.prev_setbits, 0);
+
+	/* Replay the crash snapshot: $SI and the parent entry's dup
+	 * carry T1 — without the fix the dup stays T0 (one op
+	 * behind $SI) — and the ADS survive, ntfsck clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	memset(&at, 0, sizeof(at));
+	CHECK_EQ(attr_after_mount(snap1, "sub", "j.txt", &at), 0);
+	CHECK_EQ(at.mtime.sec, 1623053350LL);
+	CHECK_EQ(at.atime.sec, 1623053350LL);
+	CHECK_EQ(read_index_dup_times(snap1, sub_ino, ino, &e_cr, &e_mt,
+				      &e_ct, &e_at), 0);
+	CHECK_EQ(e_mt, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(e_at, ntfs_time(1623053350LL, 0));
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a11",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* Replay the replayed copy: nothing redoes. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
 }
 
 /* ---- 15b. CHMOD (the live §2.2 ACL write path) stages $FILE_NAME ---- */
@@ -18172,6 +18401,7 @@ int main(void)
 	test_xattr_listed_file_journaled();
 	test_xattr_listed_remove_journaled();
 	test_ea_listed_file_journaled();
+	test_setattr_listed_file_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
 	test_setattr_sd_alloc_journaled();

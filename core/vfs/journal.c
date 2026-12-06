@@ -9211,20 +9211,130 @@ out_unlock:
 }
 
 /*
- * Stage one parent's $FILE_NAME update for a truncate: the truncate
- * class's values for the shared helper. The new allocated size is
- * the compressed size for a sparse/compressed file — the $DATA's
- * allocated_size counts the hole — and the new data size comes from
- * the mapped $DATA attribute, as before.
+ * Stage the $FILE_NAME updates for $FILE_NAME attributes that live in
+ * extent records (round 113, G59): the five filename staging
+ * functions scan only the base record, so a $FILE_NAME that moved
+ * to an extent — the base crowded, e.g. after enough ADS (round
+ * 107: the $FILE_NAME moves to extent 33 at the 9th ADS) — was
+ * never staged, and the parent entry's ctime lagged one op behind
+ * $SI after crash+replay (probe_r113a: SI ctime advanced 962,844
+ * ticks, parent entry stayed; ntfsck-clean). Walk the live
+ * $ATTRIBUTE_LIST for AT_FILE_NAME entries whose record is not the
+ * base, map each extent record (map_extent_mft_record, the
+ * round-107/111 pattern — mrec_lock -> extent_lock, the order the
+ * xattr/EA finishes already use) and stage every $FILE_NAME it
+ * holds, mirroring the base scan. The staged record is identical
+ * regardless of which record holds the $FILE_NAME:
+ * stage_filename_dup reads only the parent reference from the
+ * attribute and builds the dup from the parent entry plus the
+ * caller's snapshots. A $FILE_NAME is always resident (layout.h),
+ * so one list entry per $FILE_NAME; the base scan and this scan
+ * cannot double-stage the same attribute, and a repeat staging
+ * of one (two list entries, one extent record) is a no-op via
+ * stage_filename_dup's self-gate (identical dups compare equal).
+ * Locking: every caller runs under the file's mrec_lock; no path
+ * takes mrec_lock while holding extent_lock (mft_block_mark
+ * releases mrec_lock first; ntfs_attr_record_move_to takes none),
+ * so this order cannot ABBA. Returns 0 or -errno (abort).
  */
-static int stage_truncate_filename_one(struct ntfs_journal_truncate *t,
-				       struct ntfs_inode *ni,
-				       const struct attr_record *fn_attr,
-				       const struct attr_record *data_attr)
+static int stage_filename_dup_extents(struct ntfs_volume *vol,
+				      ntfs_log_txn_t *t,
+				      struct ntfs_inode *ni,
+				      u64 fn_alloc_old, u64 fn_data_old,
+				      u32 flags_old,
+				      u64 fn_alloc_new, u64 fn_data_new,
+				      u32 flags_new,
+				      const u8 *times_old,
+				      const u8 *times_new)
+{
+	size_t off = 0;
+	int err = 0;
+
+	if (!ni->attr_list)
+		return 0;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+		u64 mref;
+
+		if (elen < 26)
+			break;
+		if (e->type == AT_FILE_NAME) {
+			mref = le64_to_cpu(e->mft_reference);
+			if (MREF(mref) != ni->mft_no) {
+				struct ntfs_inode *ext_ni = NULL;
+				struct mft_record *em;
+				u16 eoff;
+				u32 eused;
+
+				em = map_extent_mft_record(ni, mref, &ext_ni);
+				if (IS_ERR(em))
+					return PTR_ERR(em);
+				eoff = le16_to_cpu(em->attrs_offset);
+				eused = le32_to_cpu(em->bytes_in_use);
+				while (eoff + 8 <= eused) {
+					const struct attr_record *at =
+						(const struct attr_record *)
+						((const u8 *)em + eoff);
+					u32 alen;
+
+					if (at->type == AT_END)
+						break;
+					alen = le32_to_cpu(at->length);
+					if (alen < 8 || eoff + alen > eused) {
+						unmap_extent_mft_record(ext_ni);
+						return -EINVAL;
+					}
+					if (at->type == AT_FILE_NAME) {
+						err = stage_filename_dup(
+							vol, t, ni, at,
+							fn_alloc_old,
+							fn_data_old,
+							flags_old,
+							fn_alloc_new,
+							fn_data_new,
+							flags_new,
+							times_old, times_new,
+							NULL);
+						if (err) {
+							unmap_extent_mft_record(
+								ext_ni);
+							return err;
+						}
+					}
+					eoff += (u16)alen;
+				}
+				unmap_extent_mft_record(ext_ni);
+			}
+		}
+		off += elen;
+	}
+	return err;
+}
+
+/*
+ * Stage the $FILE_NAME updates for a truncate: one UpdateFileNameRoot
+ * per $FILE_NAME in the file's record (hard links update every
+ * parent), plus every $FILE_NAME in an extent record (round 113,
+ * G59 — stage_filename_dup_extents below). The scan mirrors
+ * find_attr's bounds — attributes are contiguous from
+ * attrs_offset to bytes_in_use, ending at AT_END. The new allocated
+ * size is the compressed size for a sparse/compressed file — the
+ * $DATA's allocated_size counts the hole — and the new data size
+ * comes from the mapped $DATA attribute, as before.
+ */
+static int stage_truncate_filename(struct ntfs_journal_truncate *t,
+				   struct ntfs_inode *ni,
+				   const struct mft_record *mrec,
+				   const struct attr_record *data_attr)
 {
 	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
 	u8 si_new[36];
+	u16 off = le16_to_cpu(mrec->attrs_offset);
+	u32 used = le32_to_cpu(mrec->bytes_in_use);
+	int err = 0;
 
 	if (NInoSparse(ni) || NInoCompressed(ni))
 		fn_alloc_new = ni->itype.compressed.size;
@@ -9243,29 +9353,6 @@ static int stage_truncate_filename_one(struct ntfs_journal_truncate *t,
 	 * way; a loser's undo lands on the true pre-transaction
 	 * times, not the pre-previous ones the entry holds. */
 	si_build(VFS_I(ni), ni, si_new);
-	return stage_filename_dup(t->vol, t->t, ni, fn_attr,
-				  t->fn_alloc_old, t->snap.data,
-				  t->si_flags_old,
-				  fn_alloc_new, fn_data_new, flags_new,
-				  t->si_old, si_new,
-				  NULL);
-}
-
-/*
- * Stage the $FILE_NAME updates for a truncate: one UpdateFileNameRoot
- * per $FILE_NAME in the file's record (hard links update every
- * parent). The scan mirrors find_attr's bounds — attributes are
- * contiguous from attrs_offset to bytes_in_use, ending at AT_END.
- */
-static int stage_truncate_filename(struct ntfs_journal_truncate *t,
-				   struct ntfs_inode *ni,
-				   const struct mft_record *mrec,
-				   const struct attr_record *data_attr)
-{
-	u16 off = le16_to_cpu(mrec->attrs_offset);
-	u32 used = le32_to_cpu(mrec->bytes_in_use);
-	int err = 0;
-
 	while (off + 8 <= used) {
 		const struct attr_record *at =
 			(const struct attr_record *)((const u8 *)mrec + off);
@@ -9277,14 +9364,22 @@ static int stage_truncate_filename(struct ntfs_journal_truncate *t,
 		if (len < 8 || off + len > used)
 			return -EINVAL;
 		if (at->type == AT_FILE_NAME) {
-			err = stage_truncate_filename_one(t, ni, at,
-							  data_attr);
+			err = stage_filename_dup(t->vol, t->t, ni, at,
+						 t->fn_alloc_old, t->snap.data,
+						 t->si_flags_old,
+						 fn_alloc_new, fn_data_new,
+						 flags_new, t->si_old, si_new,
+						 NULL);
 			if (err)
 				return err;
 		}
 		off += len;
 	}
-	return err;
+	return stage_filename_dup_extents(t->vol, t->t, ni,
+					  t->fn_alloc_old, t->snap.data,
+					  t->si_flags_old,
+					  fn_alloc_new, fn_data_new,
+					  flags_new, t->si_old, si_new);
 }
 
 int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
@@ -9941,7 +10036,12 @@ static int stage_setattr_filename(struct ntfs_journal_setattr *st,
 		}
 		off += len;
 	}
-	return err;
+	/* Round 113 (G59): $FILE_NAME attributes in extent records. */
+	return stage_filename_dup_extents(st->vol, st->t, ni,
+					  st->fn_alloc_old, st->fn_data_old,
+					  st->si_flags_old,
+					  fn_alloc_new, fn_data_new,
+					  flags_new, st->si_old, si_new);
 }
 
 /*
@@ -12315,7 +12415,11 @@ static int stage_xattr_filename(struct ntfs_journal_xattr *xt,
 		}
 		off += len;
 	}
-	return err;
+	/* Round 113 (G59): $FILE_NAME attributes in extent records. */
+	return stage_filename_dup_extents(xt->vol, xt->t, ni,
+					  fn_alloc, fn_data, flags_old,
+					  fn_alloc, fn_data, flags_new,
+					  xt->si_old, si_new);
 }
 
 /*
@@ -13051,7 +13155,11 @@ static int stage_ea_filename(struct ntfs_journal_ea *et,
 		}
 		off += len;
 	}
-	return err;
+	/* Round 113 (G59): $FILE_NAME attributes in extent records. */
+	return stage_filename_dup_extents(et->vol, et->t, ni,
+					  fn_alloc, fn_data, flags_old,
+					  fn_alloc, fn_data, flags_new,
+					  et->si_old, si_new);
 }
 
 /*
@@ -13481,8 +13589,10 @@ static int ntfs_journal_cwrite_commit(struct ntfs_journal_cwrite *t,
 }
 
 /*
- * Stage one parent's $FILE_NAME dup update for a compressed write.
- * Mirrors stage_truncate_filename_one: the new dup takes its sizes
+ * Stage the $FILE_NAME updates for a compressed write: one
+ * UpdateFileNameRoot per $FILE_NAME in the file's record, plus
+ * every $FILE_NAME in an extent record (round 113, G59 —
+ * stage_filename_dup_extents below). The new dup takes its sizes
  * from the live $DATA (compressed.size for the alloc, the same rule
  * ntfs_inode_sync_filename applies) and its flags from ni->flags;
  * the old dup takes its sizes/flags from the begin snapshot, never
@@ -13491,14 +13601,17 @@ static int ntfs_journal_cwrite_commit(struct ntfs_journal_cwrite *t,
  * now (round 73, sweep C12 — this class stages $SI times, so its
  * $FILE_NAME must carry them too).
  */
-static int stage_cwrite_filename_one(struct ntfs_journal_cwrite *t,
-				     struct ntfs_inode *ni,
-				     const struct attr_record *fn_attr,
-				     const struct attr_record *data_attr)
+static int stage_cwrite_filename(struct ntfs_journal_cwrite *t,
+				 struct ntfs_inode *ni,
+				 const struct mft_record *mrec,
+				 const struct attr_record *data_attr)
 {
 	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
 	u8 si_new[36];
+	u16 off = le16_to_cpu(mrec->attrs_offset);
+	u32 used = le32_to_cpu(mrec->bytes_in_use);
+	int err = 0;
 
 	if (NInoSparse(ni) || NInoCompressed(ni))
 		fn_alloc_new = ni->itype.compressed.size;
@@ -13508,23 +13621,6 @@ static int stage_cwrite_filename_one(struct ntfs_journal_cwrite *t,
 	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
 	flags_new = le32_to_cpu(ni->flags);
 	si_build(VFS_I(ni), ni, si_new);
-	return stage_filename_dup(t->vol, t->t, ni, fn_attr,
-				  t->fn_alloc_old, t->snap.data,
-				  t->si_flags_old,
-				  fn_alloc_new, fn_data_new, flags_new,
-				  t->si_old, si_new,
-				  NULL);
-}
-
-static int stage_cwrite_filename(struct ntfs_journal_cwrite *t,
-				 struct ntfs_inode *ni,
-				 const struct mft_record *mrec,
-				 const struct attr_record *data_attr)
-{
-	u16 off = le16_to_cpu(mrec->attrs_offset);
-	u32 used = le32_to_cpu(mrec->bytes_in_use);
-	int err = 0;
-
 	while (off + 8 <= used) {
 		const struct attr_record *at =
 			(const struct attr_record *)((const u8 *)mrec + off);
@@ -13536,14 +13632,23 @@ static int stage_cwrite_filename(struct ntfs_journal_cwrite *t,
 		if (len < 8 || off + len > used)
 			return -EINVAL;
 		if (at->type == AT_FILE_NAME) {
-			err = stage_cwrite_filename_one(t, ni, at,
-							data_attr);
+			err = stage_filename_dup(t->vol, t->t, ni, at,
+						 t->fn_alloc_old, t->snap.data,
+						 t->si_flags_old,
+						 fn_alloc_new, fn_data_new,
+						 flags_new, t->si_old, si_new,
+						 NULL);
 			if (err)
 				return err;
 		}
 		off += len;
 	}
-	return err;
+	/* Round 113 (G59): $FILE_NAME attributes in extent records. */
+	return stage_filename_dup_extents(t->vol, t->t, ni,
+					  t->fn_alloc_old, t->snap.data,
+					  t->si_flags_old,
+					  fn_alloc_new, fn_data_new,
+					  flags_new, t->si_old, si_new);
 }
 
 int ntfs_journal_cwrite_finish(struct ntfs_journal_cwrite *t,
