@@ -3180,15 +3180,35 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	mutex_unlock(&ni->extent_lock);
 	up_read(&mft_ni->runlist.lock);
 
-	/* Write all attached extent mft records. */
-	mutex_lock(&ni->extent_lock);
-	if (ni->nr_extents > 0) {
-		struct ntfs_inode **extent_nis = ni->ext.extent_ntfs_inos;
+	/* Write all attached extent mft records. Take the extent_lock
+	 * only to fetch (and pin) one extent inode at a time, and
+	 * release it before writing that record: write_mft_record runs
+	 * the cluster coalescer (G41, round 106), which takes the
+	 * base's extent_lock to find dirty extent siblings. Holding it
+	 * across the writes would self-deadlock — and, with trylock,
+	 * block every notification, pin the DPT entries and fill the
+	 * log (round 106: test_many_links hung exactly this way). The
+	 * extent list cannot change here: this function holds
+	 * ni->mrec_lock, which serialises attribute changes for this
+	 * inode, so re-reading it per extent is safe. */
+	{
 		int i;
 
 		ntfs_debug("Writing %i extent inodes.", ni->nr_extents);
-		for (i = 0; i < ni->nr_extents; i++) {
-			struct ntfs_inode *tni = extent_nis[i];
+		for (i = 0; ; i++) {
+			struct ntfs_inode *tni;
+
+			mutex_lock(&ni->extent_lock);
+			if (i >= ni->nr_extents) {
+				mutex_unlock(&ni->extent_lock);
+				break;
+			}
+			tni = ni->ext.extent_ntfs_inos[i];
+			/* Pin the extent inode so it stays alive after
+			 * the lock is released (established pattern:
+			 * ntfs_may_write_mft_record). */
+			atomic_inc(&tni->count);
+			mutex_unlock(&ni->extent_lock);
 
 			if (NInoDirty(tni)) {
 				struct mft_record *tm;
@@ -3200,6 +3220,7 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 					mutex_unlock(&tni->mrec_lock);
 					if (!err || err == -ENOMEM)
 						err = PTR_ERR(tm);
+					atomic_dec(&tni->count);
 					continue;
 				}
 
@@ -3212,9 +3233,9 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 						err = ret;
 				}
 			}
+			atomic_dec(&tni->count);
 		}
 	}
-	mutex_unlock(&ni->extent_lock);
 	mutex_unlock(&ni->mrec_lock);
 
 	if (unlikely(err))

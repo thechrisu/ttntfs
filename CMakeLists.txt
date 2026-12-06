@@ -342,6 +342,23 @@ if(NTFS_BUILD_TESTS)
   set_tests_properties(alloc PROPERTIES
     ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
 
+  # G41 (round 106): the cluster-coalescing write. An $MFT extent
+  # record dirty in memory while a sibling in its cluster is flushed
+  # must be written before the flush notification fires, or the log
+  # entry retires while the extent's bytes are still only in memory.
+  add_executable(test_mft_coalesce core/tests/test_mft_coalesce.c)
+  target_link_libraries(test_mft_coalesce ntfscore ntfsplatform)
+  target_include_directories(test_mft_coalesce PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/logfile
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
+  target_compile_options(test_mft_coalesce PRIVATE
+    "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/ntfs"
+    "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/vfs")
+  add_test(NAME mft_coalesce COMMAND test_mft_coalesce)
+  set_tests_properties(mft_coalesce PROPERTIES
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
+
   # Mapping-pairs encode/decode contract (round 69, F29): direct
   # round-trip test of ntfs_mapping_pairs_build()/decompress() on a fake
   # in-memory volume. No images, so no mkntfs/ntfsck environment.

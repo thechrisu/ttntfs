@@ -654,54 +654,41 @@ static bool mft_cluster_other_dirty(struct ntfs_volume *vol, u64 mft_no)
 }
 
 /*
- * write_mft_record_nolock - write out a mapped (extent) mft record
- * @ni:		ntfs inode describing the mapped (extent) mft record
- * @m:		mapped (extent) mft record to write
- * @sync:	if true, wait for i/o completion
+ * write_one_mft_record_bytes - copy one mapped mft record into its folio
+ * slot, apply MST fixups and submit the write(s) to the volume (and, if
+ * the record is mirrored, to the $MFTMirr).
  *
- * Write the mapped (extent) mft record @m described by the (regular or extent)
- * ntfs inode @ni to backing store.  If the mft record @m has a counterpart in
- * the mft mirror, that is also updated.
+ * Factored out of write_mft_record_nolock (round 106, G41) so the
+ * cluster coalescer can write a dirty extent sibling the same way.
+ * Caller holds the record's mrec_lock and @folio locked, and has
+ * already cleared NInoDirty on @ni (so a concurrent change redirties
+ * it). On error the caller must redirty @ni if the write is to be
+ * retried. The folio is unmapped on return in both cases.
  *
- * We only write the mft record if the ntfs inode @ni is dirty.
- *
- * On success, clean the mft record and return 0.
- * On error (specifically ENOMEM), we redirty the record so it can be retried.
- * For other errors, we mark the volume with errors.
+ * Returns 0 on success, -errno on error.
  */
-int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int sync)
+static int write_one_mft_record_bytes(struct ntfs_inode *ni,
+				      struct mft_record *m,
+				      struct folio *folio, int sync)
 {
 	struct ntfs_volume *vol = ni->vol;
-	struct folio *folio = ni->folio;
 	int err = 0, i = 0;
 	u8 *kaddr;
 	struct mft_record *fixup_m;
 	struct bio *bio;
 	unsigned int offset = 0, folio_size;
 
-	ntfs_debug("Entering for inode 0x%llx.", ni->mft_no);
-
-	WARN_ON(NInoAttr(ni));
-	WARN_ON(!folio_test_locked(folio));
-
-	/*
-	 * If the struct ntfs_inode is clean no need to do anything.  If it is dirty,
-	 * mark it as clean now so that it can be redirtied later on if needed.
-	 * There is no danger of races since the caller is holding the locks
-	 * for the mft record @m and the page it is in.
-	 */
-	if (!NInoTestClearDirty(ni))
-		goto done;
-
 	kaddr = kmap_local_folio(folio, 0);
 	fixup_m = (struct mft_record *)(kaddr + ni->folio_ofs);
 	memcpy(fixup_m, m, vol->mft_record_size);
 
 	/* Apply the mst protection fixups. */
-	err = pre_write_mst_fixup((struct ntfs_record *)fixup_m, vol->mft_record_size);
+	err = pre_write_mst_fixup((struct ntfs_record *)fixup_m,
+				  vol->mft_record_size);
 	if (err) {
 		ntfs_error(vol->sb, "Failed to apply mst fixups!");
-		goto unmap_err_out;
+		kunmap_local(kaddr);
+		return err;
 	}
 
 	folio_size = vol->mft_record_size / ni->mft_lcn_count;
@@ -719,7 +706,9 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 		if (!bio_add_folio(bio, folio, folio_size,
 				   ni->folio_ofs + offset)) {
 			err = -EIO;
-			goto put_bio_out;
+			bio_put(bio);
+			kunmap_local(kaddr);
+			return err;
 		}
 
 		/* Synchronize the mft mirror now if not @sync. */
@@ -754,6 +743,280 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 			err = sub_err;
 	}
 	kunmap_local(kaddr);
+	return err;
+}
+
+/*
+ * mft_write_extent_sibling - write one dirty extent record that shares
+ * the cluster of the record being flushed.
+ *
+ * Caller holds @folio locked (the folio the sibling lives in) and the
+ * $MFT inode's or the base inode's extent_lock (so the extent list
+ * cannot change under us). The sibling's mrec_lock is taken with
+ * mutex_trylock — never block under a folio lock — and its LCNs are
+ * resolved under down_read_trylock of the $MFT runlist lock. On any
+ * failure to take a lock, resolve an LCN, or write the record, the
+ * sibling is left dirty and an error is returned: the caller must NOT
+ * fire the flush notification.
+ *
+ * Returns 0 when the sibling is now on the volume (or was no longer
+ * dirty), -EBUSY when a lock could not be taken, or the write error.
+ */
+static int mft_write_extent_sibling(struct ntfs_volume *vol,
+				    struct folio *folio,
+				    struct ntfs_inode *eni, int sync)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	int err;
+
+	/* The sibling must live in the folio we already hold locked; a
+	 * record in another folio cannot be written under this lock. */
+	if (eni->folio != folio || !eni->mrec)
+		return -EBUSY;
+	if (unlikely(!mutex_trylock(&eni->mrec_lock)))
+		return -EBUSY;
+	if (eni->mft_lcn[0] == LCN_RL_NOT_MAPPED) {
+		if (unlikely(!down_read_trylock(&mft_ni->runlist.lock))) {
+			mutex_unlock(&eni->mrec_lock);
+			return -EBUSY;
+		}
+		err = ntfs_get_block_mft_record(mft_ni, eni);
+		up_read(&mft_ni->runlist.lock);
+		if (err) {
+			mutex_unlock(&eni->mrec_lock);
+			return err;
+		}
+	}
+	/* Clear the dirty bit so a concurrent change redirties it. */
+	if (!NInoTestClearDirty(eni)) {
+		/* No longer dirty (raced with another writer): nothing
+		 * to do, and the other writer is responsible for it. */
+		mutex_unlock(&eni->mrec_lock);
+		return 0;
+	}
+	err = write_one_mft_record_bytes(eni, eni->mrec, folio, sync);
+	if (err)
+		mark_mft_record_dirty(eni);
+	mutex_unlock(&eni->mrec_lock);
+	return err;
+}
+
+/*
+ * mft_coalesce_cluster - write every dirty extent sibling of @mft_no
+ * in the cluster, so the flush notification for the cluster may fire.
+ *
+ * G41 (round 106): mft_cluster_other_dirty() cannot see extent records
+ * (they have no VFS inode), so a single-record flush could retire a log
+ * entry while a sibling extent record was still dirty in memory only.
+ * Round 76 tried to fix this by BLOCKING the notification when an
+ * $MFT extent was dirty and hit -ENOSPC: the $MFT inode is pinned and
+ * never written back mid-burst, so the DPT entry was never retired and
+ * the log window grew without bound. The fix is to WRITE the dirty
+ * extent siblings (cluster-coalescing write) instead of blocking on
+ * them: the extent's bytes reach the volume and the notification may
+ * fire. Regular-file extents are resolved the same way; VFS-inode
+ * siblings are NOT written here — mft_cluster_other_dirty() still
+ * blocks the notification for them (round 91), and their owner writes
+ * them promptly, so that block is bounded.
+ *
+ * A sibling whose folio slot holds no FILE record is an $MFT extent
+ * (resolved via vol->mft_ino's extent list) or a free record (regular
+ * extent slots are populated when the extent is created, so a zero
+ * slot that is not an $MFT extent is free). A FILE slot whose base
+ * record is not in the icache, or whose extent is not attached to its
+ * base, was evicted and is already on the volume.
+ *
+ * Locking: caller holds @folio locked and the current record's
+ * mrec_lock. Each sibling is written under its base's extent_lock,
+ * taken with mutex_trylock — never block under a folio lock, and
+ * never re-take a lock the caller may already hold: __ntfs_write_inode
+ * holds the base's extent_lock while it writes the base's records,
+ * and the coalescer runs inside that write, so a blocking lock
+ * would self-deadlock (round 106: journal + links hung in exactly
+ * this way). On a trylock failure the sibling is left dirty and an
+ * error is returned: the caller must NOT notify. The block is
+ * bounded — the holder is writing those extents, and a later flush
+ * in the cluster retires the entry. (see mft_write_extent_sibling
+ * for the mrec_lock / runlist trylock discipline).
+ *
+ * Returns 0 when no dirty extent sibling remains in the cluster, so
+ * the notification may fire (subject to mft_cluster_other_dirty()).
+ */
+static int mft_coalesce_cluster(struct ntfs_volume *vol, struct folio *folio,
+				u64 mft_no, int sync)
+{
+	u64 rec_bytes = (u64)mft_no * vol->mft_record_size;
+	u64 first_vcn = rec_bytes >> vol->cluster_size_bits;
+	u64 last_vcn = (rec_bytes + vol->mft_record_size - 1) >>
+		vol->cluster_size_bits;
+	u64 v;
+	int err = 0;
+
+	/* $MFT's own extents first: their slots may be zero (never
+	 * written), so they are found via vol->mft_ino, not the folio.
+	 * Trylock only: __ntfs_write_inode holds this lock while it
+	 * writes the $MFT records, and the coalescer runs inside that
+	 * write — a blocking lock here would self-deadlock. On a
+	 * trylock failure the notification is blocked (the sibling
+	 * stays dirty) and a later flush retires it. */
+	if (vol->mft_ino) {
+		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+		int i;
+
+		if (unlikely(!mutex_trylock(&mft_ni->extent_lock)))
+			return -EBUSY;
+		for (i = 0; i < mft_ni->nr_extents && !err; i++) {
+			struct ntfs_inode *eni = mft_ni->ext.extent_ntfs_inos[i];
+			u64 w;
+			bool in_cluster = false;
+
+			for (w = first_vcn; w <= last_vcn && !in_cluster; w++) {
+				u64 f = (w << vol->cluster_size_bits) /
+					vol->mft_record_size;
+				u64 l = ((w << vol->cluster_size_bits) +
+					 vol->cluster_size) /
+					vol->mft_record_size;
+
+				if (eni->mft_no >= f && eni->mft_no < l)
+					in_cluster = true;
+			}
+			if (in_cluster && NInoDirty(eni))
+				err = mft_write_extent_sibling(vol, folio,
+							       eni, sync);
+		}
+		mutex_unlock(&mft_ni->extent_lock);
+		if (err)
+			return err;
+	}
+	/* Regular-file extents: resolve via this folio's slots. */
+	for (v = first_vcn; v <= last_vcn && !err; v++) {
+		u64 clu_start = v << vol->cluster_size_bits;
+		u64 first = clu_start / vol->mft_record_size;
+		u64 last = (clu_start + vol->cluster_size) /
+			vol->mft_record_size;
+		u64 r;
+
+		for (r = first; r < last && !err; r++) {
+			struct ntfs_attr na = { 0 };
+			struct inode *vi;
+			u8 *kaddr;
+			struct mft_record *slot;
+			u64 page_first;
+			u64 per_folio;
+			unsigned int slot_off;
+			u64 base_no;
+			bool is_file, has_base;
+
+			if (r == mft_no)
+				continue;
+			na.mft_no = r;
+			na.type = AT_UNUSED;
+			vi = find_inode_nowait(vol->sb, r,
+					       ntfs_test_inode_wb, &na);
+			if (na.state == NI_BeingDeleted ||
+			    na.state == NI_BeingCreated) {
+				/* A base record in creation/deletion: the
+				 * guard blocks the notification; nothing
+				 * to coalesce here. */
+				if (vi)
+					iput(vi);
+				continue;
+			}
+			if (vi) {
+				/* A VFS-inode sibling: the guard handles
+				 * it, not the coalescer. */
+				iput(vi);
+				continue;
+			}
+			/* No VFS inode: read this folio's slot for r. */
+			page_first = ((u64)folio->index * folio_size(folio)) /
+				vol->mft_record_size;
+			per_folio = folio_size(folio) / vol->mft_record_size;
+			if (r < page_first || r >= page_first + per_folio)
+				continue;
+			slot_off = (unsigned int)(r - page_first) *
+				vol->mft_record_size;
+			kaddr = kmap_local_folio(folio, 0);
+			slot = (struct mft_record *)(kaddr + slot_off);
+			is_file = ntfs_is_mft_record(slot->magic);
+			has_base = is_file && slot->base_mft_record != 0;
+			base_no = has_base ? MREF_LE(slot->base_mft_record) : 0;
+			kunmap_local(kaddr);
+			if (!has_base)
+				continue;
+			/* Extent of base_no: find the base, scan its extents. */
+			na.mft_no = base_no;
+			na.state = 0;
+			vi = find_inode_nowait(vol->sb, base_no,
+					       ntfs_test_inode_wb, &na);
+			if (!vi)
+				continue;
+			{
+				struct ntfs_inode *bni = NTFS_I(vi);
+				int i;
+
+				/* Trylock only, for the same reason as
+				 * above: __ntfs_write_inode holds the
+				 * base's extent_lock while it writes the
+				 * base's records, and the coalescer runs
+				 * inside that write. */
+				if (unlikely(!mutex_trylock(&bni->extent_lock))) {
+					iput(vi);
+					return -EBUSY;
+				}
+				for (i = 0; i < bni->nr_extents && !err; i++) {
+					struct ntfs_inode *eni =
+						bni->ext.extent_ntfs_inos[i];
+
+					if (eni->mft_no == r && NInoDirty(eni))
+						err = mft_write_extent_sibling(
+							vol, folio, eni, sync);
+				}
+				mutex_unlock(&bni->extent_lock);
+			}
+			iput(vi);
+		}
+	}
+	return err;
+}
+
+/*
+ * write_mft_record_nolock - write out a mapped (extent) mft record
+ * @ni:		ntfs inode describing the mapped (extent) mft record
+ * @m:		mapped (extent) mft record to write
+ * @sync:	if true, wait for i/o completion
+ *
+ * Write the mapped (extent) mft record @m described by the (regular or extent)
+ * ntfs inode @ni to backing store.  If the mft record @m has a counterpart in
+ * the mft mirror, that is also updated.
+ *
+ * We only write the mft record if the ntfs inode @ni is dirty.
+ *
+ * On success, clean the mft record and return 0.
+ * On error (specifically ENOMEM), we redirty the record so it can be retried.
+ * For other errors, we mark the volume with errors.
+ */
+int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int sync)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct folio *folio = ni->folio;
+	int err = 0;
+
+	ntfs_debug("Entering for inode 0x%llx.", ni->mft_no);
+
+	WARN_ON(NInoAttr(ni));
+	WARN_ON(!folio_test_locked(folio));
+
+	/*
+	 * If the struct ntfs_inode is clean no need to do anything.  If it is dirty,
+	 * mark it as clean now so that it can be redirtied later on if needed.
+	 * There is no danger of races since the caller is holding the locks
+	 * for the mft record @m and the page it is in.
+	 */
+	if (!NInoTestClearDirty(ni))
+		goto done;
+
+	err = write_one_mft_record_bytes(ni, m, folio, sync);
 	if (unlikely(err)) {
 		/* I/O error during writing.  This is really bad! */
 		ntfs_error(vol->sb,
@@ -768,21 +1031,26 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	 * this must move to bio completion). Retire its clusters only
 	 * when no other record in them is still dirty in memory —
 	 * otherwise that record's changes, still only in the folio,
-	 * would lose their log entries. Runs while the folio is
+	 * would lose their log entries. G41 (round 106): extent
+	 * siblings are invisible to mft_cluster_other_dirty(), so
+	 * first coalesce the cluster — write every dirty extent
+	 * sibling (mft_coalesce_cluster) — and notify only if that
+	 * succeeded. A coalescer failure (a sibling could not be
+	 * locked, resolved or written) leaves the sibling dirty and
+	 * the notification must not fire; the DPT entry stays pinned
+	 * until a later flush retires it. Runs while the folio is
 	 * locked (WARN_ON above). Reached only when this call wrote
 	 * the record; the already-clean path jumps straight to done:.
 	 */
-	if (!mft_cluster_other_dirty(vol, ni->mft_no))
+	if (!mft_coalesce_cluster(vol, folio, ni->mft_no, sync) &&
+	    !mft_cluster_other_dirty(vol, ni->mft_no)) {
 		ntfs_journal_notify_flushed(vol, NTFS_I(vol->mft_ino),
 			(u64)ni->mft_no * vol->mft_record_size,
 			vol->mft_record_size);
+	}
 done:
 	ntfs_debug("Done.");
 	return 0;
-put_bio_out:
-	bio_put(bio);
-unmap_err_out:
-	kunmap_local(kaddr);
 err_out:
 	/*
 	 * The caller should mark the base inode as bad so no more I/O
@@ -3494,12 +3762,13 @@ unm_done:
 				in_run = false;
 			}
 		}
-		if (in_run)
+		if (in_run) {
 			ntfs_journal_notify_flushed(vol,
 				NTFS_I(vol->mft_ino),
 				run_start << vol->cluster_size_bits,
 				((folio_first_vcn + nvcns) - run_start) <<
 					vol->cluster_size_bits);
+		}
 	}
 	folio_mark_uptodate(folio);
 	kunmap_local(kaddr);
