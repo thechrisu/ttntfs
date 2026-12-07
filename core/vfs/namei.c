@@ -234,6 +234,13 @@ static int ntfs_sd_add_everyone(struct ntfs_inode *ni)
 	return ret;
 }
 
+/* §7 (G56) test hook: count of creates that returned unjournaled
+ * after an aborted transaction. Incremented at the round-76
+ * record force-write, i.e. exactly when a create's transaction
+ * was begun but never committed. Test-only, no behaviour change.
+ * Defined here; declared in core/vfs/vfs.h. */
+unsigned long ntfs_test_s7_aborted_creates = 0;
+
 /*
  * journal_stage - fold one journal staging result into the create.
  *
@@ -968,8 +975,10 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * leaves the record dirty for a later writeback. One
 	 * synchronous write per unjournaled create.
 	 */
-	if (txn_begun && !txn_committed)
+	if (txn_begun && !txn_committed) {
+		ntfs_test_s7_aborted_creates++;
 		__ntfs_write_inode(vi, 1);
+	}
 
 	/* Done! */
 	kfree(fn);

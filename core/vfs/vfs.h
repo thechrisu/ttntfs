@@ -181,6 +181,25 @@ extern unsigned long ntfs_test_split_aborts_ia_segment;
  */
 extern unsigned long ntfs_test_split_aborts_ia_bitmap;
 
+/*
+ * §7 (G56) test hooks (round 119). The F28 §7 fix has two halves:
+ * a record force-write at the end of an unjournaled create
+ * (namei.c) and a layout force-write at the next journaled
+ * create's begin (journal.c, when mft_ext_unjournaled is set).
+ * ntfs_test_s7_aborted_creates counts creates that returned
+ * unjournaled after an aborted transaction (incremented at the
+ * force-write site); ntfs_test_s7_last_abort_nstaged is the last
+ * aborted transaction's staged $MFT-extension record count (set
+ * in ntfs_journal_create_abort); ntfs_test_s7_begin_syncs counts
+ * begin-sync layout force-writes. The G56 test brackets them to
+ * find an abort that staged an $MFT extension and to verify the
+ * flag was consumed by the next create. Test-only, no behaviour
+ * change. Defined in namei.c / journal.c.
+ */
+extern unsigned long ntfs_test_s7_aborted_creates;
+extern unsigned long ntfs_test_s7_last_abort_nstaged;
+extern unsigned long ntfs_test_s7_begin_syncs;
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

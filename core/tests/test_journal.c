@@ -212,6 +212,13 @@ struct ntfs_volume;
 extern int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol,
 					     uint32_t n);
 
+/* §7 (G56) test hooks (namei.c / journal.c). Declared in
+ * core/vfs/vfs.h; re-declared here (the test TU does not include
+ * vfs.h). */
+extern unsigned long ntfs_test_s7_aborted_creates;
+extern unsigned long ntfs_test_s7_last_abort_nstaged;
+extern unsigned long ntfs_test_s7_begin_syncs;
+
 /* §2.2 ACL test hooks (security.c / ea.c): the SD for a
  * security_id, mapped to Unix mode bits, and the $LXMOD strip.
  * Declared here rather than including security.h: core/ntfs is NOT
@@ -18918,6 +18925,325 @@ out:
  * a sizes/pairs record targeting an extent segment, and the
  * replayed list is longer than the setup list (the tail grew $MFT
  * by a segment). */
+/* ---- Round 119 (G56): deterministic §7 regression test ----
+ * The F28 test (test_mft_segment_mid_replay) pins counts, not the
+ * mechanism: it passes with the §7 net disabled (round 101), so it
+ * cannot catch a future force-write regression. This test pins the
+ * mechanism directly.
+ *
+ * The §7 invariant (round 76): after an aborted create that
+ * extended $MFT, the new record must be durable on disk before the
+ * transaction aborts, and the $MFT layout must be durable before
+ * any later journaled transaction references the record.
+ *
+ * The test finds the conjunction deterministically: it runs the
+ * F28 setup, then creates mkdir+create pairs in the root, watching
+ * the §7 hooks, until a mkdir aborts with a staged $MFT-extension
+ * record (ntfs_test_s7_last_abort_nstaged > 0). That abort is the
+ * §7 case — the extension records were staged and then discarded
+ * with the transaction. It then:
+ *  1. verifies the on-disk $MFT $DATA data_size does NOT yet cover
+ *     the aborted record (the layout is in memory only),
+ *  2. creates a file inside the aborted directory (the referencing
+ *     transaction T2), whose begin must consume the
+ *     mft_ext_unjournaled flag (exactly one begin-sync) and force
+ *     the layout to disk,
+ *  3. verifies the on-disk $MFT $DATA data_size now covers the
+ *     aborted record,
+ *  4. crash-snapshots with no sync and verifies, by reading the
+ *     snapshot with ntfsinfo (an independent tool that follows
+ *     the $MFT $ATTRIBUTE_LIST), that the aborted record is a
+ *     valid IN_USE DIRECTORY record with the right name.
+ * No sleeps, no timing dependence, no absolute log indices: the
+ * loop terminates on the mechanism (the first conjunction), and
+ * every assertion is a state check or an independent disk read.
+ *
+ * Why not replay: the replay's image reader (ntfs_image) reads
+ * the $MFT $DATA runs from record 0 only and cannot read records
+ * in an $MFT extent segment (beyond 6872 records in this fixture),
+ * so a replay-based assertion fails on the image reader, not on
+ * the §7 mechanism (the replay fails -22 with "redo: lsn ... targets
+ * unloadable attribute 0x18", and even the $MFT extent records
+ * 9050/9246 fail to read). That is a real driver gap, filed as
+ * G74, and it is NOT fixed in this round. The ntfsinfo disk read
+ * is the mechanism oracle for the force-write half instead: it
+ * reads the snapshot's raw bytes through the $ATTRIBUTE_LIST and
+ * would show a zeroed/invalid record if the force-write had not
+ * run. The negative controls (driver reverts, tests kept) are
+ * recorded in REPORT.md: force-write disabled -> the ntfsinfo
+ * assertion fails; begin-sync disabled -> the data_size and
+ * begin-sync assertions fail.
+ */
+static int g56_record_on_disk(const char *image, uint64_t mft_no,
+			      const char *name)
+{
+	const char *info = getenv("NTFS_NTFSINFO");
+	char cmd[PATH_MAX * 2 + 256];
+	char line[512], want[64];
+	FILE *p;
+	int have_flags = 0, have_name = 0;
+
+	if (!info) {
+		fprintf(stderr,
+			"SKIP test_g56_s7_abort_regression_journaled: NTFS_NTFSINFO not set\n");
+		return -1;
+	}
+	snprintf(want, sizeof(want), "'%s'", name);
+	snprintf(cmd, sizeof(cmd), "'%s' -f -i %llu '%s' 2>/dev/null",
+		 info, (unsigned long long)mft_no, image);
+	p = popen(cmd, "r");
+	if (!p)
+		return -1;
+	while (fgets(line, sizeof(line), p)) {
+		if (strstr(line, "IN_USE") && strstr(line, "DIRECTORY"))
+			have_flags = 1;
+		if (strstr(line, want))
+			have_name = 1;
+	}
+	pclose(p);
+	if (!have_flags || !have_name)
+		return -1;
+	return 0;
+}
+
+static void test_g56_s7_abort_regression_journaled(void)
+{
+	char orig[1024], snap[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	uint8_t *wbuf = NULL;
+	char sub[32], abname[32];
+	const char *tmpdir = getenv("TMPDIR");
+	int err = 0, i, batch, list_state = -1, nonres = 0;
+	int haveR = 0, haveConj = 0;
+	uint64_t list_len_setup = 0, abmft = 0;
+	uint64_t dsize_before = 0, dsize_after = 0;
+	unsigned long aborted0, beginsync0;
+
+	abname[0] = '\0';
+
+	printf("test_g56_s7_abort_regression_journaled\n");
+	scratch_path(orig, sizeof(orig), "g56orig");
+	scratch_path(snap, sizeof(snap), "g56snap");
+	if (!tmpdir)
+		tmpdir = "/tmp";
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_g56_s7_abort_regression_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	for (batch = 0; batch < 1200 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state == 0 || list_state == 1) {
+			haveR = 1;
+			break;
+		}
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 1200 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 1200; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT)
+			break;
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(read_mft_list_len(orig, &list_len_setup, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_setup > 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Re-mount the synced setup image for phase N. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Phase N: find the first mkdir that aborts after staging an
+	 * $MFT extension. The bound (4400) is below the 32 MiB
+	 * image's ENOSPC point (~4659 pairs); the conjunction is
+	 * deterministic in the fixture (pair 3360 on the reference
+	 * tree). */
+	for (i = 0; i < 4400 && !haveConj; i++) {
+		if (i > 0 && i % 100 == 0 && i < 1000)
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+		snprintf(sub, sizeof(sub), "n%05d", i);
+		aborted0 = ntfs_test_s7_aborted_creates;
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		if (ntfs_test_s7_aborted_creates != aborted0 &&
+		    ntfs_test_s7_last_abort_nstaged > 0) {
+			int pruns = 0, pplen = 0;
+			uint64_t phvcn = 0, pdsize = 0;
+
+			snprintf(abname, sizeof(abname), "%s", sub);
+			abmft = ntfs_inode_number(d);
+			beginsync0 = ntfs_test_s7_begin_syncs;
+			haveConj = 1;
+			/* The on-disk layout must not yet cover the
+			 * aborted record (it exists in memory only). */
+			CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
+						 &pdsize, &pplen), 0);
+			dsize_before = pdsize;
+			CHECK_MSG(dsize_before <= abmft * 1024,
+				  "on-disk $MFT $DATA already covers aborted record %llu before the next create (dsize %llu)",
+				  (unsigned long long)abmft,
+				  (unsigned long long)dsize_before);
+			/* Checkpoint the log on the next commit, so
+			 * the referencing transaction's commit retires
+			 * the aborted Initialize. */
+			CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+		}
+		/* The referencing transaction: a file inside the
+		 * (possibly just-aborted) directory. On the
+		 * conjunction iteration this is T2; its begin must
+		 * consume the mft_ext_unjournaled flag. */
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(haveConj, "no §7 conjunction (abort staging $MFT extension) in %d pairs", i);
+	if (!haveConj)
+		goto out_umount;
+	/* The next journaled create's begin consumed the flag. */
+	CHECK_EQ(ntfs_test_s7_begin_syncs, beginsync0 + 1);
+	/* The on-disk $MFT layout now covers the aborted record. */
+	{
+		int pruns = 0, pplen = 0;
+		uint64_t phvcn = 0, pdsize = 0;
+
+		CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
+					 &pdsize, &pplen), 0);
+		dsize_after = pdsize;
+		CHECK_MSG(dsize_after > abmft * 1024,
+			  "on-disk $MFT $DATA does not cover aborted record %llu after the next create (dsize %llu, was %llu)",
+			  (unsigned long long)abmft,
+			  (unsigned long long)dsize_after,
+			  (unsigned long long)dsize_before);
+	}
+	/* Crash snapshot: copy the live image with no sync. The
+	 * aborted record must be durable on disk in it. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	if (!haveConj) {
+		unlink(orig);
+		unlink(snap);
+		return;
+	}
+	/* The aborted record's bytes are on disk in the crash
+	 * snapshot: a valid IN_USE DIRECTORY record with the
+	 * right name. This pins the force-write half (the
+	 * record was force-written at the end of the aborted
+	 * create, before any sync or background flush). */
+	CHECK_EQ(g56_record_on_disk(snap, abmft, abname), 0);
+	unlink(orig);
+	unlink(snap);
+}
+
 static void test_mft_segment_mid_replay(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -19607,6 +19933,7 @@ int main(void)
 	test_create_journaled_list_growth();
 	test_create_journaled_index_split();
 	test_mft_segment_mid_replay();
+	test_g56_s7_abort_regression_journaled();
 	test_g32_index_root_extent_journaled();
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();

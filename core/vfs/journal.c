@@ -89,6 +89,14 @@ struct mft_list_snapshot {
 	int n_segs;
 };
 
+/* §7 (G56) test hooks: the last aborted create transaction's
+ * staged $MFT-extension record count, and how many times a
+ * create begin forced the $MFT layout to disk because
+ * mft_ext_unjournaled was set. Test-only, no behaviour change.
+ * Defined here; declared in core/vfs/vfs.h. */
+unsigned long ntfs_test_s7_last_abort_nstaged = 0;
+unsigned long ntfs_test_s7_begin_syncs = 0;
+
 struct ntfs_journal_txn {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
@@ -995,6 +1003,7 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	 * as the D7 force-write. Best-effort, as D7 is: a failure
 	 * leaves the flag set for the next begin to retry. */
 	if (vol->mft_ext_unjournaled) {
+		ntfs_test_s7_begin_syncs++;
 		ntfs_journal_sync_mft_list_layout(vol);
 		vol->mft_ext_unjournaled = false;
 	}
@@ -1066,6 +1075,9 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 {
 	if (!t)
 		return;
+	/* §7 (G56) test hook: remember the aborted transaction's
+	 * staged $MFT-extension record count. */
+	ntfs_test_s7_last_abort_nstaged = t->mft_ext_nstaged;
 	/* Round 76: when the create staged an $MFT extension and then
 	 * aborted (a later stage site returned -ENOENT, e.g. the index
 	 * entry went to an $INDEX_ALLOCATION block), the extension is
