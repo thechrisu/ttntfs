@@ -6689,7 +6689,8 @@ static void ads_wait_for(int *flag)
 static void ads_hook(const char *site)
 {
 	if (strcmp(site, "resident_read_direct") != 0 &&
-	    strcmp(site, "resident_write_direct") != 0)
+	    strcmp(site, "resident_write_direct") != 0 &&
+	    strcmp(site, "attr_pwrite_resident") != 0)
 		return;
 	pthread_mutex_lock(&ads_mu);
 	ads_hook_in = 1;
@@ -6760,6 +6761,39 @@ static void *ads_write_thread(void *arg)
 	}
 	n = ntfs_write((ntfs_inode_t *)ads_vi, a->wpat, ADS_LEN, 0);
 	a->rc = (n == (ssize_t)ADS_LEN) ? 0 : (int)n;
+	iput(ads_vi);
+done:
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_done = 1;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+static void *ads_pwrite_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	struct inode *ads_vi;
+	s64 n;
+
+	/* Direct ntfs_inode_attr_pwrite on the ADS inode (opened via
+	 * ntfs_attr_iget, which inode.h already declares for this file).
+	 * Unlike ntfs_write it goes through the pwrite path (not
+	 * resident_write, fixed in G44), and unlike ntfs_setxattr it
+	 * begins no journal transaction, so the unlinker is not
+	 * serialized behind the writer and the race is exposed: on the
+	 * unfixed tree pwrite takes no lock across the resident memcpy,
+	 * so the unlink completes mid-write and the copy lands at the
+	 * stale offset. */
+	ads_vi = ntfs_attr_iget((struct inode *)a->f, AT_DATA, ads_uname,
+				(u32)(sizeof(ads_uname) /
+				      sizeof(ads_uname[0]) - 1));
+	if (IS_ERR(ads_vi)) {
+		a->rc = -ENOENT;
+		goto done;
+	}
+	n = ntfs_inode_attr_pwrite(ads_vi, 0, ADS_LEN, (u8 *)a->wpat, false);
+	a->rc = (n == (s64)ADS_LEN) ? 0 : (int)n;
 	iput(ads_vi);
 done:
 	pthread_mutex_lock(&ads_mu);
@@ -6954,6 +6988,120 @@ out:
 	unlink(scratch);
 }
 
+/*
+ * test_direct_ads_pwrite_race: G63 (round 122, docs/G63-ATTR-PWRITE-LOCK-DESIGN.md).
+ * ntfs_inode_attr_pwrite() took NO lock across the resident memcpy —
+ * it took the attribute inode's own mrec_lock only around
+ * ntfs_enlarge_attribute, then wrote unlocked — so a direct pwrite of
+ * a resident named $DATA stream raced the same record memmove the G44
+ * fix closes for pread/resident_read/resident_write. The test forces
+ * the interleaving with the ntfs_test_lock_hook rendezvous (same
+ * machinery as test_direct_ads_race): the writer thread replaces the
+ * 384-byte resident stream through ntfs_inode_attr_pwrite() directly
+ * on the ADS inode (neither ntfs_write, which is fixed, nor
+ * ntfs_setxattr, which begins a journal transaction that serializes
+ * the unlinker, can drive this race) and pauses at the
+ * "attr_pwrite_resident" hook — after lookup + enlarge, before the
+ * memcpy — while the unlink thread unlinks the file's second name,
+ * which removes one $FILE_NAME attribute and memmoves the $DATA value
+ * down by that record. Without the fix the memcpy lands at the stale
+ * offset (read-back is a mix of the old and new patterns); with the
+ * fix the unlink blocks on the base record's lock until the copy
+ * finishes, so the bytes are exact and the unlinker is provably still
+ * blocked when the writer proceeds. A 15 s join watchdog _exits(1) on
+ * a deadlock, as in round 77.
+ */
+static void test_direct_ads_pwrite_race(void)
+{
+	struct vol v;
+	ntfs_inode_t *f = NULL;
+	static u8 pattern_a[ADS_LEN];
+	static u8 pattern_b[ADS_LEN];
+	u8 out[ADS_LEN];
+	struct ads_arg a;
+	pthread_t th_h = 0, th_u = 0;
+	int rc, i, first_diff = -1;
+
+	printf("test_direct_ads_pwrite_race\n");
+	for (i = 0; i < ADS_LEN; i++) {
+		pattern_a[i] = (u8)i;
+		pattern_b[i] = (u8)(255 - i);
+	}
+	if (copy_fixture("ads-pwrite-race") != 0) {
+		fprintf(stderr, "SKIP test_direct_ads_pwrite_race: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_direct_ads_pwrite_race: mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "v", 0100644, &f) == 0);
+	if (!f)
+		goto out;
+	CHECK(ntfs_setxattr(f, ADS_NAME, pattern_a, ADS_LEN, 0) == 0);
+	/* Sanity: the stream reads back exact before the race. */
+	memset(out, 0, sizeof(out));
+	{
+		size_t len = 0;
+
+		CHECK(ntfs_getxattr(f, ADS_NAME, out, ADS_LEN, &len) == 0);
+		CHECK(len == ADS_LEN);
+	}
+	CHECK_MSG(memcmp(out, pattern_a, ADS_LEN) == 0,
+		  "ads-pwrite: setup read-back is not the written pattern");
+	CHECK(ntfs_link(f, v.root, "v2") == 0);
+
+	/* ---- write phase: ntfs_inode_attr_pwrite vs unlink("v2") ---- */
+	ads_reset();
+	th_h = th_u = 0;
+	a = (struct ads_arg){ v.root, f, out, pattern_b, -1, "v2" };
+	ntfs_test_lock_hook = ads_hook;
+	rc = pthread_create(&th_h, NULL, ads_pwrite_thread, &a);
+	CHECK_MSG(rc == 0, "ads-pwrite: pthread_create writer: %d", rc);
+	rc = pthread_create(&th_u, NULL, ads_unlink_thread, &a);
+	CHECK_MSG(rc == 0, "ads-pwrite: pthread_create unlinker: %d", rc);
+	if (!th_h || !th_u) {
+		ntfs_test_lock_hook = NULL;
+		goto out_put;
+	}
+	ads_join_both(th_h, th_u, "pwrite");
+	CHECK_MSG(ads_hook_in,
+		  "ads-pwrite: hook never fired — write did not reach attr_pwrite_resident");
+	CHECK_MSG(!ads_hook_no_unlink,
+		  "ads-pwrite: unlinker never started — race not exercised");
+	CHECK_MSG(a.rc == 0, "ads-pwrite: writer returned %d", a.rc);
+	CHECK_MSG(ads_unlink_rc == 0, "ads-pwrite: unlink returned %d",
+		  ads_unlink_rc);
+	CHECK_MSG(ads_unlink_blocked,
+		  "ads-pwrite: unlink completed before the copy — writer not serialized");
+	/* Read the stream back: it must be exactly pattern B. */
+	memset(out, 0, sizeof(out));
+	{
+		size_t len = 0;
+
+		CHECK(ntfs_getxattr(f, ADS_NAME, out, ADS_LEN, &len) == 0);
+		CHECK(len == ADS_LEN);
+	}
+	first_diff = -1;
+	for (i = 0; i < ADS_LEN; i++) {
+		if (out[i] != pattern_b[i]) {
+			first_diff = i;
+			break;
+		}
+	}
+	CHECK_MSG(first_diff < 0,
+		  "ads-pwrite: torn write — out[%d] = %u, want %u",
+		  first_diff, out[first_diff], pattern_b[first_diff]);
+out_put:
+	if (f)
+		ntfs_inode_put(f);
+out:
+	vol_down(&v);
+	fsck_clean("ads-pwrite-race");
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -6999,6 +7147,7 @@ int main(void)
 	test_rename_abba();
 	test_resident_iomap_race();
 	test_direct_ads_race();
+	test_direct_ads_pwrite_race();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

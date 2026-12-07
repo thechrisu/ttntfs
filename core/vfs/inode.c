@@ -4420,6 +4420,95 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 
 	WARN_ON(!NInoAttr(ni));
 
+	/*
+	 * G63 (round 122, docs/G63-ATTR-PWRITE-LOCK-DESIGN.md): mirror
+	 * the G44 pread restructure. The residency peek is lock-free.
+	 * The non-resident path writes through the page cache,
+	 * serialized by folio locks (D16), so it takes no mrec_lock.
+	 * The resident path takes a lock and re-checks residency
+	 * under it: the old code took no lock across the resident
+	 * memcpy, so a concurrent link/unlink memmove relocated the
+	 * attribute under the write.
+	 */
+resident:
+	if (!NInoNonResident(ni)) {
+		struct ntfs_inode *base_ni, *lock_ni;
+
+		/*
+		 * G63: for a named $DATA stream the lock is the base
+		 * record's — the attribute inode's own mrec_lock is a
+		 * distinct mutex the link/unlink writers never take.
+		 * Blocking: the only AT_DATA pwrite callers are the
+		 * $SDS writers (security.c), which run under
+		 * secure_alloc_lock, and the established order is
+		 * secure_alloc_lock -> mrec_lock (journal.c
+		 * ntfs_journal_setattr_sd_alloc), so this cannot
+		 * deadlock. Metadata attributes keep the attribute
+		 * inode's own lock: their callers hold the base
+		 * record's lock across the write, so retargeting them
+		 * needs the _locked variants (G64 family). The init
+		 * pwrite in ntfs_attr_add (attrib.c:2882) only runs
+		 * for non-resident adds, so it takes the folio path
+		 * and never takes the base lock here.
+		 */
+		base_ni = ni->ext.base_ntfs_ino;
+		lock_ni = (ni->type == AT_DATA) ? base_ni : ni;
+		mutex_lock(&lock_ni->mrec_lock);
+
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+		if (!ctx) {
+			ntfs_error(vi->i_sb, "Failed to get attr search ctx");
+			mutex_unlock(&lock_ni->mrec_lock);
+			return -ENOMEM;
+		}
+
+		ret = ntfs_attr_lookup(ni->type, ni->name, ni->name_len, CASE_SENSITIVE,
+				       0, NULL, 0, ctx);
+		if (ret) {
+			ntfs_attr_put_search_ctx(ctx);
+			mutex_unlock(&lock_ni->mrec_lock);
+			ntfs_error(vi->i_sb, "Failed to look up attr %#x", ni->type);
+			return ret;
+		}
+
+		if (ctx->attr->non_resident) {
+			/*
+			 * Converted under us (the lock-free peek saw
+			 * the pre-conversion flag); fall through to
+			 * the folio path instead of copying from a
+			 * non-resident header.
+			 */
+			ntfs_attr_put_search_ctx(ctx);
+			mutex_unlock(&lock_ni->mrec_lock);
+			goto folio_path;
+		}
+
+		ret = ntfs_enlarge_attribute(vi, pos, count, ctx);
+		if (ret) {
+			ntfs_attr_put_search_ctx(ctx);
+			mutex_unlock(&lock_ni->mrec_lock);
+			return ret;
+		}
+
+		if (NInoNonResident(ni)) {
+			/*
+			 * Enlarge grew the attribute out of the
+			 * record; it is non-resident now.
+			 */
+			ntfs_attr_put_search_ctx(ctx);
+			mutex_unlock(&lock_ni->mrec_lock);
+			goto folio_path;
+		}
+
+		if (ntfs_test_lock_hook)
+			ntfs_test_lock_hook("attr_pwrite_resident");
+
+		ret = __ntfs_inode_resident_attr_pwrite(vi, pos, count, buf, ctx);
+		ntfs_attr_put_search_ctx(ctx);
+		mutex_unlock(&lock_ni->mrec_lock);
+		return ret;
+	}
+folio_path:
 	ctx = ntfs_attr_get_search_ctx(ni->ext.base_ntfs_ino, NULL);
 	if (!ctx) {
 		ntfs_error(vi->i_sb, "Failed to get attr search ctx");
@@ -4440,10 +4529,18 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 	if (ret)
 		goto out;
 
-	if (NInoNonResident(ni))
-		ret = __ntfs_inode_non_resident_attr_pwrite(vi, pos, count, buf, ctx, sync);
-	else
-		ret = __ntfs_inode_resident_attr_pwrite(vi, pos, count, buf, ctx);
+	if (!NInoNonResident(ni)) {
+		/*
+		 * Converted to resident under us (a concurrent
+		 * shrink to zero makes the attribute resident);
+		 * take the resident branch, which re-does the
+		 * lookup under the lock.
+		 */
+		ntfs_attr_put_search_ctx(ctx);
+		goto resident;
+	}
+
+	ret = __ntfs_inode_non_resident_attr_pwrite(vi, pos, count, buf, ctx, sync);
 out:
 	ntfs_attr_put_search_ctx(ctx);
 	return ret;
