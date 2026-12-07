@@ -260,12 +260,12 @@ static int failures, checks;
 } while (0)
 
 #define CHECK_EQ(a, b) do {						\
+	long long _a = (long long)(a), _b = (long long)(b);		\
 	checks++;							\
-	if ((a) != (b)) {						\
-		failures++;						\
+	if (_a != _b) {							\
+		failures++;							\
 		fprintf(stderr, "FAIL %s:%d: %s == %lld, want %lld\n",	\
-			__FILE__, __LINE__, #a,				\
-			(long long)(a), (long long)(b));		\
+			__FILE__, __LINE__, #a, _a, _b);		\
 	}								\
 } while (0)
 
