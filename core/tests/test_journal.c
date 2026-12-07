@@ -420,6 +420,11 @@ struct rec_seen {
 	uint64_t target_vcn[256];
 	uint16_t record_off[256];
 	int n;
+	/* DeleteDirtyClusters records in the walk: background flush
+	 * notifications (round 118, G55). Their count varies with
+	 * flush timing, so pins count non-DDC records (s.n - n_ddc)
+	 * and anchor on transaction structure, not absolute indices. */
+	int n_ddc;
 	/* $FILE_NAME create: its redo carries the name in UTF-16LE. */
 	int fn_name_hits;
 	uint64_t fn_lsn;
@@ -1074,6 +1079,8 @@ static int collect_rec(const struct ntfs_log_record *r, void *ctx)
 		s->sizes_lsn = r->lsn;
 		s->sizes_count++;
 	}
+	if (r->redo_op == LOP_DeleteDirtyClusters)
+		s->n_ddc++;
 	s->n++;
 	return 0;
 }
@@ -1141,6 +1148,37 @@ out_dev:
 	/* Back to the default pattern for the next test. */
 	set_fn_name("j.txt");
 	return err;
+}
+
+/* Round 118 (G55): exact-walk pins must not assume a flush boundary
+ * the driver does not guarantee. The background writer flushes
+ * dirty pages older than 1000 ms, and a flush appends a
+ * DeleteDirtyClusters record to the log; it can only land OUTSIDE
+ * a transaction — the whole commit appends under the writer lock,
+ * which the flush notification takes too (logfile_write.c) — but
+ * it can land before the first Open, between transactions, or
+ * after the last Forget, so absolute indices and absolute s.n pins
+ * shift. walk_first_nondcc finds the first record of the first
+ * transaction; walk_last_commit finds a trailing transaction's
+ * Commit, from which its records are pinned by relative offset. */
+static int walk_first_nondcc(const struct rec_seen *s)
+{
+	int i;
+
+	for (i = 0; i < s->n; i++)
+		if (s->redo_op[i] != LOP_DeleteDirtyClusters)
+			return i;
+	return -1;
+}
+
+static int walk_last_commit(const struct rec_seen *s)
+{
+	int i;
+
+	for (i = s->n - 1; i >= 0; i--)
+		if (s->redo_op[i] == LOP_CommitTransaction)
+			return i;
+	return -1;
 }
 
 /* Tail walk (round 109): the last 32 client records in the log, in
@@ -4750,51 +4788,68 @@ out:
 	 * $MFT extension UpdateMappingPairs + size record, the $Bitmap
 	 * SetBits, the new record + 5 attributes, the $SI flags
 	 * UpdateResidentValue, the allocation index entry, the bitmap
-	 * SetBits, Commit, 4 dumps and Forget — no DeleteDirtyClusters:
-	 * no sync, so no flush notification. The dumps are there
-	 * without a sync: the first commit after mount checkpoints
-	 * the tables. */
+	 * SetBits, Commit, 4 dumps and Forget. DeleteDirtyClusters
+	 * records may also appear, before the first Open or after
+	 * the Forget: no sync runs, but the background writer
+	 * flushes dirty pages older than 1000 ms, and on a loaded
+	 * machine the mkdir's pages flush between the commit and
+	 * the snapshot — round 115's pre-push run 2 walked 25
+	 * records (the 22 below + 3 trailing DDCs), and a 2 s
+	 * sleep after the mkdir reproduces it. The pins below
+	 * count non-DDC records and anchor on the first non-DDC
+	 * record. The dumps are there without a sync: the first
+	 * commit after mount checkpoints the tables. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 22);
-	if (s.n == 22) {
-		for (i = 0; i < 4; i++)
-			CHECK_EQ(s.redo_op[i], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.target_attr[1], 0x68u);
-		CHECK_EQ(s.target_attr[2], 0x90u);
-		CHECK_EQ(s.target_attr[3], 0x40u);
-		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[4], 0x18u);
-		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[6], 0x68u);
-		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
-		CHECK_EQ(s.target_vcn[7], 6u);
-		for (i = 8; i < 13; i++) {
-			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-			CHECK_EQ(s.target_attr[i], 0x18u);
-			CHECK_EQ(s.target_vcn[i], 6u);
+	CHECK_EQ(s.n - s.n_ddc, 22);
+	/* Every DeleteDirtyClusters record is a flush notification
+	 * with target attribute 0. */
+	for (i = 0; i < s.n; i++)
+		if (s.redo_op[i] == LOP_DeleteDirtyClusters)
+			CHECK_EQ(s.target_attr[i], 0u);
+	{
+		int a = walk_first_nondcc(&s);
+
+		CHECK_MSG(a >= 0, "no non-DDC record in the walk (n=%d)", s.n);
+		if (a >= 0 && s.n - s.n_ddc == 22) {
+			for (i = 0; i < 4; i++)
+				CHECK_EQ(s.redo_op[a + i], LOP_OpenNonresidentAttribute);
+			CHECK_EQ(s.target_attr[a + 0], 0x18u);
+			CHECK_EQ(s.target_attr[a + 1], 0x68u);
+			CHECK_EQ(s.target_attr[a + 2], 0x90u);
+			CHECK_EQ(s.target_attr[a + 3], 0x40u);
+			CHECK_EQ(s.redo_op[a + 4], LOP_UpdateMappingPairs);
+			CHECK_EQ(s.target_attr[a + 4], 0x18u);
+			CHECK_EQ(s.redo_op[a + 5], LOP_SetNewAttributeSizes);
+			CHECK_EQ(s.redo_op[a + 6], LOP_SetBitsInNonresidentBitMap);
+			CHECK_EQ(s.target_attr[a + 6], 0x68u);
+			CHECK_EQ(s.redo_op[a + 7], LOP_InitializeFileRecordSegment);
+			CHECK_EQ(s.target_vcn[a + 7], 6u);
+			for (i = 8; i < 13; i++) {
+				CHECK_EQ(s.redo_op[a + i], LOP_CreateAttribute);
+				CHECK_EQ(s.target_attr[a + i], 0x18u);
+				CHECK_EQ(s.target_vcn[a + i], 6u);
+			}
+			/* The mkdir's $SI flags: the $FILE_NAME fold's DUP over
+			 * the as-added 0x0, staged after the $FILE_NAME. The
+			 * only 4-byte UpdateResidentValue in the walk, so the
+			 * res_* fields pin it. */
+			CHECK_EQ(s.redo_op[a + 13], LOP_UpdateResidentValue);
+			CHECK_EQ(s.target_attr[a + 13], 0x18u);
+			CHECK_EQ(s.target_vcn[a + 13], 6u);
+			CHECK_EQ(s.res_redo, 0x10000000u);
+			CHECK_EQ(s.res_undo, 0u);
+			CHECK_EQ(s.res_lsn, s.lsn[a + 13]);
+			CHECK_EQ(s.redo_op[a + 14], LOP_AddIndexEntryAllocation);
+			CHECK_EQ(s.target_attr[a + 14], 0x90u);
+			CHECK_EQ(s.target_vcn[a + 14], 0u);
+			CHECK_EQ(s.redo_op[a + 15], LOP_SetBitsInNonresidentBitMap);
+			CHECK_EQ(s.redo_op[a + 16], LOP_CommitTransaction);
+			CHECK_EQ(s.redo_op[a + 17], LOP_TransactionTableDump);
+			CHECK_EQ(s.redo_op[a + 18], LOP_DirtyPageTableDump);
+			CHECK_EQ(s.redo_op[a + 19], LOP_AttributeNamesDump);
+			CHECK_EQ(s.redo_op[a + 20], LOP_OpenAttributeTableDump);
+			CHECK_EQ(s.redo_op[a + 21], LOP_ForgetTransaction);
 		}
-		/* The mkdir's $SI flags: the $FILE_NAME fold's DUP over
-		 * the as-added 0x0, staged after the $FILE_NAME. The
-		 * only 4-byte UpdateResidentValue in the walk, so the
-		 * res_* fields pin it. */
-		CHECK_EQ(s.redo_op[13], LOP_UpdateResidentValue);
-		CHECK_EQ(s.target_attr[13], 0x18u);
-		CHECK_EQ(s.target_vcn[13], 6u);
-		CHECK_EQ(s.res_redo, 0x10000000u);
-		CHECK_EQ(s.res_undo, 0u);
-		CHECK_EQ(s.res_lsn, s.lsn[13]);
-		CHECK_EQ(s.redo_op[14], LOP_AddIndexEntryAllocation);
-		CHECK_EQ(s.target_attr[14], 0x90u);
-		CHECK_EQ(s.target_vcn[14], 0u);
-		CHECK_EQ(s.redo_op[15], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[16], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[17], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[18], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[19], LOP_AttributeNamesDump);
-		CHECK_EQ(s.redo_op[20], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[21], LOP_ForgetTransaction);
 	}
 
 	/* Replay the crash snapshot: the mkdir redoes from the log. */
@@ -17976,7 +18031,7 @@ static void test_cwrite_overwrite_journaled(void)
 	uint64_t ino = 0, sub_ino = 0;
 	uint64_t mrlsn_file = 0, mrlsn_dir = 0, lsn_fn = 0;
 	unsigned char *bbuf = NULL, *orig_buf = NULL, *got = NULL;
-	int err, i;
+	int err, i, c;
 
 	printf("test_cwrite_overwrite_journaled\n");
 	scratch_path(orig, sizeof(orig), "cworig");
@@ -18062,10 +18117,20 @@ out:
 	 * DeleteDirtyClusters records after the overwrite's Forget.
 	 * Only the first commit checkpoints at the 128 default, so
 	 * oldest_lsn stays at the mkdir's first open and every
-	 * later transaction's records are in the walk. */
+	 * later transaction's records are in the walk. (Round 118,
+	 * G55: the DDC count varies with flush timing — the pins
+	 * below count non-DDC records and pin the op's records
+	 * relative to its Commit.) */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 67);
-	if (s.n == 67) {
+	CHECK_EQ(s.n - s.n_ddc, 61);
+	/* Every DeleteDirtyClusters record is a flush notification
+	 * with target attribute 0. */
+	for (i = 0; i < s.n; i++)
+		if (s.redo_op[i] == LOP_DeleteDirtyClusters)
+			CHECK_EQ(s.target_attr[i], 0u);
+	c = walk_last_commit(&s);
+	CHECK_MSG(c >= 8, "no overwrite Commit in the walk (n=%d)", s.n);
+	if (c >= 8 && c + 1 < s.n && s.n - s.n_ddc == 61) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -18175,33 +18240,37 @@ out:
 		 * sizes, the truncate class's order: the pairs
 		 * must name the runs before the sizes that count
 		 * them, and the bitmap must agree with both. */
-		CHECK_EQ(s.redo_op[51], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[51], 0x68u);
-		CHECK_EQ(s.redo_op[52], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[52], 0x18u);
+		CHECK_EQ(s.redo_op[c - 8], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[c - 8], 0x68u);
+		CHECK_EQ(s.redo_op[c - 7], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[c - 7], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 53], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 53],
+			CHECK_EQ(s.redo_op[i + c - 6], want_op[i]);
+			CHECK_EQ(s.target_attr[i + c - 6],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[59], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[60], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[c], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[c + 1], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
-		 * six DeleteDirtyClusters records after the Forget,
-		 * one per flushed cluster, all with target attribute
-		 * 0. No intermediate sync runs between the create and
-		 * the writes, so the create's records stay live. */
-		for (i = 61; i < 67; i++) {
+		 * DeleteDirtyClusters records after the Forget, one
+		 * per flushed cluster — six on an unloaded run, four
+		 * when a background flush in the setup→op window
+		 * already retired some of the pages. No intermediate
+		 * sync runs between the create and the writes, so the
+		 * create's records stay live. The overwrite's records
+		 * above are pinned relative to its Commit, so the
+		 * early DDCs shift nothing. */
+		for (i = c + 2; i < s.n; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[58];
+		lsn_fn = s.lsn[c - 1];
 		/* The freed run is the old raw block, 16 clusters;
 		 * the new block is one cluster. */
 		CHECK_EQ(s.clear_bits_count, 16u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[53]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[c - 6]);
 		CHECK_EQ(s.bits_count, 1u);
-		CHECK_EQ(s.bits_lsn, s.lsn[54]);
+		CHECK_EQ(s.bits_lsn, s.lsn[c - 5]);
 		/* The sizes: data_size is unchanged (an overwrite
 		 * within the file), the compressed total drops.
 		 * Four sizes records in the walk: the mkdir's
@@ -18209,7 +18278,7 @@ out:
 		 * write's, and this overwrite's — the captures
 		 * hold the last. */
 		CHECK_EQ(s.sizes_count, 4);
-		CHECK_EQ(s.sizes_lsn, s.lsn[56]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[c - 3]);
 		CHECK_EQ(s.sizes_redo_data, 200u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
@@ -18219,7 +18288,7 @@ out:
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK(s.si_redo_ctime > s.si_undo_ctime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[57]);
+		CHECK_EQ(s.si_lsn, s.lsn[c - 2]);
 		/* The parent's dup: the data size is unchanged, the
 		 * allocated size drops with the compressed total.
 		 * Both flags are COMPRESSED (0x800): the old dup
@@ -18324,7 +18393,7 @@ static void test_cwrite_append_journaled(void)
 	uint64_t ino = 0, sub_ino = 0;
 	uint64_t mrlsn_file = 0, mrlsn_dir = 0, lsn_fn = 0;
 	unsigned char *bbuf = NULL, *orig_buf = NULL, *got = NULL;
-	int err, i;
+	int err, i, c;
 
 	printf("test_cwrite_append_journaled\n");
 	scratch_path(orig, sizeof(orig), "cw2orig");
@@ -18397,10 +18466,20 @@ out:
 	 * DeleteDirtyClusters records after the append's Forget.
 	 * Only the first commit checkpoints at the 128 default, so
 	 * oldest_lsn stays at the mkdir's first open and every
-	 * later transaction's records are in the walk. */
+	 * later transaction's records are in the walk. (Round 118,
+	 * G55: the DDC count varies with flush timing — the pins
+	 * below count non-DDC records and pin the op's records
+	 * relative to its Commit.) */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 67);
-	if (s.n == 67) {
+	CHECK_EQ(s.n - s.n_ddc, 61);
+	/* Every DeleteDirtyClusters record is a flush notification
+	 * with target attribute 0. */
+	for (i = 0; i < s.n; i++)
+		if (s.redo_op[i] == LOP_DeleteDirtyClusters)
+			CHECK_EQ(s.target_attr[i], 0u);
+	c = walk_last_commit(&s);
+	CHECK_MSG(c >= 8, "no append Commit in the walk (n=%d)", s.n);
+	if (c >= 8 && c + 1 < s.n && s.n - s.n_ddc == 61) {
 		static const uint16_t want_setup[5] = {
 			LOP_SetBitsInNonresidentBitMap,
 			LOP_UpdateMappingPairs,
@@ -18500,27 +18579,31 @@ out:
 		CHECK_EQ(s.redo_op[50], LOP_ForgetTransaction);
 		/* The append's 10, in the same staging order as the
 		 * overwrite's. */
-		CHECK_EQ(s.redo_op[51], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[51], 0x68u);
-		CHECK_EQ(s.redo_op[52], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[52], 0x18u);
+		CHECK_EQ(s.redo_op[c - 8], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[c - 8], 0x68u);
+		CHECK_EQ(s.redo_op[c - 7], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.target_attr[c - 7], 0x18u);
 		for (i = 0; i < 6; i++) {
-			CHECK_EQ(s.redo_op[i + 53], want_op[i]);
-			CHECK_EQ(s.target_attr[i + 53],
+			CHECK_EQ(s.redo_op[i + c - 6], want_op[i]);
+			CHECK_EQ(s.target_attr[i + c - 6],
 				 i < 2 ? 0x68u : 0x18u);
 		}
-		CHECK_EQ(s.redo_op[59], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[60], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[c], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[c + 1], LOP_ForgetTransaction);
 		/* The sync's flush notification (Phase 4 step 2):
-		 * six DeleteDirtyClusters records after the Forget,
-		 * one per flushed cluster, all with target attribute
-		 * 0. No intermediate sync runs between the create and
-		 * the writes, so the create's records stay live. */
-		for (i = 61; i < 67; i++) {
+		 * DeleteDirtyClusters records after the Forget, one
+		 * per flushed cluster — six on an unloaded run, four
+		 * when a background flush in the setup→op window
+		 * already retired some of the pages. No intermediate
+		 * sync runs between the create and the writes, so the
+		 * create's records stay live. The append's records
+		 * above are pinned relative to its Commit, so the
+		 * early DDCs shift nothing. */
+		for (i = c + 2; i < s.n; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		lsn_fn = s.lsn[58];
+		lsn_fn = s.lsn[c - 1];
 		/* The freed run is the old tail block, 3 clusters:
 		 * the 8 KiB of incompressible tail is stored raw
 		 * with the unit's sub-block framing. The new
@@ -18528,21 +18611,21 @@ out:
 		 * incompressible tail plus 56 KiB of 'B's) and the
 		 * fresh block 4. */
 		CHECK_EQ(s.clear_bits_count, 3u);
-		CHECK_EQ(s.clear_bits_lsn, s.lsn[53]);
+		CHECK_EQ(s.clear_bits_lsn, s.lsn[c - 6]);
 		CHECK_EQ(s.bits_count, 4u);
-		CHECK_EQ(s.bits_lsn, s.lsn[54]);
+		CHECK_EQ(s.bits_lsn, s.lsn[c - 5]);
 		/* The sizes: data grows 200 KiB to 264 KiB. Four
 		 * sizes records in the walk: the mkdir's, the
 		 * create's, the setup write's, and this append's. */
 		CHECK_EQ(s.sizes_count, 4);
-		CHECK_EQ(s.sizes_lsn, s.lsn[56]);
+		CHECK_EQ(s.sizes_lsn, s.lsn[c - 3]);
 		CHECK_EQ(s.sizes_redo_data, 264u * 1024);
 		CHECK_EQ(s.sizes_undo_data, 200u * 1024);
 		CHECK(s.sizes_redo_total != 0u);
 		/* The $SI times move, the flags do not. */
 		CHECK(s.si_redo_mtime > s.si_undo_mtime);
 		CHECK_EQ(s.si_redo_flags, s.si_undo_flags);
-		CHECK_EQ(s.si_lsn, s.lsn[57]);
+		CHECK_EQ(s.si_lsn, s.lsn[c - 2]);
 		/* The parent's dup: both sizes grow. */
 		CHECK_EQ(s.fn_redo_data, 264u * 1024);
 		CHECK_EQ(s.fn_undo_data, 200u * 1024);
