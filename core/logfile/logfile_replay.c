@@ -2517,6 +2517,17 @@ static int flush_overlay(struct replay *r)
 				}
 				mirr_rec = copy;
 			}
+			/* G65 (round 124): ovl_get_mft above may realloc
+			 * r->mft (the $MFTMirr record was not in the
+			 * overlay), invalidating m, which points into the
+			 * old array. The use-after-free fired on the
+			 * m->mft_no read below (CI ASan: heap-use-after-free
+			 * in flush_overlay, logfile_replay.c:2520, in the
+			 * batch-169 replay — the differing-length growth
+			 * record lets the replay reach the flush, where
+			 * $MFT's own record is dirty and the mirr sync
+			 * loads record 1). Re-acquire m. */
+			m = &r->mft[i];
 			if (mirr.nruns && (uint64_t)(m->mft_no + 1) * r->rs <= mirr.data_size) {
 				uint64_t lcn;
 				uint64_t vbo = m->mft_no * (uint64_t)r->rs;
