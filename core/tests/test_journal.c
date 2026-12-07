@@ -10864,6 +10864,255 @@ out:
 	unlink(snap2);
 }
 
+/* ---- 15a5. G54: a direct MFT write against an open transaction (round 117) ---- */
+
+/* G54 test carrier: the hook handler opens a truncate transaction
+ * (begin + spill + stage) from inside __ntfs_write_inode and leaves
+ * it open while the outer write proceeds, so the test can prove the
+ * write is deferred (fixed) rather than written to disk ahead of
+ * the log (unfixed). The wrapper in core/vfs/inode.c does the
+ * handle conversion the test TU cannot (cf. test_alloc.c's
+ * _vfs hooks). */
+extern void (*ntfs_test_lock_hook)(const char *site);
+struct inode;
+int ntfs_truncate_begin_stage_vfs(struct inode *vi, int64_t new_size,
+				  void **jt_out);
+void ntfs_truncate_abort_vfs(void *jt);
+
+static void *g54_jt;
+static int g54_fired;
+static ntfs_inode_t *g54_f;
+static int64_t g54_new_size;
+static int g54_err;
+
+static void g54_hook(const char *site)
+{
+	int err;
+
+	if (strcmp(site, "write_inode:pre_write") != 0 || g54_fired)
+		return;
+	g54_fired = 1;
+	err = ntfs_truncate_begin_stage_vfs((struct inode *)g54_f,
+					    g54_new_size, &g54_jt);
+	if (err)
+		g54_err = err;
+}
+
+/*
+ * Round 117 (sweep G54): a direct MFT record write raced against
+ * an open journal transaction. The probe (R117PROBE, tmp/) pinned
+ * two shapes on the round-116 tree under a loaded ctest -j2 run:
+ * (A) an fsync's __ntfs_write_inode passed its entry WAL-gate
+ * check, a concurrent rename then opened a transaction, and the
+ * fsync wrote the parent directory's record (record 31) and fired
+ * its flush notification mid-transaction; (B) an alloc-rollback
+ * path (ntfs_attr_record_rm -> ntfs_mft_record_free) wrote freed
+ * extent records (4559, 6850) mid-transaction — their notify was
+ * blocked by the coalescer (other dirty records in the cluster).
+ * The dangerous shape is (A): writing a record covered by an open
+ * transaction puts uncommitted mutations on disk ahead of the log,
+ * and if the transaction aborts there is no undo. The fix: (1)
+ * __ntfs_write_inode re-checks log_txn_open immediately before
+ * each write_mft_record (base and per-extent) and defers the write
+ * when a transaction is open, leaving the record dirty for the
+ * next writeback after the commit; (2) write_mft_record_nolock
+ * skips the coalescer + flush notification while a transaction is
+ * open (the write itself still completes — the rollback paths must
+ * complete). The test drives shape (A) deterministically with the
+ * "write_inode:pre_write" hook: it opens a spill truncate
+ * transaction from inside the fsync's __ntfs_write_inode, then
+ * asserts (i) the log tail's newest LSN is unchanged (no
+ * DeleteDirtyClusters was appended mid-transaction — the notify
+ * gate), and (ii) after the transaction is aborted and the image
+ * replayed, the file is still at its pre-fsync size and ntfsck is
+ * clean (the write gate). Negative control: on the unfixed tree
+ * the fsync writes the spilled base record to disk ahead of the
+ * log, the abort drops the transaction, and the replayed file is
+ * at the new size (667648, not 663552) — or its extents are on
+ * disk while $MFT:$BITMAP still says free, and ntfsck fails.
+ * The fixture is the round-114 spill fixture (16 MiB image, 4000
+ * 1-cluster fillers with every other one deleted, 162 stride-1
+ * writes to fill the record; a hole-extend to 163 clusters spills
+ * $DATA to extents).
+ */
+static void test_g54_direct_write_vs_open_txn_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024], snap2[1024], snap3[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	struct tail_seen t0, t1;
+	uint64_t ino = 0, size = 0, lsn0 = 0, lsn1 = 0;
+	uint8_t *wbuf = NULL, *rbuf = NULL;
+	char name[32];
+	int err, i, nfill = 0;
+	int runs = 0, plen = 0;
+	uint64_t hvcn = 0, dsize = 0;
+	const uint32_t cs = 4096;
+	const uint64_t old_size = 162ULL * 4096;
+	const uint64_t new_size = 163ULL * 4096;
+
+	printf("test_g54_direct_write_vs_open_txn_journaled\n");
+	scratch_path(live, sizeof(live), "g54live");
+	scratch_path(snap, sizeof(snap), "g54snap");
+	scratch_path(snap1, sizeof(snap1), "g54snap1");
+	scratch_path(snap2, sizeof(snap2), "g54snap2");
+	scratch_path(snap3, sizeof(snap3), "g54snap3");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g54_direct_write_vs_open_txn_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev)
+		return;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	wbuf = malloc(cs);
+	rbuf = malloc(cs);
+	if (!wbuf || !rbuf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memset(wbuf, 'W', cs);
+
+	/* Phase 1: fragment. 1-cluster fillers until ENOSPC, then
+	 * delete every other one, leaving isolated free singles. */
+	for (i = 0; i < 4000; i++) {
+		snprintf(name, sizeof(name), "g%04d", i);
+		err = ntfs_create(root, name, 0100644, &fill);
+		if (err)
+			break;
+		if (ntfs_write(fill, wbuf, cs, 0) != (ssize_t)cs) {
+			ntfs_inode_put(fill);
+			fill = NULL;
+			ntfs_unlink(root, name);
+			err = 0;
+			break;
+		}
+		ntfs_inode_put(fill);
+		fill = NULL;
+		nfill++;
+	}
+	CHECK(nfill > 2000);
+	for (i = 0; i < nfill; i += 2) {
+		snprintf(name, sizeof(name), "g%04d", i);
+		err = ntfs_unlink(root, name);
+		if (err)
+			goto out;
+	}
+
+	/* Phase 2: the target, 162 stride-1 writes (one cluster
+	 * each, contiguous vcns). Each allocates an isolated
+	 * single, so it adds one data run and no hole; the record
+	 * fills to free=8 with the pairs at 488/488 (measured by
+	 * probe_r114c on this exact image). */
+	err = ntfs_create(root, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	for (i = 0; i < 162; i++) {
+		if (ntfs_write(f, wbuf, cs, (uint64_t)i * cs) != (ssize_t)cs) {
+			err = -EIO;
+			goto out;
+		}
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* On disk after the sync: 162 runs, dsize 663552. This
+	 * pins the fixture reproduced; if the layout ever drifts
+	 * the test fails here, loudly, instead of passing on a
+	 * non-spilling extend. */
+	CHECK_EQ(read_data_pairs(live, ino, &runs, &hvcn, &dsize, &plen), 0);
+	CHECK_EQ(runs, 162);
+	CHECK_EQ(hvcn, 162u);
+	CHECK_EQ(dsize, 162ULL * 4096);
+	CHECK_EQ(plen, 488);
+
+	/* Baseline: the log tail's newest LSN, from a snapshot
+	 * taken right after the T0 sync. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(walk_log_tail(snap, &t0), 0);
+	CHECK(t0.n > 0);
+	lsn0 = t0.lsn[(t0.head - 1) & 31];
+
+	/* Dirty the file without changing its size, so the fsync
+	 * reaches __ntfs_write_inode's NInoDirty block and the hook
+	 * fires. Done immediately before the fsync: the background
+	 * writer only flushes folios dirty for >1 s, so it cannot
+	 * clean the record first. */
+	memset(wbuf, 'C', cs);
+	if (ntfs_write(f, wbuf, cs, 0) != (ssize_t)cs) {
+		err = -EIO;
+		goto out;
+	}
+
+	/* Open the spill transaction from inside the fsync and
+	 * leave it open; the outer write must defer. */
+	g54_f = f;
+	g54_new_size = (int64_t)new_size;
+	g54_jt = NULL;
+	g54_err = 0;
+	g54_fired = 0;
+	ntfs_test_lock_hook = g54_hook;
+	err = ntfs_fsync(f, false);
+	ntfs_test_lock_hook = NULL;
+	CHECK_EQ(err, 0);
+	CHECK_EQ(g54_fired, 1);
+	CHECK_EQ(g54_err, 0);
+	CHECK(g54_jt != NULL);
+
+	/* (i) No DeleteDirtyClusters was appended mid-transaction:
+	 * the tail's newest LSN is unchanged. */
+	CHECK_EQ(copy_file(live, snap1), 0);
+	CHECK_EQ(walk_log_tail(snap1, &t1), 0);
+	CHECK(t1.n > 0);
+	lsn1 = t1.lsn[(t1.head - 1) & 31];
+	CHECK_EQ(lsn1, lsn0);
+
+	/* Abort the transaction: the staged spill never reached
+	 * the log, so the crash image must be the pre-fsync state. */
+	ntfs_truncate_abort_vfs(g54_jt);
+	g54_jt = NULL;
+
+	/* (ii) Crash+replay: the file is still at its pre-fsync
+	 * size and ntfsck is clean. */
+	CHECK_EQ(copy_file(snap1, snap2), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap2, &an), 0);
+	CHECK_EQ(read_file_after_mount(snap2, "f.txt", 0, rbuf, cs, &size), 0);
+	CHECK_EQ(size, old_size);
+	CHECK_EQ(run_ntfsck_clean(snap2), 0);
+
+	/* A second replay is a no-op. */
+	CHECK_EQ(copy_file(snap2, snap3), 0);
+	memset(&an2, 0, sizeof(an2));
+	CHECK_EQ(replay_path(snap3, &an2), 0);
+	CHECK_EQ(an2.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap3), 0);
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (fill)
+		ntfs_inode_put(fill);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	free(wbuf);
+	free(rbuf);
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	unlink(snap2);
+	unlink(snap3);
+}
+
 /* ---- 15a. CWRITE SPILL (round 116, G62) ---- */
 
 /*
@@ -19312,6 +19561,7 @@ int main(void)
 	test_ea_listed_file_journaled();
 	test_setattr_listed_file_journaled();
 	test_truncate_spill_journaled();
+	test_g54_direct_write_vs_open_txn_journaled();
 	test_cwrite_spill_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();

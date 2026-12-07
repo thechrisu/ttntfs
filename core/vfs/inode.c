@@ -2743,6 +2743,70 @@ out_unlock:
 }
 
 /*
+ * G54 test hooks (round 117): the regression test cannot convert
+ * the public handle to struct ntfs_inode * with NTFS_I() (the
+ * test TU cannot include inode.h — its struct ntfs_attr collides
+ * with ntfscore.h), so the conversion lives here, as with the
+ * attrlist/mft _vfs hooks in test_alloc.c. ntfs_truncate_*
+ * begin_stage_vfs() replicates ntfs_truncate_vfs's steps — begin,
+ * resize, mtime bump, stage — but stops before the commit and
+ * returns the open carrier, so the test can drive a direct write
+ * against an open transaction and then abort it. The caller must
+ * abort the carrier with ntfs_truncate_abort_vfs() (which lowers
+ * the WAL gate and releases log_txn_lock) before the next
+ * journaled operation. The resize runs under mrec_lock, taken
+ * here after the begin, as in ntfs_truncate_vfs (lock order
+ * log_txn_lock -> mrec_lock).
+ */
+int ntfs_truncate_begin_stage_vfs(struct inode *vi, s64 new_size,
+				  void **jt_out)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_volume *vol = ni->vol;
+	struct ntfs_journal_truncate *jt = NULL;
+	struct mft_record *mrec = NULL;
+	loff_t i_size = vi->i_size;
+	int err;
+
+	if (!jt_out)
+		return -EINVAL;
+	*jt_out = NULL;
+	err = ntfs_journal_truncate_begin(vol, ni, &jt);
+	if (err || !jt)
+		return err;
+	mutex_lock(&ni->mrec_lock);
+	err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
+	if (err)
+		goto out_fail;
+	inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		mrec = NULL;
+		goto out_fail;
+	}
+	err = ntfs_journal_truncate_stage(jt, ni, mrec);
+	unmap_mft_record(ni);
+	mrec = NULL;
+	if (err)
+		goto out_fail;
+	mutex_unlock(&ni->mrec_lock);
+	*jt_out = jt;
+	return 0;
+
+out_fail:
+	ntfs_journal_truncate_abort(jt);
+	mutex_unlock(&ni->mrec_lock);
+	return err;
+}
+
+void ntfs_truncate_abort_vfs(void *jt)
+{
+	if (jt)
+		ntfs_journal_truncate_abort(jt);
+}
+
+/*
  * ntfs_inode_sync_standard_information - update standard information attribute
  * @vi:	inode to update standard information
  * @m:	mft record
@@ -2987,7 +3051,24 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 		fnx->last_mft_change_time = fn->last_mft_change_time;
 		fnx->last_access_time = fn->last_access_time;
 		ntfs_index_entry_mark_dirty(ictx);
-		ntfs_icx_ib_sync_write(ictx);
+		/* G54 (round 117): do not write the index block to
+		 * disk while a journal transaction is open. The
+		 * entry carries this file's uncommitted sizes (a
+		 * spill staged by the transaction, or a rename
+		 * racing this writeback), and a synchronous write
+		 * here would put them on disk ahead of the log; if
+		 * the transaction aborts, the index would disagree
+		 * with $DATA and ntfsck would flag the file. The
+		 * entry is already marked dirty, so
+		 * ntfs_index_ctx_put writes the block to the page
+		 * cache (async) and the parent's writeback flushes
+		 * it after the commit — the $INDEX_ALLOCATION folio
+		 * gate (G53) holds it while the transaction is
+		 * open. For $INDEX_ROOT entries the sync write is
+		 * already a no-op (ib_dirty is false; the parent's
+		 * record is marked dirty instead). */
+		if (atomic_read(&ni->vol->log_txn_open) == 0)
+			ntfs_icx_ib_sync_write(ictx);
 		NInoSetDirty(ctx->ntfs_ino);
 		ntfs_index_ctx_put(ictx);
 		mutex_unlock(&index_ni->mrec_lock);
@@ -3110,6 +3191,16 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	if (atomic_read(&ni->vol->log_txn_open) > 0)
 		return 0;
 
+	/* G54 test hook (round 117): the regression test rendezvous
+	 * here, after the entry WAL-gate check and before the record
+	 * lock is taken, so the test's handler can open a
+	 * transaction for this inode and stage a spill while this
+	 * call is in flight — deterministically, not by timing.
+	 * NULL in production; the other rendezvous sites are the
+	 * D15 hooks in namei.c/dir.c/file.c. */
+	if (ntfs_test_lock_hook)
+		ntfs_test_lock_hook("write_inode:pre_write");
+
 	/* igrab prevents vi from being evicted while mrec_lock is hold. */
 	if (igrab(vi) != NULL)
 		need_iput = true;
@@ -3154,10 +3245,26 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		if (err)
 			goto unm_err_out;
 
+		/* G54 (round 117): re-check the WAL gate immediately
+		 * before the write. A transaction may have opened
+		 * after the entry check — a concurrent rename racing
+		 * this fsync, ABBA-style — and writing this record
+		 * now would put its uncommitted mutations on disk
+		 * ahead of the log; an abort would leave them there
+		 * with no undo. The check runs under mrec_lock,
+		 * which the transaction's staging also needs, so a
+		 * transaction for this record cannot open between
+		 * the check and the write. Defer instead: skip the
+		 * write, leave NInoDirty set, and the next writeback
+		 * after the commit picks it up — as the entry gate
+		 * above already does. */
+		if (atomic_read(&ni->vol->log_txn_open) > 0)
+			goto defer_wal;
 		err = write_mft_record(ni, m, sync);
 		if (err)
 			ntfs_error(vi->i_sb, "write_mft_record failed, err : %d\n", err);
 	}
+defer_wal:
 	unmap_mft_record(ni);
 
 	/* Map any unmapped extent mft records with LCNs. */
@@ -3224,6 +3331,20 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 					continue;
 				}
 
+				/* G54 (round 117): same re-check as the
+				 * base write above, per extent: a
+				 * transaction for this extent (a spill
+				 * stages Initialize per new extent) may
+				 * have opened after the base write. Skip
+				 * the write and leave the extent dirty;
+				 * the next writeback after the commit
+				 * picks it up. */
+				if (atomic_read(&ni->vol->log_txn_open) > 0) {
+					unmap_mft_record(tni);
+					mutex_unlock(&tni->mrec_lock);
+					atomic_dec(&tni->count);
+					continue;
+				}
 				ret = write_mft_record(tni, tm, sync);
 				unmap_mft_record(tni);
 				mutex_unlock(&tni->mrec_lock);

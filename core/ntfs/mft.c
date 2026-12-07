@@ -1041,8 +1041,22 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	 * until a later flush retires it. Runs while the folio is
 	 * locked (WARN_ON above). Reached only when this call wrote
 	 * the record; the already-clean path jumps straight to done:.
+	 *
+	 * G54 (round 117): never notify while a journal transaction
+	 * is open. A DeleteDirtyClusters record appended
+	 * mid-transaction lands ahead of the transaction's own
+	 * records (round 100 land 6: the walk shifts and a second
+	 * replay is no longer a no-op), and it can retire entries
+	 * for a transaction that later aborts, leaving its on-disk
+	 * bytes with no undo. The write itself still completes —
+	 * the alloc rollback paths call this directly and must
+	 * complete (inode.c) — only the notification is deferred:
+	 * the coalescer is skipped too (it serves only the
+	 * notification), and the DPT entry stays pinned until a
+	 * later flush, after the commit, retires it.
 	 */
-	if (!mft_coalesce_cluster(vol, folio, ni->mft_no, sync) &&
+	if (atomic_read(&vol->log_txn_open) == 0 &&
+	    !mft_coalesce_cluster(vol, folio, ni->mft_no, sync) &&
 	    !mft_cluster_other_dirty(vol, ni->mft_no)) {
 		ntfs_journal_notify_flushed(vol, NTFS_I(vol->mft_ino),
 			(u64)ni->mft_no * vol->mft_record_size,
