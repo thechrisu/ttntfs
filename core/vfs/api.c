@@ -604,7 +604,10 @@ int ntfs_readlink(ntfs_inode_t *h, char *buf, size_t bufsize, size_t *len_out)
 	}
 
 	mutex_lock(&ni->mrec_lock);
-	rp = ntfs_attr_readall(ni, AT_REPARSE_POINT, NULL, 0, &rp_size);
+	/* G64 (round 123): the base lock is held here, so the
+	 * readall uses the _locked variant (plain readall would
+	 * deadlock on the self-hold after the G64 retarget). */
+	rp = ntfs_attr_readall_locked(ni, AT_REPARSE_POINT, NULL, 0, &rp_size);
 	if (IS_ERR(rp))
 		rp = NULL;
 	mutex_unlock(&ni->mrec_lock);

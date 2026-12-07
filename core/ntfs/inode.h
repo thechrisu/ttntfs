@@ -385,6 +385,18 @@ int ntfs_inode_free_space(struct ntfs_inode *ni, int size);
 s64 ntfs_inode_attr_pread(struct inode *vi, s64 pos, s64 count, u8 *buf);
 s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf,
 		bool sync);
+/*
+ * G64 (round 123): _locked variants of the direct attribute
+ * pread/pwrite. The caller already holds the base record's
+ * mrec_lock, so they take no lock themselves. For use only at
+ * sites the G64 audit proved hold that lock (EA handler,
+ * $BITMAP in ntfs_ibm_get_free/ntfs_ibm_modify, object-id and
+ * reparse index removal, r96_validate_ia_bitmap, readlink).
+ */
+s64 ntfs_inode_attr_pread_locked(struct inode *vi, s64 pos, s64 count,
+		u8 *buf);
+s64 ntfs_inode_attr_pwrite_locked(struct inode *vi, s64 pos, s64 count,
+		u8 *buf, bool sync);
 int ntfs_inode_close(struct ntfs_inode *ni);
 
 static inline void ntfs_commit_inode(struct inode *vi)

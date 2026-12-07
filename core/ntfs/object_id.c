@@ -106,7 +106,11 @@ static int remove_object_id_index(struct ntfs_inode *ni, struct ntfs_index_conte
 		return -ENODATA;
 
 	/* read the existing object id attribute */
-	size = ntfs_inode_attr_pread(VFS_I(ni), 0, sizeof(struct guid),
+	/* G64 (round 123): the unlink/rename caller holds the
+	 * file's base lock across ntfs_delete_object_id_index,
+	 * so the pread takes no lock (plain pread would
+	 * deadlock on the self-hold after the G64 retarget). */
+	size = ntfs_inode_attr_pread_locked(VFS_I(ni), 0, sizeof(struct guid),
 				     (char *)&key);
 	if (size != sizeof(struct guid))
 		return -ENODATA;

@@ -92,6 +92,12 @@ struct ntfs_volume;
  * internal headers collide with ntfscore.h. */
 extern const struct xattr_handler *const ntfs_xattr_handlers[];
 
+/* G64 (round 123): the metadata-race test reads the $EA stream
+ * directly. Declared here rather than including attrib.h, whose
+ * internal headers collide with ntfscore.h (same reason as above). */
+extern void *ntfs_attr_readall(struct ntfs_inode *ni, const __le32 type,
+		__le16 *name, u32 name_len, s64 *data_size);
+
 /* The volume handle behind ntfscore.h's ntfs_volume_t (core/vfs/glue.h):
  * its first two fields are sb and the core struct ntfs_volume *. Declared
  * here rather than including glue.h, whose identifiers collide with
@@ -6659,7 +6665,7 @@ out:
  * it). A 15 s join watchdog _exits(1) on a deadlock, as in round 77.
  */
 #define ADS_HOOK_WAIT_S 3
-#define ADS_JOIN_WAIT_S 15
+#define ADS_JOIN_WAIT_S 60
 #define ADS_LEN 384
 #define ADS_NAME "user.stream"
 
@@ -6672,13 +6678,16 @@ static int ads_unlink_done;		/* unlink thread finished */
 static int ads_unlink_rc;
 static int ads_unlink_blocked;		/* unlinker still blocked at proceed */
 static int ads_hook_no_unlink;		/* unlinker never started in time */
+/* G64 (round 123): thread-local, set by the metadata-race mutator
+ * so its own preads skip the rendezvous (see ads_hook). */
+static __thread int meta_in_mutator;
 
-static void ads_wait_for(int *flag)
+static void ads_wait_for_s(int *flag, int secs)
 {
 	struct timespec ts;
 
 	clock_gettime(CLOCK_REALTIME, &ts);
-	ts.tv_sec += ADS_HOOK_WAIT_S;
+	ts.tv_sec += secs;
 	while (!*flag) {
 		if (pthread_cond_timedwait(&ads_cv, &ads_mu, &ts) ==
 		    ETIMEDOUT)
@@ -6686,11 +6695,27 @@ static void ads_wait_for(int *flag)
 	}
 }
 
+static void ads_wait_for(int *flag)
+{
+	ads_wait_for_s(flag, ADS_HOOK_WAIT_S);
+}
+
 static void ads_hook(const char *site)
 {
 	if (strcmp(site, "resident_read_direct") != 0 &&
 	    strcmp(site, "resident_write_direct") != 0 &&
-	    strcmp(site, "attr_pwrite_resident") != 0)
+	    strcmp(site, "attr_pwrite_resident") != 0 &&
+	    strcmp(site, "attr_pread_resident") != 0)
+		return;
+	/*
+	 * G64 (round 123): the metadata-race mutator (grow thread)
+	 * itself preads $DATA during the resident -> non-resident
+	 * conversion, which would re-enter this hook and wait for
+	 * its own completion. The mutator sets the thread-local
+	 * flag so its own preads pass straight through; only the
+	 * reader thread rendezvous here.
+	 */
+	if (strcmp(site, "attr_pread_resident") == 0 && meta_in_mutator)
 		return;
 	pthread_mutex_lock(&ads_mu);
 	ads_hook_in = 1;
@@ -6701,7 +6726,17 @@ static void ads_hook(const char *site)
 		pthread_mutex_unlock(&ads_mu);
 		return;
 	}
-	ads_wait_for(&ads_unlink_done);
+	/*
+	 * G64 (round 123): the grow mutator does a journal
+	 * transaction + cluster allocation, which is slow on
+	 * this VM — give it 20 s to finish its memmove before
+	 * declaring the reader serialized. The ADS sites keep
+	 * the 3 s wait (their mutator is a bare unlink).
+	 */
+	if (strcmp(site, "attr_pread_resident") == 0)
+		ads_wait_for_s(&ads_unlink_done, 20);
+	else
+		ads_wait_for(&ads_unlink_done);
 	ads_unlink_blocked = !ads_unlink_done;
 	pthread_mutex_unlock(&ads_mu);
 }
@@ -7102,6 +7137,198 @@ out:
 	unlink(scratch);
 }
 
+/*
+ * G64 (round 123): a metadata read must not race a record mutation.
+ *
+ * The defect: ntfs_inode_attr_pread() took the ATTRIBUTE inode's
+ * own mrec_lock for a resident metadata stream ($EA here), but the
+ * record mutators take the BASE record's lock. A concurrent
+ * mutation that moves attributes inside the base record can
+ * therefore run while a pread is copying the $EA bytes out of it,
+ * tearing the read.
+ *
+ * Why the mutator is a $DATA grow, not an unlink: the unlink path
+ * takes the $EA attribute inode's lock while staging (so it is
+ * already serialized behind the pread's attr lock and the race
+ * never opens through it — verified: the unlink variant of this
+ * test passed on the unfixed tree). Growing $DATA from resident
+ * to non-resident rewrites the $DATA record and its mapping pairs
+ * under the base lock only, never touching the $EA lock — the
+ * exact shape the G64 retarget closes.
+ *
+ * The test forces the interleaving with the ntfs_test_lock_hook
+ * rendezvous (same machinery as the G44/G63 direct-ADS races):
+ * the reader pauses at "attr_pread_resident", the grow thread
+ * starts growing $DATA, and both proceed. With the fix the reader
+ * holds the base record's lock across the copy, so the grow blocks
+ * until the copy is done and the stream reads back exact.
+ * Without the fix the grow's memmove runs mid-copy and the bytes
+ * come back shifted/torn.
+ *
+ * Sizing (same reasoning as the G44 test): the record is ~560
+ * bytes after create (the driver also stores the three hidden
+ * WSL EAs in $EA); $EA_INFORMATION + the $EA stream with the
+ * 128-byte user.big entry is ~200 bytes, so the record is ~760
+ * bytes — well inside one 1024-byte record, no $ATTRIBUTE_LIST,
+ * $EA stays resident. Growing $DATA to 64 KiB + 4 KiB converts it
+ * resident -> non-resident and shifts $EA by the mapping-pairs
+ * delta, the exact torn-read the hook exposes.
+ */
+#define META_OUT_MAX 512
+#define META_GROW_OFF 65536
+#define META_GROW_LEN 4096
+static s64 meta_read_len = -1;
+
+static void *meta_read_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	void *data;
+	s64 len = 0;
+
+	data = ntfs_attr_readall(NTFS_I(a->f), AT_EA, NULL, 0, &len);
+	if (IS_ERR(data)) {
+		a->rc = PTR_ERR(data);
+		goto done;
+	}
+	if (!data) {
+		a->rc = -ENODATA;
+		goto done;
+	}
+	meta_read_len = len;
+	if (len > 0 && len <= META_OUT_MAX)
+		memcpy(a->out, data, len);
+	a->rc = 0;
+	kvfree(data);
+done:
+	pthread_mutex_lock(&ads_mu);
+	ads_hook_done = 1;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+static void *meta_grow_thread(void *arg)
+{
+	struct ads_arg *a = arg;
+	static u8 growbuf[META_GROW_LEN];
+	ssize_t n;
+	int i;
+
+	for (i = 0; i < META_GROW_LEN; i++)
+		growbuf[i] = (u8)(i * 3 + 1);
+	pthread_mutex_lock(&ads_mu);
+	ads_unlink_started = 1;
+	pthread_cond_broadcast(&ads_cv);
+	ads_wait_for(&ads_hook_in);
+	pthread_mutex_unlock(&ads_mu);
+	meta_in_mutator = 1;
+	n = ntfs_write(a->f, growbuf, META_GROW_LEN, META_GROW_OFF);
+	meta_in_mutator = 0;
+	pthread_mutex_lock(&ads_mu);
+	ads_unlink_done = 1;
+	ads_unlink_rc = (n == (ssize_t)META_GROW_LEN) ? 0 : (int)n;
+	pthread_cond_broadcast(&ads_cv);
+	pthread_mutex_unlock(&ads_mu);
+	return NULL;
+}
+
+static void test_direct_metadata_pread_race(void)
+{
+	struct vol v;
+	ntfs_inode_t *f = NULL;
+	static u8 pattern[ADS_LEN];
+	static u8 expected[META_OUT_MAX];
+	static u8 out[META_OUT_MAX];
+	struct ads_arg a;
+	pthread_t th_h = 0, th_u = 0;
+	int rc, i, first_diff = -1;
+	s64 expected_len = -1;
+
+	printf("test_direct_metadata_pread_race\n");
+	for (i = 0; i < ADS_LEN; i++)
+		pattern[i] = (u8)(i * 7 + 3);
+	if (copy_fixture("meta-pread-race") != 0) {
+		fprintf(stderr, "SKIP test_direct_metadata_pread_race: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_direct_metadata_pread_race: mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_create(v.root, "v", 0100644, &f) == 0);
+	if (!f)
+		goto out;
+	CHECK(ntfs_setxattr(f, ADS_NAME, pattern, ADS_LEN, 0) == 0);
+	/* $DATA exists and is resident (7 bytes); the grow thread
+	 * converts it non-resident, which rewrites the record. */
+	CHECK(ntfs_write(f, "payload", 7, 0) == 7);
+	/* Sanity: the stream reads back exact before the race, and
+	 * the saved bytes are the expected result for the race phase. */
+	{
+		void *data = ntfs_attr_readall(NTFS_I(f), AT_EA, NULL, 0,
+					       &expected_len);
+
+		CHECK_MSG(!IS_ERR(data),
+			  "meta-pread: setup readall returned ERR_PTR(%ld)",
+			  (long)(IS_ERR(data) ? PTR_ERR(data) : 0));
+		CHECK_MSG(data != NULL, "meta-pread: setup readall is NULL");
+		if (data && !IS_ERR(data)) {
+			CHECK_MSG(expected_len > 0 && expected_len <= META_OUT_MAX,
+				  "meta-pread: setup readall len %lld",
+				  (long long)expected_len);
+			if (expected_len > 0 && expected_len <= META_OUT_MAX)
+				memcpy(expected, data, expected_len);
+			kvfree(data);
+		}
+	}
+
+	/* ---- read phase: ntfs_attr_readall($EA) vs $DATA grow ---- */
+	ads_reset();
+	meta_read_len = -1;
+	th_h = th_u = 0;
+	a = (struct ads_arg){ v.root, f, out, NULL, -1, "grow" };
+	ntfs_test_lock_hook = ads_hook;
+	rc = pthread_create(&th_h, NULL, meta_read_thread, &a);
+	CHECK_MSG(rc == 0, "meta-pread: pthread_create reader: %d", rc);
+	rc = pthread_create(&th_u, NULL, meta_grow_thread, &a);
+	CHECK_MSG(rc == 0, "meta-pread: pthread_create grower: %d", rc);
+	if (!th_h || !th_u) {
+		ntfs_test_lock_hook = NULL;
+		goto out_put;
+	}
+	ads_join_both(th_h, th_u, "meta-pread");
+	CHECK_MSG(ads_hook_in,
+		  "meta-pread: hook never fired — read did not reach attr_pread_resident");
+	CHECK_MSG(!ads_hook_no_unlink,
+		  "meta-pread: grower never started — race not exercised");
+	CHECK_MSG(a.rc == 0, "meta-pread: reader returned %d", a.rc);
+	CHECK_MSG(ads_unlink_rc == 0, "meta-pread: grow returned %d",
+		  ads_unlink_rc);
+	CHECK_MSG(ads_unlink_blocked,
+		  "meta-pread: grow completed before the copy — reader not serialized");
+	CHECK_MSG(meta_read_len == expected_len,
+		  "meta-pread: read len %lld, want %lld",
+		  (long long)meta_read_len, (long long)expected_len);
+	first_diff = -1;
+	for (i = 0; i < expected_len && i < META_OUT_MAX; i++) {
+		if (out[i] != expected[i]) {
+			first_diff = i;
+			break;
+		}
+	}
+	CHECK_MSG(first_diff < 0,
+		  "meta-pread: torn read — out[%d] = %u, want %u",
+		  first_diff, out[first_diff], expected[first_diff]);
+out_put:
+	if (f)
+		ntfs_inode_put(f);
+out:
+	vol_down(&v);
+	fsck_clean("meta-pread-race");
+	unlink(scratch);
+}
+
 int main(void)
 {
 	test_hard_links();
@@ -7148,6 +7375,7 @@ int main(void)
 	test_resident_iomap_race();
 	test_direct_ads_race();
 	test_direct_ads_pwrite_race();
+	test_direct_metadata_pread_race();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

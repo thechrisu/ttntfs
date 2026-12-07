@@ -20,8 +20,12 @@
 #include "ea.h"
 #include "../vfs/journal.h"	/* PORT: Phase 3 EA journaling */
 
+/*
+ * G64 (round 123): @locked is true when the caller already holds
+ * the base record's mrec_lock — the pwrite then takes no lock.
+ */
 static int ntfs_write_ea(struct ntfs_inode *ni, __le32 type, char *value, s64 ea_off,
-		s64 ea_size, bool need_truncate)
+		s64 ea_size, bool need_truncate, bool locked)
 {
 	struct inode *ea_vi;
 	int err = 0;
@@ -31,7 +35,12 @@ static int ntfs_write_ea(struct ntfs_inode *ni, __le32 type, char *value, s64 ea
 	if (IS_ERR(ea_vi))
 		return PTR_ERR(ea_vi);
 
-	written = ntfs_inode_attr_pwrite(ea_vi, ea_off, ea_size, value, false);
+	if (locked)
+		written = ntfs_inode_attr_pwrite_locked(ea_vi, ea_off, ea_size,
+				value, false);
+	else
+		written = ntfs_inode_attr_pwrite(ea_vi, ea_off, ea_size,
+				value, false);
 	if (written != ea_size)
 		err = -EIO;
 	else {
@@ -106,8 +115,14 @@ out:
  * If there is an error, a negative value is returned and errno
  * is set according to the error.
  */
+/*
+ * G64 (round 123): @locked is true when the caller already holds
+ * the base record's mrec_lock — the readalls then take no lock.
+ * Locked callers: listxattr, getxattr, ACL get. Unlocked: the
+ * WSL load (ntfs_ea_get_wsl_inode, inode load path).
+ */
 static int ntfs_get_ea(struct inode *inode, const char *name, size_t name_len,
-		void *buffer, size_t size)
+		void *buffer, size_t size, bool locked)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 	const struct ea_attr *p_ea;
@@ -121,7 +136,11 @@ static int ntfs_get_ea(struct inode *inode, const char *name, size_t name_len,
 	if (!NInoHasEA(ni))
 		return -ENODATA;
 
-	p_ea_info = ntfs_attr_readall(ni, AT_EA_INFORMATION, NULL, 0,
+	if (locked)
+		p_ea_info = ntfs_attr_readall_locked(ni, AT_EA_INFORMATION,
+			NULL, 0, &ea_info_size);
+	else
+		p_ea_info = ntfs_attr_readall(ni, AT_EA_INFORMATION, NULL, 0,
 			&ea_info_size);
 	if (IS_ERR(p_ea_info))
 		return PTR_ERR(p_ea_info);
@@ -133,7 +152,11 @@ static int ntfs_get_ea(struct inode *inode, const char *name, size_t name_len,
 	ea_info_qlen = le32_to_cpu(p_ea_info->ea_query_length);
 	kvfree(p_ea_info);
 
-	ea_buf = ntfs_attr_readall(ni, AT_EA, NULL, 0, &all_ea_size);
+	if (locked)
+		ea_buf = ntfs_attr_readall_locked(ni, AT_EA, NULL, 0,
+			&all_ea_size);
+	else
+		ea_buf = ntfs_attr_readall(ni, AT_EA, NULL, 0, &all_ea_size);
 	if (IS_ERR(ea_buf))
 		return PTR_ERR(ea_buf);
 
@@ -189,9 +212,16 @@ static inline int ea_packed_size(const struct ea_attr *p_ea)
  * EA_INFORMATION is set first, and it is restored to its former
  * state if setting EA fails.
  */
+/*
+ * G64 (round 123): @locked is true when the caller already holds
+ * the base record's mrec_lock. Every current caller does hold it
+ * (xattr handler set, ACL set, WSL set, lxmod strip), so the
+ * flag is always true today; it documents the contract for
+ * future callers.
+ */
 static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 		const void *value, size_t val_size, int flags,
-		__le16 *packed_ea_size)
+		__le16 *packed_ea_size, bool locked)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ea_information *p_ea_info = NULL;
@@ -209,8 +239,12 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 		return -ENAMETOOLONG;
 
 	if (ntfs_attr_exist(ni, AT_EA_INFORMATION, AT_UNNAMED, 0)) {
-		p_ea_info = ntfs_attr_readall(ni, AT_EA_INFORMATION, NULL, 0,
-						&ea_info_size);
+		if (locked)
+			p_ea_info = ntfs_attr_readall_locked(ni, AT_EA_INFORMATION,
+				NULL, 0, &ea_info_size);
+		else
+			p_ea_info = ntfs_attr_readall(ni, AT_EA_INFORMATION, NULL,
+				0, &ea_info_size);
 		if (IS_ERR(p_ea_info)) {
 			err = PTR_ERR(p_ea_info);
 			p_ea_info = NULL;
@@ -221,7 +255,11 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 			goto out;
 		}
 
-		ea_buf = ntfs_attr_readall(ni, AT_EA, NULL, 0, &all_ea_size);
+		if (locked)
+			ea_buf = ntfs_attr_readall_locked(ni, AT_EA, NULL, 0,
+				&all_ea_size);
+		else
+			ea_buf = ntfs_attr_readall(ni, AT_EA, NULL, 0, &all_ea_size);
 		if (IS_ERR(ea_buf)) {
 			err = PTR_ERR(ea_buf);
 			ea_buf = NULL;
@@ -343,22 +381,21 @@ create_ea_info:
 		 * falls through to alloc_new_ea, which rewrites the
 		 * whole stream from offset zero. */
 		if ((flags & XATTR_REPLACE) && !val_size) {
-			err = ntfs_write_ea(ni, AT_EA, ea_buf, 0, ea_info_qsize,
-					    true);
+			err = ntfs_write_ea(ni, AT_EA, ea_buf, 0, ea_info_qsize, true, locked);
 			if (err) {
 				ntfs_write_ea(ni, AT_EA, old_ea_buf, 0,
-					      all_ea_size, false);
+					      all_ea_size, false, locked);
 				goto out;
 			}
 
 			err = ntfs_write_ea(ni, AT_EA_INFORMATION, (char *)p_ea_info,
-					    0, sizeof(struct ea_information), false);
+					    0, sizeof(struct ea_information), false, locked);
 			if (err) {
 				ntfs_write_ea(ni, AT_EA, old_ea_buf, 0,
-					      all_ea_size, false);
+					      all_ea_size, false, locked);
 				ntfs_write_ea(ni, AT_EA_INFORMATION,
 					      (char *)&old_ea_info, 0,
-					      sizeof(old_ea_info), false);
+					      sizeof(old_ea_info), false, locked);
 			}
 			goto out;
 		}
@@ -430,7 +467,7 @@ alloc_new_ea:
 			goto out;
 	} else {
 		err = ntfs_write_ea(ni, AT_EA, ea_buf, 0,
-				    ea_info_qsize + new_ea_size, true);
+				    ea_info_qsize + new_ea_size, true, locked);
 		if (err)
 			goto out;
 	}
@@ -448,7 +485,7 @@ alloc_new_ea:
 	ea_info_qsize += new_ea_size;
 
 	err = ntfs_write_ea(ni, AT_EA_INFORMATION, (char *)p_ea_info, 0,
-			sizeof(struct ea_information), false);
+			sizeof(struct ea_information), false, locked);
 	if (err)
 		goto out;
 
@@ -523,7 +560,7 @@ int ntfs_ea_remove_lxmod_vfs(struct inode *vi)
 
 	mutex_lock(&NTFS_I(vi)->mrec_lock);
 	err = ntfs_set_ea(vi, "$LXMOD", sizeof("$LXMOD") - 1, NULL, 0,
-			  XATTR_REPLACE, NULL);
+			  XATTR_REPLACE, NULL, true);
 	mutex_unlock(&NTFS_I(vi)->mrec_lock);
 	return err;
 }
@@ -564,7 +601,7 @@ int ntfs_ea_strip_wsl_vfs(struct inode *vi)
 		if (!ntfs_ea_pair_exists_vfs(vi))
 			break;
 		r = ntfs_set_ea(vi, names[i], strlen(names[i]), NULL, 0,
-				XATTR_REPLACE, NULL);
+				XATTR_REPLACE, NULL, true);
 		if (r && r != -ENODATA && !err)
 			err = r;
 	}
@@ -588,7 +625,7 @@ int ntfs_ea_get_wsl_inode(struct inode *inode, dev_t *rdevp, unsigned int flags,
 	if (!(flags & NTFS_VOL_UID)) {
 		/* Load uid to lxuid EA */
 		err = ntfs_get_ea(inode, "$LXUID", sizeof("$LXUID") - 1, &v,
-				sizeof(v));
+				sizeof(v), false);
 		/*
 		 * Upstream 4d730a4dd78c: continue loading even when an
 		 * optional $LXUID is missing -- chmod may create only
@@ -602,13 +639,13 @@ int ntfs_ea_get_wsl_inode(struct inode *inode, dev_t *rdevp, unsigned int flags,
 	if (!(flags & NTFS_VOL_GID)) {
 		/* Load gid to lxgid EA */
 		err = ntfs_get_ea(inode, "$LXGID", sizeof("$LXGID") - 1, &v,
-				sizeof(v));
+				sizeof(v), false);
 		if (err == sizeof(v))
 			i_gid_write(inode, le32_to_cpu(v));
 	}
 
 	/* Load mode to lxmod EA */
-	err = ntfs_get_ea(inode, "$LXMOD", sizeof("$LXMOD") - 1, &v, sizeof(v));
+	err = ntfs_get_ea(inode, "$LXMOD", sizeof("$LXMOD") - 1, &v, sizeof(v), false);
 	if (err == sizeof(v)) {
 		inode->i_mode = le32_to_cpu(v);
 		*has_lxmod = true;
@@ -618,7 +655,7 @@ int ntfs_ea_get_wsl_inode(struct inode *inode, dev_t *rdevp, unsigned int flags,
 	}
 
 	/* Load mode to lxdev EA */
-	err = ntfs_get_ea(inode, "$LXDEV", sizeof("$LXDEV") - 1, &v, sizeof(v));
+	err = ntfs_get_ea(inode, "$LXDEV", sizeof("$LXDEV") - 1, &v, sizeof(v), false);
 	if (err == sizeof(v))
 		*rdevp = le32_to_cpu(v);
 	err = 0;
@@ -639,7 +676,7 @@ int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
 		/* Store uid to lxuid EA */
 		v = cpu_to_le32(i_uid_read(inode));
 		err = ntfs_set_ea(inode, "$LXUID", sizeof("$LXUID") - 1, &v,
-				sizeof(v), 0, ea_size);
+				sizeof(v), 0, ea_size, true);
 		if (err)
 			return err;
 	}
@@ -648,7 +685,7 @@ int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
 		/* Store gid to lxgid EA */
 		v = cpu_to_le32(i_gid_read(inode));
 		err = ntfs_set_ea(inode, "$LXGID", sizeof("$LXGID") - 1, &v,
-				sizeof(v), 0, ea_size);
+				sizeof(v), 0, ea_size, true);
 		if (err)
 			return err;
 	}
@@ -657,7 +694,7 @@ int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
 		/* Store mode to lxmod EA */
 		v = cpu_to_le32(inode->i_mode);
 		err = ntfs_set_ea(inode, "$LXMOD", sizeof("$LXMOD") - 1, &v,
-				sizeof(v), 0, ea_size);
+				sizeof(v), 0, ea_size, true);
 		if (err)
 			return err;
 		/*
@@ -673,7 +710,7 @@ int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
 	if (rdev) {
 		v = cpu_to_le32(rdev);
 		err = ntfs_set_ea(inode, "$LXDEV", sizeof("$LXDEV") - 1, &v, sizeof(v),
-				0, ea_size);
+				0, ea_size, true);
 	}
 
 	return err;
@@ -766,7 +803,7 @@ ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
 		return 0;
 
 	mutex_lock(&NTFS_I(inode)->mrec_lock);
-	ea_info = ntfs_attr_readall(ni, AT_EA_INFORMATION, NULL, 0,
+	ea_info = ntfs_attr_readall_locked(ni, AT_EA_INFORMATION, NULL, 0,
 			&ea_info_size);
 	if (IS_ERR(ea_info)) {
 		err = PTR_ERR(ea_info);
@@ -780,7 +817,7 @@ ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
 
 	ea_info_qsize = le32_to_cpu(ea_info->ea_query_length);
 
-	ea_buf = ntfs_attr_readall(ni, AT_EA, NULL, 0, &ea_buf_size);
+	ea_buf = ntfs_attr_readall_locked(ni, AT_EA, NULL, 0, &ea_buf_size);
 	if (IS_ERR(ea_buf)) {
 		err = PTR_ERR(ea_buf);
 		ea_buf = NULL;
@@ -883,7 +920,7 @@ static int ntfs_getxattr(const struct xattr_handler *handler,
 	}
 
 	mutex_lock(&ni->mrec_lock);
-	err = ntfs_get_ea(inode, name, strlen(name), buffer, size);
+	err = ntfs_get_ea(inode, name, strlen(name), buffer, size, true);
 	mutex_unlock(&ni->mrec_lock);
 
 out:
@@ -1308,7 +1345,7 @@ set_fattr:
 		et = NULL;
 	}
 	mutex_lock(&ni->mrec_lock);
-	err = ntfs_set_ea(inode, name, strlen(name), value, size, flags, NULL);
+	err = ntfs_set_ea(inode, name, strlen(name), value, size, flags, NULL, true);
 	mutex_unlock(&ni->mrec_lock);
 
 out:
@@ -1434,7 +1471,7 @@ struct posix_acl *ntfs_get_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 	}
 
 	mutex_lock(&ni->mrec_lock);
-	err = ntfs_get_ea(inode, name, name_len, buf, PATH_MAX);
+	err = ntfs_get_ea(inode, name, name_len, buf, PATH_MAX, true);
 	mutex_unlock(&ni->mrec_lock);
 
 	/* Translate extended attribute to acl. */
@@ -1504,7 +1541,7 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 	}
 
 	mutex_lock(&NTFS_I(inode)->mrec_lock);
-	err = ntfs_set_ea(inode, name, name_len, value, size, flags, NULL);
+	err = ntfs_set_ea(inode, name, name_len, value, size, flags, NULL, true);
 	mutex_unlock(&NTFS_I(inode)->mrec_lock);
 	if (err == -ENODATA && !size)
 		err = 0; /* Removing non existed xattr. */
@@ -1517,7 +1554,7 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 		err = ntfs_ea_set_wsl_inode(inode, 0, &ea_size, NTFS_EA_MODE);
 		if (err) {
 			ntfs_set_ea(inode, name, name_len, NULL, 0,
-				    XATTR_REPLACE, NULL);
+				    XATTR_REPLACE, NULL, true);
 			mutex_unlock(&NTFS_I(inode)->mrec_lock);
 			inode->i_mode = old_mode;
 			goto out;

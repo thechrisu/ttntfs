@@ -444,7 +444,20 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 	if (NInoNonResident(attr_ni) && !NInoAttrListNonResident(base_ni))
 		NInoSetAttrListNonResident(base_ni);
 
-	written = ntfs_inode_attr_pwrite(attr_vi, 0, base_ni->attr_list_size,
+	/*
+	 * G64 (round 123): every production caller holds
+	 * base_ni->mrec_lock (VFS file/dir ops take it before
+	 * attr_add/attr_rm/resize/reparent; $MFT extension runs
+	 * under $MFT's lock), so the list write takes no lock.
+	 * With the plain pwrite the G64 retarget to the base
+	 * lock deadlocked here on the self-hold — hit when a
+	 * link overflowed the base record and $ATTRIBUTE_LIST
+	 * was created (test_many_links hung after 6 links).
+	 * The only unlocked caller is a single-threaded test
+	 * hook (test_alloc.c/test_links.c), where skipping the
+	 * lock is harmless.
+	 */
+	written = ntfs_inode_attr_pwrite_locked(attr_vi, 0, base_ni->attr_list_size,
 			base_ni->attr_list, false);
 	if (written != base_ni->attr_list_size) {
 		err = written < 0 ? (int)written : -EIO;

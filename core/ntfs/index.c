@@ -1069,6 +1069,13 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 	return 0;
 }
 
+/*
+ * G64 (round 123): every caller holds the directory's base
+ * record lock (reparent/split/rm run under the dir lock), so
+ * the $BITMAP byte read/write use the _locked variants, which
+ * take no lock. With the plain pread/pwrite the G64 retarget
+ * to the base lock would deadlock here (self-hold).
+ */
 static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 {
 	u8 byte;
@@ -1100,7 +1107,7 @@ static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 		}
 	}
 
-	if (ntfs_inode_attr_pread(bmp_vi, bpos, 1, &byte) != 1) {
+	if (ntfs_inode_attr_pread_locked(bmp_vi, bpos, 1, &byte) != 1) {
 		ret = -EIO;
 		ntfs_error(icx->idx_ni->vol->sb, "Failed to read $BITMAP");
 		goto err;
@@ -1111,7 +1118,7 @@ static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 	else
 		byte &= ~bit;
 
-	if (ntfs_inode_attr_pwrite(bmp_vi, bpos, 1, &byte, false) != 1) {
+	if (ntfs_inode_attr_pwrite_locked(bmp_vi, bpos, 1, &byte, false) != 1) {
 		ret = -EIO;
 		ntfs_error(icx->idx_ni->vol->sb, "Failed to write $Bitmap");
 		goto err;
@@ -1141,7 +1148,14 @@ static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
 
 	ntfs_debug("Entering\n");
 
-	bm = ntfs_attr_readall(ntfs_icx_base_ni(icx), AT_BITMAP,  icx->name, icx->name_len,
+	/*
+	 * G64 (round 123): the callers (ntfs_ir_reparent,
+	 * ntfs_ib_split) run under the directory's base record
+	 * lock, so the readall uses the _locked variant — with
+	 * the plain readall the G64 retarget to the base lock
+	 * would deadlock here (self-hold).
+	 */
+	bm = ntfs_attr_readall_locked(ntfs_icx_base_ni(icx), AT_BITMAP,  icx->name, icx->name_len,
 			&size);
 	if (IS_ERR(bm))
 		return PTR_ERR(bm);

@@ -5592,8 +5592,29 @@ int ntfs_attr_remove(struct ntfs_inode *ni, const __le32 type, __le16 *name,
  * @data_size parameter is non-NULL then the data size is set there.
  * On error, an ERR_PTR() containing the negative error code is returned.
  */
+static void *__ntfs_attr_readall(struct ntfs_inode *ni, const __le32 type,
+		__le16 *name, u32 name_len, s64 *data_size, bool locked);
+
 void *ntfs_attr_readall(struct ntfs_inode *ni, const __le32 type,
 		__le16 *name, u32 name_len, s64 *data_size)
+{
+	return __ntfs_attr_readall(ni, type, name, name_len, data_size,
+			false);
+}
+
+void *ntfs_attr_readall_locked(struct ntfs_inode *ni, const __le32 type,
+		__le16 *name, u32 name_len, s64 *data_size)
+{
+	return __ntfs_attr_readall(ni, type, name, name_len, data_size,
+			true);
+}
+
+/*
+ * G64 (round 123): @locked is true when the caller already holds
+ * the base record's mrec_lock — the pread then takes no lock.
+ */
+static void *__ntfs_attr_readall(struct ntfs_inode *ni, const __le32 type,
+		__le16 *name, u32 name_len, s64 *data_size, bool locked)
 {
 	struct ntfs_inode *bmp_ni;
 	struct inode *bmp_vi;
@@ -5625,8 +5646,12 @@ void *ntfs_attr_readall(struct ntfs_inode *ni, const __le32 type,
 		goto out;
 	}
 
-	size = ntfs_inode_attr_pread(VFS_I(bmp_ni), 0, bmp_ni->data_size,
-			(u8 *)data);
+	if (locked)
+		size = ntfs_inode_attr_pread_locked(VFS_I(bmp_ni), 0,
+				bmp_ni->data_size, (u8 *)data);
+	else
+		size = ntfs_inode_attr_pread(VFS_I(bmp_ni), 0, bmp_ni->data_size,
+				(u8 *)data);
 	if (size != bmp_ni->data_size) {
 		ntfs_error(sb, "ntfs_attr_pread failed");
 		ret = size < 0 ? ERR_PTR((int)size) : ERR_PTR(-EIO);

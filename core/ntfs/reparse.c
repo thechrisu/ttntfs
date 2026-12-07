@@ -395,8 +395,28 @@ unsigned int ntfs_reparse_tag_dt_types(struct ntfs_volume *vol, unsigned long mr
 		 * userspace for a stale/corrupt MFT reference. */
 		return DT_UNKNOWN;
 
-	reparse_attr = (struct reparse_point *)ntfs_attr_readall(NTFS_I(vi),
-			AT_REPARSE_POINT, NULL, 0, &attr_size);
+	/*
+	 * G64 (round 123): readdir holds the parent directory's
+	 * lock here, so taking the child file's base lock
+	 * blocking would reverse D15's child -> parent order
+	 * (rename holds the child lock and waits for the parent
+	 * dir lock) — ABBA. Trylock instead; on contention the
+	 * tag is skipped (DT_UNKNOWN), the same degradation as
+	 * any other readall failure below.
+	 */
+	{
+		struct ntfs_inode *cni = NTFS_I(vi);
+
+		if (cni->nr_extents == -1)
+			cni = cni->ext.base_ntfs_ino;
+		if (!mutex_trylock(&cni->mrec_lock)) {
+			iput(vi);
+			return DT_UNKNOWN;
+		}
+		reparse_attr = (struct reparse_point *)ntfs_attr_readall_locked(NTFS_I(vi),
+				AT_REPARSE_POINT, NULL, 0, &attr_size);
+		mutex_unlock(&cni->mrec_lock);
+	}
 	if (IS_ERR(reparse_attr))
 		reparse_attr = NULL;
 
@@ -611,7 +631,11 @@ static int remove_reparse_index(struct inode *rp, struct ntfs_index_context *xr,
 		return 0;
 
 	/* read the existing reparse_tag */
-	size = ntfs_inode_attr_pread(rp, 0, 4, (char *)preparse_tag);
+	/* G64 (round 123): the unlink caller holds the file's
+	 * base lock across ntfs_delete_reparse_index, so the
+	 * pread takes no lock (plain pread would deadlock on
+	 * the self-hold after the G64 retarget). */
+	size = ntfs_inode_attr_pread_locked(rp, 0, 4, (char *)preparse_tag);
 	if (size != 4)
 		return -ENODATA;
 
@@ -741,7 +765,11 @@ static int update_reparse_data(struct ntfs_inode *ni, struct ntfs_index_context 
 	}
 
 	/* overwrite value if any */
-	written = ntfs_inode_attr_pwrite(rp_inode, 0, size, value, false);
+	/* G64 (round 123): the symlink-create/set caller holds
+	 * the file's base lock, so the pwrite takes no lock
+	 * (plain pwrite would deadlock on the self-hold after
+	 * the G64 retarget). */
+	written = ntfs_inode_attr_pwrite_locked(rp_inode, 0, size, value, false);
 	if (written != size) {
 		ntfs_error(ni->vol->sb, "Failed to update reparse data\n");
 		err = -EIO;

@@ -2537,8 +2537,17 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 						VFS_I(dir_ni),
 						AT_BITMAP, I30, 4);
 					if (!IS_ERR(bmp_vi)) {
+						/* G64 (round 123): the
+						 * create-staging caller
+						 * holds the directory's
+						 * base lock, so the
+						 * bitmap pread takes no
+						 * lock (plain pread would
+						 * deadlock on the
+						 * self-hold after the
+						 * G64 retarget). */
 						bmp_nread =
-							ntfs_inode_attr_pread(
+							ntfs_inode_attr_pread_locked(
 								bmp_vi, 0,
 								(s64)bmp_dsz,
 								bcopy);
@@ -5551,7 +5560,12 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 
 		bmp_vi = ntfs_attr_iget(VFS_I(dir_ni), AT_BITMAP, I30, 4);
 		if (!IS_ERR(bmp_vi)) {
-			bmp_nread = ntfs_inode_attr_pread(
+			/* G64 (round 123): the transaction staging
+			 * caller holds the directory's base lock,
+			 * so the pread takes no lock (plain pread
+			 * would deadlock on the self-hold after
+			 * the G64 retarget). */
+			bmp_nread = ntfs_inode_attr_pread_locked(
 				bmp_vi, 0, (s64)chg->dsz, chg->live_bytes);
 			iput(bmp_vi);
 		}
