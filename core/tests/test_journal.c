@@ -5778,10 +5778,14 @@ out:
  * the replay refuses at batch 2 (the batch mkdirs' Adds land at
  * offsets staged against post-unlink blocks, against
  * pre-unlink images). Post-fix the unlink deletes apply first and
- * every batch replays clean. Ten batches only: the construction
- * hits a separate, unrelated refusal far later (batch 169,
- * 'UpdateResidentValue: overflow' in a mkdir transaction — filed
- * for triage, not this round). */
+ * every batch replays clean. Two hundred batches: the construction
+ * used to hit a separate refusal at batch 169 ('UpdateResidentValue:
+ * overflow' in a mkdir transaction — G65, round 124: the $IA
+ * $BITMAP bits staging wrote a same-length update of the live,
+ * grown bitmap the replay could not apply to the shorter on-disk
+ * bitmap; the growth is now staged with differing lengths, redo =
+ * live value, undo = begin (snapshot) value, so the replay takes
+ * the grow path). */
 static void test_unlink_f27_no_resurrect(void)
 {
 	char orig[1024], cur[1024], snap[1024], snap1[1024];
@@ -5838,9 +5842,9 @@ static void test_unlink_f27_no_resurrect(void)
 	free(wbuf);
 	wbuf = NULL;
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
-	/* Ten batches of 5 root mkdirs; after each, the snapshot
+	/* Two hundred batches of 5 root mkdirs; after each, the snapshot
 	 * must replay clean. Pre-fix batch 2 refuses. */
-	for (batch = 0; batch < 10; batch++) {
+	for (batch = 0; batch < 200; batch++) {
 		for (i = 0; i < 5; i++) {
 			snprintf(sub, sizeof(sub), "g%05d", batch * 5 + i);
 			err = ntfs_mkdir(root, sub, 0100755, &f);
@@ -5885,6 +5889,7 @@ out_umount:
 	unlink(snap);
 	unlink(snap1);
 }
+
 
 /* ---- 7. an rmdir journals like an unlink ------------------------------ */
 

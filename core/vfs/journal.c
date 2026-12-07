@@ -4060,10 +4060,21 @@ static int stage_index_block_bytes(struct ntfs_journal_txn *t,
  * bytes with every new block's bit cleared. One record, not one
  * per block — whole-value undos overwrite each other on rollback,
  * so per-block records would leave all but the first block's bit
- * set. Aborts to unjournaled if the bitmap would need to grow (a
- * bit's byte is past its length) or a bit is not set live (the
- * live path did not set it — an inconsistent state, do not
- * describe it).
+ * set. G65 (round 124): when the bitmap grew during the add (a new
+ * block past the last byte needs a longer value, 24 -> 32), the
+ * redo is the live value and the undo is the begin (snapshot)
+ * value, with differing lengths, so the replay takes the grow
+ * path and extends the on-disk attribute first — the same shape
+ * the $ATTRIBUTE_LIST growth staging uses, and the non-resident
+ * $IA $BITMAP staging (round 96, G40c) already uses. A same-length
+ * update of the grown value overflows the shorter on-disk
+ * attribute (0x20+32 > 56, INCOHERENT, volume needs chkdsk), and
+ * aborting the growth transaction does not help: the next
+ * transaction snapshots the grown value and stages the same
+ * too-long update against the still-short on-disk bitmap. Aborts
+ * to unjournaled if a bit is not set live (the live path did not
+ * set it — an inconsistent state, do not describe it), the begin
+ * snapshot is missing/unusable, or the value shrank.
  */
 static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 				struct ntfs_inode *dir_ni,
@@ -4076,6 +4087,7 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 	struct ntfs_attr_search_ctx *bmp_ctx = NULL;
 	const u8 *bmp_val;
 	u32 bmp_len;
+	u32 old_len;
 	u16 bmp_voff;
 	u64 vcn, page_lcn;
 	u16 cluster_off;
@@ -4111,6 +4123,20 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 		err = -ENOENT;
 		goto out_bmp;
 	}
+	/* G65 (round 124): the growth guard must not compare the live
+	 * length against itself — the live path grows the bitmap when
+	 * it sets a bit past the end, so such a check can never fire,
+	 * and the staged same-length update then overflows the
+	 * shorter on-disk attribute at replay. Stage the growth
+	 * with differing lengths instead (below): redo = live value,
+	 * undo = begin (snapshot) value. A missing/unusable snapshot
+	 * or a shrunk value still aborts. */
+	if (!t->snap_split_bmp || !t->snap_split_bmp_len ||
+	    t->snap_split_bmp_nonresident ||
+	    bmp_len < t->snap_split_bmp_len) {
+		err = -ENOENT;
+		goto out_bmp;
+	}
 	for (i = 0; i < n_new; i++) {
 		u64 bpos = new_vcns[i] / 8;
 		u8 bit = (u8)(1 << (new_vcns[i] % 8));
@@ -4127,9 +4153,19 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 		goto out_bmp;
 	}
 	memcpy(new_bmp, bmp_val, bmp_len);
-	memcpy(old_bmp, bmp_val, bmp_len);
-	for (i = 0; i < n_new; i++)
-		old_bmp[new_vcns[i] / 8] &= (u8)~(1 << (new_vcns[i] % 8));
+	if (bmp_len > t->snap_split_bmp_len) {
+		/* G65: the value grew during the add. The undo is the
+		 * begin value (snapshot bytes); the replay's
+		 * grow/shrink path extends the on-disk attribute on
+		 * redo and shrinks it back on undo. */
+		memcpy(old_bmp, t->snap_split_bmp, t->snap_split_bmp_len);
+		old_len = t->snap_split_bmp_len;
+	} else {
+		memcpy(old_bmp, bmp_val, bmp_len);
+		for (i = 0; i < n_new; i++)
+			old_bmp[new_vcns[i] / 8] &= (u8)~(1 << (new_vcns[i] % 8));
+		old_len = bmp_len;
+	}
 	err = mft_coords(t->vol, bmp_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
@@ -4138,7 +4174,7 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 			vcn, cluster_off, page_lcn,
 			bmp_off, bmp_voff,
 			new_bmp, (u16)bmp_len,
-			old_bmp, (u16)bmp_len);
+			old_bmp, (u16)old_len);
 	if (err)
 out_bmp:
 	kfree(new_bmp);
