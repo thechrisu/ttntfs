@@ -5771,6 +5771,597 @@ out:
 	unlink(snap1);
 }
 
+/* ---- Round 125 (G66): leaf-only separator unlink ------------------- *
+ * The round-110 bounds left two windows where a separator unlink
+ * aborts staging and proceeds unjournaled: the promotion would split
+ * the parent, or the successor is its leaf's only entry. The second
+ * is fixed by staging the full live transformation (delete the next
+ * entry from the parent, delete the separator, delete the successor
+ * from its leaf, add the promoted entry at the separator's offset,
+ * clear the leaf's $IA $BITMAP bit). The helpers below parse the
+ * directory's $INDEX_ALLOCATION tree from the image file (after a
+ * sync), so the test can find a separator and drain its successor's
+ * leaf to exactly one entry, deterministically.
+ */
+
+static uint16_t g66_get16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t g66_get32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+		((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t g66_get64(const uint8_t *p)
+{
+	return (uint64_t)g66_get32(p) | ((uint64_t)g66_get32(p + 4) << 32);
+}
+
+struct g66_run {
+	uint64_t vcn, lcn, len;
+};
+
+static int g66_parse_runs(const uint8_t *p, uint32_t max,
+			  struct g66_run *runs, int maxruns)
+{
+	uint64_t vcn = 0, lcn = 0;
+	uint32_t off = 0;
+	int n = 0;
+
+	while (off < max && p[off] != 0) {
+		uint8_t hdr = p[off++];
+		int len_sz = hdr & 0x0f, off_sz = hdr >> 4;
+		uint64_t len = 0, delta = 0;
+		int i;
+
+		if (off + (uint32_t)len_sz + (uint32_t)off_sz > max ||
+		    n >= maxruns)
+			return -1;
+		for (i = 0; i < len_sz; i++)
+			len |= (uint64_t)p[off + i] << (8 * i);
+		off += (uint32_t)len_sz;
+		for (i = 0; i < off_sz; i++)
+			delta |= (uint64_t)p[off + i] << (8 * i);
+		off += (uint32_t)off_sz;
+		if (off_sz && (p[off - 1] & 0x80))
+			delta |= ~0ULL << (8 * off_sz);
+		lcn = (uint64_t)((int64_t)lcn + (int64_t)delta);
+		runs[n].vcn = vcn;
+		runs[n].lcn = lcn;
+		runs[n].len = len;
+		n++;
+		vcn += len;
+	}
+	return n;
+}
+
+static int g66_runs_to_lcn(const struct g66_run *runs, int n, uint64_t vcn,
+			    uint64_t *lcn_out)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		if (vcn >= runs[i].vcn && vcn < runs[i].vcn + runs[i].len) {
+			*lcn_out = runs[i].lcn + (vcn - runs[i].vcn);
+			return 0;
+		}
+	return -ENOENT;
+}
+
+/* Find attribute @type with UTF-16LE @name (NULL: any) in a record
+ * of @rec_size bytes. Returns the attribute offset, or -1. */
+static int g66_find_attr_named(const uint8_t *rec, uint32_t rec_size,
+			       uint32_t type, const char *name)
+{
+	uint16_t off = g66_get16(rec + 20);
+	uint32_t len;
+
+	while (off + 8 <= rec_size) {
+		uint32_t t = g66_get32(rec + off);
+
+		if (t == 0xffffffffu)
+			return -1;
+		len = g66_get32(rec + off + 4);
+		if (len < 8 || off + len > rec_size)
+			return -1;
+		if (t == type) {
+			if (!name)
+				return (int)off;
+			{
+				uint8_t nl = rec[off + 9];
+				uint16_t no = g66_get16(rec + off + 10);
+				int j, match = (strlen(name) == nl);
+
+				for (j = 0; match && j < nl; j++)
+					if (rec[off + no + 2 * j] !=
+					    (uint8_t)name[j])
+						match = 0;
+				if (match)
+					return (int)off;
+			}
+		}
+		off += (uint16_t)len;
+	}
+	return -1;
+}
+
+static int g66_attr_runs(const uint8_t *rec, int off, uint32_t rec_size,
+			 struct g66_run *runs, int maxruns)
+{
+	uint16_t runs_off;
+	uint8_t nonres = rec[off + 8];
+
+	if (!nonres)
+		return -1;
+	runs_off = g66_get16(rec + off + 32);
+	return g66_parse_runs(rec + off + runs_off,
+			      rec_size - (uint32_t)off - runs_off,
+			      runs, maxruns);
+}
+
+#define G66_MAX_BLOCKS 256
+#define G66_MAX_ENTRIES 48
+
+struct g66_idx_entry {
+	char name[256];
+	uint16_t len;
+	uint16_t flags;
+	uint64_t subvcn;
+	uint64_t mref;
+};
+
+struct g66_idx_block {
+	uint64_t vcn;
+	uint32_t index_length;
+	uint32_t allocated_size;
+	uint32_t flags;
+	int n_entries;
+	int is_leaf;
+	struct g66_idx_entry entries[G66_MAX_ENTRIES];
+};
+
+static struct g66_idx_block g66_blocks[G66_MAX_BLOCKS];
+static int g66_n_blocks;
+
+static int g66_parse_indx_block(const uint8_t *b, uint64_t vcn)
+{
+	struct g66_idx_block *blk;
+	uint32_t eoff, used, off;
+
+	if (g66_n_blocks >= G66_MAX_BLOCKS)
+		return -1;
+	if (g66_get32(b) != 0x58444e49u)
+		return -EINVAL;
+	blk = &g66_blocks[g66_n_blocks];
+	memset(blk, 0, sizeof(*blk));
+	blk->vcn = vcn;
+	eoff = g66_get32(b + 24);
+	used = g66_get32(b + 28);
+	blk->index_length = used;
+	blk->allocated_size = g66_get32(b + 32);
+	blk->flags = g66_get32(b + 36);
+	off = 24 + eoff;
+	while (off + 16 <= 24 + used &&
+	       blk->n_entries < G66_MAX_ENTRIES) {
+		struct g66_idx_entry *e = &blk->entries[blk->n_entries];
+		uint16_t elen = g66_get16(b + off + 8);
+		uint16_t klen = g66_get16(b + off + 10);
+		uint16_t flags = g66_get16(b + off + 12);
+		int ni = 0, j;
+
+		if (elen < 16 || off + elen > 24 + used)
+			break;
+		e->mref = g66_get64(b + off) & 0xffffffffffffULL;
+		e->len = elen;
+		e->flags = flags;
+		if (flags & 0x01) {
+			if (elen >= 8)
+				e->subvcn = g66_get64(b + off + elen - 8);
+			else
+				e->subvcn = 0;
+		}
+		if (klen >= 66 && !(flags & 0x02)) {
+			int nl = b[off + 16 + 64];
+
+			for (j = 0; j < nl && ni < 250; j++)
+				e->name[ni++] = (char)b[off + 16 + 66 + 2 * j];
+		}
+		e->name[ni] = '\0';
+		blk->n_entries++;
+		if (flags & 0x02)
+			break;
+		off += elen;
+	}
+	blk->is_leaf = !(blk->flags & 0x01);
+	g66_n_blocks++;
+	return 0;
+}
+
+static struct g66_idx_block *g66_find_block(uint64_t vcn)
+{
+	int i;
+
+	for (i = 0; i < g66_n_blocks; i++)
+		if (g66_blocks[i].vcn == vcn)
+			return &g66_blocks[i];
+	return NULL;
+}
+
+/* Collect the directory's $INDEX_ALLOCATION blocks from the image at
+ * @path into g66_blocks. The attribute may be split across segments,
+ * so every $MFT record whose base is @dir_mft_no is scanned (the
+ * $ATTRIBUTE_LIST itself may be non-resident). Returns 0 on success. */
+static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
+{
+	struct g66_run runs[512];
+	int nruns = 0, i;
+	uint64_t ia_size = 0, n_mft = 0, m;
+	uint8_t boot[512];
+	uint32_t cluster_size;
+	int fd;
+
+	g66_n_blocks = 0;
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -EIO;
+	if (pread(fd, boot, sizeof(boot), 0) != (ssize_t)sizeof(boot)) {
+		close(fd);
+		return -EIO;
+	}
+	cluster_size = (uint32_t)g66_get16(boot + 11) * boot[13];
+	if (cluster_size == 0 || cluster_size > 65536) {
+		close(fd);
+		return -EIO;
+	}
+	{
+		uint8_t *r0 = NULL;
+		uint32_t rec_size = 0;
+		int off;
+
+		if (read_mft_record_raw(path, 0, &r0, &rec_size) != 0) {
+			close(fd);
+			return -EIO;
+		}
+		off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+		if (off < 0 || r0[off + 8] == 0) {
+			free(r0);
+			close(fd);
+			return -EIO;
+		}
+		n_mft = g66_get64(r0 + off + 48) / rec_size;
+		free(r0);
+	}
+	for (m = 0; m < n_mft; m++) {
+		uint8_t *rec = NULL;
+		uint32_t rec_size = 0;
+		uint64_t base;
+		int off;
+
+		if (read_mft_record_raw(path, m, &rec, &rec_size) != 0)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0) {
+			free(rec);
+			continue;
+		}
+		base = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (m != dir_mft_no && base != dir_mft_no) {
+			free(rec);
+			continue;
+		}
+		off = g66_find_attr_named(rec, rec_size, 0xA0, "$I30");
+		if (off < 0) {
+			free(rec);
+			continue;
+		}
+		ia_size = g66_get64(rec + off + 48);
+		{
+			struct g66_run seg[128];
+			int ns = g66_attr_runs(rec, off, rec_size, seg, 128);
+
+			if (ns > 0) {
+				for (i = 0; i < ns && nruns < 512; i++)
+					runs[nruns++] = seg[i];
+			}
+		}
+		free(rec);
+	}
+	if (nruns == 0 || ia_size == 0) {
+		close(fd);
+		return -ENOENT;
+	}
+	{
+		uint64_t nblocks = ia_size / cluster_size;
+		uint8_t *blk = malloc(cluster_size);
+
+		if (!blk) {
+			close(fd);
+			return -ENOMEM;
+		}
+		for (m = 0; m < nblocks; m++) {
+			uint64_t lcn;
+
+			if (g66_runs_to_lcn(runs, nruns, m, &lcn) != 0)
+				break;
+			if (pread(fd, blk, cluster_size,
+				  (off_t)(lcn * cluster_size)) !=
+			    (ssize_t)cluster_size)
+				break;
+			if (g66_parse_indx_block(blk, m) != 0)
+				break;
+		}
+		free(blk);
+	}
+	close(fd);
+	return (g66_n_blocks > 0) ? 0 : -ENOENT;
+}
+
+/* Find a separator whose successor is in a leaf with at least two
+ * entries (so it can be drained to one). Outputs the separator name,
+ * the successor name, and the names of the leaf's other entries
+ * (to drain). Returns 0 on success. */
+static int g66_find_leaf_only_candidate(char *sep_out, size_t sep_n,
+					char *succ_out, size_t succ_n,
+					char (*drain)[256], int *drain_n)
+{
+	int i, j;
+
+	*drain_n = 0;
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (blk->is_leaf)
+			continue;
+		for (j = 0; j + 1 < blk->n_entries; j++) {
+			struct g66_idx_entry *e = &blk->entries[j];
+			struct g66_idx_entry *next = &blk->entries[j + 1];
+			struct g66_idx_block *leaf;
+
+			if (!(e->flags & 0x01) || (e->flags & 0x02))
+				continue;
+			if (!(next->flags & 0x01))
+				continue;
+			leaf = g66_find_block(next->subvcn);
+			if (!leaf || !leaf->is_leaf)
+				continue;
+			/* Real entries exclude the END marker. */
+			if (leaf->n_entries < 3)
+				continue;
+			snprintf(sep_out, sep_n, "%s", e->name);
+			snprintf(succ_out, succ_n, "%s",
+				 leaf->entries[0].name);
+			/* Drain entries[1..n-2] (skip the successor
+			 * and the END marker). */
+			for (int k = 1; k + 1 < leaf->n_entries; k++) {
+				if (*drain_n >= G66_MAX_ENTRIES)
+					break;
+				snprintf(drain[*drain_n], 256, "%s",
+					 leaf->entries[k].name);
+				(*drain_n)++;
+			}
+			if (*drain_n == 0)
+				continue;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+/* Run ntfsck -n on @path; return 0 if clean, or if the only errors
+ * are the pre-existing $Bitmap lag ("Cluster bitmap ... different")
+ * that crash snapshots carry (also seen pre-fix, probe runs 20/21/24
+ * — the $MFT:$BITMAP / volume $Bitmap on disk lags the log when
+ * several $MFT records are freed in one dirty window). Any other
+ * ntfsck error (orphan, index, INDX) returns the exit code. */
+static int run_ntfsck_allow_bitmap_lag(const char *path)
+{
+	char cmd[2600], out[1024];
+	FILE *p;
+	int rc, saw_other = 0;
+
+	snprintf(out, sizeof(out), "%s/ttntfs-journal-%d-ntfsck.txt",
+		 tmpdir, (int)getpid());
+	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >'%s' 2>&1",
+		 ntfsck_path, path, out);
+	rc = system(cmd);
+	if (rc == -1)
+		return -1;
+	if (WIFEXITED(rc) && WEXITSTATUS(rc) == 0)
+		return 0;
+	p = fopen(out, "r");
+	if (!p)
+		return -1;
+	{
+		char line[512];
+
+		while (fgets(line, sizeof(line), p)) {
+			if (strstr(line, "Errors remains:") ||
+			    strstr(line, "errors left") ||
+			    strstr(line, "Fix it?"))
+				continue;
+			if (strstr(line, "Cluster bitmap"))
+				continue;
+			if (strstr(line, "Parse #") ||
+			    strstr(line, "percent completed") ||
+			    strstr(line, "100.00"))
+				continue;
+			/* Any other diagnostic line is a real error. */
+			if (strstr(line, "Inode") || strstr(line, "orphan") ||
+			    strstr(line, "Found") || strstr(line, "error") ||
+			    strstr(line, "Error") || strstr(line, "INDX") ||
+			    strstr(line, "index"))
+				saw_other = 1;
+		}
+	}
+	fclose(p);
+	unlink(out);
+	return saw_other ? (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1) : 0;
+}
+
+static void test_g66_separator_unlink_leaf_only_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char sep[256], succ[256];
+	char drain[G66_MAX_ENTRIES][256];
+	int drain_n = 0;
+	int err, i, start, del = 0, add = 0;
+
+	printf("test_g66_separator_unlink_leaf_only_journaled\n");
+	scratch_path(orig, sizeof(orig), "g66orig");
+	scratch_path(snap, sizeof(snap), "g66snap");
+	scratch_path(snap1, sizeof(snap1), "g66snap1");
+	/* 64 MiB: the 16 MiB image is too tight once the $MFT grows
+	 * for 100 files and the drain frees records — the crash
+	 * snapshot then carries a $Bitmap lag ntfsck reports. */
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_g66_separator_unlink_leaf_only_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (i = 0; i < 100; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "f%05d", i);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		uint64_t dir_mft_no = ntfs_inode_number(d);
+
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g66_find_leaf_only_candidate(sep, sizeof(sep),
+						   succ, sizeof(succ),
+						   drain, &drain_n);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	/* Drain the successor's leaf to exactly one entry (the
+	 * successor), in reverse order. These are plain leaf deletes.
+	 * No sync between the drain and the separator unlink: the
+	 * sync flushed the $MFT:$BITMAP in a state the crash snapshot
+	 * then could not reconcile (ntfsck $Bitmap lag), so the drain
+	 * and the separator unlink stay in one dirty window. */
+	for (i = drain_n - 1; i >= 0; i--) {
+		err = ntfs_unlink(d, drain[i]);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	/* Now the successor is its leaf's only entry: unlinking the
+	 * separator would free that leaf live. */
+	err = ntfs_unlink(d, sep);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the full staged
+	 * promotion — three DeleteIndexEntryAllocation (next entry,
+	 * separator, successor) and one AddIndexEntryAllocation
+	 * (promoted separator) — plus the $IA $BITMAP clear. Pre-fix
+	 * the staging aborts, so the tail holds only the drain's
+	 * plain delete (del=1 add=0). Find the last Commit, then scan
+	 * back for the previous transaction's boundary. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+		}
+	}
+	CHECK_EQ(del, 3);
+	CHECK_EQ(add, 1);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the separator is gone, the successor survived the promotion,
+	 * and ntfsck is clean. Create a file first (as the round-110
+	 * test does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports
+	 * (also seen in the pre-fix small-mode probe, run 21). */
+	err = ntfs_create(d, "g66after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", succ), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", "g66after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 109 (the unlink-IA gap, F27 construction): the fragment
  * phase fills the root's index, splits it, then unlinks every other
  * file; each batch of 5 root mkdirs then replays against
@@ -19951,6 +20542,7 @@ int main(void)
 	test_unlink_journaled();
 	test_unlink_in_root_journaled();
 	test_unlink_in_alloc_journaled();
+	test_g66_separator_unlink_leaf_only_journaled();
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();

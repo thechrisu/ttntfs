@@ -7838,6 +7838,83 @@ static int find_index_entry_by_key(const struct mft_record *dir_mrec,
 }
 
 /*
+ * stage_ia_bitmap_clear_leaf - stage freeing one $INDEX_ALLOCATION
+ * leaf (round 125, G66 leaf-only shape). When a separator unlink
+ * promotes the successor that is its leaf's only entry, the live
+ * removal frees the leaf (ntfs_index_rm_leaf) and clears its bit in
+ * the directory's $IA $BITMAP. Stage that clear as a whole-value
+ * UpdateResidentValue on the bitmap (resident case, the common one):
+ * redo = live bitmap with the leaf's bit cleared, undo = live
+ * bitmap as it stands (bit still set). The live value is the
+ * cumulative state (it carries every prior committed bit), so the
+ * full-value replace is safe. A non-resident bitmap, an out-of-range
+ * bit, or an already-clear bit aborts the staging (-ENOSPC/-ENOENT)
+ * and the unlink proceeds unjournaled, as before — the bitmap is
+ * left untouched then, not half-staged.
+ */
+static int stage_ia_bitmap_clear_leaf(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *dir_ni,
+				      const struct mft_record *dir_mrec,
+				      u64 leaf_vcn)
+{
+	const struct attr_record *a_bmp;
+	u16 bmp_off = 0;
+	u64 bmp_mft_no = 0;
+	struct ntfs_attr_search_ctx *bmp_ctx = NULL;
+	const u8 *bmp_val;
+	u32 bmp_len;
+	u16 bmp_voff;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	u8 *new_bmp = NULL, *old_bmp = NULL;
+	int err;
+
+	err = resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp,
+				   &bmp_off, &bmp_mft_no, &bmp_ctx);
+	if (err) {
+		/* Non-resident bitmap (very large directory): not
+		 * stageable in this round. */
+		if (bmp_ctx)
+			ntfs_attr_put_search_ctx(bmp_ctx);
+		return -ENOSPC;
+	}
+	bmp_voff = le16_to_cpu(a_bmp->data.resident.value_offset);
+	bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
+	bmp_val = (const u8 *)a_bmp + bmp_voff;
+	if (bmp_len > 0xffff || leaf_vcn / 8 >= bmp_len ||
+	    !(bmp_val[leaf_vcn / 8] & (u8)(1 << (leaf_vcn % 8)))) {
+		err = -ENOENT;
+		goto out;
+	}
+	new_bmp = kmalloc(bmp_len, GFP_NOFS);
+	old_bmp = kmalloc(bmp_len, GFP_NOFS);
+	if (!new_bmp || !old_bmp) {
+		err = -ENOMEM;
+		goto out;
+	}
+	/* Redo: live bitmap with this leaf's bit cleared.
+	 * Undo: live bitmap as it stands (bit still set). */
+	memcpy(new_bmp, bmp_val, bmp_len);
+	new_bmp[leaf_vcn / 8] &= (u8)~(1 << (leaf_vcn % 8));
+	memcpy(old_bmp, bmp_val, bmp_len);
+	err = mft_coords(u->vol, bmp_mft_no, &vcn, &cluster_off,
+			 &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_update_resident(
+			u->t, u->vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			bmp_off, bmp_voff,
+			new_bmp, (u16)bmp_len,
+			old_bmp, (u16)bmp_len);
+out:
+	kfree(new_bmp);
+	kfree(old_bmp);
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	return err;
+}
+
+/*
  * Stage the delete of an index entry that lives in an $INDEX_ALLOCATION
  * block (round 109, the unlink-IA gap): the mirror of
  * stage_index_entry_allocation's allocation path, for deletes. The
@@ -7867,6 +7944,14 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	u64 leaf_target_vcn = 0, leaf_page_lcn = 0;
 	u16 leaf_cluster_off = 0, leaf_off = 0;
 	struct index_entry *leaf_entry = NULL, *promoted = NULL;
+	/* Round 125 (G66): the leaf-free shape. When the successor is
+	 * its leaf's only entry, the live removal frees the leaf — the
+	 * next entry in the parent pointed at it, so staging also
+	 * deletes that entry (a copy, for the delete's undo payload)
+	 * and clears the leaf's $IA $BITMAP bit. */
+	bool leaf_freed = false;
+	struct index_entry *next_entry_copy = NULL;
+	u16 next_entry_off = 0, next_entry_len = 0;
 	int err;
 
 	/* Collation pre-check (same as stage_index_entry_allocation):
@@ -7920,11 +8005,51 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	 * unjournaled. */
 	if (icx->entry->flags & INDEX_ENTRY_NODE) {
 		err = ntfs_index_separator_successor(icx, &leaf_vcn, &leaf_off,
-						     &leaf_entry, &promoted);
+						     &leaf_entry, &promoted,
+						     &leaf_freed);
 		if (err) {
 			ntfs_index_ctx_put(icx);
 			kfree(copy);
 			return err;
+		}
+		if (leaf_freed) {
+			/* The entry after the separator in the parent
+			 * pointed at the leaf being freed; delete it
+			 * (at the higher offset) first, so the separator
+			 * and promoted offsets below stay valid. Copy
+			 * it now — the context (and its block buffer)
+			 * is released below, before staging. The next
+			 * entry is the separator plus its length
+			 * (ntfs_ie_get_next is static to index.c). */
+			struct index_entry *next;
+			u32 next_off32;
+			next = (struct index_entry *)((const u8 *)icx->entry + len);
+			next_off32 = (u32)((const u8 *)next -
+					(const u8 *)icx->ib);
+			if (next_off32 >= le32_to_cpu(icx->ib->index.index_length) ||
+			    (next->flags & INDEX_ENTRY_END)) {
+				/* The separator was the parent's last
+				 * entry: no next entry to remove (the
+				 * parent's END marker replaces it on the
+				 * live side). */
+				next_entry_len = 0;
+			} else {
+				next_entry_len =
+					le16_to_cpu(next->length);
+				next_entry_off = (u16)((const u8 *)next -
+						(const u8 *)icx->ib);
+				next_entry_copy = kmalloc(next_entry_len,
+							  GFP_NOFS);
+				if (!next_entry_copy) {
+					ntfs_index_ctx_put(icx);
+					kfree(copy);
+					kfree(leaf_entry);
+					kfree(promoted);
+					return -ENOMEM;
+				}
+				memcpy(next_entry_copy, next,
+				       next_entry_len);
+			}
 		}
 		/* The leaf block's disk location, via the same runs. */
 		err = attr_coords(u->vol, icx->ia_ni,
@@ -7946,6 +8071,7 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	if (err) {
 		ntfs_index_ctx_put(icx);
 		kfree(copy);
+		kfree(next_entry_copy);
 		kfree(leaf_entry);
 		kfree(promoted);
 		return err;
@@ -7960,6 +8086,7 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	ntfs_index_ctx_put(icx);
 	if (err) {
 		kfree(copy);
+		kfree(next_entry_copy);
 		kfree(leaf_entry);
 		kfree(promoted);
 		return err;
@@ -7968,15 +8095,33 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 						  attr_id, block_size);
 	if (err) {
 		kfree(copy);
+		kfree(next_entry_copy);
 		kfree(leaf_entry);
 		kfree(promoted);
 		return err;
+	}
+	if (leaf_freed && next_entry_copy) {
+		/* Delete the next entry (the one that pointed at the
+		 * freed leaf) first — it sits at a higher offset than
+		 * the separator, so this does not shift any staged
+		 * offset below. */
+		err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
+							   vcn, cluster_off,
+							   page_lcn,
+							   0, next_entry_off,
+							   next_entry_copy,
+							   next_entry_len);
+		kfree(next_entry_copy);
+		next_entry_copy = NULL;
+		if (err)
+			goto out_promotion;
 	}
 	err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
 						   vcn, cluster_off, page_lcn,
 						   0, entry_off,
 						   copy, len);
 	kfree(copy);
+	copy = NULL;
 	if (err)
 		goto out_promotion;
 	if (promoted) {
@@ -8002,10 +8147,20 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn,
 				       block_size);
 	}
+	if (leaf_freed) {
+		/* The leaf is now empty in the replayed state — free
+		 * it, matching the live removal, by clearing its bit
+		 * in the directory's $IA $BITMAP. */
+		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
+						 (u64)leaf_vcn);
+		if (err)
+			goto out_promotion;
+	}
 	if (!err)
 		record_unlink_stamp_ib(u, dir_ni->mft_no, block_vcn,
 				       block_size);
 out_promotion:
+	kfree(next_entry_copy);
 	kfree(leaf_entry);
 	kfree(promoted);
 	return err;

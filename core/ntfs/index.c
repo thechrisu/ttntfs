@@ -2039,25 +2039,29 @@ out:
  * Returns -ENOENT when the entry is not a separator in an
  * $INDEX_ALLOCATION block, -EIO when the descent finds an empty
  * block (as the live removal does), -ENOMEM on allocation failure,
- * and -ENOSPC when the live removal would restructure the tree
- * beyond what entry records can describe: the promoted entry would
- * split the parent (the live -EAGAIN path, whose retry would move
- * the staged offsets), or the successor is its leaf's only entry
- * (the live removal frees the leaf via ntfs_index_rm_leaf). Both
- * abort staging; the unlink proceeds unjournaled, as for any other
- * unstageable shape. The caller owns @leaf_entry and @promoted on
- * success and must kfree them; they are NULL on error.
+ * and -ENOSPC when the promoted entry would split the parent (the
+ * live -EAGAIN path, whose retry would move the staged offsets) —
+ * that still aborts staging and the unlink proceeds unjournaled.
+ * When the successor is its leaf's only entry the live removal
+ * frees the leaf via ntfs_index_rm_leaf; that IS stageable, so it
+ * is reported via @leaf_freed (the caller also deletes the next
+ * entry from the parent and clears the leaf's $IA $BITMAP bit)
+ * instead of aborting. The caller owns @leaf_entry and @promoted
+ * on success and must kfree them; they are NULL on error.
  */
 int ntfs_index_separator_successor(struct ntfs_index_context *icx,
 				   s64 *leaf_vcn, u16 *leaf_off,
 				   struct index_entry **leaf_entry,
-				   struct index_entry **promoted)
+				   struct index_entry **promoted,
+				   bool *leaf_freed)
 {
 	struct index_block *ib = NULL;
 	struct index_entry *ie_succ, *ie;
 	s64 vcn;
 	int ret;
 
+	if (leaf_freed)
+		*leaf_freed = false;
 	if (!icx || !icx->ib || !icx->entry ||
 	    !(icx->entry->flags & INDEX_ENTRY_NODE) || icx->is_in_root)
 		return -ENOENT;
@@ -2085,9 +2089,15 @@ descend:
 		goto out;
 	}
 	if (ntfs_ih_one_entry(&ib->index)) {
-		/* The live removal frees this leaf; unstageable. */
-		ret = -ENOSPC;
-		goto out;
+		/* Round 125 (G66): the successor is the leaf's only
+		 * entry — the live removal frees this leaf via
+		 * ntfs_index_rm_leaf, but that is stageable: the
+		 * caller also deletes the next entry from the parent
+		 * (it pointed at this leaf) and clears the leaf's bit
+		 * in the $IA $BITMAP. Report it and continue, instead
+		 * of aborting the whole unlink as unjournaled. */
+		if (leaf_freed)
+			*leaf_freed = true;
 	}
 
 	/* The promoted separator: the successor plus a VCN slot
