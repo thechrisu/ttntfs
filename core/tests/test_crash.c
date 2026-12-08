@@ -7407,6 +7407,15 @@ static struct ea_aftermath ea_remount(const char *path, enum ea_op op,
 		}
 		if (d)
 			ntfs_inode_put(d);
+		/* G69 follow-up: f was never iput here, so every non-root
+		 * ea_remount leaked its j.txt inode across the unmount.
+		 * The leaked inode's mapping stayed registered with i_sb
+		 * pointing at the sb sb_free then freed — the stale
+		 * mappings the G69 close-time invalidate tripped over
+		 * under ASan. When f is the root it is iput below; do not
+		 * put it twice. */
+		if (f && f != root)
+			ntfs_inode_put(f);
 		ntfs_inode_put(root);
 	}
 	ntfs_unmount(vol);

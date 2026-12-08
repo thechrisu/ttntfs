@@ -928,11 +928,58 @@ struct super_block *sb_alloc(void)
 void sb_free(struct super_block *sb)
 {
 	struct inode *inode;
+	struct inode **left = NULL;
+	size_t nleft = 0, cap = 0, i;
 
 	if (!sb)
 		return;
 	if (!list_empty(&sb->s_inodes))
 		evict_inodes(sb);
+	/* G69 follow-up: destroy the mappings of the inodes still
+	 * referenced, before freeing the sb. A registered mapping whose
+	 * host inode's i_sb points at a freed super_block is a trap for
+	 * every reader of i_sb->s_bdev: the G69 close-time invalidate
+	 * read it and died under ASan (heap-use-after-free at
+	 * pagecache.c:1326) when an earlier unmount had leaked an inode
+	 * across it (ea_remount never iput its file inode). Destroying
+	 * the mapping here, with discard so nothing writes through the
+	 * dead volume, makes "no registered mapping references a freed
+	 * sb" hold from now on. The inode itself still leaks — the
+	 * warning below still reports it — but its mapping is gone, so
+	 * no later walk can dereference the freed sb through it.
+	 *
+	 * The destroy must not run under sb_lock (a spinlock): it takes
+	 * the pagecache registry mutex and waits on in-flight writeback.
+	 * Collect the pointers first, drop the lock, then destroy. The
+	 * leftovers are referenced (evict_inodes took everything
+	 * unreferenced), so pin each with __iget while collecting; the
+	 * pin is dropped with a raw atomic_dec, not iput(): an iput to
+	 * zero would evict the inode and could write it back through
+	 * ni->vol, which put_super has already freed. Only this thread
+	 * drops inode references, so nothing can free a pinned inode
+	 * meanwhile. Dying inodes are skipped: they are already being
+	 * evicted, and reviving one with __iget would be wrong. */
+	sb_lock(sb);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		if (inode_dying(inode) || atomic_read(&inode->i_count) == 0)
+			continue;
+		if (nleft == cap) {
+			size_t ncap = cap ? cap * 2 : 8;
+			struct inode **nl = realloc(left, ncap * sizeof(*nl));
+			if (!nl)
+				break;
+			left = nl;
+			cap = ncap;
+		}
+		__iget(inode);
+		left[nleft++] = inode;
+	}
+	sb_unlock(sb);
+	for (i = 0; i < nleft; i++) {
+		address_space_destroy(&left[i]->i_data, true);
+		atomic_dec(&left[i]->i_count);
+	}
+	free(left);
 	/* The filesystem has let go of everything by now: what is left leaked. */
 	sb_lock(sb);
 	list_for_each_entry(inode, &sb->s_inodes, i_sb_list)
