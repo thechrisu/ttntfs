@@ -10468,8 +10468,11 @@ static void test_xattr_mft_extension_journaled(void)
  * the list's cluster), one $SI update, one $FILE_NAME update.
  * The live EA state is pinned via record bytes and post-replay
  * survival via a fresh mount (ea_after_mount), not a same-mount
- * ea_get: the live ea_get fails -EIO after the pair moves — the
- * cached $EA attribute inode is stale (filed for triage).
+ * ea_get: before round 128 (sweep G70) the live ea_get failed
+ * -EIO after the pair moves — the cached $EA attribute inode was
+ * stale. That shape is now covered by
+ * test_g70_ea_teardown_recreate_live, which pins the live
+ * read-back; this test keeps the fresh-mount pin.
  */
 static void test_ea_mft_extension_journaled(void)
 {
@@ -10574,8 +10577,8 @@ static void test_ea_mft_extension_journaled(void)
 	vol = NULL;
 
 	/* The synced image carries the extension on disk: user.e0
-	 * reads back via a fresh mount (the live ea_get is
-	 * unreliable here — the stale attr-inode finding). */
+	 * reads back via a fresh mount (the live read-back is pinned
+	 * separately by test_g70_ea_teardown_recreate_live). */
 	CHECK_EQ(ea_after_mount(live, "sub", "f.txt", "user.e0",
 				buf, sizeof(buf), &len), 0);
 	CHECK_EQ(len, 16u);
@@ -10647,6 +10650,151 @@ static void test_ea_mft_extension_journaled(void)
 	unlink(live);
 	unlink(snap);
 	unlink(snap1);
+	return;
+
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	unlink(live);
+}
+
+/* ---- 15a4. G70: $EA teardown + recreate, live ea_get (round 128) ---- */
+
+/*
+ * Round 128 (sweep G70): after the $EA pair is torn down and
+ * re-created, a same-mount ea_get must read the new $EA. Before
+ * the fix it failed -EIO: the strip's truncates left the cached
+ * $EA attribute inode at data_size=20, i_size=60 (the $LX values
+ * are 8 bytes each — 3 entries x 20 packed = 60 — and
+ * ntfs_resident_attr_resize updates data_size but not i_size),
+ * ntfs_attr_remove never evicted that inode, and the pair CREATE
+ * wrote a 32-byte $EA into the extent record without refreshing
+ * it, so ntfs_get_ea's qlen (32) > data_size (20) check fired. A
+ * fresh mount read the EA fine — the on-disk data was correct;
+ * only the cached inode was stale. The fix unhashes the attribute
+ * inode in ntfs_attr_rm on success, so the next iget re-reads the
+ * live record (the same pattern removexattr already uses).
+ *
+ * The fixture is the round-115 one: strip the WSL $LX* entries,
+ * pre-grow $MFT past the extent record, fill the base record with
+ * 11 named ADS xattrs, then the $EA pair CREATE forces the
+ * extension to record 33. The test pins the live read-back (no
+ * sync, no remount): ea_get user.e0 returns 16 and the 16 'A'
+ * bytes. Without the fix it returns -EIO.
+ */
+static void test_g70_ea_teardown_recreate_live(void)
+{
+	char live[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	char buf[64];
+	size_t alen = 0;
+	int err, i;
+	static const char aval[16] = "AAAAAAAAAAAAAAAA";
+
+	printf("test_g70_ea_teardown_recreate_live\n");
+	scratch_path(live, sizeof(live), "g70live");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g70_ea_teardown_recreate_live: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "grow.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(g);
+	g = NULL;
+	err = ntfs_unlink(d, "grow.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	for (i = 0; i < 11; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (err)
+		goto out;
+	/* The pair create forces the extension (round-115 fixture). */
+	err = ea_set(f, "user.e0", aval, sizeof(aval));
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	/* Live read-back, same mount, no sync, no remount: the $EA
+	 * pair was torn down and re-created in this mount, and the
+	 * new $EA must read back through the live inode cache.
+	 * Without the fix this returns -EIO (stale cached $EA
+	 * attribute inode: data_size=20 < qlen=32). */
+	memset(buf, 0, sizeof(buf));
+	err = ea_get(f, "user.e0", buf, sizeof(buf));
+	CHECK_EQ(err, 16);
+	CHECK_EQ(memcmp(buf, aval, 16), 0);
+	/* The ADS xattrs still read back live too. */
+	memset(buf, 0, sizeof(buf));
+	err = ntfs_getxattr(f, "user.a0", buf, sizeof(buf), &alen);
+	CHECK_EQ(err, 0);
+	CHECK_EQ(alen, 16u);
+
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	vol = NULL;
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	unlink(live);
 	return;
 
 out:
@@ -21256,6 +21404,7 @@ int main(void)
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
 	test_ea_mft_extension_journaled();
+	test_g70_ea_teardown_recreate_live();
 	test_xattr_mft_second_extension_journaled();
 	test_ea_mft_second_extension_journaled();
 	test_xattr_mft_second_extension_list_pairs_journaled();

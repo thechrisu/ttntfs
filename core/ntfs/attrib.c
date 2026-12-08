@@ -5520,6 +5520,31 @@ int ntfs_attr_rm(struct ntfs_inode *ni)
 		ret = err;
 	}
 
+	/*
+	 * Round 128 (sweep G70): the attribute is gone, so the cached
+	 * attribute inode must not be found again. Without this, the
+	 * inode lingers in the cache with its old sizes (iput keeps a
+	 * hashed inode with a non-zero link count), and a later
+	 * ntfs_attr_iget returns it without re-reading the record — so
+	 * a re-created attribute of the same (type, name) is read
+	 * through the dead inode's data_size. Measured on the $EA
+	 * teardown+recreate shape: after the strip the $EA inode kept
+	 * data_size=20, i_size=60; the pair CREATE wrote a 32-byte $EA
+	 * into the extent record, and the next ea_get failed -EIO
+	 * because ntfs_get_ea's qlen (32) > data_size (20) check fired,
+	 * while a fresh mount read the EA fine. Unhashing here evicts
+	 * the inode on the caller's iput (generic_drop_inode drops
+	 * unhashed inodes), so the next iget re-reads the live record.
+	 * This is the same pattern removexattr already uses after
+	 * ntfs_attr_rm (api.c); __remove_hash_locked is idempotent, so
+	 * that call is now redundant but harmless. Only on success
+	 * (ret >= 0; ntfs_attr_rm returns the freed-cluster count for
+	 * non-resident attributes) and only for genuine attribute
+	 * inodes — never unhash a base inode.
+	 */
+	if (ret >= 0 && NInoAttr(ni))
+		remove_inode_hash(VFS_I(ni));
+
 	return ret;
 }
 
