@@ -2571,8 +2571,9 @@ static int ea_get(ntfs_inode_t *f, const char *name, void *buf, size_t size)
  * no $EA pair — the state Windows leaves for files without EAs,
  * and the only way to build one in a test, since the handler
  * rejects $LX* names for unprivileged callers. It breaks out
- * once the pair is gone, so it never creates a zero-length entry
- * (the removal-on-a-pair-less-file shape, filed for triage).
+ * once the pair is gone (a cheap guard; since round 129/G71 a
+ * removal on a pair-less file fails -ENODATA in ntfs_set_ea
+ * itself instead of creating a zero-length entry).
  * ntfs_ea_pair_exists_vfs reports the pair's presence (bit 1 =
  * $EA, bit 2 = $EA_INFORMATION). */
 int ntfs_ea_strip_wsl_vfs(struct inode *vi);
@@ -10800,6 +10801,158 @@ static void test_g70_ea_teardown_recreate_live(void)
 out:
 	if (g)
 		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	unlink(live);
+}
+
+/* ---- 15c. G71: removal on a pair-less file (round 129) ---- */
+
+/*
+ * Round 129 (sweep G71): a removal (XATTR_REPLACE, NULL value) on
+ * a file with no $EA / $EA_INFORMATION pair CREATED a zero-length
+ * EA entry for the name instead of failing -ENODATA — ntfs_set_ea
+ * fell into create_ea_info -> alloc_new_ea when no pair exists,
+ * and the handler committed the bogus creation. (The strip hook
+ * in ea.c had to work around it by stopping once the pair was
+ * gone.) The test pins: on a stripped (pair-less) file,
+ * ea_remove returns -ENODATA, no pair is created, and ea_get
+ * still returns -ENODATA — live and after a clean remount. A
+ * genuine set still creates the pair afterwards, and removing
+ * the only entry tears it down again.
+ */
+static void test_g71_remove_pairless_ea_journaled(void)
+{
+	char live[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	char buf[64];
+	int err;
+
+	printf("test_g71_remove_pairless_ea_journaled\n");
+	scratch_path(live, sizeof(live), "g71live");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g71_remove_pairless_ea_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	/* Pair-less: the state Windows leaves for files without EAs. */
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	/* A removal of a name that was never set must fail
+	 * -ENODATA, not create a zero-length EA entry for it. */
+	err = ea_remove(f, "user.nonexistent");
+	CHECK_EQ(err, -ENODATA);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	memset(buf, 0, sizeof(buf));
+	err = ea_get(f, "user.nonexistent", buf, sizeof(buf));
+	CHECK_EQ(err, -ENODATA);
+	/* Same for a second name: the first removal must not have
+	 * left a pair behind for the second to ride. */
+	err = ea_remove(f, "user.other");
+	CHECK_EQ(err, -ENODATA);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	/* And a genuine set still creates the pair afterwards. */
+	err = ea_set(f, "user.real", "abc", 3);
+	CHECK_EQ(err, 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 3);
+	memset(buf, 0, sizeof(buf));
+	err = ea_get(f, "user.real", buf, sizeof(buf));
+	CHECK_EQ(err, 3);
+	CHECK_EQ(memcmp(buf, "abc", 3), 0);
+	/* Removing the only entry tears the pair down again, and a
+	 * further removal on the now pair-less file fails -ENODATA. */
+	err = ea_remove(f, "user.real");
+	CHECK_EQ(err, 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	err = ea_remove(f, "user.real");
+	CHECK_EQ(err, -ENODATA);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	ntfs_unmount(vol);
+	vol = NULL;
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	/* After a clean remount the file is still pair-less: no
+	 * bogus zero-length entry survived to disk. */
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_lookup(root, "sub", &d);
+	if (err)
+		goto out;
+	err = ntfs_lookup(d, "f.txt", &f);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	memset(buf, 0, sizeof(buf));
+	err = ea_get(f, "user.nonexistent", buf, sizeof(buf));
+	CHECK_EQ(err, -ENODATA);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_unmount(vol);
+	vol = NULL;
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	unlink(live);
+	return;
+
+out:
 	if (f)
 		ntfs_inode_put(f);
 	if (d)
@@ -21405,6 +21558,7 @@ int main(void)
 	test_xattr_mft_extension_journaled();
 	test_ea_mft_extension_journaled();
 	test_g70_ea_teardown_recreate_live();
+	test_g71_remove_pairless_ea_journaled();
 	test_xattr_mft_second_extension_journaled();
 	test_ea_mft_second_extension_journaled();
 	test_xattr_mft_second_extension_list_pairs_journaled();

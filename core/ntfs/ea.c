@@ -278,6 +278,18 @@ create_ea_info:
 		if (!p_ea_info)
 			return -ENOMEM;
 
+		/* G71: a removal (XATTR_REPLACE, NULL value) on a file
+		 * with no $EA pair cannot remove anything — fail
+		 * -ENODATA instead of creating a zero-length EA entry
+		 * for the name (the old code fell through to
+		 * alloc_new_ea). This also covers $EA_INFORMATION
+		 * without $EA (the !ea_buf path above), which used to
+		 * fail -EEXIST from the duplicate add. */
+		if ((flags & XATTR_REPLACE) && !val_size) {
+			err = -ENODATA;
+			goto out;
+		}
+
 		ea_info_qsize = 0;
 		err = ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0,
 				(char *)p_ea_info, sizeof(struct ea_information));
@@ -593,11 +605,11 @@ int ntfs_ea_strip_wsl_vfs(struct inode *vi)
 	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		int r;
 
-		/* A removal on a pair-less file would CREATE the
-		 * entry (ntfs_set_ea falls into create_ea_info ->
-		 * alloc_new_ea when no pair exists, and adds a
-		 * zero-length entry for the name instead of failing
-		 * -ENODATA) — so stop once the pair is gone. */
+		/* G71 fixed ntfs_set_ea to fail -ENODATA on a removal
+		 * on a pair-less file (it used to fall into
+		 * create_ea_info -> alloc_new_ea and add a zero-length
+		 * entry for the name); the early-out below stays as a
+		 * cheap guard so the loop never makes the call. */
 		if (!ntfs_ea_pair_exists_vfs(vi))
 			break;
 		r = ntfs_set_ea(vi, names[i], strlen(names[i]), NULL, 0,
