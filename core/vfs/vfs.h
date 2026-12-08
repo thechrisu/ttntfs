@@ -140,6 +140,18 @@ extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 		unsigned int allocated_size, unsigned int value_length);
 
 /*
+ * Pre-force-write test hook (round 131, G73). When set, called in
+ * ntfs_setxattr() after the commit and before the op-end
+ * force-write, exactly when the op grew the extent count — i.e.
+ * at the $MFT-extension op. The G73 test installs a callback
+ * that snapshots the image file, capturing the crash window
+ * (log committed, base record unflushed) so the stale-record
+ * replay can be verified. NULL by default: no behaviour change
+ * when unset. Defined in api.c.
+ */
+extern void (*ntfs_test_pre_force_write_hook)(void);
+
+/*
  * Split-staging guard-abort counter (round 92, G49). Incremented
  * whenever stage_index_split refuses to describe a split
  * (-ENOENT); the G32 and F28 tests bracket it and assert no guard

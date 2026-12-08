@@ -12123,9 +12123,13 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
  * Stage the $MFT extension this xattr op allocated (round 107,
  * G42): the new extent record's Initialize (its bytes as they
  * stand at stage, moved attributes and new ADS included), the
- * $MFT:$BITMAP SetBits for its record number, the DeleteAttribute
- * records for the attributes the op moved out of the base record,
- * and the $ATTRIBUTE_LIST's CreateAttribute in the base record.
+ * $MFT:$BITMAP SetBits for its record number, the base record's
+ * whole-record replacement (Deallocate with the begin-time
+ * bytes as undo, Initialize with the live bytes as redo — the
+ * EA class's G40a pattern, round 115; round 131, G73: the
+ * Deletes shape it replaces could not stage a $FILE_NAME move,
+ * replay's DeleteAttribute handler drops link_count 1 -> 0),
+ * and the $ATTRIBUTE_LIST's value when it went non-resident.
  * (The volume-$Bitmap SetBits for clusters a moved attribute
  * gained by becoming non-resident live in
  * stage_xattr_converted_attr_clusters, called from the finish
@@ -12136,14 +12140,14 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
  * $MFT segments), so a grown $MFT aborts the transaction (D7) and
  * the op-end force-write makes the extension durable instead.
  *
- * Order inside the staging is load-bearing. The Deletes carry the
- * begin-time offsets, which are valid only against the pre-list
- * record, so they precede the list insertion; the list CreateAttribute
- * precedes the $SI/ADS/$FILE_NAME stages the finish runs next, whose
- * offsets were computed against the with-list record. The Initialize
- * comes first (the record must exist before anything references it)
- * and the SetBits last, the create class's order. Returns 0 (staged,
- * or no list created) or -errno (abort the transaction).
+ * Order inside the staging is load-bearing. The base
+ * Initialize establishes the with-list record, so it precedes
+ * the $SI/ADS/$FILE_NAME stages the finish runs next, whose
+ * offsets were computed against the with-list record. The
+ * extent Initialize comes first (the record must exist before
+ * anything references it) and the SetBits last, the create
+ * class's order. Returns 0 (staged, or no list created) or
+ * -errno (abort the transaction).
  */
 /*
  * Round 126, G67: collect the new extent records this op
@@ -12211,10 +12215,10 @@ static int list_collect_new_extents(struct ntfs_inode *ni,
 
 /*
  * Round 126, G67: did an attribute move from one extent record
- * to another in this op? The extension staging's Deletes loop
- * covers only attributes that moved OUT OF THE BASE record (it
- * diffs the begin-time base copy); a move between two extent
- * records has no begin-time copy to delete from, so staging it
+ * to another in this op? The extension staging's whole-record
+ * replacement covers only the base record (it diffs the
+ * begin-time base copy); a move between two extent
+ * records has no begin-time copy to replace from, so staging it
  * would leave a stale duplicate in the source extent. The
  * measured second-extension shape moves nothing out of any
  * existing record (only the new attribute lands in the fresh
@@ -12437,11 +12441,11 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 	/* Round 126, G67: the file already had a list at begin.
 	 * A new extent in this op is a SECOND extension — staged
 	 * here, like the first: the new extent's Initialize, the
-	 * Deletes for attributes the op moved out of the base
-	 * record, the list's pairs growth (when its clusters
+	 * base record's whole-record replacement (Deallocate +
+	 * Initialize), the list's pairs growth (when its clusters
 	 * grew), and the $MFT:$BITMAP SetBits. The list VALUE
 	 * update itself is staged by the finish (grow-before).
-	 * An extent-to-extent move aborts (D7) — the Deletes loop
+	 * An extent-to-extent move aborts (D7) — the replacement
 	 * covers only base-record moves. No new extent means the
 	 * list grew no record: nothing to stage here. */
 	nstaged_before = ntfs_log_txn_nstaged(t);
@@ -12518,82 +12522,71 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 	if (err) {
 				return err;
 	}
-	/* Deletes for the attributes the op moved out of the base
-	 * record: every attribute in the begin-time copy whose live
-	 * list entry now names another record. The begin-time offset
-	 * and bytes are the Delete's redo (the record as replay
-	 * sees it, after the earlier transactions' redos, matches
-	 * the begin-time layout — the same assumption the
-	 * removexattr Delete staging relies on). $SI never moves;
-	 * the new ADS was never in the copy. A moved attribute the
-	 * list no longer names cannot happen (moves never delete)
-	 * and aborts. */
-	if (xt->rec_old) {
-		u16 off = le16_to_cpu(
-			((const struct mft_record *)xt->rec_old)->attrs_offset);
-		u32 used = xt->rec_old_len;
+	/* Whole-record replacement of the base (the EA class's
+	 * G40a pattern, round 115): Deallocate with the
+	 * begin-time bytes as undo, then Initialize with the live
+	 * bytes as redo. The live bytes carry the moved
+	 * attributes' absence, the list, and the $SI - no
+	 * DeleteAttr / CreateAttr records are staged for the
+	 * base, so no record depends on an offset the move
+	 * shifted. The Deletes shape cannot stage a $FILE_NAME
+	 * move at all: replay's DeleteAttribute handler
+	 * decrements MR_LINK_COUNT for every resident INDEXED
+	 * delete, so deleting the $FILE_NAME out of the base
+	 * drops link_count 1 -> 0 and ntfsck fails (exit 4),
+	 * even though the name only moved to the extent -
+	 * measured in this round: reverse-order Deletes fix the
+	 * replay shift failure (replay err 0, redone 48) but
+	 * leave link_count 0. The Initialize's LSN is later so
+	 * it always applies after the Deallocate on re-replay;
+	 * the undo pass runs in reverse, restoring the snapshot
+	 * bytes. */
+	{
+		u32 live_len;
 
+		if (!xt->rec_old)
+			return -EAGAIN;
 		err = mft_coords(vol, base_mft, &vcn, &cluster_off,
 				 &page_lcn);
-		while (!err && (u32)off + 8 <= used) {
-			const struct attr_record *a =
-				(const struct attr_record *)(xt->rec_old + off);
-			u32 alen = le32_to_cpu(a->length);
-			u64 mref;
-			u64 lowest_vcn = 0;
-
-			if (a->type == AT_END)
-				break;
-			if (alen < 8 || off + alen > used) {
-				err = -EIO;
-				break;
-			}
-			/* Round 126, G67: the list attribute itself is
-			 * never named in the list — on a second
-			 * extension the begin-time base copy carries it,
-			 * and find_list_mft would fail on it. Skip it
-			 * (its value update is staged separately). */
-			if (a->type == AT_ATTRIBUTE_LIST) {
-				off += (u16)alen;
-				continue;
-			}
-			if (a->non_resident)
-				lowest_vcn = le64_to_cpu(
-					a->data.non_resident.lowest_vcn);
-			err = find_list_mft(ni, a->type,
-					    (const __le16 *)((const u8 *)a +
-						le16_to_cpu(a->name_offset)),
-					    a->name_length, lowest_vcn, &mref);
-			if (err)
-				break;
-			if (MREF(mref) != base_mft) {
-				err = ntfs_log_txn_delete_attr(
-					t, vol->log_mft_data_attr,
-					vcn, cluster_off, page_lcn,
-					off, a, alen);
-			}
-			off += (u16)alen;
-		}
-		if (err) {
-						return err;
-		}
+		if (err)
+			return err;
+		err = ntfs_log_txn_deallocate_record(
+			t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			(const u8 *)xt->rec_old, xt->rec_old_len);
+		if (err)
+			return err;
+		live_len = le32_to_cpu(mrec->bytes_in_use);
+		if (live_len < (u32)le16_to_cpu(mrec->attrs_offset) + 8 ||
+		    live_len > vol->mft_record_size)
+			return -EIO;
+		err = ntfs_log_txn_init_record(
+			t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			(const u8 *)mrec, live_len);
+		if (err)
+			return err;
 	}
-	/* The list itself. First extension: CreateAttribute in the
-	 * base record. A resident list's value rides the record.
-	 * A non-resident list's value lives in clusters the record
-	 * does not carry, so its bytes are staged as a
+	/* The list itself. The list's header rides the base
+	 * Initialize above - no CreateAttribute is staged for a
+	 * first extension, and no DeleteAttribute for the list on
+	 * a second one. A resident list's value rides the record
+	 * too. A non-resident list's value lives in clusters the
+	 * record does not carry, so its bytes are staged as a
 	 * non-resident value update (the D4 shape, creation form:
-	 * the Noop undo is correct because the CreateAttr's own
-	 * undo deletes the attribute after it) plus the $Bitmap
-	 * SetBits for the list's clusters — the pairs must precede
-	 * the value at replay, so the CreateAttr comes first. A
+	 * the Noop undo is correct because the base Initialize's
+	 * own undo restores the record after it) plus the $Bitmap
+	 * SetBits for the list's clusters - the pairs must precede
+	 * the value at replay, so the Initialize comes first. A
 	 * freshly created list goes non-resident when it does not
 	 * fit the base record (measured round 107: 592 bytes).
 	 * Second extension (round 126, G67): the list already
-	 * exists, so no CreateAttribute — only the pairs growth
-	 * (when the list's clusters grew), staged here so it
-	 * precedes the finish's list-value update. The value
-	 * update itself is staged by the finish (grow-before). */
+	 * exists, so only the pairs growth (when the list's
+	 * clusters grew) is staged here - it is idempotent
+	 * against the Initialized record, and the G67 tests pin
+	 * it - so it precedes the finish's list-value update.
+	 * The value update itself is staged by the finish
+	 * (grow-before). */
 	if (xt->had_list) {
 		err = stage_list_pairs_growth(vol, t, ni, mrec,
 					      xt->rec_old);
@@ -12606,10 +12599,6 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 		la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
 		if (!la)
 			return -EAGAIN;
-		err = stage_create_attr(t, vol, ni, mrec,
-					AT_ATTRIBUTE_LIST, NULL, 0, false);
-		if (err)
-			return err;
 		if (la->non_resident) {
 			err = stage_list_value(vol, t, ni, mrec, la);
 			if (err)
@@ -13408,14 +13397,14 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	if (err)
 		goto out_abort;
 
-	/* Round 107, G42: the $MFT extension first — the Initialize,
-	 * the moved attributes' Deletes and the $ATTRIBUTE_LIST's
-	 * CreateAttribute — before the $SI/ADS/$FILE_NAME stages,
-	 * whose offsets were computed against the with-list record.
-	 * The Deletes carry begin-time offsets, valid only before
-	 * the list insertion shifts later attributes at replay.
-	 * The extension staging is a no-op when the op created no
-	 * list. */
+	/* Round 107, G42: the $MFT extension first — the extent
+	 * Initialize and the base record's whole-record replacement
+	 * (Deallocate + Initialize, round 131, G73) — before the
+	 * $SI/ADS/$FILE_NAME stages, whose offsets were computed
+	 * against the with-list record. The base Initialize
+	 * establishes that record, so the later stages' live
+	 * offsets are valid against it. The extension staging is
+	 * a no-op when the op created no list. */
 	err = stage_xattr_mft_extension(xt, ni, mrec);
 	if (err)
 		goto out_abort;

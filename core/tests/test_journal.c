@@ -219,6 +219,11 @@ extern unsigned long ntfs_test_s7_aborted_creates;
 extern unsigned long ntfs_test_s7_last_abort_nstaged;
 extern unsigned long ntfs_test_s7_begin_syncs;
 
+/* Pre-force-write test hook (round 131, G73; api.c). Declared in
+ * core/vfs/vfs.h; re-declared here (the test TU does not include
+ * vfs.h). */
+extern void (*ntfs_test_pre_force_write_hook)(void);
+
 /* §2.2 ACL test hooks (security.c / ea.c): the SD for a
  * security_id, mapped to Unix mode bits, and the $LXMOD strip.
  * Declared here rather than including security.h: core/ntfs is NOT
@@ -10379,18 +10384,27 @@ out_grow:
 
 	/* The walk: the last committed transaction is the extension
 	 * one (the test stops there; the force-write's flush records
-	 * trail uncommitted and are ignored). */
+	 * trail uncommitted and are ignored). Round 131, G73: two
+	 * Initializes — the new extent record, then the base
+	 * record's whole-record replacement (Deallocate +
+	 * Initialize, the EA class's G40a pattern). No Deletes
+	 * and no list CreateAttribute: the moved set ($FILE_NAME,
+	 * $SECURITY_DESCRIPTOR, unnamed $DATA, user.a0-a5) leaves
+	 * the base in the Initialize's live bytes. The Deletes
+	 * shape could not stage the $FILE_NAME move — replay's
+	 * DeleteAttribute handler drops link_count 1 -> 0 — and
+	 * forward-order Deletes shift later Deletes onto the
+	 * wrong attributes on a stale-record replay. */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
-	CHECK_EQ(s.last_init, 1);
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
 	ext_mft = (s.last_init_vcn * s.cluster_size +
 		   s.last_init_coff * 512) / s.mft_record_size;
 	CHECK(ext_mft > 16);
 	CHECK(ext_mft != ino);
-	/* The moved set: $FILE_NAME, $SECURITY_DESCRIPTOR,
-	 * unnamed $DATA, user.a0-a5. */
-	CHECK_EQ(s.last_del, 9);
-	CHECK_EQ(s.last_list_create, 1);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
 	CHECK_EQ(s.last_ads_ext_create, 0);
 	/* The list's non-resident value update (D4 creation form). */
 	CHECK_EQ(s.last_upd_nonres, 1);
@@ -10461,6 +10475,234 @@ out_grow:
 	unlink(live);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* ---- 15a1c. G73: xattr extension stale-record replay (round 131) ---- */
+
+/* Round 131, G73: the pre-force-write snapshot hook's state. The
+ * hook fires inside ntfs_setxattr, between the commit and the
+ * op-end force-write; it copies the live image to the case-2 path
+ * (plain file copy — the driver holds no lock a file copy can
+ * deadlock on) and disarms itself so it fires exactly once, on
+ * the extension op. */
+static char g73_live[1024];
+static char g73_case2[1024];
+static int g73_hook_fired;
+
+static void g73_snapshot_hook(void)
+{
+	if (g73_hook_fired)
+		return;
+	g73_hook_fired = 1;
+	if (copy_file(g73_live, g73_case2) != 0)
+		fprintf(stderr, "G73 hook: snapshot copy failed\n");
+	ntfs_test_pre_force_write_hook = NULL;
+}
+
+/*
+ * Round 131 (sweep G73): the xattr class staged an $MFT extension
+ * as one DeleteAttribute per moved attribute, in forward offset
+ * order — and the Deletes shape could not stage a $FILE_NAME move
+ * at all. A crash between the extension transaction's commit and
+ * the op-end force-write leaves the committed log plus the
+ * UNFLUSHED begin-time base record on disk; replaying that log
+ * against the stale record then fails: the 2nd Delete removes
+ * $DATA instead of $SD, the 3rd lands mid-attribute
+ * ("DeleteAttribute: bad offset", replay -22, volume NEEDS
+ * CHKDSK). The MR_LSN skip does not save it — it only fires when
+ * the record WAS flushed. (The sweep doc had retired G73 as fixed
+ * by the force-write + MR_LSN skip; the force-write only narrows
+ * the window, it does not close it.)
+ *
+ * The fix mirrors the EA class (round 115, G40a): whole-record
+ * replacement of the base — Deallocate with the begin-time bytes
+ * as undo, Initialize with the live bytes as redo. No Deletes, no
+ * list CreateAttribute.
+ *
+ * Fixture: sub/f.txt EMPTY ($MFT pre-grown), 10 ADS xattrs; the
+ * extension lands at user.a9. The file is empty on purpose (see
+ * the live-phase comment): a 256 KiB $DATA crowds the record
+ * enough to convert the $SD at a8, and that conversion's
+ * record-layout change is not journaled (G75, filed this
+ * round). The pre-force-write hook snapshots the image between
+ * the a9 commit and its force-write — the exact crash state.
+ * That snapshot is replayed: replay succeeds, a0/a8/a9 survive,
+ * ntfsck is clean, and a second replay is a no-op. Without the
+ * fix the replay fails -22 (the probe measured it twice) and
+ * the walk pins fail (Del 9, no Deallocate).
+ */
+static void test_g73_xattr_stale_record_replay_journaled(void)
+{
+	char live[1024], snap2[1024], snap1[1024], snap3[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an, an2;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_g73_xattr_stale_record_replay_journaled\n");
+	scratch_path(live, sizeof(live), "g73live");
+	scratch_path(snap2, sizeof(snap2), "g73case2");
+	scratch_path(snap1, sizeof(snap1), "g73snap1");
+	scratch_path(snap3, sizeof(snap3), "g73snap3");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g73_xattr_stale_record_replay_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	/* Live phase: the probe's setup — sub/f.txt EMPTY (no data
+	 * written), $MFT pre-grown, then 10 ADS xattrs of 16 bytes;
+	 * the extension lands at user.a9. The file is deliberately
+	 * EMPTY, not the round-107 256 KiB file: with 256 KiB of
+	 * $DATA the base record is crowded enough that the $SD
+	 * converts resident-to-non-resident at a8, and that
+	 * conversion's record-layout change is not journaled
+	 * (only its $Bitmap SetBits is staged by
+	 * stage_xattr_converted_attr_clusters) — a stale-record
+	 * replay then fails "CreateAttribute: inconsistent sizes"
+	 * at the a8 CreateAttr (measured this round, filed as
+	 * G75). The empty file keeps the record uncrowded so no
+	 * attribute converts before the extension; the extension
+	 * and its crash window are identical (the probe measured
+	 * both fixtures' extension at a9). */
+	dev = ntfs_bdev_open_path(live, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(live); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_volume_root(vol, &root);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	ino = ntfs_inode_number(f);
+	CHECK(ino > 16);
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	err = ntfs_create(d, "grow.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	ntfs_inode_put(g);
+	g = NULL;
+	err = ntfs_unlink(d, "grow.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	/* Arm the snapshot hook, then add ADSs until the
+	 * extension fires. The hook copies the live image
+	 * between the extension commit and the force-write. */
+	snprintf(g73_live, sizeof(g73_live), "%s", live);
+	snprintf(g73_case2, sizeof(g73_case2), "%s", snap2);
+	g73_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = g73_snapshot_hook;
+	for (i = 0; i < 10; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	ntfs_test_pre_force_write_hook = NULL;
+out_grow:
+	if (g) {
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	/* The hook must have fired: without the crash-window
+	 * snapshot there is no stale-record replay to verify. */
+	CHECK(g73_hook_fired);
+	/* Sync + unmount: the live image is the synced reference. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk. */
+	CHECK_EQ(xattr_after_mount(live, "sub", "f.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk on the crash-window snapshot: the last
+	 * committed transaction is the extension one, staged as
+	 * whole-record replacement — two Initializes, one
+	 * Deallocate, no Deletes, no list CreateAttribute. */
+	CHECK_EQ(walk_log_xattr_ext(snap2, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_setbits, 2);
+
+	/* Replay the crash snapshot: user.a9 survives (it lives
+	 * only in the new record), as do a0/a8 — and the volume is
+	 * ntfsck-clean (the reverse-Delete shape fixed the replay
+	 * but left link_count 0 and ntfsck exit 4). */
+	CHECK_EQ(copy_file(snap2, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	err = replay_path(snap1, &an);
+	if (err)
+		fprintf(stderr, "G73 replay err=%d msg=%s redone=%u\n",
+			err, an.message, an.records_redone);
+	CHECK_EQ(err, 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a8",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	/* A second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap3), 0);
+	memset(&an2, 0, sizeof(an2));
+	CHECK_EQ(replay_path(snap3, &an2), 0);
+	CHECK_EQ(an2.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap3), 0);
+
+	unlink(live);
+	unlink(snap2);
+	unlink(snap1);
+	unlink(snap3);
 }
 
 /* ---- 15a2b. G72: xattr $MFT growth aborts the transaction (round 130) ---- */
@@ -11279,10 +11521,16 @@ out_grow2:
 	CHECK_EQ(len, 16u);
 
 	/* The walk: the last committed transaction is the second
-	 * extension one (the test stops there). */
+	 * extension one (the test stops there). Round 131, G73:
+	 * two Initializes — the new extent record, then the base
+	 * record's whole-record replacement (Deallocate +
+	 * Initialize). No Deletes: nothing moved out of any
+	 * existing record, and the base replacement carries the
+	 * list header. */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
-	CHECK_EQ(s.last_init, 1);
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
 	ext_mft = (s.last_init_vcn * s.cluster_size +
 		   s.last_init_coff * 512) / s.mft_record_size;
 	CHECK(ext_mft > 16);
@@ -11778,7 +12026,11 @@ static void test_xattr_mft_second_extension_list_pairs_journaled(void)
 	 * one (the test stops there). */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
-	CHECK_EQ(s.last_init, 1);
+	/* Round 131, G73: two Initializes — the new extent
+	 * record, then the base record's whole-record replacement
+	 * (Deallocate + Initialize). */
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
 	ext_mft = (s.last_init_vcn * s.cluster_size +
 		   s.last_init_coff * 512) / s.mft_record_size;
 	CHECK(ext_mft > 16);
@@ -21771,6 +22023,7 @@ int main(void)
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
+	test_g73_xattr_stale_record_replay_journaled();
 	test_g72_xattr_mft_growth_abort_journaled();
 	test_ea_mft_extension_journaled();
 	test_g70_ea_teardown_recreate_live();

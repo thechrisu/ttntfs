@@ -2294,6 +2294,15 @@ static int ntfs_count_extents(struct ntfs_inode *ni)
  * in memory only. The caller holds no lock and no transaction is
  * open (the WAL gate is down).
  */
+/* Round 131, G73 test hook. When set, called in ntfs_setxattr
+ * after the commit and before the op-end force-write, exactly
+ * when the op grew the extent count — i.e. at the $MFT-extension
+ * op. The G73 test installs a callback that snapshots the image
+ * file, capturing the crash window (log committed, base record
+ * unflushed) so the stale-record replay can be verified. NULL by
+ * default: no behaviour change when unset. Defined in api.c. */
+void (*ntfs_test_pre_force_write_hook)(void) = NULL;
+
 static void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 					     struct inode *vi)
 {
@@ -2521,8 +2530,11 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 * regardless of err — the extension stands in memory either
 	 * way. Harmless on the committed path (replay skips via
 	 * MR_LSN). */
-	if (ntfs_count_extents(ni) > extents_before)
+	if (ntfs_count_extents(ni) > extents_before) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
 		ntfs_setxattr_force_write_extent(vol, vi);
+	}
 free:
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
