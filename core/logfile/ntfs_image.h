@@ -2,10 +2,12 @@
 /* Copyright (c) 2026 TechTag GmbH */
 /*
  * Minimal read access to an NTFS image for the $LogFile tools: boot
- * sector geometry, the $MFT run list from record 0, the $LogFile run list
+ * sector geometry, the $MFT run list from record 0 (following its
+ * $ATTRIBUTE_LIST for extent segments, G74), the $LogFile run list
  * from record 2, and ntfs_log_io / ntfs_log_apply implementations over a
  * file descriptor. Not a general NTFS reader: attribute lists are not
- * followed (system files 0 and 2 never need one in practice).
+ * followed for other records (system files 0 and 2 never need one in
+ * practice beyond $MFT's own list).
  */
 #ifndef NTFS_IMAGE_H
 #define NTFS_IMAGE_H

@@ -298,6 +298,191 @@ out:
 }
 
 static int find_data_runs(struct ntfs_image *img, const uint8_t *rec, struct ntfs_img_run **runs,
+			  uint32_t *n, uint64_t *data_size);
+
+/*
+ * G74: $MFT extent segments. Record 0's $DATA covers segment 0 only; a
+ * grown $MFT holds further $DATA segments in extent records named by
+ * record 0's $ATTRIBUTE_LIST. The helpers below follow that list (in
+ * lowest_vcn order, reading each extent record through the runs
+ * accumulated so far) so the image can read $MFT records beyond the
+ * first segment. Best-effort throughout: any unreadable or
+ * inconsistent step stops the walk and leaves the runs accumulated so
+ * far, which is never worse than the old segment-0-only list -- a
+ * segment whose extent record is not reachable through earlier
+ * segments stays unreachable here, and the replay's pairs handler
+ * (F28 Part 1) can still supply its runs from the log.
+ */
+#define NTFS_IMAGE_MAX_MFT_SEGS 1024
+#define NTFS_IMAGE_MAX_MFT_LIST (1024 * 1024)
+
+static uint64_t img_runs_end(const struct ntfs_img_run *runs, uint32_t n)
+{
+	uint64_t end = 0;
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		if (runs[i].vcn + runs[i].len > end)
+			end = runs[i].vcn + runs[i].len;
+	return end;
+}
+
+/* Read @dsize bytes of a non-resident attribute value straight from the
+ * volume: the attribute's own mapping pairs give physical clusters, so
+ * no $MFT indirection is needed. Holes read as zeroes. */
+static int read_list_value_nonres(struct ntfs_image *img, const uint8_t *attr,
+				  uint32_t alen, uint8_t *buf, uint64_t dsize)
+{
+	struct ntfs_img_run *runs = NULL;
+	uint32_t n = 0, i;
+	uint64_t done = 0;
+	uint16_t mpo;
+	int err;
+
+	mpo = lf_get16(attr + AT_MAPPING_PAIRS_OFFSET);
+	if (mpo >= alen)
+		return -EINVAL;
+	err = decode_runs(attr + mpo, alen - mpo, lf_get64(attr + AT_LOWEST_VCN), &runs, &n);
+	if (err)
+		return err;
+	for (i = 0; i < n && done < dsize; i++) {
+		uint64_t run_bytes = runs[i].len * img->cluster_size;
+		uint64_t take = run_bytes;
+
+		if (take > dsize - done)
+			take = dsize - done;
+		if (runs[i].lcn == UINT64_MAX) {
+			memset(buf + done, 0, (size_t)take);
+		} else {
+			err = img_pread(img, runs[i].lcn * img->cluster_size, buf + done, (size_t)take);
+			if (err) {
+				free(runs);
+				return err;
+			}
+		}
+		done += take;
+	}
+	free(runs);
+	return done == dsize ? 0 : -EIO;
+}
+
+/* Read one $MFT extent segment's $DATA runs through the runs loaded so
+ * far and append them. False stops the walk (best-effort). */
+static bool append_mft_segment(struct ntfs_image *img, uint64_t lvcn, uint64_t mref)
+{
+	uint8_t *erec;
+	struct ntfs_img_run *seg = NULL, *nr;
+	uint32_t nseg = 0, i;
+	uint64_t ds;
+	int err;
+
+	/* $MFT $DATA segments partition the VCN space contiguously: a
+	 * segment must start exactly where the runs so far end. Anything
+	 * else is a corrupt list, not a segment to trust. */
+	if (lvcn != img_runs_end(img->mft_runs, img->n_mft_runs))
+		return false;
+	erec = malloc(img->mft_record_size);
+	if (!erec)
+		return false;
+	err = read_mft_record(img, mref, erec);
+	if (err) {
+		free(erec);
+		return false;
+	}
+	err = find_data_runs(img, erec, &seg, &nseg, &ds);
+	free(erec);
+	if (err || !nseg || seg[0].vcn != lvcn || img_runs_end(seg, nseg) <= lvcn) {
+		free(seg);
+		return false;
+	}
+	nr = realloc(img->mft_runs, (img->n_mft_runs + nseg) * sizeof(*nr));
+	if (!nr) {
+		free(seg);
+		return false;
+	}
+	img->mft_runs = nr;
+	for (i = 0; i < nseg; i++)
+		img->mft_runs[img->n_mft_runs++] = seg[i];
+	free(seg);
+	return true;
+}
+
+/* Extend img->mft_runs with the $DATA segments named by record 0's
+ * $ATTRIBUTE_LIST. Best-effort: no list, or any unreadable step,
+ * leaves the segment-0-only list exactly as before. */
+static void load_mft_extent_runs(struct ntfs_image *img, const uint8_t *rec0)
+{
+	uint32_t o = lf_get16(rec0 + MR_ATTRS_OFFSET), rs = img->mft_record_size;
+	const uint8_t *list_attr = NULL;
+	uint32_t list_len = 0, alen = 0;
+	uint8_t *list = NULL;
+	uint32_t p, nsegs = 0;
+
+	while (o + AT_RESIDENT_SIZE <= rs) {
+		uint32_t type = lf_get32(rec0 + o + AT_TYPE), len = lf_get32(rec0 + o + AT_LENGTH);
+
+		if (type == ATTR_TYPE_END)
+			break;
+		if (len < AT_RESIDENT_SIZE || (len & 7) || o + len > rs)
+			return;
+		if (type == ATTR_TYPE_ATTRIBUTE_LIST) {
+			list_attr = rec0 + o;
+			alen = len;
+			break;
+		}
+		o += len;
+	}
+	if (!list_attr)
+		return;
+	if (!list_attr[AT_NON_RESIDENT]) {
+		uint32_t vlen = lf_get32(list_attr + AT_VALUE_LENGTH);
+		uint16_t voff = lf_get16(list_attr + AT_VALUE_OFFSET);
+
+		if (voff > alen || vlen > alen - voff)
+			return;
+		list = malloc(vlen ? vlen : 1);
+		if (!list)
+			return;
+		memcpy(list, list_attr + voff, vlen);
+		list_len = vlen;
+	} else {
+		uint64_t dsize = lf_get64(list_attr + AT_DATA_SIZE);
+
+		if (!dsize || dsize > NTFS_IMAGE_MAX_MFT_LIST)
+			return;
+		list = malloc((size_t)dsize);
+		if (!list)
+			return;
+		if (read_list_value_nonres(img, list_attr, alen, list, dsize)) {
+			free(list);
+			return;
+		}
+		list_len = (uint32_t)dsize;
+	}
+	/* Entries arrive in (type, name, lowest_vcn) order, so the $DATA
+	 * segments are seen in lowest_vcn order. */
+	for (p = 0; p + AL_NAME <= list_len;) {
+		uint16_t elen = lf_get16(list + p + AL_LENGTH);
+		uint64_t lvcn, mref;
+
+		if (elen < AL_NAME || p + elen > list_len)
+			break;
+		if (lf_get32(list + p + AL_TYPE) == ATTR_TYPE_DATA &&
+		    list[p + AL_NAME_LENGTH] == 0) {
+			lvcn = lf_get64(list + p + AL_LOWEST_VCN);
+			mref = lf_get64(list + p + AL_MFT_REFERENCE) & 0xffffffffffffULL;
+			if (lvcn && mref && nsegs < NTFS_IMAGE_MAX_MFT_SEGS) {
+				if (!append_mft_segment(img, lvcn, mref))
+					break;
+				nsegs++;
+			}
+		}
+		p += elen;
+	}
+	free(list);
+}
+
+static int find_data_runs(struct ntfs_image *img, const uint8_t *rec, struct ntfs_img_run **runs,
 			  uint32_t *n, uint64_t *data_size)
 {
 	uint32_t o = lf_get16(rec + MR_ATTRS_OFFSET), rs = img->mft_record_size;
@@ -425,6 +610,9 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 		free(rec);
 		return seterr(img, err, "MFT record 0: no usable $DATA run list");
 	}
+	/* G74: follow record 0's $ATTRIBUTE_LIST for the $DATA segments
+	 * beyond segment 0 (best-effort; see load_mft_extent_runs). */
+	load_mft_extent_runs(img, rec);
 	err = read_mft_record(img, 2, rec);
 	if (err) {
 		free(rec);

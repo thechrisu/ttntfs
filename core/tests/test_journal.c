@@ -21011,25 +21011,28 @@ out:
  *     snapshot with ntfsinfo (an independent tool that follows
  *     the $MFT $ATTRIBUTE_LIST), that the aborted record is a
  *     valid IN_USE DIRECTORY record with the right name.
+ *  5. replays the snapshot and verifies the record on the replayed
+ *     image (round 132, G74).
  * No sleeps, no timing dependence, no absolute log indices: the
  * loop terminates on the mechanism (the first conjunction), and
  * every assertion is a state check or an independent disk read.
  *
- * Why not replay: the replay's image reader (ntfs_image) reads
- * the $MFT $DATA runs from record 0 only and cannot read records
- * in an $MFT extent segment (beyond 6872 records in this fixture),
- * so a replay-based assertion fails on the image reader, not on
- * the §7 mechanism (the replay fails -22 with "redo: lsn ... targets
- * unloadable attribute 0x18", and even the $MFT extent records
- * 9050/9246 fail to read). That is a real driver gap, filed as
- * G74, and it is NOT fixed in this round. The ntfsinfo disk read
- * is the mechanism oracle for the force-write half instead: it
- * reads the snapshot's raw bytes through the $ATTRIBUTE_LIST and
- * would show a zeroed/invalid record if the force-write had not
- * run. The negative controls (driver reverts, tests kept) are
- * recorded in REPORT.md: force-write disabled -> the ntfsinfo
- * assertion fails; begin-sync disabled -> the data_size and
- * begin-sync assertions fail.
+ * Replay (round 132, G74): the snapshot is also replayed and the
+ * record is checked on the replayed image. Before G74 the replay
+ * failed -22 ("redo: lsn ... targets unloadable attribute 0x18")
+ * because the replay's image reader read the $MFT $DATA runs from
+ * record 0 only and could not read records in an $MFT extent
+ * segment (beyond 6872 records in this fixture; even the $MFT
+ * extent records 9050/9246 failed to read). The image reader now
+ * follows record 0's $ATTRIBUTE_LIST, so the replay applies and
+ * the record survives it. The ntfsinfo disk read above remains the
+ * mechanism oracle for the force-write half: it reads the
+ * snapshot's raw bytes through the $ATTRIBUTE_LIST and would show
+ * a zeroed/invalid record if the force-write had not run. The
+ * negative controls (driver reverts, tests kept) are recorded in
+ * REPORT.md: force-write disabled -> the ntfsinfo assertion fails;
+ * begin-sync disabled -> the data_size and begin-sync assertions
+ * fail.
  */
 static int g56_record_on_disk(const char *image, uint64_t mft_no,
 			      const char *name)
@@ -21065,10 +21068,11 @@ static int g56_record_on_disk(const char *image, uint64_t mft_no,
 
 static void test_g56_s7_abort_regression_journaled(void)
 {
-	char orig[1024], snap[1024];
+	char orig[1024], snap[1024], replay[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol = NULL;
 	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
 	uint8_t *wbuf = NULL;
 	char sub[32], abname[32];
 	const char *tmpdir = getenv("TMPDIR");
@@ -21083,6 +21087,7 @@ static void test_g56_s7_abort_regression_journaled(void)
 	printf("test_g56_s7_abort_regression_journaled\n");
 	scratch_path(orig, sizeof(orig), "g56orig");
 	scratch_path(snap, sizeof(snap), "g56snap");
+	scratch_path(replay, sizeof(replay), "g56replay");
 	if (!tmpdir)
 		tmpdir = "/tmp";
 	if (make_image_mb(orig, 32) != 0) {
@@ -21297,8 +21302,19 @@ out_umount:
 	 * record was force-written at the end of the aborted
 	 * create, before any sync or background flush). */
 	CHECK_EQ(g56_record_on_disk(snap, abmft, abname), 0);
+	/* Replay the crash snapshot (G74): the replay's image reader
+	 * follows $MFT's $ATTRIBUTE_LIST, so the extent-segment
+	 * records are readable and the redo applies. On the unfixed
+	 * tree this fails -22 ("targets unloadable attribute 0x18")
+	 * with zero records redone. */
+	CHECK_EQ(copy_file(snap, replay), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(replay, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(g56_record_on_disk(replay, abmft, abname), 0);
 	unlink(orig);
 	unlink(snap);
+	unlink(replay);
 }
 
 static void test_mft_segment_mid_replay(void)
