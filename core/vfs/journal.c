@@ -2113,6 +2113,67 @@ static int ia_last_segment(struct ntfs_inode *dir_ni, u64 *mref_out,
 }
 
 /*
+ * Find the $INDEX_ALLOCATION $I30 segment with the lowest
+ * lowest_vcn — the FIRST segment (round 135, G66 SPLIT). The
+ * whole-attribute sizes (allocated/initialized/data) live in
+ * the first segment (lowest_vcn 0), but that segment is not
+ * always in the base record: once the base fills, the
+ * $INDEX_ALLOCATION's first segment can itself be relocated
+ * to an extent record (D14), and the base then holds a later
+ * segment. A base-record lookup for lowest_vcn 0 then fails
+ * -ENOENT even though the segment exists. The mirror of
+ * ia_last_segment, picking the minimum lowest_vcn; the caller
+ * requires it to be 0. Same locking as ia_last_segment (the
+ * caller holds dir_ni->mrec_lock; the in-memory list is kept
+ * in sync with the record).
+ */
+static int ia_first_segment(struct ntfs_inode *dir_ni, u64 *mref_out,
+			    u64 *lowest_vcn_out)
+{
+	u8 *al;
+	u32 size, p = 0;
+	u64 best_mref = 0, best_vcn = 0;
+	bool found = false;
+
+	if (!NInoAttrList(dir_ni)) {
+		*mref_out = dir_ni->mft_no;
+		*lowest_vcn_out = 0;
+		return 0;
+	}
+	al = dir_ni->attr_list;
+	size = dir_ni->attr_list_size;
+	if (!al || size < 26)
+		return -EIO;
+	while (p + 26 <= size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(al + p);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26 || (elen & 7) || p + elen > size)
+			return -EIO;
+		if (le32_to_cpu(e->type) == le32_to_cpu(AT_INDEX_ALLOCATION) &&
+		    e->name_length == 4 &&
+		    e->name_offset >= 26 &&
+		    e->name_offset + 4 * 2 <= elen &&
+		    !memcmp(al + p + e->name_offset, I30, 4 * 2)) {
+			u64 vcn = le64_to_cpu(e->lowest_vcn);
+
+			if (!found || vcn < best_vcn) {
+				best_vcn = vcn;
+				best_mref = MREF_LE(e->mft_reference);
+				found = true;
+			}
+		}
+		p += elen;
+	}
+	if (!found)
+		return -ENOENT;
+	*mref_out = best_mref;
+	*lowest_vcn_out = best_vcn;
+	return 0;
+}
+
+/*
  * Snapshot the parent directory @dir_ni's pre-split index state
  * before the add (round 88, G33): if the add splits an
  * $INDEX_ALLOCATION block, the split staging needs the pre-split
@@ -2743,6 +2804,80 @@ static int resolve_index_allocation(struct ntfs_inode *dir_ni,
 		if (!a || !a->non_resident ||
 		    le64_to_cpu(a->data.non_resident.lowest_vcn) !=
 		    last_vcn) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		*attr_out = a;
+		*attr_off_out = (u16)((const u8 *)a - (const u8 *)ctx->mrec);
+		*mft_no_out = ctx->al_entry ?
+			MREF_LE(ctx->al_entry->mft_reference) :
+			dir_ni->mft_no;
+		*ctx_out = ctx;
+		return 0;
+	}
+}
+
+/*
+ * resolve_index_allocation_first - find the parent's
+ * $INDEX_ALLOCATION $I30 FIRST segment and the record holding
+ * it (round 135, G66 SPLIT), the mirror of
+ * resolve_index_allocation for the lowest lowest_vcn. The
+ * whole-attribute sizes live in the first segment, but that
+ * segment is not always in the base record (D14 relocation);
+ * a base-record lookup for lowest_vcn 0 fails -ENOENT there.
+ * On success fills *attr_out, *attr_off_out and *mft_no_out
+ * (that record's number), and *ctx_out (the search context
+ * holding the extent record mapped, to release with
+ * ntfs_attr_put_search_ctx once the values are taken; NULL
+ * when the attribute is in the base record). Returns 0,
+ * -ENOENT when the attribute cannot be described, or -ENOMEM.
+ */
+static int resolve_index_allocation_first(struct ntfs_inode *dir_ni,
+					  const struct mft_record *dir_mrec,
+					  const struct attr_record **attr_out,
+					  u16 *attr_off_out, u64 *mft_no_out,
+					  struct ntfs_attr_search_ctx **ctx_out)
+{
+	u16 attr_off = 0;
+	const struct attr_record *a;
+	u64 first_mref, first_vcn;
+	int lerr;
+
+	*ctx_out = NULL;
+	lerr = ia_first_segment(dir_ni, &first_mref, &first_vcn);
+	if (lerr)
+		return lerr;
+	if (first_vcn != 0)
+		return -ENOENT;
+	if (first_mref == dir_ni->mft_no) {
+		a = find_attr(dir_mrec, AT_INDEX_ALLOCATION, I30, 4,
+			      &attr_off);
+		if (!a || !a->non_resident ||
+		    le64_to_cpu(a->data.non_resident.lowest_vcn) != 0)
+			return -ENOENT;
+		*attr_out = a;
+		*attr_off_out = attr_off;
+		*mft_no_out = dir_ni->mft_no;
+		return 0;
+	}
+	{
+		struct ntfs_attr_search_ctx *ctx;
+		int err;
+
+		ctx = ntfs_attr_get_search_ctx(dir_ni,
+					       (struct mft_record *)dir_mrec);
+		if (!ctx)
+			return -ENOMEM;
+		err = ntfs_attr_lookup(AT_INDEX_ALLOCATION, I30, 4,
+				       CASE_SENSITIVE, (s64)0,
+				       NULL, 0, ctx);
+		if (err) {
+			ntfs_attr_put_search_ctx(ctx);
+			return -ENOENT;
+		}
+		a = ctx->attr;
+		if (!a || !a->non_resident ||
+		    le64_to_cpu(a->data.non_resident.lowest_vcn) != 0) {
 			ntfs_attr_put_search_ctx(ctx);
 			return -ENOENT;
 		}
@@ -7929,6 +8064,667 @@ out:
  * the flushed block and excises whatever entry now sits at that
  * offset. dir_mrec stays mapped by the caller for the whole call.
  */
+/*
+ * Round 135 (G66 SPLIT): stage a separator promotion that splits its
+ * parent block.
+ *
+ * The leaf-only shape (round 125) staged the promotion as offset
+ * records against the pre-removal layout. That fails here: the
+ * promoted entry is longer than the separator and the parent is too
+ * full, so the live removal splits the parent first (ntfs_ib_split,
+ * via ntfs_index_rm_node's -EAGAIN retry) and every staged offset
+ * goes stale. The replay's Add handler then refuses the full parent
+ * (used + esize > total -> INCOHERENT), so round 125 aborted the
+ * whole unlink to unjournaled on this shape (39 of 719 separators in
+ * the 12,000-file fixture).
+ *
+ * This round stages the split itself, as whole-block records, by
+ * performing the live split inside the staging (before the live
+ * removal runs) and recording its result:
+ *
+ *   1. Snapshot the pre-split state: P's block, every ancestor block
+ *      up the lookup path, the $INDEX_ROOT value, the $IA $BITMAP
+ *      value, and the $INDEX_ALLOCATION pairs+sizes (last segment
+ *      and first segment). The snapshot and the stage are adjacent
+ *      — only the split runs between them, under the directory
+ *      lock — so no G40a/b/c mid-transaction shape can intervene
+ *      (the root cannot relocate, the last segment cannot move,
+ *      the bitmap cannot go non-resident here).
+ *   2. Run the live split (ntfs_index_split_block) on the staging
+ *      context: the real split code, so cascades and root reparents
+ *      are handled exactly as the live removal would handle them.
+ *      The transaction is open, so the block writes stay behind
+ *      the WAL gate until commit.
+ *   3. Diff the live state against the snapshot and stage the
+ *      difference in the create split's order (root, pairs, sizes,
+ *      old block, new blocks + $Bitmap SetBits, $IA $BITMAP bits,
+ *      changed ancestors bottom-up): whole-block
+ *      UpdateNonresidentValue records (real undo for pre-existing
+ *      blocks, Noop undo for new ones), the root as a whole-value
+ *      UpdateResidentValue, the pairs/sizes records, and the
+ *      bitmap bits via stage_ia_bitmap_bits. New blocks are found
+ *      by the bitmap diff (bits set live but clear at snapshot),
+ *      so a cascade or a reparent needs no special casing.
+ *   4. The caller then re-looks up the separator (now in P' or N)
+ *      and stages the promotion as the usual offset Delete/Add
+ *      records against the post-split layout.
+ *
+ * Any failure aborts the transaction and the unlink proceeds
+ * unjournaled, as before — the live split already in the tree is a
+ * valid (if unneeded) transformation, and the live removal then
+ * completes on the split tree. The BOTH shape (split + leaf freed)
+ * is not staged here: the leaf-free handling needs the leaf's
+ * location, which ntfs_index_separator_successor does not report
+ * on the -ENOSPC path, so it still aborts.
+ */
+#define R135_MAX_ANC 8
+#define R135_MAX_NEW 8
+
+struct r135_split_snap {
+	u64 blk_vcn;
+	u8 *blk;
+	u32 blk_used;
+	int n_anc;
+	u64 anc_vcn[R135_MAX_ANC];
+	u8 *anc_blk[R135_MAX_ANC];
+	u32 anc_used[R135_MAX_ANC];
+	u8 *root_val;
+	u32 root_len;
+	u16 root_off;
+	u64 root_mft_no;
+	u8 *bmp;
+	u32 bmp_len;
+	struct mft_attr_snapshot ia;
+	struct mft_attr_snapshot ia_first;
+	bool ia_ok;
+};
+
+static void r135_free_snap(struct r135_split_snap *s)
+{
+	int i;
+
+	kfree(s->blk);
+	for (i = 0; i < s->n_anc; i++)
+		kfree(s->anc_blk[i]);
+	kfree(s->root_val);
+	kfree(s->bmp);
+	free_snapshot(&s->ia);
+	free_snapshot(&s->ia_first);
+	memset(s, 0, sizeof(*s));
+}
+
+/* Read one $INDEX_ALLOCATION block live by VCN, deprotected, and
+ * return its used length in *used_out. The page cache holds the
+ * just-split bytes (the split wrote them through the same mapping),
+ * so this sees the post-split state when called after the split and
+ * the pre-split state when called before it. */
+static int r135_read_live_block(struct ntfs_index_context *icx, u64 vcn,
+				u8 *buf, u32 *used_out)
+{
+	const struct index_block *ib;
+	u32 used;
+	s64 nread;
+	int err;
+
+	nread = ntfs_inode_attr_pread(VFS_I(icx->ia_ni),
+				      (s64)vcn * (s64)icx->block_size,
+				      (s64)icx->block_size, buf);
+	if (nread != (s64)icx->block_size)
+		return -ENOENT;
+	err = post_read_mst_fixup((struct ntfs_record *)buf,
+				  icx->block_size);
+	if (err)
+		return err;
+	ib = (const struct index_block *)buf;
+	if (le32_to_cpu(ib->magic) != LFS_MAGIC_INDX)
+		return -ENOENT;
+	used = (u32)offsetof(struct index_block, index) +
+	       le32_to_cpu(ib->index.index_length);
+	if (used > (u32)icx->block_size ||
+	    le32_to_cpu(ib->index.index_length) <
+	    le32_to_cpu(ib->index.entries_offset))
+		return -ENOENT;
+	*used_out = used;
+	return 0;
+}
+
+static int r135_snapshot_split(struct ntfs_inode *dir_ni,
+			       const struct mft_record *dir_mrec,
+			       struct ntfs_index_context *icx,
+			       struct r135_split_snap *s)
+{
+	const struct attr_record *a_root, *a_ia, *a_bmp;
+	const u8 *value;
+	u32 vlen, used;
+	u16 off = 0;
+	u64 root_mft_no = 0, ia_mft_no = 0, bmp_mft_no = 0;
+	struct ntfs_attr_search_ctx *root_ctx = NULL, *ia_ctx = NULL,
+				     *bmp_ctx = NULL;
+	u8 *copy;
+	int err, k;
+
+	memset(s, 0, sizeof(*s));
+	/* P: the separator's block, from the lookup context (in-memory,
+	 * unprotected). */
+	s->blk_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	used = (u32)offsetof(struct index_block, index) +
+	       le32_to_cpu(icx->ib->index.index_length);
+	if (used > (u32)icx->block_size ||
+	    le32_to_cpu(icx->ib->index.index_length) <
+	    le32_to_cpu(icx->ib->index.entries_offset)) {
+		return -ENOENT;
+	}
+	copy = kmalloc(used, GFP_NOFS);
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, icx->ib, used);
+	s->blk = copy;
+	s->blk_used = used;
+	/* Ancestors, bottom-up, from the lookup path: parent_vcn[pindex-1]
+	 * is P's parent, parent_vcn[pindex-2] its grandparent, down to
+	 * parent_vcn[1]; parent_vcn[0] == VCN_INDEX_ROOT_PARENT means
+	 * the root sits above parent_vcn[1]. A pindex of 1 means P's
+	 * parent is the root itself (no IA ancestors). */
+	for (k = icx->pindex - 1; k >= 1; k--) {
+		u64 vcn = icx->parent_vcn[k];
+		u8 *abuf;
+		u32 aused;
+
+		if (s->n_anc >= R135_MAX_ANC)
+			return -ENOENT;
+		abuf = kmalloc(icx->block_size, GFP_NOFS);
+		if (!abuf)
+			return -ENOMEM;
+		err = r135_read_live_block(icx, vcn, abuf, &aused);
+		if (err) {
+			kfree(abuf);
+			return err;
+		}
+		copy = kmalloc(aused, GFP_NOFS);
+		if (!copy) {
+			kfree(abuf);
+			return -ENOMEM;
+		}
+		memcpy(copy, abuf, aused);
+		kfree(abuf);
+		s->anc_vcn[s->n_anc] = vcn;
+		s->anc_blk[s->n_anc] = copy;
+		s->anc_used[s->n_anc] = aused;
+		s->n_anc++;
+	}
+	/* The root value (the median record's undo, and the reparent
+	 * stub's redo). */
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &off,
+				 &root_mft_no, &root_ctx);
+	if (err) {
+		return err;
+	}
+	value = (const u8 *)a_root +
+		le16_to_cpu(a_root->data.resident.value_offset);
+	vlen = le32_to_cpu(a_root->data.resident.value_length);
+	if (!vlen || vlen > 0xffff) {
+		err = -ENOENT;
+		goto out;
+	}
+	copy = kmalloc(vlen, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(copy, value, vlen);
+	s->root_val = copy;
+	s->root_len = vlen;
+	s->root_off = off;
+	s->root_mft_no = root_mft_no;
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	root_ctx = NULL;
+	/* The $IA $BITMAP value (resident only; a non-resident bitmap
+	 * is the G40c shape, which the unlink split does not stage). */
+	err = resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &off,
+				   &bmp_mft_no, &bmp_ctx);
+	if (err) {
+		goto out;
+	}
+	value = (const u8 *)a_bmp +
+		le16_to_cpu(a_bmp->data.resident.value_offset);
+	vlen = le32_to_cpu(a_bmp->data.resident.value_length);
+	if (!vlen || vlen > 0xffff) {
+		err = -ENOENT;
+		goto out;
+	}
+	copy = kmalloc(vlen, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(copy, value, vlen);
+	s->bmp = copy;
+	s->bmp_len = vlen;
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	bmp_ctx = NULL;
+	/* The IA pairs+sizes (last segment + first segment), as the
+	 * create snapshot does. */
+	err = resolve_index_allocation(dir_ni, dir_mrec, &a_ia, &off,
+				       &ia_mft_no, &ia_ctx);
+	if (err) {
+		goto out;
+	}
+	err = snapshot_mft_attr(ia_ctx ? ia_ctx->mrec :
+				 (struct mft_record *)dir_mrec,
+				AT_INDEX_ALLOCATION, I30, 4, (u64)-1,
+				&s->ia);
+	if (!err) {
+		s->ia.mft_no = ia_mft_no;
+		s->ia.lowest_vcn =
+			le64_to_cpu(a_ia->data.non_resident.lowest_vcn);
+	}
+	if (ia_ctx)
+		ntfs_attr_put_search_ctx(ia_ctx);
+	ia_ctx = NULL;
+	if (err)
+		goto out;
+	/* The IA sizes from the FIRST segment (round 135, G66
+	 * SPLIT): the whole-attribute sizes live there
+	 * (lowest_vcn 0), but that segment is not always in the
+	 * base record — resolve it through the $ATTRIBUTE_LIST
+	 * instead of assuming the base holds it. */
+	{
+		struct ntfs_attr_search_ctx *first_ctx = NULL;
+		const struct attr_record *a_first = NULL;
+		u16 first_off = 0;
+		u64 first_mft_no = 0;
+
+		err = resolve_index_allocation_first(dir_ni, dir_mrec,
+						     &a_first, &first_off,
+						     &first_mft_no,
+						     &first_ctx);
+		if (!err)
+			err = snapshot_mft_attr(first_ctx ?
+						first_ctx->mrec :
+						(struct mft_record *)dir_mrec,
+					AT_INDEX_ALLOCATION, I30, 4, 0,
+					&s->ia_first);
+		if (!err) {
+			s->ia_first.mft_no = first_mft_no;
+			s->ia_first.lowest_vcn = 0;
+		}
+		if (first_ctx)
+			ntfs_attr_put_search_ctx(first_ctx);
+	}
+	if (err)
+		goto out;
+	s->ia_ok = true;
+out:
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	if (ia_ctx)
+		ntfs_attr_put_search_ctx(ia_ctx);
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	return err;
+}
+
+static int r135_stage_split(struct ntfs_journal_unlink *u,
+			    struct ntfs_inode *dir_ni,
+			    const struct mft_record *dir_mrec,
+			    struct ntfs_index_context *icx,
+			    u32 attr_id,
+			    struct r135_split_snap *s)
+{
+	struct ntfs_journal_txn jt;
+	const struct attr_record *a_root, *a_ia, *a_bmp, *a_first;
+	const u8 *root_val, *live_pairs;
+	u32 root_vlen, bmp_len;
+	u16 root_off = 0, ia_off = 0, first_ia_off = 0, bmp_off = 0;
+	u64 root_mft_no = 0, ia_mft_no = 0, bmp_mft_no = 0;
+	u64 vcn, page_lcn, blk_lcns[16];
+	u16 cluster_off, ncl;
+	u64 alloc, valid, data, total;
+	u16 live_pairs_off, live_pairs_len;
+	struct ntfs_attr_search_ctx *root_ctx = NULL, *ia_ctx = NULL,
+				     *bmp_ctx = NULL;
+	u8 *live_bmp = NULL;
+	u64 new_vcns[R135_MAX_NEW];
+	int n_new = 0, n_extending = 0;
+	u64 old_nblocks, bit;
+	bool root_changed = false;
+	int err, i;
+
+	if (!s->ia_ok)
+		return -ENOENT;
+	/* The split itself runs in the caller (r135_stage_split only
+	 * diffs + stages): ntfs_ib_split returns -EAGAIN after a
+	 * cascade level or a root reparent — the parent was split (or
+	 * the root reparented) but P was not, so the caller re-looks
+	 * up and retries until the split returns 0. */
+	ncl = (u16)(icx->block_size >> u->vol->cluster_size_bits);
+	if (!ncl || ncl > 16)
+		return -ENOENT;
+	old_nblocks = s->ia_first.data / icx->block_size;
+	/* A synthetic create-style txn for the two shared helpers
+	 * (stage_index_block_bytes, stage_ia_bitmap_bits): they read
+	 * only .vol/.t and the snap_split_bmp* fields. */
+	memset(&jt, 0, sizeof(jt));
+	jt.vol = u->vol;
+	jt.t = u->t;
+	jt.snap_split_bmp = s->bmp;
+	jt.snap_split_bmp_len = s->bmp_len;
+	jt.snap_split_bmp_nonresident = false;
+	/* 1. The new VCNs: bits set live but clear at snapshot. The
+	 * split only sets bits, so a cleared bit (or a shrunk bitmap)
+	 * means the bitmap moved under us. */
+	err = resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &bmp_off,
+				   &bmp_mft_no, &bmp_ctx);
+	if (err) {
+		goto out;
+	}
+	{
+		const u8 *bmp_val = (const u8 *)a_bmp +
+			le16_to_cpu(a_bmp->data.resident.value_offset);
+
+		bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
+		if (!bmp_len || bmp_len > 0xffff ||
+		    bmp_len < s->bmp_len) {
+			err = -ENOENT;
+			goto out;
+		}
+		live_bmp = kmalloc(bmp_len, GFP_NOFS);
+		if (!live_bmp) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(live_bmp, bmp_val, bmp_len);
+	}
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	bmp_ctx = NULL;
+	for (bit = 0; bit < (u64)bmp_len * 8; bit++) {
+		bool live_set = live_bmp[bit / 8] & (u8)(1 << (bit % 8));
+		bool snap_set = (bit / 8 < s->bmp_len) &&
+				(s->bmp[bit / 8] & (u8)(1 << (bit % 8)));
+
+		if (live_set && !snap_set) {
+			if (n_new >= R135_MAX_NEW) {
+				err = -ENOENT;
+				goto out;
+			}
+			new_vcns[n_new++] = bit;
+		} else if (!live_set && snap_set) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	if (n_new == 0) {
+		err = -ENOENT;
+		goto out;
+	}
+	for (i = 0; i < n_new; i++)
+		if (new_vcns[i] >= old_nblocks)
+			n_extending++;
+	/* 2. The root (when it changed): whole value, old = snapshot,
+	 * new = live. First, so the pairs/sizes records below (staged
+	 * with the post-change IA offset) apply against the changed
+	 * record — as in the create split. */
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &root_off,
+				 &root_mft_no, &root_ctx);
+	if (err) {
+		goto out;
+	}
+	root_val = (const u8 *)a_root +
+		   le16_to_cpu(a_root->data.resident.value_offset);
+	root_vlen = le32_to_cpu(a_root->data.resident.value_length);
+	if (!root_vlen || root_vlen > 0xffff ||
+	    root_mft_no != s->root_mft_no) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (root_vlen != s->root_len ||
+	    memcmp(root_val, s->root_val, root_vlen) != 0) {
+		root_changed = true;
+		err = mft_coords(u->vol, root_mft_no, &vcn, &cluster_off,
+				 &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_update_resident(
+				u->t, u->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				root_off,
+				le16_to_cpu(a_root->data.resident.value_offset),
+				root_val, (u16)root_vlen,
+				s->root_val, (u16)s->root_len);
+		if (err)
+			goto out;
+	}
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	root_ctx = NULL;
+	/* 3. The IA pairs + sizes (live values, snapshot undos). The
+	 * last segment cannot have moved — only the split ran between
+	 * the snapshot and here — so a moved segment aborts. */
+	err = resolve_index_allocation(dir_ni, dir_mrec, &a_ia, &ia_off,
+				       &ia_mft_no, &ia_ctx);
+	if (err) {
+		goto out;
+	}
+	if (ia_mft_no != s->ia.mft_no) {
+		err = -ENOENT;
+		goto out;
+	}
+	live_pairs_off =
+		le16_to_cpu(a_ia->data.non_resident.mapping_pairs_offset);
+	{
+		u32 len = le32_to_cpu(a_ia->length);
+
+		if (live_pairs_off >= len) {
+			err = -EIO;
+			goto out;
+		}
+		live_pairs_len = (u16)(len - live_pairs_off);
+	}
+	live_pairs = (const u8 *)a_ia + live_pairs_off;
+	if (live_pairs_off != s->ia.pairs_off ||
+	    le16_to_cpu(a_ia->flags) != s->ia.flags ||
+	    le16_to_cpu(a_ia->name_offset) != s->ia.name_off) {
+		err = -ENOENT;
+		goto out;
+	}
+	{
+		struct ntfs_attr_search_ctx *first_ctx = NULL;
+		u64 first_mft_no = 0;
+
+		err = resolve_index_allocation_first(dir_ni, dir_mrec,
+						     &a_first, &first_ia_off,
+						     &first_mft_no,
+						     &first_ctx);
+		if (!err && first_mft_no != s->ia_first.mft_no) {
+			err = -ENOENT;
+		}
+		if (!err && (!a_first || !a_first->non_resident ||
+		    le64_to_cpu(a_first->data.non_resident.lowest_vcn) != 0))
+			err = -ENOENT;
+		if (!err) {
+			alloc = le64_to_cpu(a_first->data.non_resident.allocated_size);
+			valid = le64_to_cpu(a_first->data.non_resident.initialized_size);
+			data = le64_to_cpu(a_first->data.non_resident.data_size);
+			total = le16_to_cpu(a_first->data.non_resident.mapping_pairs_offset) >= 0x48 ?
+				le64_to_cpu(a_first->data.non_resident.compressed_size) : 0;
+		}
+		if (first_ctx)
+			ntfs_attr_put_search_ctx(first_ctx);
+		if (err)
+			goto out;
+	}
+	/* The sizes growth must be exactly the extending new blocks,
+	 * and alloc/valid/data must grow together. */
+	if (alloc < s->ia_first.alloc || valid < s->ia_first.valid ||
+	    data < s->ia_first.data || total != s->ia_first.total ||
+	    alloc - s->ia_first.alloc != valid - s->ia_first.valid ||
+	    alloc - s->ia_first.alloc != data - s->ia_first.data ||
+	    (alloc - s->ia_first.alloc) % icx->block_size != 0 ||
+	    (alloc - s->ia_first.alloc) / icx->block_size !=
+	    (u64)n_extending) {
+		err = -ENOENT;
+		goto out;
+	}
+	err = mft_coords(u->vol, ia_mft_no, &vcn, &cluster_off, &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_update_mapping_pairs(
+			u->t, u->vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			ia_off, live_pairs_off,
+			le16_to_cpu(a_ia->flags),
+			le16_to_cpu(a_ia->name_offset),
+			live_pairs, live_pairs_len,
+			s->ia.flags, s->ia.name_off,
+			s->ia.attr_off,
+			s->ia.pairs, s->ia.pairs_len);
+	if (err)
+		goto out;
+	if (ia_ctx)
+		ntfs_attr_put_search_ctx(ia_ctx);
+	ia_ctx = NULL;
+	err = mft_coords(u->vol, s->ia_first.mft_no, &vcn, &cluster_off,
+			 &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_set_attr_sizes(
+			u->t, u->vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			first_ia_off,
+			alloc, valid, data, total,
+			s->ia_first.alloc, s->ia_first.valid,
+			s->ia_first.data, s->ia_first.total);
+	if (err)
+		goto out;
+	/* 4. The old block P, with a real undo (the snapshot bytes).
+	 * It must have shrunk: a pread that returned the pre-split
+	 * bytes (stale page cache) reads the same used length as the
+	 * snapshot and is rejected. */
+	{
+		u8 *live_blk = kmalloc(icx->block_size, GFP_NOFS);
+		u32 live_used;
+
+		if (!live_blk) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = r135_read_live_block(icx, s->blk_vcn, live_blk,
+					   &live_used);
+		if (!err && live_used >= s->blk_used) {
+			err = -ENOENT;
+		}
+		if (!err)
+			err = stage_index_block_bytes(&jt, attr_id, icx, ncl,
+						      s->blk_vcn,
+						      live_blk, (u16)live_used,
+						      s->blk, (u16)s->blk_used,
+						      blk_lcns);
+		kfree(live_blk);
+		if (err)
+			goto out;
+	}
+	record_unlink_stamp_ib(u, dir_ni->mft_no, s->blk_vcn,
+			       icx->block_size);
+	/* 5/7. Each new block: its used portion with a Noop undo and
+	 * the $Bitmap SetBits for its clusters. */
+	for (i = 0; i < n_new; i++) {
+		u8 *live_blk = kmalloc(icx->block_size, GFP_NOFS);
+		u32 live_used;
+		u16 k = 0;
+
+		if (!live_blk) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = r135_read_live_block(icx, new_vcns[i], live_blk,
+					   &live_used);
+		if (!err)
+			err = stage_index_block_bytes(&jt, attr_id, icx, ncl,
+						      new_vcns[i],
+						      live_blk, (u16)live_used,
+						      NULL, 0, blk_lcns);
+		kfree(live_blk);
+		if (err)
+			goto out;
+		while (k < ncl && !err) {
+			u16 j = k;
+
+			while (j + 1 < ncl &&
+			       blk_lcns[j + 1] == blk_lcns[j] + 1)
+				j++;
+			err = stage_bitmap_range_txn(u->vol, u->t,
+						     blk_lcns[k],
+						     j - k + 1, true);
+			k = j + 1;
+		}
+		if (err)
+			goto out;
+		record_unlink_stamp_ib(u, dir_ni->mft_no, new_vcns[i],
+				       icx->block_size);
+	}
+	/* 8. The $IA $BITMAP bits for the new blocks. */
+	err = stage_ia_bitmap_bits(&jt, dir_ni, dir_mrec, new_vcns, n_new);
+	if (err)
+		goto out;
+	/* 6/9. The changed ancestor blocks, bottom-up, each with a real
+	 * undo. The immediate parent must have changed (it took the
+	 * median); deeper ones only when the split cascaded to them. */
+	for (i = 0; i < s->n_anc; i++) {
+		u8 *live_blk = kmalloc(icx->block_size, GFP_NOFS);
+		u32 live_used, common;
+		bool changed;
+
+		if (!live_blk) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = r135_read_live_block(icx, s->anc_vcn[i], live_blk,
+					   &live_used);
+		if (err) {
+			kfree(live_blk);
+			goto out;
+		}
+		common = live_used < s->anc_used[i] ? live_used :
+						       s->anc_used[i];
+		changed = (live_used != s->anc_used[i]) ||
+			  (memcmp(live_blk, s->anc_blk[i], common) != 0);
+		if (!changed) {
+			kfree(live_blk);
+			if (i == 0) {
+				err = -ENOENT;
+				goto out;
+			}
+			continue;
+		}
+		err = stage_index_block_bytes(&jt, attr_id, icx, ncl,
+					      s->anc_vcn[i],
+					      live_blk, (u16)live_used,
+					      s->anc_blk[i],
+					      (u16)s->anc_used[i], blk_lcns);
+		kfree(live_blk);
+		if (err)
+			goto out;
+		record_unlink_stamp_ib(u, dir_ni->mft_no, s->anc_vcn[i],
+				       icx->block_size);
+	}
+	/* The median went to the immediate parent: an IA ancestor (its
+	 * change is checked above) or the root (its change is staged
+	 * in step 2). Neither changing means the split did not take. */
+	if (s->n_anc == 0 && !root_changed) {
+		err = -ENOENT;
+		goto out;
+	}
+out:
+	kfree(live_bmp);
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	if (ia_ctx)
+		ntfs_attr_put_search_ctx(ia_ctx);
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	return err;
+}
+
 static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 					 struct ntfs_inode *dir_ni,
 					 const struct mft_record *dir_mrec,
@@ -7952,6 +8748,10 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	bool leaf_freed = false;
 	struct index_entry *next_entry_copy = NULL;
 	u16 next_entry_off = 0, next_entry_len = 0;
+	/* Round 135 (G66 SPLIT): the split branch opens the writer
+	 * attr early (the split staging needs its id); the open below
+	 * is then skipped. */
+	bool split_opened_attr = false;
 	int err;
 
 	/* Collation pre-check (same as stage_index_entry_allocation):
@@ -8007,6 +8807,137 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		err = ntfs_index_separator_successor(icx, &leaf_vcn, &leaf_off,
 						     &leaf_entry, &promoted,
 						     &leaf_freed);
+		if (err == -ENOSPC && !leaf_freed) {
+			/* Round 135 (G66 SPLIT): the promotion would
+			 * split the parent. Split it live, in staging,
+			 * and stage the split (whole-block records) —
+			 * then re-derive the promotion against the
+			 * post-split layout below. The BOTH shape
+			 * (leaf_freed) still aborts: the leaf's
+			 * location is not reported on this path. A
+			 * median split halves the block, so the
+			 * promotion fits after one split; if the
+			 * re-derived successor still reports -ENOSPC
+			 * the unlink aborts to unjournaled, as before. */
+			struct r135_split_snap snap;
+
+			/* The writer attr first: the split staging
+			 * needs its id for the block records. */
+			err = ntfs_log_writer_open_attr(
+				u->vol->log_writer,
+				AT_INDEX_ALLOCATION,
+				dir_ni->mft_no,
+				le16_to_cpu(dir_mrec->sequence_number),
+				I30, 4, &attr_id);
+			if (err) {
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+			err = ntfs_log_writer_set_bytes_per_index(
+				u->vol->log_writer, attr_id, block_size);
+			if (err) {
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+			split_opened_attr = true;
+			err = r135_snapshot_split(dir_ni, dir_mrec, icx,
+						  &snap);
+			if (err) {
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+			/* The live split, retried on -EAGAIN: that
+			 * return means a cascade level was split (or
+			 * the root was reparented) but P itself was
+			 * not — the new block it allocated was freed
+			 * again, so the next attempt reuses its VCN.
+			 * The live removal retries the same way (via
+			 * ntfs_index_remove). Bounded by the tree
+			 * height; the snapshot above still describes
+			 * the begin state, and the diff below captures
+			 * every level the retries split. */
+			{
+				int tries;
+
+				for (tries = 0; ; tries++) {
+					err = ntfs_index_split_block(icx);
+					if (err != -EAGAIN)
+						break;
+					if (tries >= R135_MAX_ANC) {
+						err = -EAGAIN;
+						break;
+					}
+					ntfs_index_ctx_put(icx);
+					icx = ntfs_index_ctx_get(dir_ni,
+								 I30, 4);
+					if (!icx) {
+						r135_free_snap(&snap);
+						kfree(copy);
+						return -ENOMEM;
+					}
+					err = ntfs_index_lookup(fn, fn_len,
+								icx);
+					if (err || icx->is_in_root ||
+					    !icx->ib || !icx->ia_ni) {
+						r135_free_snap(&snap);
+						ntfs_index_ctx_put(icx);
+						kfree(copy);
+						return err ? err : -ENOENT;
+					}
+				}
+			}
+			if (err) {
+				r135_free_snap(&snap);
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+			err = r135_stage_split(u, dir_ni, dir_mrec, icx,
+					       attr_id, &snap);
+			r135_free_snap(&snap);
+			if (err) {
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+			/* The separator moved (P' or the new block):
+			 * re-look it up and re-derive the promotion. */
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			copy = NULL;
+			icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+			if (!icx)
+				return -ENOMEM;
+			err = ntfs_index_lookup(fn, fn_len, icx);
+			if (err || icx->is_in_root || !icx->ib ||
+			    !icx->ia_ni) {
+				ntfs_index_ctx_put(icx);
+				return err ? err : -ENOENT;
+			}
+			block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+			len = le16_to_cpu(icx->entry->length);
+			entry_off = (u16)((const u8 *)icx->entry -
+					  (const u8 *)icx->ib);
+			copy = kmalloc(len, GFP_NOFS);
+			if (!copy) {
+				ntfs_index_ctx_put(icx);
+				return -ENOMEM;
+			}
+			memcpy(copy, icx->entry, len);
+			err = ntfs_index_separator_successor(icx, &leaf_vcn,
+							     &leaf_off,
+							     &leaf_entry,
+							     &promoted,
+							     &leaf_freed);
+			if (err) {
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				return err;
+			}
+		}
 		if (err) {
 			ntfs_index_ctx_put(icx);
 			kfree(copy);
@@ -8077,29 +9008,35 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		return err;
 	}
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
-	 * staged record has a target the replay can resolve. */
-	err = ntfs_log_writer_open_attr(u->vol->log_writer,
-					AT_INDEX_ALLOCATION,
-					dir_ni->mft_no,
-					le16_to_cpu(dir_mrec->sequence_number),
-					I30, 4, &attr_id);
+	 * staged record has a target the replay can resolve. Skipped
+	 * on the round-135 split path: the split staging already
+	 * opened it (and set the bytes-per-index) above. */
+	if (!split_opened_attr) {
+		err = ntfs_log_writer_open_attr(u->vol->log_writer,
+						AT_INDEX_ALLOCATION,
+						dir_ni->mft_no,
+						le16_to_cpu(dir_mrec->sequence_number),
+						I30, 4, &attr_id);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(next_entry_copy);
+			kfree(leaf_entry);
+			kfree(promoted);
+			return err;
+		}
+		err = ntfs_log_writer_set_bytes_per_index(u->vol->log_writer,
+							  attr_id, block_size);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(next_entry_copy);
+			kfree(leaf_entry);
+			kfree(promoted);
+			return err;
+		}
+	}
 	ntfs_index_ctx_put(icx);
-	if (err) {
-		kfree(copy);
-		kfree(next_entry_copy);
-		kfree(leaf_entry);
-		kfree(promoted);
-		return err;
-	}
-	err = ntfs_log_writer_set_bytes_per_index(u->vol->log_writer,
-						  attr_id, block_size);
-	if (err) {
-		kfree(copy);
-		kfree(next_entry_copy);
-		kfree(leaf_entry);
-		kfree(promoted);
-		return err;
-	}
 	if (leaf_freed && next_entry_copy) {
 		/* Delete the next entry (the one that pointed at the
 		 * freed leaf) first — it sits at a higher offset than

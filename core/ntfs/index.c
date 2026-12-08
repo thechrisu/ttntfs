@@ -1780,6 +1780,31 @@ out:
 	return ret;
 }
 
+/*
+ * ntfs_index_split_block - split the block @icx->ib in place (round
+ * 135, G66 SPLIT)
+ * @icx:		context positioned at the block to split (from
+ *			ntfs_index_lookup); its parent path (parent_vcn[])
+ *			must be valid, as ntfs_ib_split descends from it.
+ *
+ * Runs the live split (ntfs_ib_split) on the context's block: the
+ * median goes up to the parent (recursing on -EAGAIN, so a cascade
+ * and a root reparent are handled by the same code the live removal
+ * uses), a new block takes the tail, and the $IA $BITMAP bit for it
+ * is set. The caller holds the directory's base record lock (as the
+ * live removal does) and the journal transaction is open, so the
+ * block writes stay behind the WAL gate until commit. The caller
+ * stages the split's result from the live bytes afterwards; on any
+ * error the caller aborts and the unlink proceeds unjournaled, with
+ * the (valid, if unneeded) split already in the live tree.
+ */
+int ntfs_index_split_block(struct ntfs_index_context *icx)
+{
+	if (!icx || !icx->ib)
+		return -EINVAL;
+	return ntfs_ib_split(icx, icx->ib);
+}
+
 int ntfs_ie_add(struct ntfs_index_context *icx, struct index_entry *ie)
 {
 	struct index_header *ih;

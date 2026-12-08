@@ -5975,16 +5975,30 @@ static int g66_attr_runs(const uint8_t *rec, int off, uint32_t rec_size,
 {
 	uint16_t runs_off;
 	uint8_t nonres = rec[off + 8];
+	int n, i;
+	uint64_t lowest_vcn;
 
 	if (!nonres)
 		return -1;
 	runs_off = g66_get16(rec + off + 32);
-	return g66_parse_runs(rec + off + runs_off,
-			      rec_size - (uint32_t)off - runs_off,
-			      runs, maxruns);
+	n = g66_parse_runs(rec + off + runs_off,
+			   rec_size - (uint32_t)off - runs_off,
+			   runs, maxruns);
+	if (n <= 0)
+		return n;
+	/* The pairs are relative to this segment's lowest_vcn, not
+	 * absolute (round 135, G66 SPLIT: a multi-segment IA's later
+	 * segments all parsed as vcn 0, so their blocks were read
+	 * from the first segment's clusters and no SPLIT separator
+	 * was ever found). Offset each run by the segment's
+	 * lowest_vcn (attribute offset 16). */
+	lowest_vcn = g66_get64(rec + off + 16);
+	for (i = 0; i < n; i++)
+		runs[i].vcn += lowest_vcn;
+	return n;
 }
 
-#define G66_MAX_BLOCKS 256
+#define G66_MAX_BLOCKS 1024
 #define G66_MAX_ENTRIES 48
 
 struct g66_idx_entry {
@@ -6062,6 +6076,28 @@ static int g66_parse_indx_block(const uint8_t *b, uint64_t vcn)
 	return 0;
 }
 
+/* Apply an INDX block's Update Sequence Array fixup (round 135,
+ * G66 SPLIT): the last 2 bytes of each 512-byte sector hold the
+ * sequence number on disk; the original bytes live in the USA.
+ * Without it, a long name spanning a sector boundary reads a
+ * sequence byte (0x14) instead of the name byte, and the
+ * successor lookup after replay fails. Mirrors the probe's
+ * deprotect. */
+static void g66_deprotect(uint8_t *b, uint32_t rec_len)
+{
+	uint16_t usa_ofs = g66_get16(b + 4), usa_count = g66_get16(b + 6);
+	uint16_t i;
+
+	if (usa_ofs + 2 * usa_count > rec_len || usa_count < 2)
+		return;
+	for (i = 1; i < usa_count; i++) {
+		uint32_t secoff = i * 512 - 2;
+
+		if (secoff + 2 <= rec_len)
+			memcpy(b + secoff, b + usa_ofs + 2 * i, 2);
+	}
+}
+
 static struct g66_idx_block *g66_find_block(uint64_t vcn)
 {
 	int i;
@@ -6078,7 +6114,7 @@ static struct g66_idx_block *g66_find_block(uint64_t vcn)
  * $ATTRIBUTE_LIST itself may be non-resident). Returns 0 on success. */
 static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
 {
-	struct g66_run runs[512];
+	struct g66_run runs[2048];
 	int nruns = 0, i;
 	uint64_t ia_size = 0, n_mft = 0, m;
 	uint8_t boot[512];
@@ -6138,13 +6174,24 @@ static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
 			free(rec);
 			continue;
 		}
-		ia_size = g66_get64(rec + off + 48);
+		/* The whole-attribute size lives in the first
+		 * segment only; later segments carry 0. A
+		 * multi-segment IA overwrote ia_size with 0 when
+		 * the scan reached a later segment (round 135,
+		 * G66 SPLIT: the 6000-file fixture's IA spans
+		 * segments). Keep the largest (first) size. */
 		{
-			struct g66_run seg[128];
-			int ns = g66_attr_runs(rec, off, rec_size, seg, 128);
+			uint64_t seg_size = g66_get64(rec + off + 48);
+
+			if (seg_size > ia_size)
+				ia_size = seg_size;
+		}
+		{
+			struct g66_run seg[2048];
+			int ns = g66_attr_runs(rec, off, rec_size, seg, 2048);
 
 			if (ns > 0) {
-				for (i = 0; i < ns && nruns < 512; i++)
+				for (i = 0; i < ns && nruns < 2048; i++)
 					runs[nruns++] = seg[i];
 			}
 		}
@@ -6166,13 +6213,14 @@ static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
 			uint64_t lcn;
 
 			if (g66_runs_to_lcn(runs, nruns, m, &lcn) != 0)
-				break;
+				continue;
 			if (pread(fd, blk, cluster_size,
 				  (off_t)(lcn * cluster_size)) !=
 			    (ssize_t)cluster_size)
-				break;
+				continue;
+			g66_deprotect(blk, cluster_size);
 			if (g66_parse_indx_block(blk, m) != 0)
-				break;
+				continue;
 		}
 		free(blk);
 	}
@@ -6225,6 +6273,86 @@ static int g66_find_leaf_only_candidate(char *sep_out, size_t sep_n,
 			}
 			if (*drain_n == 0)
 				continue;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+/* The successor of the separator at @blk->entries[idx]: the first
+ * entry of the leftmost leaf under the NEXT entry (the B-tree
+ * descent). Outputs the successor entry and its leaf. Returns 0
+ * on success. */
+static int g66_successor(struct g66_idx_block *blk, int idx,
+			 struct g66_idx_entry **succ_out,
+			 struct g66_idx_block **leaf_out)
+{
+	struct g66_idx_entry *next;
+	uint64_t vcn;
+	struct g66_idx_block *c;
+
+	if (idx + 1 >= blk->n_entries)
+		return -ENOENT;
+	next = &blk->entries[idx + 1];
+	vcn = next->subvcn;
+	while (1) {
+		c = g66_find_block(vcn);
+		if (!c)
+			return -ENOENT;
+		if (c->is_leaf) {
+			if (c->n_entries == 0)
+				return -ENOENT;
+			*succ_out = &c->entries[0];
+			*leaf_out = c;
+			return 0;
+		}
+		if (c->n_entries == 0)
+			return -ENOENT;
+		vcn = c->entries[0].subvcn;
+	}
+}
+
+/* Find a pure-SPLIT separator: promoting its successor would
+ * overflow the parent (promoted length = successor length + 8
+ * for the child VCN, parent length + delta > allocated), and
+ * the successor is NOT its leaf's only entry (so no leaf is
+ * freed — the BOTH shape stays out). Outputs the separator and
+ * successor names. Returns 0 on success. */
+static int g66_find_split_candidate(char *sep_out, size_t sep_n,
+				    char *succ_out, size_t succ_n)
+{
+	int i, j;
+
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (blk->is_leaf)
+			continue;
+		for (j = 0; j + 1 < blk->n_entries; j++) {
+			struct g66_idx_entry *e = &blk->entries[j];
+			struct g66_idx_entry *next = &blk->entries[j + 1];
+			struct g66_idx_entry *succ;
+			struct g66_idx_block *leaf;
+			uint32_t promoted, delta;
+
+			if (!(e->flags & 0x01) || (e->flags & 0x02))
+				continue;
+			if (!(next->flags & 0x01))
+				continue;
+			if (g66_successor(blk, j, &succ, &leaf) != 0)
+				continue;
+			/* Real entries exclude the END marker. */
+			if (leaf->n_entries < 3)
+				continue;
+			promoted = (uint32_t)succ->len + 8;
+			if (promoted <= e->len)
+				continue;
+			delta = promoted - e->len;
+			if (blk->index_length + delta <=
+			    blk->allocated_size)
+				continue;
+			snprintf(sep_out, sep_n, "%s", e->name);
+			snprintf(succ_out, succ_n, "%s", succ->name);
 			return 0;
 		}
 	}
@@ -6437,6 +6565,185 @@ out:
 	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(lookup_nested_after_mount(snap, "sub", sep), -ENOENT);
 	CHECK_EQ(lookup_nested_after_mount(snap, "sub", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 135 (G66 SPLIT): unlinking a separator whose promotion
+ * would split the parent now stages the split (whole-block
+ * records) plus the promotion, instead of aborting unjournaled.
+ * Fixture mirrors the round-125 probe exactly: 6000 files in
+ * "big", names d%05d except every 5th (i%5==4) long
+ * (d%05d_ + 200 x's), created in shuffled order (step 7919 mod
+ * 6000), 8192 bytes each, 256 MiB image. At 6000 files the
+ * census is OK=357 SPLIT=11. Phase A pins the trailing
+ * transaction (2 DeleteIndexEntryAllocation + 1
+ * AddIndexEntryAllocation, plus >=1 whole-block
+ * UpdateNonresidentValue split record). Phase B crash
+ * snapshots without sync, replays, and asserts the separator
+ * is gone with the successor promoted and ntfsck clean. */
+static void test_g66_separator_unlink_split_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char sep[256], succ[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g66_separator_unlink_split_journaled\n");
+	scratch_path(orig, sizeof(orig), "g66sorig");
+	scratch_path(snap, sizeof(snap), "g66ssnap");
+	scratch_path(snap1, sizeof(snap1), "g66ssnap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g66_separator_unlink_split_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 6000; k++) {
+		int idx = (int)(((long)k * 7919) % 6000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		uint64_t dir_mft_no = ntfs_inode_number(d);
+
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g66_find_split_candidate(sep, sizeof(sep),
+					       succ, sizeof(succ));
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	err = ntfs_unlink(d, sep);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * split (whole-block UpdateNonresidentValue records) plus
+	 * the full promotion — two DeleteIndexEntryAllocation
+	 * (separator, successor) and one AddIndexEntryAllocation
+	 * (promoted separator). Pre-fix the staging aborts, so the
+	 * tail holds del=0 add=0. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+		}
+	}
+	CHECK_EQ(del, 2);
+	CHECK_EQ(add, 1);
+	CHECK(upd >= 1);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the separator is gone, the successor survived the promotion,
+	 * and ntfsck is clean. Create a file first (as the leaf-only
+	 * test does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports.
+	 * The file goes in the ROOT, not "big": creating it in the
+	 * huge directory can itself split a leaf, and the create
+	 * split's first-segment snapshot shares the base-record
+	 * assumption this round fixes only for the unlink path
+	 * (follow-up) — a split there would go unjournaled and the
+	 * file would be lost on replay. */
+	err = ntfs_create(root, "g66safter", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", succ), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g66safter"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", succ), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
 
 	unlink(orig);
@@ -22741,6 +23048,7 @@ int main(void)
 	test_unlink_in_root_journaled();
 	test_unlink_in_alloc_journaled();
 	test_g66_separator_unlink_leaf_only_journaled();
+	test_g66_separator_unlink_split_journaled();
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();
