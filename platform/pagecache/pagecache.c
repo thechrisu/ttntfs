@@ -1278,6 +1278,104 @@ int pagecache_sync_sb(struct super_block *sb)
 	return err ? err : e;
 }
 
+/*
+ * G69: a device going away must not leave inode mappings behind.
+ *
+ * The crash tests close the device without unmounting, and the
+ * background writer then writes the volume's dirty folios through the
+ * freed device: the writer holds only the mapping, the mapping's host
+ * inode still points at the leaked super block, and that block's
+ * s_bdev is the freed dev — so write_folio ends in ntfs_bdev_write()
+ * dereferencing freed dev->ops (UBSan: misaligned access at
+ * bdev_file.c:378; plain build: segfault). The two recorded reports
+ * (rounds 97 and 113) both landed in the last stretch of the crash
+ * suite, after the cwrite sweeps and around the barrier tests — the
+ * only close-without-unmount paths, whose comment claimed "there is
+ * no background writeback thread in this port" (false since the
+ * writer thread exists; round 100 already caught it flushing a
+ * bitmap mid-transaction). The fix is here, at teardown, not at the
+ * call sites: every close goes through ntfs_bdev_detach_mapping(),
+ * so no close can leave a mapping behind for the writer.
+ *
+ * The mappings are destroyed with discard=true: the device is gone,
+ * so writing their dirty folios back would be a post-crash write to
+ * a dead device — the crash state on disk must be exactly what the
+ * writes before the close left. Destroying inside the walk's fn
+ * would deadlock (address_space_destroy waits for the busy count
+ * the walk itself holds on the current mapping), so matching
+ * mappings are collected first and destroyed after the walk. That
+ * gap is safe: only the calling thread destroys mappings in this
+ * port (the writer and workqueue threads never do), and destroy is
+ * a no-op on an already-destroyed mapping.
+ *
+ * A mapping of a leaked volume whose device was freed and its address
+ * reused by a later dev is also collected by the pointer comparison;
+ * destroying it is safe — that volume is dead either way — and it
+ * cleans the leak up instead of leaving it for the next close.
+ */
+struct invalidate_ctx {
+	struct ntfs_bdev *dev;
+	struct address_space **arr;
+	size_t n, cap;
+};
+
+static int invalidate_collect_fn(struct address_space *m, void *arg)
+{
+	struct invalidate_ctx *ctx = arg;
+
+	if (!m->host || !m->host->i_sb || m->host->i_sb->s_bdev != ctx->dev)
+		return 0;
+	if (ctx->n == ctx->cap) {
+		size_t ncap = ctx->cap ? ctx->cap * 2 : 16;
+		struct address_space **na =
+			realloc(ctx->arr, ncap * sizeof(*na));
+		if (!na)
+			return -ENOMEM;
+		ctx->arr = na;
+		ctx->cap = ncap;
+	}
+	ctx->arr[ctx->n++] = m;
+	return 0;
+}
+
+void pagecache_invalidate_device(struct ntfs_bdev *dev)
+{
+	struct invalidate_ctx ctx = { .dev = dev };
+	size_t i;
+
+	if (!dev)
+		return;
+	/* The device's own block mapping has no host inode, so it is not
+	 * collected here; ntfs_bdev_detach_mapping() destroys it itself,
+	 * with writeback, right after this returns. */
+	for_each_mapping(NULL, false, invalidate_collect_fn, &ctx);
+	for (i = 0; i < ctx.n; i++)
+		address_space_destroy(ctx.arr[i], true);
+	free(ctx.arr);
+}
+
+static int count_sb_fn(struct address_space *m, void *arg)
+{
+	int *n = arg;
+
+	(void)m;
+	(*n)++;
+	return 0;
+}
+
+/* G69 (test): number of registered inode mappings belonging to @sb.
+ * for_each_mapping() already filters by host->i_sb, so the callback
+ * just counts what the walk visits. */
+int pagecache_count_sb_mappings(struct super_block *sb)
+{
+	int n = 0;
+
+	if (!sb)
+		return 0;
+	for_each_mapping(sb, false, count_sb_fn, &n);
+	return n;
+}
+
 /* ------------------------------------------------------------------ */
 /* Mapping lifecycle                                                   */
 

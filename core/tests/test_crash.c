@@ -3567,6 +3567,11 @@ int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
  * reason as ntfs_sd_mode above. */
 void ntfs_test_cancel_precalc(struct ntfs_volume *vol);
 
+/* G69 (pagecache.c): number of registered inode mappings belonging to
+ * the super block. The regression test below counts them before and
+ * after a crash close: a close must leave none behind. */
+int pagecache_count_sb_mappings(struct super_block *sb);
+
 /* The MFT number of a path, via ntfsinfo (mirrors test_links.c's
  * sdmode_mftno). Used to patch the base file's $SI to 256. */
 static long sd_mftno(const char *path, const char *image)
@@ -8474,9 +8479,11 @@ static long barrier_run_sd_alloc_hold(const char *path,
 	 * workqueue, and it reads the $Bitmap through this bdev — so
 	 * cancel it synchronously first, exactly as ntfs_put_super
 	 * does, or the worker dereferences the freed device after
-	 * the close. There is no background writeback thread in this
-	 * port, so nothing else touches the device after this; the
-	 * leaked volume itself is inert.
+	 * the close. G69: the same holds for the background writer
+	 * thread, which would write the volume's dirty folios through
+	 * the freed device — but that one is stopped by the close
+	 * itself now (ntfs_bdev_detach_mapping invalidates the
+	 * volume's mappings, so the leaked volume is inert).
 	 */
 	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
 				 vol);
@@ -8524,14 +8531,106 @@ static long barrier_run_cwrite_hold(const char *path,
 	 * workqueue, and it reads the $Bitmap through this bdev — so
 	 * cancel it synchronously first, exactly as ntfs_put_super
 	 * does, or the worker dereferences the freed device after
-	 * the close. There is no background writeback thread in this
-	 * port, so nothing else touches the device after this; the
-	 * leaked volume itself is inert.
+	 * the close. G69: the same holds for the background writer
+	 * thread, which would write the volume's dirty folios through
+	 * the freed device — but that one is stopped by the close
+	 * itself now (ntfs_bdev_detach_mapping invalidates the
+	 * volume's mappings, so the leaked volume is inert).
 	 */
 	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
 				 vol);
 	ntfs_bdev_close(dev);
 	return (long)hold_staged;
+}
+
+/* G69: the crash close must leave no mapping behind for the
+ * background writer. Mounts a volume, dirties a data folio with a
+ * plain overwrite, then closes the device without syncing or
+ * unmounting — the barrier runs' shape — and checks that no mapping
+ * of the volume is still registered afterwards. Without the fix the
+ * mappings stay registered (the count after the close is the whole
+ * volume) and the writer's next pass, once the folio is older than
+ * the writeback interval, writes it through the freed device: under
+ * UBSan that aborts the run during the sleep below, in a plain build
+ * it segfaults. With the fix the close itself invalidates the
+ * mappings, the count is 0, and the sleep is silent. The write is
+ * made immediately before the close on purpose: a folio left to age
+ * before the close would already have been flushed by the writer
+ * through the live device, and the post-close sleep would prove
+ * nothing. */
+static void test_g69_crash_close_writer_race(void)
+{
+	char base[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_volume_handle_test *h;
+	unsigned char *buf;
+	int before = 0, after = -1;
+
+	scratch_path(base, sizeof(base), "g69-base");
+	if (make_base_with_sized_file_in_dir(base, 256 * 1024) != 0) {
+		fprintf(stderr, "SKIP test_g69_crash_close_writer_race: "
+				"mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(base, false);
+	if (!dev) {
+		FAILF("could not open the base image\n");
+		unlink(base);
+		return;
+	}
+	if (ntfs_mount(dev, &mopts, &vol) != 0) {
+		FAILF("could not mount the base image\n");
+		ntfs_bdev_close(dev);
+		unlink(base);
+		return;
+	}
+	h = (struct ntfs_volume_handle_test *)vol;
+	buf = malloc(64 * 1024);
+	if (buf) {
+		if (ntfs_volume_root(vol, &root) == 0) {
+			if (ntfs_lookup(root, "d", &d) == 0) {
+				if (ntfs_lookup(d, "j.txt", &f) == 0) {
+					memset(buf, 'G', 64 * 1024);
+					ntfs_write(f, buf, 64 * 1024, 0);
+					ntfs_inode_put(f);
+				}
+				ntfs_inode_put(d);
+			}
+			ntfs_inode_put(root);
+		}
+		free(buf);
+	}
+	before = pagecache_count_sb_mappings(h->sb);
+	checks++;
+	if (before <= 0) {
+		failures++;
+		fprintf(stderr, "FAIL: G69 setup left no mappings to "
+				"invalidate (%d)\n", before);
+	}
+	/* The crash: no sync, no unmount — exactly the barrier runs'
+	 * shape. Precalc is cancelled first, as they do; the writer
+	 * is stopped by the close itself (see pagecache_invalidate_
+	 * device). */
+	ntfs_test_cancel_precalc(h->vol);
+	ntfs_bdev_close(dev);
+	after = pagecache_count_sb_mappings(h->sb);
+	checks++;
+	if (after != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: G69 crash close left %d mappings "
+				"registered for the dead device (was %d)\n",
+			after, before);
+	}
+	/* Let the background writer tick several times over the aged
+	 * dirty folio: without the fix it writes through the freed
+	 * device here. Survival is the assertion — under UBSan the
+	 * run aborts, in a plain build it segfaults. */
+	usleep(1500 * 1000);
+	unlink(base);
+	printf("test_g69_crash_close_writer_race (mappings %d -> %d)\n",
+	       before, after);
 }
 
 static void test_barrier_sds_flush_before_commit(void)
@@ -8871,6 +8970,7 @@ int main(void)
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();
+	test_g69_crash_close_writer_race();
 	test_barrier_sds_flush_before_commit();
 	test_barrier_cwrite_flush_before_commit();
 	printf("%d checks, %d failures\n", checks, failures);

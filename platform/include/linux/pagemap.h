@@ -180,6 +180,17 @@ void pagecache_writeback_stop(void);
  * device before the MFT records that reference them. */
 struct super_block;
 int  pagecache_sync_sb(struct super_block *sb);
+struct ntfs_bdev;
+/* G69: destroy (discard, no writeback) every registered inode mapping
+ * whose host super block sits on @dev. Called when a device is torn
+ * down: a mapping that outlives its device hands the background writer
+ * a dangling device pointer, and the writer's next pass writes through
+ * it (ntfs_bdev_write() dereferences the freed dev->ops). The device's
+ * own block mapping is NOT included; ntfs_bdev_detach_mapping()
+ * destroys it itself. */
+void pagecache_invalidate_device(struct ntfs_bdev *dev);
+/* G69 (test): number of registered inode mappings belonging to @sb. */
+int  pagecache_count_sb_mappings(struct super_block *sb);
 
 /* additive (platform review): a folio that belongs to no mapping, laid out
  * and accounted exactly like a cache folio; released with folio_put().

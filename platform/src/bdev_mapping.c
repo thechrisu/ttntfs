@@ -97,7 +97,21 @@ int ntfs_bdev_attach_mapping(struct ntfs_bdev *dev)
 
 void ntfs_bdev_detach_mapping(struct ntfs_bdev *dev)
 {
-	if (!dev || !dev->bd_mapping)
+	if (!dev)
+		return;
+	/* G69: the device is going away — every close funnels through
+	 * here (file_close, and the crash/hold wrappers delegate to it),
+	 * so this is where the volume's mappings must die. Destroying
+	 * the device's own block mapping below waits for any in-flight
+	 * writeback on it, but the volume's inode mappings were never
+	 * destroyed on a close without unmount, and the background writer
+	 * would keep writing their dirty folios through the freed dev.
+	 * pagecache_invalidate_device() destroys them with discard (no
+	 * post-crash writeback) before the fd closes and the dev is
+	 * freed; on a normal unmount-then-close there is nothing left to
+	 * do and it is a no-op. */
+	pagecache_invalidate_device(dev);
+	if (!dev->bd_mapping)
 		return;
 	address_space_destroy(dev->bd_mapping, false);
 	free(dev->bd_mapping);
