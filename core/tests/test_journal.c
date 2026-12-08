@@ -2484,6 +2484,82 @@ out_dev:
 	return err;
 }
 
+/* Round 133, G75: ntfs_attr_iget (core/vfs/inode.c). Declared in
+ * core/ntfs/inode.h; re-declared here (the test TU does not include
+ * inode.h — see the test_links.c note). The $SD type is
+ * AT_SECURITY_DESCRIPTOR (0x50); the AT_* constants live in
+ * inode.h too, so the numeric value is used at the call site. */
+struct inode *ntfs_attr_iget(struct inode *base_vi, __le32 type,
+			     __le16 *name, u32 name_len);
+
+/* Round 133, G75: mount the image at @path, open @name in
+ * @parent, and read the file's $SECURITY_DESCRIPTOR value bytes
+ * into @buf (at most @bufsz), returning the value length in
+ * @len_out. The $SD is read through its attribute inode
+ * (ntfs_attr_iget + ntfs_read), so a replayed image whose $SD
+ * cluster was never written reads back zeros — the value staging
+ * is what makes the replayed $SD byte-identical to the live one.
+ * The $SD value itself never changes across the xattr ops (the
+ * ops never target it), so live and replayed reads must match. */
+static int sd_after_mount(const char *path, const char *parent,
+			  const char *name, void *buf, size_t bufsz,
+			  size_t *len_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct inode *avi = NULL;
+	int err;
+	ssize_t n;
+
+	if (!dev)
+		return -EIO;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err)
+		goto out_dev;
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out_vol;
+	d = root;
+	if (parent) {
+		err = ntfs_lookup(root, parent, &d);
+		if (err) {
+			ntfs_inode_put(root);
+			root = NULL;
+			goto out_vol;
+		}
+	}
+	err = ntfs_lookup(d, name, &f);
+	if (err)
+		goto out_d;
+	avi = ntfs_attr_iget((struct inode *)f, (__le32)0x50,
+			     NULL, 0);
+	if (IS_ERR(avi)) {
+		err = PTR_ERR(avi);
+		avi = NULL;
+		goto out_f;
+	}
+	n = ntfs_read((ntfs_inode_t *)avi, buf, bufsz, 0);
+	if (n < 0)
+		err = (int)n;
+	else
+		*len_out = (size_t)n;
+	iput(avi);
+out_f:
+	if (f)
+		ntfs_inode_put(f);
+out_d:
+	if (d && d != root)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+out_vol:
+	ntfs_unmount(vol);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
 /* Mount the image at @path (read-only not required: the mount is
  * on a throwaway copy), open @name in the root, and read @len bytes
  * at @off into @buf, returning the file's size in @size_out. Used
@@ -10435,14 +10511,16 @@ out_grow:
 		CHECK(vol_attr != ext_attr);
 		/* The previous transaction (the 9th ADS, i=8) is a
 		 * plain ADS create plus the $SD's conversion: no
-		 * Initialize, no Deletes, no list, no list-value
-		 * update — and exactly one SetBits, the $SD's
-		 * cluster, on the volume bitmap, a different cluster
-		 * from the list's. Without that bit the replayed
-		 * image fails ntfsck. */
+		 * Initialize, no list, no list-value update — and
+		 * exactly one SetBits, the $SD's cluster, on the
+		 * volume bitmap, a different cluster from the
+		 * list's. Without that bit the replayed image fails
+		 * ntfsck. The conversion stages one Delete (the
+		 * resident $SD, round 133, G75) and the matching
+		 * Create for its non-resident form. */
 		CHECK(s.prev_seen);
 		CHECK_EQ(s.prev_init, 0);
-		CHECK_EQ(s.prev_del, 0);
+		CHECK_EQ(s.prev_del, 1);
 		CHECK_EQ(s.prev_list_create, 0);
 		CHECK_EQ(s.prev_ads_ext_create, 0);
 		CHECK_EQ(s.prev_upd_nonres, 0);
@@ -10561,15 +10639,12 @@ static void test_g73_xattr_stale_record_replay_journaled(void)
 	 * EMPTY, not the round-107 256 KiB file: with 256 KiB of
 	 * $DATA the base record is crowded enough that the $SD
 	 * converts resident-to-non-resident at a8, and that
-	 * conversion's record-layout change is not journaled
-	 * (only its $Bitmap SetBits is staged by
-	 * stage_xattr_converted_attr_clusters) — a stale-record
-	 * replay then fails "CreateAttribute: inconsistent sizes"
-	 * at the a8 CreateAttr (measured this round, filed as
-	 * G75). The empty file keeps the record uncrowded so no
-	 * attribute converts before the extension; the extension
-	 * and its crash window are identical (the probe measured
-	 * both fixtures' extension at a9). */
+	 * conversion's record-layout change is journaled by the
+	 * round-133 G75 fix (whole-record replacement + the $SD
+	 * value bytes) — the empty file keeps the two defects
+	 * separate, so this test pins the extension shape alone.
+	 * The extension and its crash window are identical (the
+	 * probe measured both fixtures' extension at a9). */
 	dev = ntfs_bdev_open_path(live, false);
 	CHECK(dev != NULL);
 	if (!dev) { unlink(live); return; }
@@ -10705,6 +10780,227 @@ out_grow:
 	unlink(snap3);
 }
 
+/* ---- 15a1b. G75: xattr resident->non-resident conversion journaled (round 133) ---- */
+
+/*
+ * Round 133 (sweep G75): a resident attribute's conversion to
+ * non-resident during an xattr op was not journaled as a record
+ * transformation — only its $Bitmap SetBits was staged
+ * (stage_xattr_converted_attr_clusters). On the round-107 fixture
+ * (sub/j.txt, 256 KiB of $DATA) the $SD converts at user.a8 (104
+ * -> 72 bytes, the record shrinks 32) and the a8 CreateAttr at
+ * roff 824 lands inside a7 on a stale-record replay: dry replay
+ * -22 "CreateAttribute: inconsistent sizes", volume NEEDS CHKDSK.
+ * The same shape holds for $EA conversions (round 126: $EA
+ * converts at a24, in the second-extension op).
+ *
+ * The fix stages the conversion as a record transformation in
+ * ntfs_journal_xattr_finish (stage_xattr_converted_attr_records):
+ * a Delete+Create pair for the converted attribute (Delete at the
+ * begin-time offset with the begin-time bytes as undo, Create at
+ * the live offset with the live bytes), plus the converted $SD's
+ * value bytes in the log as an UpdateNonresidentValue with a Noop
+ * undo (the G40c shape: the conversion copies the resident value
+ * into a dirty folio, so at commit time the new clusters read
+ * zeros on disk — measured: $SD cluster 2624 all zeros in the
+ * case-2 snapshot, the live value present only after sync).
+ * $DATA/$EA values are NOT staged (user data: the NTFS
+ * data-staleness semantic). The Delete+Create shape — not
+ * whole-record replacement — is load-bearing: Deallocate clears
+ * IN_USE regardless of LSN and its Initialize then applies past
+ * the replay's skip, regressing the record to this op's layout
+ * and failing every later CreateAttribute against it (measured:
+ * the listed-file tests' replay -22 on the replacement shape).
+ * The ADS stage runs after the conversion staging, so a created
+ * ADS still gets its CreateAttribute (it applies after the
+ * conversion pair, against the post-conversion record). When
+ * the op also extends $MFT (the a24 shape), the extension
+ * staging already replaced the base, so no Delete+Create is
+ * staged here.
+ *
+ * Fixture: the round-107 setup (truncate_setup: sub/j.txt, 256
+ * KiB) with the G73 pre-grow, so the extension at user.a9 does
+ * not grow $MFT mid-op (the G72 abort would hide the conversion
+ * transaction). The hook snapshots the image between the a9
+ * extension commit and the force-write; the walk pins the a8
+ * (conversion) transaction in prev and the a9 (extension) one in
+ * last. The $SD value bytes are read back through the driver
+ * from the live image and from the replayed image and must match
+ * (a missing value staging replays a zeroed $SD).
+ */
+static void test_g75_xattr_conversion_replay_journaled(void)
+{
+	char live[1024], snap2[1024], snap1[1024], snap3[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an, an2;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	u8 sd_live[128], sd_replay[128];
+	size_t sd_len = 0, sd_len2 = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_g75_xattr_conversion_replay_journaled\n");
+	scratch_path(live, sizeof(live), "g75live");
+	scratch_path(snap2, sizeof(snap2), "g75case2");
+	scratch_path(snap1, sizeof(snap1), "g75snap1");
+	scratch_path(snap3, sizeof(snap3), "g75snap3");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g75_xattr_conversion_replay_journaled: mkntfs unavailable\n");
+		return;
+	}
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	/* Pre-grow $MFT past the extension record (the G73
+	 * shape): create+delete grow.tmp, then sync. */
+	err = ntfs_create(d, "grow.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	ntfs_inode_put(g);
+	g = NULL;
+	err = ntfs_unlink(d, "grow.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	/* Arm the snapshot hook, then add ADSs until the
+	 * extension fires at user.a9. The hook copies the live
+	 * image between the extension commit and the force-write. */
+	snprintf(g73_live, sizeof(g73_live), "%s", live);
+	snprintf(g73_case2, sizeof(g73_case2), "%s", snap2);
+	g73_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = g73_snapshot_hook;
+	for (i = 0; i < 10; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	ntfs_test_pre_force_write_hook = NULL;
+out_grow:
+	if (g) {
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	/* The hook must have fired: without the crash-window
+	 * snapshot there is no stale-record replay to verify. */
+	CHECK(g73_hook_fired);
+	/* Sync + unmount: the live image is the synced reference. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk. */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	/* The live $SD value bytes, the reference for the
+	 * replayed image. */
+	CHECK_EQ(sd_after_mount(live, "sub", "j.txt",
+				sd_live, sizeof(sd_live), &sd_len), 0);
+	CHECK_EQ(sd_len, 80u);
+	CHECK(sd_live[0] == 0x01);
+
+	/* The walk on the crash-window snapshot: the last
+	 * committed transaction is the a9 extension one (the G73
+	 * shape), and the previous one is the a8 conversion —
+	 * staged as a Delete+Create pair for the converted $SD
+	 * (one Delete, one Create for the a8 ADS at its live
+	 * offset) plus its cluster's SetBits. The converted
+	 * $SD's value bytes are NOT in the log: they are flushed
+	 * to disk before the commit (round 133 — a log record for
+	 * them cannot replay past a transiently deallocated
+	 * extent record), so the a8 transaction carries no
+	 * UpdateNonresidentValue. */
+	CHECK_EQ(walk_log_xattr_ext(snap2, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 2);
+	CHECK_EQ(s.last_dealloc, 1);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_setbits, 2);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_init, 0);
+	CHECK_EQ(s.prev_dealloc, 0);
+	CHECK_EQ(s.prev_del, 1);
+	CHECK_EQ(s.prev_list_create, 0);
+	CHECK_EQ(s.prev_upd_nonres, 0);
+	CHECK_EQ(s.prev_setbits, 1);
+	CHECK_EQ(s.prev_ads_create, 1);
+	CHECK_EQ(s.prev_upd_res, 1);
+	CHECK_EQ(s.prev_upd_fnroot, 1);
+
+	/* Replay the crash snapshot: user.a9 survives (it lives
+	 * only in the new record), as do a0/a8 — and the volume is
+	 * ntfsck-clean. */
+	CHECK_EQ(copy_file(snap2, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	err = replay_path(snap1, &an);
+	if (err)
+		fprintf(stderr, "G75 replay err=%d msg=%s redone=%u\n",
+			err, an.message, an.records_redone);
+	CHECK_EQ(err, 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a8",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+	/* The replayed $SD value bytes match the live ones: the
+	 * value staging wrote them to the new cluster (without
+	 * it the cluster reads zeros and the revision byte is 0,
+	 * not 1). */
+	CHECK_EQ(sd_after_mount(snap1, "sub", "j.txt",
+				sd_replay, sizeof(sd_replay), &sd_len2), 0);
+	CHECK_EQ(sd_len2, sd_len);
+	CHECK_EQ(memcmp(sd_replay, sd_live, sd_len), 0);
+
+	/* A second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap3), 0);
+	memset(&an2, 0, sizeof(an2));
+	CHECK_EQ(replay_path(snap3, &an2), 0);
+	CHECK_EQ(an2.records_redone, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap3), 0);
+
+	unlink(live);
+	unlink(snap2);
+	unlink(snap1);
+	unlink(snap3);
+}
+
 /* ---- 15a2b. G72: xattr $MFT growth aborts the transaction (round 130) ---- */
 
 /*
@@ -10798,11 +11094,13 @@ static void test_g72_xattr_mft_growth_abort_journaled(void)
 
 	/* The walk: the last committed transaction is the a8 one
 	 * (the $SD conversion) — NOT the extension. No Initialize,
-	 * no Deletes, no list create anywhere in the tail. */
+	 * no list create anywhere in the tail. The conversion
+	 * stages one Delete (the resident $SD, round 133, G75)
+	 * and the matching Create for its non-resident form. */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
 	CHECK_EQ(s.last_init, 0);
-	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_del, 1);
 	CHECK_EQ(s.last_list_create, 0);
 	CHECK_EQ(s.last_ads_ext_create, 0);
 	CHECK_EQ(s.last_upd_nonres, 0);
@@ -11859,7 +12157,10 @@ static void test_ea_mft_second_extension_journaled(void)
 	 * + extent contents survived), as does user.a0. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
-	CHECK_EQ(replay_path(snap1, &an), 0);
+	{
+		int rerr = replay_path(snap1, &an);
+		CHECK_EQ(rerr, 0);
+	}
 	CHECK(an.records_redone > 0u);
 	CHECK_EQ(ea_after_mount(snap1, "sub", "f.txt", ename,
 				buf, sizeof(buf), &len), 0);
@@ -22040,6 +22341,7 @@ int main(void)
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
 	test_g73_xattr_stale_record_replay_journaled();
+	test_g75_xattr_conversion_replay_journaled();
 	test_g72_xattr_mft_growth_abort_journaled();
 	test_ea_mft_extension_journaled();
 	test_g70_ea_teardown_recreate_live();

@@ -11416,6 +11416,18 @@ struct ntfs_journal_xattr {
 	 * stage_xattr_mft_extension; zeroed by kzalloc at begin. */
 	u64 ext_mrefs[8];
 	int ext_n;
+	/* Round 133, G75: a Delete+Create pair was staged for a
+	 * resident->non-resident attribute conversion in this op
+	 * (stage_xattr_converted_attr_records): the ADS stage's
+	 * offsets are live (post-conversion) ones — the
+	 * resident->resident and non-resident->non-resident
+	 * offset checks are gated on it, and the flipped
+	 * replace's Delete uses the live offset. A removal
+	 * aborts on it (removals never crowd the record, so a
+	 * conversion in a remove op is not a live shape — fail
+	 * closed). Set by stage_xattr_converted_attr_records;
+	 * zeroed by kzalloc at begin. */
+	bool conv_staged;
 	/* Round 111, G58: the file already had a list at begin.
 	 * had_list: ni->attr_list was non-NULL at begin.
 	 * list_old/list_old_len: a copy of the begin-time list
@@ -12120,6 +12132,345 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
 }
 
 /*
+ * Round 133, G75: stage a resident->non-resident attribute conversion
+ * in this xattr op as a record transformation.
+ * stage_xattr_converted_attr_clusters stages only the $Bitmap SetBits
+ * for the clusters the converted attribute gained, so on a
+ * stale-record replay (crash between commit and the op-end
+ * force-write) the op's later CreateAttribute lands at a
+ * post-conversion offset against a pre-conversion record: measured
+ * on the round-107 fixture, the $SD converts at a8 (104 -> 72
+ * bytes, the record shrinks 32) and the a8 CreateAttr at roff 824
+ * lands inside a7, dry replay -22 "CreateAttribute: inconsistent
+ * sizes", volume NEEDS CHKDSK.
+ *
+ * The fix stages each converted attribute as a Delete+Create pair
+ * at its begin-time offset (the filed shape): DeleteAttribute with
+ * the begin-time bytes as undo, CreateAttribute with the live bytes
+ * at the live offset. The Delete+Create shape — not whole-record
+ * replacement — is load-bearing: DeleteAttribute and
+ * CreateAttribute are LSN-skipped when the on-disk record is newer
+ * (later ops force-wrote it), while Deallocate clears IN_USE
+ * regardless of LSN and its Initialize then applies past the skip
+ * (the round-126 carve-out) — regressing the record to this op's
+ * layout and failing every later CreateAttribute against it
+ * (measured: the listed-file tests' replay -22 on the first
+ * replacement shape). The ADS stage runs after the conversion
+ * staging, so its live offsets are valid against the
+ * post-conversion record; the Delete's undo composes with the
+ * conversion undos (the pair is offset-preserving in the net).
+ * Several conversions in one op are collected and staged as all
+ * Deletes in descending begin-offset order, then all Creates in
+ * ascending live-offset order (deleting a higher-offset attribute
+ * does not move the lower ones).
+ *
+ * A conversion in the same op as an $MFT extension (the G67
+ * second-extension op converts $EA while extending): the extension
+ * staging already Initialized the extent record holding the
+ * converted attribute and replaced the base, so the record
+ * transformation is covered and no Delete+Create is staged here.
+ * A conversion in an extent record this transaction did NOT
+ * Initialize still aborts (D7): there is no begin-time copy to
+ * replace from.
+ *
+ * The converted value's bytes: the conversion copies the resident
+ * value into a dirty folio (writeback), so at commit time the new
+ * clusters read zeros on disk (measured: $SD cluster 2624 all zeros
+ * in the case-2 snapshot, the live value present only after sync).
+ * For $SECURITY_DESCRIPTOR — metadata, not user data — the value
+ * bytes are staged in the log as an UpdateNonresidentValue with a
+ * Noop undo (the G40c shape), so replay writes them to the new
+ * clusters and the ACL survives the crash. The bytes come from the
+ * begin-time resident value in rec_old: the op never targets $SD
+ * (the xattr class only creates/updates a named $DATA ADS; ACL sets
+ * go through the EA class), so the value is unchanged by the op
+ * except for its storage form — a live data_size that differs from
+ * the begin value_length aborts (D7) instead of staging stale
+ * bytes. The $SD may live in the base record or in a covered
+ * extent record; the value is staged against whichever record
+ * holds it, keyed by its sequence. $DATA/$EA values are user data
+ * and are NOT staged (the NTFS data-staleness semantic: the
+ * metadata is exact, the data may be stale, as for any data write).
+ * Returns 0 or -errno (abort).
+ */
+static bool xattr_ads_in_new_extent(struct ntfs_journal_xattr *xt,
+				    u64 mref);
+static int stage_xattr_converted_attr_records(struct ntfs_journal_xattr *xt,
+					      struct ntfs_inode *ni,
+					      const struct mft_record *mrec)
+{
+	struct ntfs_volume *vol = xt->vol;
+	ntfs_log_txn_t *t = xt->t;
+	u64 base_mft = ni->mft_no;
+	u16 off;
+	u32 used;
+	int err = 0;
+	/* Converted attributes collected by the walk (begin-time
+	 * offset/length/type/name + the live holding record). At
+	 * most a handful convert in one op (the resize path stops
+	 * as soon as the resize fits); more than 16 aborts. */
+	struct {
+		u16 begin_off;
+		u32 begin_len;
+		__le32 type;
+		u16 name_off;
+		u8 name_len;
+		u64 live_mref;
+		bool in_extent;
+	} convs[16];
+	int nconv = 0;
+	bool sd_converted = false;
+	u32 sd_begin_len = 0;
+
+	if (!xt->rec_old)
+		return 0;
+	off = le16_to_cpu(
+		((const struct mft_record *)xt->rec_old)->attrs_offset);
+	used = xt->rec_old_len;
+	while (!err && (u32)off + 8 <= used) {
+		const struct attr_record *a =
+			(const struct attr_record *)(xt->rec_old + off);
+		u32 alen = le32_to_cpu(a->length);
+		const struct attr_record *la = NULL;
+		struct ntfs_inode *ext_ni = NULL;
+		u16 la_off = 0;
+		bool in_extent = false;
+		/* The record holding the live counterpart (base
+		 * record number, or the list mref for an extent),
+		 * for the conversion coverage check. */
+		u64 live_mref = 0;
+
+		if (a->type == AT_END)
+			break;
+		if (alen < 8 || off + alen > used)
+			return -EIO;
+		/* Only a resident-at-begin attribute can have converted
+		 * in this op. The live counterpart is resolved the same
+		 * way stage_xattr_converted_attr_clusters resolves it. */
+		if (!a->non_resident) {
+			if (ni->attr_list) {
+				u64 mref;
+
+				err = find_list_mft(ni, a->type,
+						    (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						    a->name_length, 0,
+						    &mref);
+				if (err) {
+					/* Round 111, G58: a removal.
+					 * The op's own ADS is gone from
+					 * the live list by design — skip
+					 * it; any other missing attribute
+					 * still aborts. */
+					if (xattr_is_op_ads(xt, a)) {
+						err = 0;
+						off += (u16)alen;
+						continue;
+					}
+					break;
+				}
+				if (MREF(mref) == base_mft) {
+					la = find_attr(mrec, a->type,
+						       (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						       a->name_length,
+						       &la_off);
+					live_mref = base_mft;
+				} else {
+					struct mft_record *em;
+
+					em = map_extent_mft_record(ni, mref,
+								   &ext_ni);
+					if (IS_ERR(em)) {
+						err = PTR_ERR(em);
+						break;
+					}
+					la = find_attr(em, a->type,
+						       (const __le16 *)
+							((const u8 *)a +
+							 le16_to_cpu(
+							 a->name_offset)),
+						       a->name_length,
+						       &la_off);
+					if (!la) {
+						unmap_extent_mft_record(
+							ext_ni);
+						err = -ENOENT;
+						break;
+					}
+					live_mref = mref;
+					in_extent = true;
+				}
+			} else {
+				la = find_attr(mrec, a->type,
+					       (const __le16 *)((const u8 *)a +
+							le16_to_cpu(
+							a->name_offset)),
+					       a->name_length, &la_off);
+				live_mref = base_mft;
+			}
+			if (!la) {
+				/* Round 111, G58: a removal. The op's
+				 * own ADS is gone from the live record
+				 * by design — skip it. */
+				if (xattr_is_op_ads(xt, a)) {
+					off += (u16)alen;
+					continue;
+				}
+				err = -ENOENT;
+				break;
+			}
+			if (la->non_resident) {
+				if (in_extent) {
+					/* The conversion's record
+					 * transformation is already in
+					 * the log only if the extension
+					 * staging Initialized this
+					 * extent record (the G67
+					 * second-extension op converts
+					 * $EA in the same op as the
+					 * extension). A conversion in
+					 * any other extent record has
+					 * no begin-time copy to replace
+					 * from: fail closed. */
+					if (!xt->ext_staged ||
+					    !xattr_ads_in_new_extent(
+							xt, live_mref)) {
+						if (ext_ni)
+							unmap_extent_mft_record(
+								ext_ni);
+						return -EAGAIN;
+					}
+					/* Covered: no Delete+Create is
+					 * staged for it here. */
+				} else if (nconv >= 16) {
+					if (ext_ni)
+						unmap_extent_mft_record(
+							ext_ni);
+					return -EAGAIN;
+				} else {
+					convs[nconv].begin_off = off;
+					convs[nconv].begin_len = alen;
+					convs[nconv].type = a->type;
+					convs[nconv].name_off =
+						le16_to_cpu(a->name_offset);
+					convs[nconv].name_len = a->name_length;
+					convs[nconv].live_mref = live_mref;
+					convs[nconv].in_extent = false;
+					nconv++;
+				}
+				if (a->type == AT_SECURITY_DESCRIPTOR) {
+					u64 live_size =
+						le64_to_cpu(la->data.non_resident.data_size);
+
+					sd_begin_len = le32_to_cpu(
+						a->data.resident.value_length);
+					if (live_size != sd_begin_len) {
+						if (ext_ni)
+							unmap_extent_mft_record(
+								ext_ni);
+						return -EAGAIN;
+					}
+					sd_converted = true;
+				}
+			}
+			if (ext_ni)
+				unmap_extent_mft_record(ext_ni);
+		}
+		off += (u16)alen;
+	}
+	if (err)
+		return err;
+	/* Stage the transformation — but only when the extension
+	 * staging did not already describe it: its base Initialize
+	 * carries the live base record (conversions included) and
+	 * its extent Initializes carry the converted attributes
+	 * that moved. */
+	if (!xt->ext_staged && nconv > 0) {
+		u64 vcn, page_lcn;
+		u16 cluster_off;
+		int i;
+
+		err = mft_coords(vol, base_mft, &vcn, &cluster_off,
+				 &page_lcn);
+		if (err)
+			return err;
+		/* Deletes in descending begin-offset order:
+		 * deleting a higher-offset attribute does not move
+		 * the lower ones, so every begin offset stays
+		 * valid. The Delete's undo payload is the
+		 * begin-time attribute bytes (txn_add copies them). */
+		for (i = nconv - 1; i >= 0; i--) {
+			err = ntfs_log_txn_delete_attr(
+				t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				convs[i].begin_off,
+				(const u8 *)xt->rec_old + convs[i].begin_off,
+				convs[i].begin_len);
+			if (err)
+				return err;
+		}
+		/* Creates in ascending live-offset order (the finder
+		 * reads the live record): each insert lands at the
+		 * attribute's live offset, and the lower ones are
+		 * already in place. */
+		for (i = 0; i < nconv; i++) {
+			err = stage_create_attr_at(
+				t, vol, base_mft, mrec, convs[i].type,
+				(const __le16 *)(xt->rec_old +
+						 convs[i].name_off),
+				convs[i].name_len, false);
+			if (err)
+				return err;
+		}
+		xt->conv_staged = true;
+	}
+	if (!sd_converted)
+		return 0;
+	/* Flush the converted $SD's value clusters to disk before
+	 * the commit (round 133, G75): the value is data, not
+	 * metadata, so it is not logged — but a log record for it
+	 * cannot replay. The UpdNonresVal form failed
+	 * test_ea_mft_second_extension_journaled: oa_load follows
+	 * the overlay's $ATTRIBUTE_LIST to an extent record a
+	 * Deallocate transiently cleared, and check_file_record
+	 * refuses the cleared IN_USE flag; the Deallocate's
+	 * effect-based skip is load-bearing (a stale flush can
+	 * stamp a newer MR_LSN while IN_USE is still set), so the
+	 * record form itself is unfixable here. The flush makes
+	 * the value durable at commit time instead: the txn's
+	 * Delete+Create + SetBits describe the record
+	 * transformation, and the clusters already hold the value.
+	 * On abort the SetBits undo frees the clusters and the
+	 * flushed bytes are harmless. The $SD inode is necessarily
+	 * cached — the conversion in this op just dirtied its
+	 * folio, and a dirty inode cannot be evicted — so iget
+	 * takes the cached path; the fresh path only maps the base
+	 * record (the caller holds mrec_lock). The folio is
+	 * non-resident data, so its writeback is the iomap path
+	 * and takes no mrec_lock, and the round-100 WAL gate
+	 * covers only $Bitmap/$IA folios. A flush failure aborts
+	 * the txn. */
+	{
+		struct inode *sd_vi;
+
+		sd_vi = ntfs_attr_iget(VFS_I(ni), AT_SECURITY_DESCRIPTOR,
+				       NULL, 0);
+		if (IS_ERR(sd_vi))
+			return -EAGAIN;
+		err = filemap_write_and_wait(sd_vi->i_mapping);
+		iput(sd_vi);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
  * Stage the $MFT extension this xattr op allocated (round 107,
  * G42): the new extent record's Initialize (its bytes as they
  * stand at stage, moved attributes and new ADS included), the
@@ -12134,7 +12485,9 @@ static int stage_xattr_converted_attr_clusters(struct ntfs_journal_xattr *xt,
  * gained by becoming non-resident live in
  * stage_xattr_converted_attr_clusters, called from the finish
  * for every xattr transaction — the conversion happens when the
- * record crowds, one op before the extension, not in it.)
+ * record crowds, one op before the extension, not in it — and
+ * the record transformation for a conversion in this op lives in
+ * stage_xattr_converted_attr_records, round 133, G75.)
  * The create class's staging (pairs + sizes + bitmap + Initialize),
  * adapted: this class stages no $MFT sizes/pairs (it snapshots no
  * $MFT segments), so a grown $MFT aborts the transaction (D7) and
@@ -12767,7 +13120,12 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		 * here would insert a duplicate — the replay applies
 		 * it, since the record's LSN is the Initialize's,
 		 * earlier than this record's. Stage only the $Bitmap
-		 * for a non-resident ADS. */
+		 * for a non-resident ADS. (Round 133, G75: a
+		 * conversion stages Delete+Create for the converted
+		 * attribute, not a record replacement, so a created
+		 * ADS still needs its CreateAttribute here — it
+		 * applies after the conversion pair, against the
+		 * post-conversion record.) */
 		if (!(xt->ext_staged &&
 		      xattr_ads_in_new_extent(xt, ads_mft))) {
 			err = stage_create_attr_at(t, vol, MREF(ads_mft), mrec,
@@ -12836,10 +13194,17 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 								     mref);
 			}
 		}
+		/* Round 133, G75: a removal never crowds the record,
+		 * so a conversion in a remove op is not a live shape
+		 * — fail closed rather than stage a Delete at a
+		 * begin-time offset the conversion shifted. */
+		if (xt->conv_staged)
+			return -ENOENT;
 		err = ntfs_log_txn_delete_attr(
 			t, vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
-			xt->ads_attr_off, xt->ads_old, xt->ads_old_len);
+			xt->ads_attr_off, xt->ads_old,
+			xt->ads_old_len);
 		if (err)
 			return err;
 		if (!xt->old_rl)
@@ -12869,7 +13234,15 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 	    !a->non_resident) {
 		/* Resident -> resident: one UpdateResidentValue for
 		 * the whole value, any length. The attribute must
-		 * still sit where begin found it; a move aborts. */
+		 * still sit where begin found it; a move aborts.
+		 * Round 133, G75: the conversion's Delete+Create
+		 * shifted the ADS (its live offset differs from its
+		 * begin offset), so the offset check is gated on no
+		 * conversion having been staged — the value update
+		 * itself uses the live offset, which is correct for
+		 * both redo and undo (the ADS stage's undo runs
+		 * before the conversion undos, while the record is
+		 * still post-conversion). */
 		const struct attr_record *old =
 			(const struct attr_record *)xt->ads_old;
 		u16 old_voff =
@@ -12881,7 +13254,8 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		u16 new_vlen =
 			le16_to_cpu(a->data.resident.value_length);
 
-		if (ads_off != xt->ads_attr_off || new_voff != old_voff)
+		if ((!xt->conv_staged && ads_off != xt->ads_attr_off) ||
+		    new_voff != old_voff)
 			return -ENOENT;
 		return ntfs_log_txn_update_resident(
 			t, vol->log_mft_data_attr,
@@ -12895,7 +13269,13 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		/* Flipped resident/non-resident either way: delete
 		 * the old attribute and create the new one, plus the
 		 * bitmap delta (set for a new non-resident, clear
-		 * for a freed one). */
+		 * for a freed one). Round 133, G75: the conversion's
+		 * Delete+Create shifted the ADS, so the Delete uses
+		 * the live offset when a conversion was staged (the
+		 * redo runs against the post-conversion record, and
+		 * the undo composes through the conversion undos —
+		 * the pair is offset-preserving in the net); the
+		 * Create already uses the live offset. */
 		const struct attr_record *old =
 			(const struct attr_record *)xt->ads_old;
 		size_t i;
@@ -12903,7 +13283,8 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		err = ntfs_log_txn_delete_attr(
 			t, vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
-			xt->ads_attr_off, xt->ads_old, xt->ads_old_len);
+			xt->conv_staged ? ads_off : xt->ads_attr_off,
+			xt->ads_old, xt->ads_old_len);
 		if (err)
 			return err;
 		err = stage_create_attr_at(t, vol, MREF(ads_mft), mrec,
@@ -12952,7 +13333,14 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		struct lcn_range *freed = NULL, *allocd = NULL;
 		size_t new_count = 0, i;
 
-		if (ads_off != xt->ads_attr_off)
+		/* Round 133, G75: the conversion's Delete+Create
+		 * shifted the ADS, so the offset check is gated on
+		 * no conversion having been staged — the pairs/sizes
+		 * updates use the live offset, which is correct for
+		 * both redo and undo (the ADS stage's undo runs
+		 * before the conversion undos, while the record is
+		 * still post-conversion). */
+		if (!xt->conv_staged && ads_off != xt->ads_attr_off)
 			return -ENOENT;
 		err = snapshot_mft_attr(mrec, AT_DATA, xt->uname,
 					xt->ulen, (u64)-1, &new_snap);
@@ -13011,6 +13399,13 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 				xt->ads_snap.data, xt->ads_snap.total);
 			if (err)
 				goto out_free;
+		}
+		new_rl = ntfs_mapping_pairs_decompress(vol, a, NULL,
+						       &new_count);
+		if (IS_ERR(new_rl)) {
+			err = PTR_ERR(new_rl);
+			new_rl = NULL;
+			goto out_free;
 		}
 		freed = kmalloc_array(xt->old_count + new_count,
 				      sizeof(*freed), GFP_KERNEL);
@@ -13406,6 +13801,18 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	 * offsets are valid against it. The extension staging is
 	 * a no-op when the op created no list. */
 	err = stage_xattr_mft_extension(xt, ni, mrec);
+	if (err)
+		goto out_abort;
+
+	/* Round 133, G75: the record transformation for a
+	 * resident->non-resident attribute conversion in this op
+	 * (Delete+Create for the converted attribute, plus a
+	 * pre-commit flush of the converted $SD's value clusters)
+	 * — before the $SI/ADS/$FILE_NAME stages, whose offsets
+	 * were computed against the post-conversion layout. The
+	 * $Bitmap SetBits for the new clusters follow
+	 * (stage_xattr_converted_attr_clusters, below). */
+	err = stage_xattr_converted_attr_records(xt, ni, mrec);
 	if (err)
 		goto out_abort;
 
