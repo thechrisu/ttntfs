@@ -10000,6 +10000,10 @@ struct xattr_ext_seen {
 	 * $FILE_NAME dup when the entry lives in an $INDEX_ALLOCATION
 	 * (a large directory), as opposed to UpdateFileNameRoot. */
 	int cur_upd_fnalloc;
+	/* Round 126, G67: LOP_UpdateMappingPairs — the
+	 * non-resident list's pairs update when the list's
+	 * clusters grow in a second-extension op. */
+	int cur_upd_pairs;
 	uint64_t cur_init_vcn;
 	uint16_t cur_init_coff;
 	uint32_t cur_setbits_bit[4];
@@ -10011,6 +10015,7 @@ struct xattr_ext_seen {
 	int last_upd_res, last_ads_create, last_upd_fnroot, last_ads_del;
 	int last_ea_create;
 	int last_upd_fnalloc;
+	int last_upd_pairs;
 	uint64_t last_init_vcn;
 	uint16_t last_init_coff;
 	uint32_t last_setbits_bit[4];
@@ -10027,6 +10032,7 @@ struct xattr_ext_seen {
 	int prev_upd_res, prev_ads_create, prev_upd_fnroot, prev_ads_del;
 	int prev_ea_create;
 	int prev_upd_fnalloc;
+	int prev_upd_pairs;
 	uint64_t prev_init_vcn;
 	uint16_t prev_init_coff;
 	uint32_t prev_setbits_bit[4];
@@ -10055,6 +10061,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->prev_ads_del = s->last_ads_del;
 		s->prev_ea_create = s->last_ea_create;
 		s->prev_upd_fnalloc = s->last_upd_fnalloc;
+		s->prev_upd_pairs = s->last_upd_pairs;
 		s->prev_init_vcn = s->last_init_vcn;
 		s->prev_init_coff = s->last_init_coff;
 		memcpy(s->prev_setbits_bit, s->last_setbits_bit,
@@ -10075,6 +10082,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->last_ads_del = s->cur_ads_del;
 		s->last_ea_create = s->cur_ea_create;
 		s->last_upd_fnalloc = s->cur_upd_fnalloc;
+		s->last_upd_pairs = s->cur_upd_pairs;
 		s->last_init_vcn = s->cur_init_vcn;
 		s->last_init_coff = s->cur_init_coff;
 		memcpy(s->last_setbits_bit, s->cur_setbits_bit,
@@ -10090,6 +10098,7 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 		s->cur_upd_fnroot = s->cur_ads_del = 0;
 		s->cur_ea_create = 0;
 		s->cur_upd_fnalloc = 0;
+		s->cur_upd_pairs = 0;
 		s->cur_init_vcn = 0;
 		s->cur_init_coff = 0;
 		return 0;
@@ -10187,6 +10196,10 @@ static int collect_xattr_ext_rec(const struct ntfs_log_record *r, void *ctx)
 	}
 	if (r->redo_op == LOP_UpdateNonresidentValue) {
 		s->cur_upd_nonres++;
+		return 0;
+	}
+	if (r->redo_op == LOP_UpdateMappingPairs) {
+		s->cur_upd_pairs++;
 		return 0;
 	}
 	if (r->redo_op == LOP_SetBitsInNonresidentBitMap && r->redo &&
@@ -10627,6 +10640,686 @@ static void test_ea_mft_extension_journaled(void)
 	CHECK_EQ(len, 16u);
 	CHECK_EQ(memcmp(buf, aval, 16), 0);
 	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	unlink(live);
+}
+
+/* ---- 15b. G67: xattr second $MFT extension (round 126) ---- */
+
+/*
+ * Round 126 (sweep G67): a second $MFT extension in the xattr
+ * class — a setxattr on a file that already has a list and
+ * allocates another extent record — is journaled. Before the fix
+ * the transaction aborted (D7, list_has_new_extent) and the
+ * extension reached disk only via the op-end force-write,
+ * unjournaled: a crash in that window left the xattr in memory
+ * only, and the log held no record of the extension at all (the
+ * probe: a24-a29 all NO-NEW-COMMIT while the list kept growing).
+ *
+ * The fixture (measured by the round-126 probe): the round-107
+ * setup (sub/j.txt, 256 KiB), 24 ADS xattrs of 16 bytes. The
+ * first extension lands at user.a9; a10-a23 are journaled listed
+ * ops; user.a24 is the second extension — the new ADS alone
+ * lands in the fresh extent record (nothing moves out of the
+ * base or the first extent, measured by the list dump), the list
+ * grows 1264 -> 1312 bytes, still one cluster.
+ *
+ * The walk pins the extension transaction (the last committed
+ * one — the test stops there) by counts: one Initialize (the new
+ * extent), no Deletes (nothing moved), no list CreateAttribute
+ * (the list exists), no ADS CreateAttribute into the extent
+ * (the ADS rides the Initialize — a CreateAttribute there would
+ * duplicate it, the replay applies it), one list-value update,
+ * one SetBits (the $MFT:$BITMAP bit for the new record), one $SI
+ * update plus the list header update, one $FILE_NAME update.
+ * Replay: user.a24 survives (it lives only in the new record),
+ * as do a0/a23; ntfsck clean.
+ */
+static void test_xattr_mft_second_extension_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, ext_mft = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i, k;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_xattr_mft_second_extension_journaled\n");
+	scratch_path(live, sizeof(live), "xext2live");
+	scratch_path(snap, sizeof(snap), "xext2snap");
+	scratch_path(snap1, sizeof(snap1), "xext2snap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_xattr_mft_second_extension_journaled: mkntfs unavailable\n");
+		return;
+	}
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 25; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (err) {
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: user.a24
+	 * reads back (it lives only in the new extent record). */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a24",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the second
+	 * extension one (the test stops there). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 1);
+	ext_mft = (s.last_init_vcn * s.cluster_size +
+		   s.last_init_coff * 512) / s.mft_record_size;
+	CHECK(ext_mft > 16);
+	CHECK(ext_mft != ino);
+	/* Nothing moved out of any existing record. */
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	/* The ADS rides the Initialize: no CreateAttribute into
+	 * the new extent (one would duplicate it at replay), and
+	 * no base-record ADS create either. */
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	/* The list's non-resident value update (one entry added,
+	 * still one cluster — no pairs update). */
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_upd_pairs, 0);
+	/* The extension transaction's two SetBits, same shape as
+	 * the first extension (round 107): the $MFT:$BITMAP bit
+	 * for the new record, and one volume-$Bitmap bit — the
+	 * $EA's new cluster. Measured round 126: at user.a24 the
+	 * $EA converts resident-to-non-resident (60 bytes, one
+	 * cluster at LCN 4674; the $SD converted one op earlier
+	 * at a8, LCN 4672, and the list took LCN 4673 at a9), and
+	 * stage_xattr_converted_attr_clusters stages its SetBits
+	 * in this transaction. */
+	CHECK_EQ(s.last_setbits, 2);
+	{
+		int ext_bit = 0, vol_bits = 0;
+		uint32_t vol_bit = 0;
+		uint16_t vol_attr = 0, ext_attr = 0;
+
+		for (k = 0; k < s.last_setbits && k < 4; k++) {
+			if (s.last_setbits_bit[k] == (uint32_t)ext_mft) {
+				ext_bit++;
+				ext_attr = s.last_setbits_attr[k];
+			} else {
+				vol_bits++;
+				vol_bit = s.last_setbits_bit[k];
+				vol_attr = s.last_setbits_attr[k];
+			}
+		}
+		CHECK_EQ(ext_bit, 1);
+		CHECK_EQ(vol_bits, 1);
+		CHECK(vol_attr != ext_attr);
+		/* The previous transaction (user.a23) is a plain
+		 * listed-file ADS create: no Initialize, no
+		 * Deletes, no SetBits — the $EA conversion's bit
+		 * belongs to the a24 transaction itself. */
+		CHECK(s.prev_seen);
+		CHECK_EQ(s.prev_init, 0);
+		CHECK_EQ(s.prev_del, 0);
+		CHECK_EQ(s.prev_setbits, 0);
+		CHECK_EQ(s.prev_upd_nonres, 1);
+		(void)vol_bit;
+	}
+	/* The $SI update, the list header update, and the parent
+	 * $FILE_NAME update. */
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_fnroot, 1);
+
+	/* Replay the crash snapshot: user.a24 survives (it lives
+	 * only in the new record — this proves the list + extent
+	 * contents survived), as do a0/a23. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a24",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a23",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* ---- 15c. G67: EA second $MFT extension (round 126) ---- */
+
+/*
+ * Round 126 (sweep G67): a second $MFT extension in the EA class
+ * — an $EA pair CREATE on a file that already has a list — is
+ * journaled. Before the fix the transaction aborted (D7) and the
+ * extension existed in memory only: the EA path has no op-end
+ * force-write, so a crash in that window lost the EA (the same
+ * silent-data-loss shape as round 115, in the second extension).
+ *
+ * The fixture: sub/f.txt, WSL entries stripped, $MFT pre-grown
+ * with 20 dummy files held simultaneously (see below), then 25
+ * ADS xattrs (the first extension lands at a9; the base record
+ * ends full and the extent has ~120 bytes free), then the pair
+ * create with a LONG EA name (205 chars): the $EA entry is
+ * ~220 bytes, too big for either record's free space, so a
+ * second extent is allocated for it. The test stops there.
+ *
+ * The long name is load-bearing, not incidental: a short-named
+ * pair create fits in the extent and allocates nothing, and
+ * the remove-then-recreate route is blocked — removing or
+ * updating an EA whose pair is already split across base +
+ * extent fails with EIO in the live path (measured round 126;
+ * filed for triage, not G67). The pair create is the only EA
+ * op that can reach a second extension, and only with a name
+ * too big for the existing records.
+ *
+ * The walk pins the extension transaction (the last committed
+ * one) by counts: two Initializes (the extent, then the base),
+ * one Deallocate (the base, G40a whole-record replacement — no
+ * Deletes, no list CreateAttribute, the pair rides the
+ * Initializes), no $EA CreateAttribute (the finish's guard skips
+ * stage_ea when the extension staging ran for a pair create),
+ * two list-value updates (one from the extension staging, one
+ * from the finish's grow-before update — same bytes,
+ * idempotent), two SetBits ($MFT:$BITMAP for the new record,
+ * volume $Bitmap for the list's cluster), one $SI update plus
+ * the list header update, one $FILE_NAME update (Allocation
+ * form — the 20 dummy files spill the parent directory's
+ * index). Replay: the long-named EA survives, as does
+ * user.a0; ntfsck clean.
+ */
+static void test_ea_mft_second_extension_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, ext_mft = 0;
+	char buf[64];
+	char ename[256];
+	size_t len = 0;
+	int err, i, k;
+	static const char aval[16] = "AAAAAAAAAAAAAAAA";
+
+	printf("test_ea_mft_second_extension_journaled\n");
+	scratch_path(live, sizeof(live), "eaext2live");
+	scratch_path(snap, sizeof(snap), "eaext2snap");
+	scratch_path(snap1, sizeof(snap1), "eaext2snap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_ea_mft_second_extension_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	CHECK(ino > 16);
+	/* Strip the WSL $LX* entries: the file must have no $EA
+	 * pair. */
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	/* Pre-grow $MFT past the extent records (see the header):
+	 * create 20 dummy files and HOLD them all simultaneously,
+	 * then sync, delete them all, and sync again so the grown
+	 * $MFT is on disk in the crash snapshot. Sequential
+	 * create+delete reuses one record and does not grow $MFT
+	 * (measured round 126: the on-disk $MFT:$DATA stays at 44
+	 * records and the replay then fails addressing the extents
+	 * — the $MFT:$DATA pairs growth is not journaled, filed
+	 * for triage). The second extension allocates a handful
+	 * of records (the ADSs spill into extents too); without
+	 * the pre-grow an $MFT growth mid-op would abort the
+	 * transaction on the growth check instead. */
+	{
+		ntfs_inode_t *gs[20];
+
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			err = ntfs_create(d, gname, 0100644, &gs[i]);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+		err = ntfs_volume_sync(vol);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			err = ntfs_unlink(d, gname);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+	}
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	/* Fill the file with 25 named ADS xattrs of 16 bytes:
+	 * the first extension lands at a9 (the list is created),
+	 * and by a24 the base record is full with the extent
+	 * holding ~120 bytes free — room for a short-named pair,
+	 * not for the long-named one below. */
+	for (i = 0; i < 25; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+	}
+	/* The pair create with a LONG EA name forces the second
+	 * extension: the $EA entry is ~220 bytes (205-char name +
+	 * 16-byte value), too big for the base record (full) or
+	 * the extent (~120 bytes free), so a second extent is
+	 * allocated for it. A short name would fit in the extent
+	 * and allocate nothing. */
+	strcpy(ename, "user.");
+	for (k = 5; k < 205; k++)
+		ename[k] = 'e';
+	ename[205] = 0;
+	err = ea_set(f, ename, aval, sizeof(aval));
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: the
+	 * long-named EA reads back via a fresh mount. */
+	CHECK_EQ(ea_after_mount(live, "sub", "f.txt", ename,
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the second
+	 * extension one (the test stops there). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 2);
+	ext_mft = (s.last_init_vcn * s.cluster_size +
+		   s.last_init_coff * 512) / s.mft_record_size;
+	CHECK(ext_mft > 16);
+	CHECK(ext_mft != ino);
+	/* G40a whole-record replacement of the base: one
+	 * Deallocate + the second Initialize; no Deletes, no list
+	 * CreateAttribute, and no pair CreateAttributes — both
+	 * halves ride the Initializes. */
+	CHECK_EQ(s.last_dealloc, 1);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ea_create, 0);
+	/* The list's non-resident value update, twice: once from
+	 * the extension staging, once from the finish's
+	 * grow-before update (same bytes, idempotent). */
+	CHECK_EQ(s.last_upd_nonres, 2);
+	CHECK_EQ(s.last_upd_pairs, 0);
+	/* The extension transaction's two SetBits: the $MFT:$BITMAP
+	 * bit for the new record, and the volume-$Bitmap bit for
+	 * the list's cluster. */
+	CHECK_EQ(s.last_setbits, 2);
+	{
+		int ext_bit = 0, vol_bits = 0;
+		uint32_t vol_bit = 0;
+		uint16_t vol_attr = 0, ext_attr = 0;
+
+		for (k = 0; k < s.last_setbits && k < 4; k++) {
+			if (s.last_setbits_bit[k] == (uint32_t)ext_mft) {
+				ext_bit++;
+				ext_attr = s.last_setbits_attr[k];
+			} else {
+				vol_bits++;
+				vol_bit = s.last_setbits_bit[k];
+				vol_attr = s.last_setbits_attr[k];
+			}
+		}
+		CHECK_EQ(ext_bit, 1);
+		CHECK_EQ(vol_bits, 1);
+		CHECK(vol_bit != (uint32_t)ext_mft);
+		CHECK(vol_attr != ext_attr);
+	}
+	/* The $SI update, the list header update, and the parent
+	 * $FILE_NAME update. */
+	/* The $SI update, the list header update, and the parent
+	 * $FILE_NAME update — Allocation form, not Root: the 20
+	 * dummy files spill the parent directory's index, so the
+	 * entry lives in an $INDEX_ALLOCATION (round 114, G60). */
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnalloc, 1);
+
+	/* Replay the crash snapshot: the long-named EA survives
+	 * (it lives only in the new record — this proves the list
+	 * + extent contents survived), as does user.a0. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(ea_after_mount(snap1, "sub", "f.txt", ename,
+				buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(memcmp(buf, aval, 16), 0);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "f.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	unlink(live);
+}
+
+/* ---- 15d. G67: xattr second extension, list pairs growth (round 126) ---- */
+
+/*
+ * Round 126 (sweep G67): the non-resident $ATTRIBUTE_LIST's
+ * mapping pairs are staged when a second-extension op grows the
+ * list across a cluster boundary. Before the fix the transaction
+ * aborted (D7) like every second extension; and even with the
+ * extension staged, the list-value update alone would fail at
+ * replay — the on-disk list attribute still carries the old
+ * pairs, so the value update overflows them (the G65 shape).
+ *
+ * The fixture: the round-107 setup (sub/j.txt, 256 KiB), $MFT
+ * pre-grown with 80 dummy files held simultaneously (the run
+ * allocates ~60 extent records; without the pre-grow an $MFT
+ * growth mid-op would abort on the growth check — and the
+ * pre-grow must hold them all at once, sequential
+ * create+delete reuses one record and leaves the on-disk
+ * $MFT:$DATA at 44 records, which breaks the replay),
+ * then 84 ADS xattrs of 16 bytes.
+ * The list grows 48 bytes per ADS past a23 (1264 bytes): it
+ * crosses 4096 bytes at user.a83 (4144 bytes, two clusters),
+ * and that op allocates a new extent too. The test stops there.
+ *
+ * The walk pins the crossing transaction (the last committed
+ * one) by counts: one Initialize, no Deletes, one pairs update,
+ * one list-value update, the $MFT:$BITMAP bit for the new record
+ * plus the volume-$Bitmap bits for the list's clusters (one
+ * SetBits record per list run — one or two, the allocator's
+ * contiguity is not pinned), the allocated_size + $SI + header
+ * updates, one $FILE_NAME update. Replay: user.a83 survives,
+ * as do a0/a24; ntfsck clean.
+ */
+static void test_xattr_mft_second_extension_list_pairs_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, ext_mft = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i, k;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_xattr_mft_second_extension_list_pairs_journaled\n");
+	scratch_path(live, sizeof(live), "xext3live");
+	scratch_path(snap, sizeof(snap), "xext3snap");
+	scratch_path(snap1, sizeof(snap1), "xext3snap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_xattr_mft_second_extension_list_pairs_journaled: mkntfs unavailable\n");
+		return;
+	}
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	/* Pre-grow $MFT: create 80 dummy files and HOLD them all
+	 * simultaneously, then sync, delete them all, and sync
+	 * again so the grown $MFT is on disk in the crash
+	 * snapshot. Sequential create+delete reuses one record
+	 * and does not grow $MFT (measured round 126: the
+	 * on-disk $MFT:$DATA stays at 44 records and the replay
+	 * then fails addressing the extents — the $MFT:$DATA
+	 * pairs growth is not journaled, filed for triage). */
+	{
+		ntfs_inode_t *gs[80];
+
+		for (i = 0; i < 80; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			err = ntfs_create(d, gname, 0100644, &gs[i]);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+		err = ntfs_volume_sync(vol);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+		for (i = 0; i < 80; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			err = ntfs_unlink(d, gname);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+	}
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	for (i = 0; i < 84; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: user.a83
+	 * reads back (it lives only in the new extent record). */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a83",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the crossing
+	 * one (the test stops there). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 1);
+	ext_mft = (s.last_init_vcn * s.cluster_size +
+		   s.last_init_coff * 512) / s.mft_record_size;
+	CHECK(ext_mft > 16);
+	CHECK(ext_mft != ino);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_ads_create, 0);
+	/* The list's non-resident value update, and its pairs
+	 * update (the list crossed a cluster boundary). */
+	CHECK_EQ(s.last_upd_nonres, 1);
+	CHECK_EQ(s.last_upd_pairs, 1);
+	/* The SetBits: the $MFT:$BITMAP bit for the new record,
+	 * plus the volume-$Bitmap bits for the list's clusters
+	 * (one record per list run). */
+	CHECK(s.last_setbits >= 2);
+	{
+		int ext_bit = 0, vol_bits = 0;
+		uint16_t vol_attr = 0, ext_attr = 0;
+
+		for (k = 0; k < s.last_setbits && k < 4; k++) {
+			if (s.last_setbits_bit[k] == (uint32_t)ext_mft) {
+				ext_bit++;
+				ext_attr = s.last_setbits_attr[k];
+			} else {
+				vol_bits++;
+				vol_attr = s.last_setbits_attr[k];
+			}
+		}
+		CHECK_EQ(ext_bit, 1);
+		CHECK(vol_bits >= 1);
+		CHECK_EQ(s.last_setbits, 1 + vol_bits);
+		CHECK(vol_attr != ext_attr);
+	}
+	/* The allocated_size update, the $SI update, the list
+	 * header update, and the parent $FILE_NAME update —
+	 * Allocation form, not Root: the 80 dummy files spill
+	 * the parent directory's index, so the entry lives in
+	 * an $INDEX_ALLOCATION (round 114, G60). */
+	CHECK_EQ(s.last_upd_res, 3);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnalloc, 1);
+
+	/* Replay the crash snapshot: user.a83 survives (it lives
+	 * only in the new record — this proves the list, its pairs
+	 * and the extent contents survived), as do a0/a24. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a83",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a24",
 				   buf, sizeof(buf), &len), 0);
 	CHECK_EQ(len, 16u);
 	CHECK_EQ(run_ntfsck_clean(snap1), 0);
@@ -20563,6 +21256,9 @@ int main(void)
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
 	test_ea_mft_extension_journaled();
+	test_xattr_mft_second_extension_journaled();
+	test_ea_mft_second_extension_journaled();
+	test_xattr_mft_second_extension_list_pairs_journaled();
 	test_xattr_listed_file_journaled();
 	test_xattr_listed_remove_journaled();
 	test_ea_listed_file_journaled();

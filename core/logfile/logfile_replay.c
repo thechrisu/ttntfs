@@ -1247,8 +1247,37 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				return INCOHERENT(r, "lsn 0x%llx: cannot deallocate BAAD mft record %llu",
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);
 		} else {
-			/* Initialize: skip only if a valid record already carries a later lsn (H2). */
-			if (!m->bad && lf_get32(rec) == LFS_MAGIC_FILE && lsn_already_applied(rec, a->lsn))
+			/* Initialize: skip only if a valid record already
+			 * carries a later lsn (H2) — and is IN USE, or
+			 * the overlay has never been dirtied.
+			 * Round 126: a record freed by an earlier
+			 * Deallocate in the log and re-allocated by
+			 * this Initialize is free in the overlay (the
+			 * Deallocate was simulated, the flag cleared)
+			 * while the on-disk record already carries
+			 * the new incarnation's later MR_LSN, so the
+			 * LSN skip alone would leave the overlay
+			 * record free and the next op targeting it
+			 * fails validation ("mft record %llu fails
+			 * validation", flags 0x0 — measured on an EA
+			 * second-extension crash snapshot whose
+			 * extent reuses a freed dummy record). The
+			 * flag alone is not the discriminator: on a
+			 * second replay of a create+unlink log the
+			 * record is free on disk and the Initialize
+			 * IS stale (the Deallocate follows it in the
+			 * log and clears the flag again), so it must
+			 * still be skipped — there the overlay was
+			 * never dirtied, while here the simulated
+			 * Deallocate dirtied it. A stale Initialize
+			 * cannot resurrect a freed record past the
+			 * end of the log: a later Deallocate for the
+			 * same record, if any, still clears the flag
+			 * afterwards. */
+			if (!m->bad && lf_get32(rec) == LFS_MAGIC_FILE &&
+			    lsn_already_applied(rec, a->lsn) &&
+			    ((lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE) ||
+			     !m->dirty))
 				return plan_skip(r, a->lsn, op, a->undo, "mft record already at or past lsn");
 		}
 		if (roff >= rs)
