@@ -11001,6 +11001,399 @@ out_grow:
 	unlink(snap3);
 }
 
+/* ---- Round 134, G76: resident -> non-resident conversion journaling ---- */
+
+/*
+ * Round 134 (sweep G76): a resident attribute's conversion to
+ * non-resident inside an operation was not journaled as a record
+ * transformation in the EA, truncate and cwrite classes — only
+ * the $Bitmap SetBits (xattr class) or nothing at all was staged,
+ * so a crash in the window lost the operation while ntfsck stayed
+ * silent. The fix stages each conversion as Delete+Create (the
+ * G52/G75 shape): the Delete carries the begin-time resident bytes
+ * as undo, the Create carries the live non-resident header, so
+ * the replay's LSN-based skip applies when the on-disk record is
+ * newer. Three tests, one per class; each pins the converting
+ * transaction's walk signature and the post-replay survival.
+ * The D7 $MFT-growth abort (an EA op that allocates an $MFT
+ * record aborts staging by design — measured in probe_r134a part
+ * 2) is NOT fixed here; it is filed as a follow-up.
+ */
+
+/*
+ * EA class: growing user.e0 from 512 to 640 bytes converts the
+ * $EA from resident to non-resident mid-op. Before the fix the
+ * finish aborted the whole transaction (-ENOENT: stage_ea refused
+ * a non-resident live $EA) and the op proceeded unjournaled: the
+ * replayed image read back the pre-conversion 512-byte value.
+ * The fix stages Delete (resident $EA) + Create (non-resident
+ * $EA) + the new cluster's SetBits, and flushes the $EA value to
+ * disk before the commit (the G75 shape — the value cannot be
+ * logged, and the $EA value is metadata).
+ */
+static void test_g76_ea_conversion_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	char buf[1024];
+	size_t len = 0;
+	int err, i;
+	static const size_t sizes[] = { 16, 128, 256, 384, 512, 640 };
+
+	printf("test_g76_ea_conversion_journaled\n");
+	scratch_path(live, sizeof(live), "g76ealive");
+	scratch_path(snap, sizeof(snap), "g76easnap");
+	scratch_path(snap1, sizeof(snap1), "g76easnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g76_ea_conversion_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	CHECK(ino > 16);
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* Grow user.e0 resident (16..512), then to 640: the $EA
+	 * converts to non-resident mid-op. */
+	for (i = 0; i < 6; i++) {
+		memset(buf, 'E', sizeof(buf));
+		err = ea_set(f, "user.e0", buf, sizes[i]);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (err)
+		goto out;
+	/* Live read-back: the 640-byte value is there. */
+	memset(buf, 0, sizeof(buf));
+	CHECK_EQ(ea_get(f, "user.e0", buf, sizeof(buf)), 640);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the 640-byte value on disk. */
+	CHECK_EQ(ea_after_mount(live, "sub", "f.txt", "user.e0",
+				 buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 640u);
+
+	/* The walk: the last committed transaction is the
+	 * converting op — one Delete (the resident $EA) + one
+	 * Create (its non-resident form) + the new cluster's
+	 * SetBits, the $EA_INFORMATION + $SI resident updates,
+	 * and the $FILE_NAME dup. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_del, 1);
+	CHECK_EQ(s.last_ea_create, 1);
+	CHECK_EQ(s.last_setbits, 1);
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_fnroot, 1);
+
+	/* Replay the crash snapshot: the 640-byte value survives
+	 * (pre-fix: the 512-byte value came back); ntfsck clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(ea_after_mount(snap1, "sub", "f.txt", "user.e0",
+				 buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 640u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	unlink(live);
+}
+
+/*
+ * Truncate class: shrinking a 256 KiB file to zero converts its
+ * $DATA back to resident mid-op (ntfs_attr_make_resident). Before
+ * the fix the stage refused a live resident $DATA (-ENOENT: "a
+ * conversion, not a spill") and the whole joined setattr txn was
+ * marked unjournaled: the replayed image came back at 262144
+ * bytes. The fix stages Delete (begin-time non-resident $DATA) +
+ * Create (live resident $DATA) + the freed clusters' ClearBits,
+ * then the $SI and $FILE_NAME tail with the resident sizes.
+ */
+static void test_g76_truncate_shrink_zero_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0, size = 0;
+	int err;
+
+	printf("test_g76_truncate_shrink_zero_journaled\n");
+	scratch_path(live, sizeof(live), "g76trlive");
+	scratch_path(snap, sizeof(snap), "g76trsnap");
+	scratch_path(snap1, sizeof(snap1), "g76trsnap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g76_truncate_shrink_zero_journaled: mkntfs unavailable\n");
+		return;
+	}
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) {
+		unlink(live);
+		return;
+	}
+	CHECK(ino > 16);
+	/* Shrink the 256 KiB file to zero: $DATA converts back
+	 * to resident mid-op. */
+	CHECK_EQ(ntfs_truncate(f, 0), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image is size 0. */
+	CHECK_EQ(size_after_mount(live, "sub", "j.txt", &size), 0);
+	CHECK_EQ(size, 0u);
+
+	/* The walk: the last committed transaction is the shrink
+	 * — one Delete (the non-resident $DATA) + one Create (its
+	 * resident form), the $SI resident updates and the
+	 * $FILE_NAME dups. Two of each: the truncate stage and
+	 * the joined setattr stage each stage their own $SI and
+	 * $FILE_NAME (the op is one joined transaction). The freed
+	 * clusters are ClearBits, which this walker does not
+	 * count, so no SetBits pin. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_del, 1);
+	CHECK_EQ(s.last_ads_del, 1);
+	CHECK_EQ(s.last_ads_create, 1);
+	CHECK_EQ(s.last_setbits, 0);
+	CHECK_EQ(s.last_upd_res, 2);
+	CHECK_EQ(s.last_upd_fnroot, 2);
+
+	/* Replay the crash snapshot: size 0 (pre-fix: 262144);
+	 * ntfsck clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(size_after_mount(snap1, "sub", "j.txt", &size), 0);
+	CHECK_EQ(size, 0u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/*
+ * Cwrite class: the first write into a resident compressed file
+ * converts its $DATA to non-resident inside do_write. Before the
+ * fix the begin gate refused resident files outright, so the
+ * expand and the write ran with no transaction at all: the
+ * replayed image kept the original 200 bytes and the whole 8 KiB
+ * write was lost — and the next journaled write was unreplayable
+ * against the unconverted on-disk record (UpdateMappingPairs
+ * -22). The fix opens the transaction for resident compressed
+ * files too and stages the conversion as Delete+Create. The
+ * fixture's compressed/small-resident.txt is the only way to
+ * build a resident compressed file (the setxattr route converts
+ * eagerly); the walk pins prove the conversion was staged, so
+ * the test is not vacuous.
+ */
+static void test_g76_cwrite_conversion_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], fx[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *cdir = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr at;
+	uint64_t ino = 0, size = 0;
+	unsigned char *buf = NULL, got[8];
+	const char *idir = getenv("NTFS_IMAGES");
+	int err;
+
+	printf("test_g76_cwrite_conversion_journaled\n");
+	snprintf(fx, sizeof(fx), "%s/compressed-sparse.img",
+		 idir && *idir ? idir : "tools/images");
+	scratch_path(orig, sizeof(orig), "g76cworig");
+	scratch_path(snap, sizeof(snap), "g76cwsnap");
+	scratch_path(snap1, sizeof(snap1), "g76cwsnap1");
+	if (copy_file(fx, orig) != 0) {
+		fprintf(stderr, "SKIP test_g76_cwrite_conversion_journaled: fixture %s unavailable\n", fx);
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) {
+		unlink(orig);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(orig);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_lookup(root, "compressed", &cdir);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	err = ntfs_lookup(cdir, "small-resident.txt", &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ino = ntfs_inode_number(f);
+	/* Resident, compressed, 200 bytes. */
+	CHECK_EQ(ntfs_getattr(f, &at), 0);
+	CHECK_EQ(at.compressed, 1);
+	CHECK_EQ(at.size, 200u);
+	/* Write 8 KiB: $DATA converts to non-resident mid-write. */
+	buf = malloc(8 * 1024);
+	CHECK(buf != NULL);
+	if (!buf)
+		goto out;
+	memset(buf, 'C', 8 * 1024);
+	CHECK_EQ(ntfs_write(f, buf, 8 * 1024, 0),
+		 (ssize_t)(8 * 1024));
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(cdir);
+	cdir = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image is size 8192. */
+	CHECK_EQ(size_after_mount(orig, "compressed",
+				  "small-resident.txt", &size), 0);
+	CHECK_EQ(size, 8192u);
+
+	/* The walk: the last committed transaction is the
+	 * converting write — one Delete (the resident $DATA) +
+	 * one Create (its non-resident form) + the new clusters'
+	 * SetBits, the $SI resident update and the $FILE_NAME
+	 * dup. The dup is UpdateFileNameAllocation, not Root:
+	 * the fixture's /compressed directory carries an
+	 * $INDEX_ALLOCATION, so the entry lives in an allocation
+	 * block (the inherit/ shape stages Root instead). */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_del, 1);
+	CHECK_EQ(s.last_ads_del, 1);
+	CHECK_EQ(s.last_ads_create, 1);
+	CHECK_EQ(s.last_setbits, 1);
+	CHECK_EQ(s.last_upd_res, 1);
+	CHECK_EQ(s.last_upd_fnroot, 0);
+	CHECK_EQ(s.last_upd_fnalloc, 1);
+
+	/* Replay the crash snapshot: size 8192 with the written
+	 * content (pre-fix: size 200); ntfsck clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(size_after_mount(snap1, "compressed",
+				  "small-resident.txt", &size), 0);
+	CHECK_EQ(size, 8192u);
+	CHECK_EQ(content_after_mount(snap1, "compressed",
+				     "small-resident.txt", got, sizeof(got),
+				     0), 0);
+	CHECK_EQ(memcmp(got, "CCCCCCCC", 8), 0);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	free(buf);
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	free(buf);
+	if (f)
+		ntfs_inode_put(f);
+	if (cdir)
+		ntfs_inode_put(cdir);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	unlink(orig);
+}
+
 /* ---- 15a2b. G72: xattr $MFT growth aborts the transaction (round 130) ---- */
 
 /*
@@ -21057,7 +21450,7 @@ out:
 	unlink(snap2);
 }
 
-static void test_cwrite_convert_unjournaled(void)
+static void test_cwrite_convert_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024], fx[1024];
 	struct ntfs_bdev *dev;
@@ -21070,14 +21463,14 @@ static void test_cwrite_convert_unjournaled(void)
 	const char *idir = getenv("NTFS_IMAGES");
 	int err;
 
-	printf("test_cwrite_convert_unjournaled\n");
+	printf("test_cwrite_convert_journaled\n");
 	snprintf(fx, sizeof(fx), "%s/compressed-sparse.img",
 		 idir && *idir ? idir : "tools/images");
 	scratch_path(orig, sizeof(orig), "cw3orig");
 	scratch_path(snap, sizeof(snap), "cw3snap");
 	scratch_path(snap1, sizeof(snap1), "cw3snap1");
 	if (copy_file(fx, orig) != 0) {
-		fprintf(stderr, "SKIP test_cwrite_convert_unjournaled: fixture %s unavailable\n", fx);
+		fprintf(stderr, "SKIP test_cwrite_convert_journaled: fixture %s unavailable\n", fx);
 		return;
 	}
 
@@ -21087,10 +21480,15 @@ static void test_cwrite_convert_unjournaled(void)
 	 * ATTR_IS_COMPRESSED, so the inode loader sets NInoCompressed
 	 * on it and __ntfs_create flags the new file's $DATA the same
 	 * way — resident, empty, compressed). The first write then
-	 * converts the attribute inside do_write, which the log's ops
-	 * cannot describe — the attribute changes shape and every
-	 * following attribute shifts — so the write proceeds
-	 * unjournaled by design.
+	 * converts the attribute inside do_write. Round 134 (G76):
+	 * the conversion is journaled as Delete+Create (the G52/G75
+	 * shape) — before that round the begin gate refused resident
+	 * files and the write proceeded unjournaled by design, which
+	 * this test pinned as test_cwrite_convert_unjournaled. The
+	 * Delete carries the resident $DATA bytes as undo, the
+	 * Create carries the live non-resident header, so a crash
+	 * in the window replays the conversion instead of losing
+	 * the write.
 	 *
 	 * The fixture is used because the test cannot flag a
 	 * directory itself: the $INDEX_ROOT flag is set by
@@ -21109,7 +21507,7 @@ static void test_cwrite_convert_unjournaled(void)
 	 * to non-resident eagerly — the cwrite_setup path, not a
 	 * conversion. The fixture's log is clean (walked at 0 live
 	 * records before this test was written), so the walk below
-	 * pins exactly the create's records. */
+	 * pins exactly the create's records plus the conversion. */
 	dev = ntfs_bdev_open_path(orig, false);
 	CHECK(dev != NULL);
 	if (!dev) { unlink(orig); return; }
@@ -21168,23 +21566,27 @@ out:
 
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* The walk holds only the create's records — the conversion
-	 * write wrote no transaction records at all. 15 live: 2 opens +
+	/* The walk holds the create's records plus the conversion
+	 * transaction — 28 live: the create's 15 (2 opens +
 	 * Initialize + 5x CreateAttribute + AddIndexEntryRoot
-	 * + SetBits + Commit + 3 dumps + Forget, plus the sync's three
-	 * DeleteDirtyClusters records (the flush notification, Phase 4
-	 * step 2). The other two tests pin the same create at 14 live
-	 * because on a fresh mkntfs image its two opens precede
-	 * oldest_lsn; the fixture's log starts clean, so nothing is
-	 * trimmed and the opens count. No SetSizes record: the
-	 * fixture's first free record needs no $MFT extension under
-	 * the tail reserve (the new file takes a record in VCN 6,
-	 * where the old allocator took 64 and extended $MFT), so
-	 * the $MFT:$DATA VCN 0 page is never dirtied either — that
-	 * is why the sync is three records, not four. */
+	 * + SetBits + Commit + 3 dumps + Forget), the conversion
+	 * txn's 9 (2 opens + SetBits + DeleteAttribute + CreateAttribute
+	 * + UpdateResidentValue + UpdateFileNameRoot + Commit + Forget),
+	 * plus the sync's four DeleteDirtyClusters records (the flush
+	 * notification, Phase 4 step 2) — four, not three: the
+	 * conversion flushed one more cluster than the create alone
+	 * (the new data cluster). The other two tests pin the same
+	 * create at 14 live because on a fresh mkntfs image its two
+	 * opens precede oldest_lsn; the fixture's log starts clean,
+	 * so nothing is trimmed and the opens count. No SetSizes
+	 * record: the fixture's first free record needs no $MFT
+	 * extension under the tail reserve (the new file takes a
+	 * record in VCN 6, where the old allocator took 64 and
+	 * extended $MFT), so the $MFT:$DATA VCN 0 page is never
+	 * dirtied either. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 18);
-	if (s.n == 18) {
+	CHECK_EQ(s.n, 28);
+	if (s.n == 28) {
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.redo_op[2], LOP_InitializeFileRecordSegment);
@@ -21195,15 +21597,33 @@ out:
 		CHECK_EQ(s.redo_op[12], LOP_DirtyPageTableDump);
 		CHECK_EQ(s.redo_op[13], LOP_OpenAttributeTableDump);
 		CHECK_EQ(s.redo_op[14], LOP_ForgetTransaction);
-		/* The sync's flush notification: three
+		/* The conversion transaction: the $DATA Delete+Create
+		 * (round 134, G76), the new clusters' SetBits, the
+		 * $SI resident update and the $FILE_NAME dup (Root —
+		 * inherit/ is a small directory, so the entry lives
+		 * in the root; the /compressed shape stages
+		 * Allocation instead, pinned by
+		 * test_g76_cwrite_conversion_journaled). */
+		CHECK_EQ(s.redo_op[15], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[16], LOP_OpenNonresidentAttribute);
+		CHECK_EQ(s.redo_op[17], LOP_SetBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[18], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[19], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[20], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[21], LOP_UpdateFileNameRoot);
+		CHECK_EQ(s.redo_op[22], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[23], LOP_ForgetTransaction);
+		/* The sync's flush notification: four
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
-		CHECK_EQ(s.redo_op[15], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[15], 0u);
-		CHECK_EQ(s.redo_op[16], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[16], 0u);
-		CHECK_EQ(s.redo_op[17], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[17], 0u);
+		CHECK_EQ(s.redo_op[24], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[24], 0u);
+		CHECK_EQ(s.redo_op[25], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[25], 0u);
+		CHECK_EQ(s.redo_op[26], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[26], 0u);
+		CHECK_EQ(s.redo_op[27], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[27], 0u);
 	}
 
 	/* Replay copy 1: nothing redoes — the sync flushed the $MFT
@@ -22334,7 +22754,7 @@ int main(void)
 	test_xattr_si_undo_journaled();
 	test_cwrite_overwrite_journaled();
 	test_cwrite_append_journaled();
-	test_cwrite_convert_unjournaled();
+	test_cwrite_convert_journaled();
 	test_setattr_journaled();
 	test_setattr_filename_times_journaled();
 	test_truncate_filename_times_journaled();
@@ -22342,6 +22762,9 @@ int main(void)
 	test_xattr_mft_extension_journaled();
 	test_g73_xattr_stale_record_replay_journaled();
 	test_g75_xattr_conversion_replay_journaled();
+	test_g76_ea_conversion_journaled();
+	test_g76_truncate_shrink_zero_journaled();
+	test_g76_cwrite_conversion_journaled();
 	test_g72_xattr_mft_growth_abort_journaled();
 	test_ea_mft_extension_journaled();
 	test_g70_ea_teardown_recreate_live();

@@ -9611,24 +9611,24 @@ static int stage_filename_dup_extents(struct ntfs_volume *vol,
  * $DATA's allocated_size counts the hole — and the new data size
  * comes from the mapped $DATA attribute, as before.
  */
-static int stage_truncate_filename(struct ntfs_journal_truncate *t,
-				   struct ntfs_inode *ni,
-				   const struct mft_record *mrec,
-				   const struct attr_record *data_attr)
+/*
+ * Stage the parent's $FILE_NAME dup for a truncate, with the new
+ * sizes given explicitly. The wrapper below computes them from the
+ * live non-resident $DATA; the conversion-back stage (round 134,
+ * G76) passes the resident $DATA's sizes directly (allocated 0, data
+ * = the resident value length).
+ */
+static int stage_truncate_filename_sizes(struct ntfs_journal_truncate *t,
+					 struct ntfs_inode *ni,
+					 const struct mft_record *mrec,
+					 u64 fn_alloc_new, u64 fn_data_new)
 {
-	u64 fn_alloc_new, fn_data_new;
 	u32 flags_new;
 	u8 si_new[36];
 	u16 off = le16_to_cpu(mrec->attrs_offset);
 	u32 used = le32_to_cpu(mrec->bytes_in_use);
 	int err = 0;
 
-	if (NInoSparse(ni) || NInoCompressed(ni))
-		fn_alloc_new = ni->itype.compressed.size;
-	else
-		fn_alloc_new = le64_to_cpu(
-			data_attr->data.non_resident.allocated_size);
-	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
 	flags_new = le32_to_cpu(ni->flags);
 	/* Round 102 (G36): the truncate class now stages its $SI
 	 * times, so the dup takes them from the snapshots — the
@@ -9667,6 +9667,23 @@ static int stage_truncate_filename(struct ntfs_journal_truncate *t,
 					  t->si_flags_old,
 					  fn_alloc_new, fn_data_new,
 					  flags_new, t->si_old, si_new);
+}
+
+static int stage_truncate_filename(struct ntfs_journal_truncate *t,
+				   struct ntfs_inode *ni,
+				   const struct mft_record *mrec,
+				   const struct attr_record *data_attr)
+{
+	u64 fn_alloc_new, fn_data_new;
+
+	if (NInoSparse(ni) || NInoCompressed(ni))
+		fn_alloc_new = ni->itype.compressed.size;
+	else
+		fn_alloc_new = le64_to_cpu(
+			data_attr->data.non_resident.allocated_size);
+	fn_data_new = le64_to_cpu(data_attr->data.non_resident.data_size);
+	return stage_truncate_filename_sizes(t, ni, mrec,
+					     fn_alloc_new, fn_data_new);
 }
 
 /* find_list_mft is defined later in the file (round 107, G42);
@@ -9713,8 +9730,17 @@ static int stage_truncate_bitmap_delta(struct ntfs_journal_truncate *t,
 		}
 	}
 	up_read(&ni->runlist.lock);
-	if (!new_rl)
-		return -ENOMEM;
+	if (!new_rl) {
+		/* Round 134, G76: a conversion-back (shrink to zero
+		 * made $DATA resident) leaves no run list at all —
+		 * an empty run list, not an error. The freed set is
+		 * every begin-time run. */
+		new_rl = kmalloc_array(1, sizeof(*new_rl), GFP_NOFS);
+		if (!new_rl)
+			return -ENOMEM;
+		memset(new_rl, 0, sizeof(*new_rl));
+		new_count = 1;
+	}
 	/* Upper bound: one result range per input run. */
 	freed = kmalloc_array(t->old_count + new_count,
 			      sizeof(*freed), GFP_NOFS);
@@ -10015,6 +10041,72 @@ static int stage_truncate_spill(struct ntfs_journal_truncate *t,
 	return err;
 }
 
+/*
+ * Round 134, G76: stage a truncate that converted $DATA back to
+ * resident (shrink to zero calls ntfs_attr_make_resident). The
+ * begin snapshot holds the non-resident $DATA (a begin with a
+ * resident $DATA never opens a transaction, so a live resident
+ * $DATA here is a conversion, not a steady state); the live record
+ * holds the resident form. Stage it as Delete+Create (the G52/G75
+ * shape): the $Bitmap delta first (the freed clusters — the live
+ * run list is empty, so the delta is every begin-time run), then
+ * DeleteAttribute with the begin-time non-resident bytes from the
+ * whole-record snapshot as undo, CreateAttribute with the live
+ * resident header, then the $SI and $FILE_NAME tail (the $FILE_NAME
+ * dup takes allocated 0 and the resident value length — the
+ * resident form occupies no clusters). No value flush: the resident
+ * value rides the CreateAttribute itself. The $DATA must still sit
+ * where begin found it; a move is the spill shape. Returns 0 or
+ * -errno (the caller aborts and the resize proceeds unjournaled).
+ */
+static int stage_truncate_conversion_back(struct ntfs_journal_truncate *t,
+					  struct ntfs_inode *ni,
+					  const struct mft_record *mrec,
+					  const struct attr_record *a,
+					  u16 off)
+{
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	u32 begin_len;
+	int err;
+
+	if (off != t->snap.attr_off)
+		return -ENOENT;
+	if (!t->rec_old || t->snap.attr_off + 8 > t->rec_old_len)
+		return -EIO;
+	begin_len = le32_to_cpu(
+		*(const __le32 *)(t->rec_old + t->snap.attr_off + 4));
+	if (begin_len < 8 ||
+	    t->snap.attr_off + begin_len > t->rec_old_len)
+		return -EIO;
+	err = mft_coords(t->vol, ni->mft_no,
+			 &vcn, &cluster_off, &page_lcn);
+	if (err)
+		return err;
+	err = stage_truncate_bitmap_delta(t, ni);
+	if (err)
+		return err;
+	err = ntfs_log_txn_delete_attr(t->t, t->vol->log_mft_data_attr,
+				       vcn, cluster_off, page_lcn,
+				       t->snap.attr_off,
+				       t->rec_old + t->snap.attr_off,
+				       begin_len);
+	if (err)
+		return err;
+	err = stage_create_attr_at(t->t, t->vol, ni->mft_no, mrec,
+				   AT_DATA, NULL, 0, false);
+	if (err)
+		return err;
+	err = stage_si_36(t->vol, t->t, t->si_old, t->si_attr_off,
+			  t->si_value_off, ni, mrec,
+			  vcn, cluster_off, page_lcn);
+	if (err)
+		return err;
+	return stage_truncate_filename_sizes(
+		t, ni, mrec, 0,
+		le32_to_cpu(a->data.resident.value_length));
+}
+
 int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 				struct ntfs_inode *ni,
 				const struct mft_record *mrec)
@@ -10035,9 +10127,15 @@ int ntfs_journal_truncate_stage(struct ntfs_journal_truncate *t,
 		 * extent record. Stage the spill instead of aborting;
 		 * without it the extend proceeds unjournaled and a
 		 * crash+replay loses it. A file with no list at all
-		 * here is a conversion, not a spill — still -ENOENT. */
+		 * here is a conversion, not a spill — still -ENOENT,
+		 * unless the live $DATA is resident: that is the
+		 * conversion-back (shrink to zero), staged by
+		 * stage_truncate_conversion_back (round 134, G76). */
 		if (ni->attr_list)
 			return stage_truncate_spill(t, ni, mrec);
+		if (a)
+			return stage_truncate_conversion_back(t, ni, mrec,
+							      a, off);
 		return -ENOENT;
 	}
 	len = le32_to_cpu(a->length);
@@ -14557,6 +14655,62 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 }
 
 /*
+ * Round 134, G76: stage the $Bitmap SetBits for the clusters a
+ * converted $EA gained — the G75 shape (stage_xattr_converted_attr_clusters)
+ * for a single live attribute. The $EA's mapping pairs are
+ * decompressed and every real run is staged set; holes are skipped.
+ * Returns 0 or -errno (abort).
+ */
+static int stage_ea_converted_bitmap(struct ntfs_journal_ea *et,
+				     const struct attr_record *ea)
+{
+	struct ntfs_volume *vol = et->vol;
+	struct runlist_element *rl;
+	size_t count = 0, i;
+	int err = 0;
+
+	rl = ntfs_mapping_pairs_decompress(vol, ea, NULL, &count);
+	if (IS_ERR(rl))
+		return PTR_ERR(rl);
+	for (i = 0; rl[i].length; i++) {
+		if (rl[i].lcn < 0)
+			continue;
+		err = stage_bitmap_range_txn(vol, et->t, (u64)rl[i].lcn,
+					     rl[i].length, true);
+		if (err)
+			break;
+	}
+	kvfree(rl);
+	return err;
+}
+
+/*
+ * Round 134, G76: flush a converted $EA's value clusters to disk
+ * before the commit — the G75 shape (stage_xattr_converted_attr_records).
+ * The $EA value is metadata, not user data, so it cannot be left to
+ * writeback: the staged CreateAttribute carries only the header, and
+ * its mapping pairs would point at unwritten clusters. A log record
+ * for the value cannot replay either (round 133: the Deallocate
+ * transient window). The flush makes the value durable at commit
+ * time instead. The $EA inode is necessarily cached — the conversion
+ * in this op just dirtied its folio — so iget takes the cached path.
+ * A flush failure aborts the transaction. Returns 0 or -errno.
+ */
+static int flush_ea_value(struct ntfs_journal_ea *et,
+			  struct ntfs_inode *ni)
+{
+	struct inode *ea_vi;
+	int err;
+
+	ea_vi = ntfs_attr_iget(VFS_I(ni), AT_EA, NULL, 0);
+	if (IS_ERR(ea_vi))
+		return -EAGAIN;
+	err = filemap_write_and_wait(ea_vi->i_mapping);
+	iput(ea_vi);
+	return err;
+}
+
+/*
  * Stage the $EA_INFORMATION + $EA pair, net effect. The values are
  * re-read from the mapped record at stage time — resident $EA
  * writes land straight in the mapped record, so the stage sees the
@@ -14572,8 +14726,12 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
  *     length-change path). The attributes must still sit where
  *     begin found them and keep their value offsets; a move
  *     aborts.
- *   - a half-pair at either end, or a non-resident $EA at stage:
- *     -ENOENT (refusing to guess).
+ *   - a half-pair at either end: -ENOENT (refusing to guess).
+ *   - a non-resident $EA at stage that was resident at begin: the
+ *     conversion is staged as Delete+Create plus the $Bitmap
+ *     SetBits for its clusters and a value flush (round 134, G76).
+ *     An already non-resident $EA never begins, so this is a
+ *     conversion, not a steady state.
  */
 /* @ea_mft is the record holding the pair at stage (base record
  * or an extent, full mref): the CreateAttribute stages use it for
@@ -14624,7 +14782,7 @@ static int stage_ea(struct ntfs_journal_ea *et,
 	}
 	if (!ei || !ea)
 		return -ENOENT;
-	if (ei->non_resident || ea->non_resident)
+	if (ei->non_resident)
 		return -ENOENT;
 	/* $EA_INFORMATION's value is always 8 bytes; anything else
 	 * is a record this class cannot describe. */
@@ -14662,6 +14820,38 @@ static int stage_ea(struct ntfs_journal_ea *et,
 			if (err)
 				return err;
 		}
+	}
+	if (ea->non_resident) {
+		/* Round 134, G76: the $EA converted resident ->
+		 * non-resident in this op (the begin snapshot holds
+		 * it resident — an already non-resident $EA never
+		 * begins, so this is a conversion, not a steady
+		 * state). Stage it as Delete+Create (the G75 shape):
+		 * DeleteAttribute with the begin-time bytes as undo,
+		 * CreateAttribute with the live header. The
+		 * $EA_INFORMATION record above is unaffected — it
+		 * sits before the $EA, and the conversion does not
+		 * move it. Then the $Bitmap SetBits for the clusters
+		 * the converted $EA gained, and the value flush
+		 * (flush_ea_value) before the commit. A resident
+		 * $EA value update keeps the old path below. */
+		err = ntfs_log_txn_delete_attr(
+			et->t, et->vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			et->ea_attr_off, et->ea_old, et->ea_old_len);
+		if (err)
+			return err;
+		err = stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
+					   mrec, AT_EA, NULL, 0, false);
+		if (err)
+			return err;
+		err = stage_ea_converted_bitmap(et, ea);
+		if (err)
+			return err;
+		err = flush_ea_value(et, ni);
+		if (err)
+			return err;
+		return 0;
 	}
 	{
 		const struct attr_record *old_ea =
@@ -15010,6 +15200,17 @@ struct ntfs_journal_cwrite {
 	 * record (first extension) and staged the extension. The
 	 * commit stamps MR_LSN into the extent records too. */
 	bool ext_staged;
+	/* Round 134, G76: the $DATA was resident at begin and
+	 * converted to non-resident inside the write. The begin
+	 * snapshot records its begin offset/length (data_begin_off /
+	 * data_begin_len) and its value length in snap.data; the
+	 * finish stages the conversion as Delete+Create instead of
+	 * the pairs/sizes records. A resident $DATA at begin has no
+	 * pairs, so snap.pairs stays NULL and snap.attr_off is the
+	 * begin offset (the finish's offset check reads it). */
+	bool data_was_resident;
+	u16 data_begin_off;
+	u32 data_begin_len;
 };
 
 static void free_cwrite_snapshot(struct ntfs_journal_cwrite *t)
@@ -15031,9 +15232,10 @@ static void free_cwrite_snapshot(struct ntfs_journal_cwrite *t)
  * truncate_snapshot (same fields, same order, same window: the
  * snapshot is taken before log_txn_lock, and the stage re-verifies
  * the attribute offset before staging anything), plus the $SI 36
- * bytes the write's mtime bump moves. A compressed file's $DATA is
- * always non-resident here — the begin gate refuses resident files
- * — so snapshot_mft_attr's non-resident requirement is met.
+ * bytes the write's mtime bump moves. A non-resident $DATA takes
+ * snapshot_mft_attr as before; a resident one (round 134, G76)
+ * takes the resident branch below — it converts inside the write,
+ * and the finish stages the conversion as Delete+Create.
  */
 static int cwrite_snapshot(struct ntfs_volume *vol,
 			   struct ntfs_inode *ni,
@@ -15049,7 +15251,34 @@ static int cwrite_snapshot(struct ntfs_volume *vol,
 	m = map_mft_record(ni);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
-	err = snapshot_mft_attr(m, AT_DATA, NULL, 0, (u64)-1, &t->snap);
+	/* Round 134, G76: a resident $DATA converts inside the
+	 * write. snapshot_mft_attr requires non-resident, so
+	 * snapshot the resident form directly: its begin
+	 * offset/length (the Delete's undo comes from rec_old at
+	 * that offset) and its value length in snap.data (the
+	 * $FILE_NAME dup's old size). snap.attr_off is the begin
+	 * offset, so the finish's offset check reads it; the
+	 * pairs/sizes fields stay zero — the finish stages
+	 * Delete+Create instead of pairs/sizes for a conversion. */
+	{
+		const struct attr_record *da;
+		u16 da_off = 0;
+
+		da = find_attr(m, AT_DATA, NULL, 0, &da_off);
+		if (!da) {
+			err = -ENOENT;
+		} else if (!da->non_resident) {
+			t->data_was_resident = true;
+			t->data_begin_off = da_off;
+			t->data_begin_len = le32_to_cpu(da->length);
+			t->snap.attr_off = da_off;
+			t->snap.data = le32_to_cpu(
+				da->data.resident.value_length);
+		} else {
+			err = snapshot_mft_attr(m, AT_DATA, NULL, 0,
+						(u64)-1, &t->snap);
+		}
+	}
 	if (!err) {
 		const struct attr_record *si;
 		u16 si_off = 0;
@@ -15162,8 +15391,18 @@ static int cwrite_snapshot(struct ntfs_volume *vol,
 			}
 		}
 		up_read(&ni->runlist.lock);
-		if (!t->old_rl)
-			return -ENOMEM;
+		if (!t->old_rl) {
+			/* Round 134, G76: a resident $DATA has no run
+			 * list at all — an empty run list, not an
+			 * error. The bitmap delta is then every live
+			 * run, all allocated by this write. */
+			t->old_rl = kmalloc_array(1, sizeof(*t->old_rl),
+						  GFP_NOFS);
+			if (!t->old_rl)
+				return -ENOMEM;
+			memset(t->old_rl, 0, sizeof(*t->old_rl));
+			t->old_count = 1;
+		}
 	}
 	return 0;
 }
@@ -15178,12 +15417,14 @@ int ntfs_journal_cwrite_begin(struct ntfs_volume *vol,
 	*out = NULL;
 	if (!vol->log_writer)
 		return 0;
-	/* Regular files only, non-resident $DATA only, compressed
-	 * only. A resident $DATA (which converts inside the write),
-	 * an attribute list (the $DATA may span extent records), an
-	 * attribute inode (ADS writes are the xattr class's
-	 * domain), or an encrypted file: unjournaled. */
-	if (!S_ISREG(VFS_I(ni)->i_mode) || !NInoNonResident(ni) ||
+	/* Regular files only, compressed only. A resident $DATA is
+	 * journaled too since round 134 (G76): it converts inside
+	 * the write, and the begin snapshots it so the finish can
+	 * stage the conversion as Delete+Create. An attribute list
+	 * (the $DATA may span extent records), an attribute inode
+	 * (ADS writes are the xattr class's domain), or an
+	 * encrypted file: unjournaled. */
+	if (!S_ISREG(VFS_I(ni)->i_mode) ||
 	    ni->attr_list || NInoAttr(ni) || NInoEncrypted(ni) ||
 	    !NInoCompressed(ni))
 		return 0;
@@ -15211,6 +15452,9 @@ int ntfs_journal_cwrite_begin(struct ntfs_volume *vol,
 	t->mft_bmp_size = 0;
 	t->mft_list_len = 0;
 	t->ext_staged = false;
+	t->data_was_resident = false;
+	t->data_begin_off = 0;
+	t->data_begin_len = 0;
 	err = cwrite_snapshot(vol, ni, t);
 	if (err)
 		goto out_free;
@@ -15663,6 +15907,55 @@ static int stage_cwrite_spill(struct ntfs_journal_cwrite *t,
 	return err;
 }
 
+/*
+ * Round 134, G76: stage a compressed write that converted $DATA
+ * from resident to non-resident, as Delete+Create (the G52/G75
+ * shape). The begin snapshot holds the resident $DATA (a begin with
+ * a non-resident $DATA takes the normal path; a resident $DATA that
+ * stayed resident never reaches the finish — the write path aborts
+ * the transaction). DeleteAttribute carries the begin-time resident
+ * bytes from the whole-record snapshot as undo; CreateAttribute
+ * carries the live non-resident header (its pairs and sizes ride
+ * the Create, so the pairs/sizes records are skipped for a
+ * conversion). The $Bitmap delta is staged by the caller first, and
+ * the $SI/$FILE_NAME tail by the caller after. No value flush: the
+ * compressed clusters were written by direct pwrite during the
+ * write, and the finish's commit-tail barrier flush orders them
+ * before the commit append. The $DATA must still sit where begin
+ * found it; a move is the spill shape. Returns 0 or -errno.
+ */
+static int stage_cwrite_conversion(struct ntfs_journal_cwrite *t,
+				   struct ntfs_inode *ni,
+				   const struct mft_record *mrec,
+				   u16 off)
+{
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (off != t->data_begin_off)
+		return -ENOENT;
+	if (!t->rec_old ||
+	    t->data_begin_off + 8 > t->rec_old_len)
+		return -EIO;
+	if (t->data_begin_len < 8 ||
+	    t->data_begin_off + t->data_begin_len > t->rec_old_len)
+		return -EIO;
+	err = mft_coords(t->vol, ni->mft_no,
+			 &vcn, &cluster_off, &page_lcn);
+	if (err)
+		return err;
+	err = ntfs_log_txn_delete_attr(t->t, t->vol->log_mft_data_attr,
+				       vcn, cluster_off, page_lcn,
+				       t->data_begin_off,
+				       t->rec_old + t->data_begin_off,
+				       t->data_begin_len);
+	if (err)
+		return err;
+	return stage_create_attr_at(t->t, t->vol, ni->mft_no, mrec,
+				    AT_DATA, NULL, 0, false);
+}
+
 int ntfs_journal_cwrite_finish(struct ntfs_journal_cwrite *t,
 			       struct ntfs_inode *ni,
 			       const struct mft_record *mrec)
@@ -15736,45 +16029,63 @@ int ntfs_journal_cwrite_finish(struct ntfs_journal_cwrite *t,
 	if (err)
 		goto out_abort;
 
-	/* The mapping pairs next, when they changed — through the
-	 * dedicated op, before the sizes (redo order: extend the
-	 * runs, then the sizes that name them). A raw value update
-	 * on the pairs bytes leaves them disagreeing with the
-	 * sizes and the replay corrupts the attribute (the xattr
-	 * crash sweep caught it: "Corrupt mapping pairs array"). */
-	if (len - pairs_off != t->snap.pairs_len ||
-	    memcmp((const u8 *)a + pairs_off, t->snap.pairs,
-		   t->snap.pairs_len) != 0) {
-		err = ntfs_log_txn_update_mapping_pairs(
-			txn, vol->log_mft_data_attr,
-			vcn, cluster_off, page_lcn,
-			off, pairs_off,
-			le16_to_cpu(a->flags), le16_to_cpu(a->name_offset),
-			(const u8 *)a + pairs_off, (u16)(len - pairs_off),
-			t->snap.flags, t->snap.name_off, t->snap.pairs_off,
-			t->snap.pairs, t->snap.pairs_len);
+	if (t->data_was_resident) {
+		/* Round 134, G76: the write converted $DATA from
+		 * resident to non-resident. Stage the conversion as
+		 * Delete+Create instead of the pairs/sizes records
+		 * below — the Create carries the live pairs and
+		 * sizes, and a pairs update against a resident
+		 * begin state would be inconsistent on replay. */
+		err = stage_cwrite_conversion(t, ni, mrec, off);
 		if (err)
 			goto out_abort;
-	}
-
-	/* The sizes last, when they changed. */
-	{
-		u64 alloc = le64_to_cpu(a->data.non_resident.allocated_size);
-		u64 valid = le64_to_cpu(a->data.non_resident.initialized_size);
-		u64 data = le64_to_cpu(a->data.non_resident.data_size);
-		u64 total = pairs_off >= 0x48 ?
-			le64_to_cpu(a->data.non_resident.compressed_size) : 0;
-
-		if (alloc != t->snap.alloc || valid != t->snap.valid ||
-		    data != t->snap.data || total != t->snap.total) {
-			err = ntfs_log_txn_set_attr_sizes(
+	} else {
+		/* The mapping pairs next, when they changed — through the
+		 * dedicated op, before the sizes (redo order: extend the
+		 * runs, then the sizes that name them). A raw value update
+		 * on the pairs bytes leaves them disagreeing with the
+		 * sizes and the replay corrupts the attribute (the xattr
+		 * crash sweep caught it: "Corrupt mapping pairs array"). */
+		if (len - pairs_off != t->snap.pairs_len ||
+		    memcmp((const u8 *)a + pairs_off, t->snap.pairs,
+			   t->snap.pairs_len) != 0) {
+			err = ntfs_log_txn_update_mapping_pairs(
 				txn, vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
-				off, alloc, valid, data, total,
-				t->snap.alloc, t->snap.valid,
-				t->snap.data, t->snap.total);
+				off, pairs_off,
+				le16_to_cpu(a->flags),
+				le16_to_cpu(a->name_offset),
+				(const u8 *)a + pairs_off,
+				(u16)(len - pairs_off),
+				t->snap.flags, t->snap.name_off,
+				t->snap.pairs_off,
+				t->snap.pairs, t->snap.pairs_len);
 			if (err)
 				goto out_abort;
+		}
+
+		/* The sizes last, when they changed. */
+		{
+			u64 alloc = le64_to_cpu(
+				a->data.non_resident.allocated_size);
+			u64 valid = le64_to_cpu(
+				a->data.non_resident.initialized_size);
+			u64 data = le64_to_cpu(
+				a->data.non_resident.data_size);
+			u64 total = pairs_off >= 0x48 ?
+				le64_to_cpu(a->data.non_resident.compressed_size) : 0;
+
+			if (alloc != t->snap.alloc || valid != t->snap.valid ||
+			    data != t->snap.data || total != t->snap.total) {
+				err = ntfs_log_txn_set_attr_sizes(
+					txn, vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					off, alloc, valid, data, total,
+					t->snap.alloc, t->snap.valid,
+					t->snap.data, t->snap.total);
+				if (err)
+					goto out_abort;
+			}
 		}
 	}
 
