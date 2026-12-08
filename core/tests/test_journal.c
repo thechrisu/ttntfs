@@ -10279,7 +10279,7 @@ static void test_xattr_mft_extension_journaled(void)
 	char live[1024], snap[1024], snap1[1024];
 	struct ntfs_bdev *dev = NULL;
 	ntfs_volume_t *vol = NULL;
-	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
 	struct xattr_ext_seen s;
 	struct ntfs_logfile_analysis an;
 	uint64_t ino = 0, ext_mft = 0;
@@ -10312,6 +10312,30 @@ static void test_xattr_mft_extension_journaled(void)
 	CHECK_EQ(err, 0);
 	if (err) { unlink(live); return; }
 	CHECK(ino > 16);
+	/* Round 130, G72: pre-grow $MFT past the extent record —
+	 * create + delete a dummy file, then sync so the grown
+	 * $MFT is on disk in the crash snapshot (the round-115 EA
+	 * pattern). j.txt is record 32 and the fresh image's $MFT
+	 * covers records 0-32, so without this the extension op
+	 * itself grows $MFT 33792 -> 34816 and the (now seeing)
+	 * growth check aborts the transaction D7 — the staged
+	 * path this test pins needs a pre-grown $MFT. The abort
+	 * path is pinned separately by
+	 * test_g72_xattr_mft_growth_abort_journaled. */
+	err = ntfs_create(d, "grow.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	ntfs_inode_put(g);
+	g = NULL;
+	err = ntfs_unlink(d, "grow.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow;
 	for (i = 0; i < 10; i++) {
 		char aname[32];
 
@@ -10320,6 +10344,11 @@ static void test_xattr_mft_extension_journaled(void)
 		CHECK_EQ(err, 0);
 		if (err)
 			break;
+	}
+out_grow:
+	if (g) {
+		ntfs_inode_put(g);
+		g = NULL;
 	}
 	ntfs_inode_put(f);
 	f = NULL;
@@ -10432,6 +10461,150 @@ static void test_xattr_mft_extension_journaled(void)
 	unlink(live);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* ---- 15a2b. G72: xattr $MFT growth aborts the transaction (round 130) ---- */
+
+/*
+ * Round 130 (sweep G72): the xattr class's $MFT growth check read
+ * ni->data_size, which ntfs_mft_record_alloc() never updates ($MFT
+ * data size grows via i_size_write() only) — so the check was blind
+ * and an op that grew $MFT committed with the growth unstaged,
+ * relying on the op-end force-write to make the new record's $MFT
+ * slot durable. The fix reads i_size_read() (the round-115 EA
+ * shape), so the check fires and the transaction aborts D7; the op
+ * still succeeds unjournaled and the force-write makes the
+ * extension durable.
+ *
+ * Fixture: the round-107 setup with NO pre-grow (j.txt is record
+ * 32, the fresh image's $MFT covers records 0-32): the extension
+ * at user.a9 allocates record 33 and grows $MFT 33792 -> 34816
+ * mid-op (measured by probe_r130a: ni->data_size stayed at 27648
+ * throughout, and the extension transaction committed with
+ * Init=1 on the unfixed tree).
+ *
+ * The walk pins that no extension committed: the last committed
+ * transaction is the a8 one (the $SD conversion: one SetBits, no
+ * Initialize, no Deletes, no list create), and the previous one
+ * is a plain ADS create. The op itself still returns 0 and
+ * user.a9 reads back live and after crash+replay (the force-write
+ * landed it on disk), ntfsck clean.
+ */
+static void test_g72_xattr_mft_growth_abort_journaled(void)
+{
+	char live[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct xattr_ext_seen s;
+	struct ntfs_logfile_analysis an;
+	uint64_t ino = 0;
+	char buf[64];
+	size_t len = 0;
+	int err, i;
+	static const char aval[16] = "0123456789abcdef";
+
+	printf("test_g72_xattr_mft_growth_abort_journaled\n");
+	scratch_path(live, sizeof(live), "g72live");
+	scratch_path(snap, sizeof(snap), "g72snap");
+	scratch_path(snap1, sizeof(snap1), "g72snap1");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_g72_xattr_mft_growth_abort_journaled: mkntfs unavailable\n");
+		return;
+	}
+	err = truncate_setup(live, &dev, &vol, &root, &d, &f, &ino);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(live); return; }
+	CHECK(ino > 16);
+	for (i = 0; i < 10; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			break;
+	}
+	if (err)
+		goto out;
+	/* The aborted op still succeeded: user.a9 reads back live. */
+	memset(buf, 0, sizeof(buf));
+	len = 0;
+	CHECK_EQ(ntfs_getxattr(f, "user.a9", buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(memcmp(buf, aval, 16), 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash snapshot first (no sync), then sync + unmount:
+	 * the live image is the synced reference. */
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The synced image carries the extension on disk: user.a9
+	 * reads back (the force-write landed it, not the log). */
+	CHECK_EQ(xattr_after_mount(live, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+
+	/* The walk: the last committed transaction is the a8 one
+	 * (the $SD conversion) — NOT the extension. No Initialize,
+	 * no Deletes, no list create anywhere in the tail. */
+	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
+	CHECK(s.last_seen);
+	CHECK_EQ(s.last_init, 0);
+	CHECK_EQ(s.last_del, 0);
+	CHECK_EQ(s.last_list_create, 0);
+	CHECK_EQ(s.last_ads_ext_create, 0);
+	CHECK_EQ(s.last_upd_nonres, 0);
+	CHECK_EQ(s.last_setbits, 1);
+	CHECK(s.prev_seen);
+	CHECK_EQ(s.prev_init, 0);
+	CHECK_EQ(s.prev_del, 0);
+	CHECK_EQ(s.prev_setbits, 0);
+	CHECK_EQ(s.prev_upd_nonres, 0);
+
+	/* Replay the crash snapshot: user.a9 survives via the
+	 * force-written disk state (no log transaction covers it),
+	 * as do a0/a8; ntfsck clean. */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a9",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a0",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(xattr_after_mount(snap1, "sub", "j.txt", "user.a8",
+				   buf, sizeof(buf), &len), 0);
+	CHECK_EQ(len, 16u);
+	CHECK_EQ(run_ntfsck_clean(snap1), 0);
+
+	unlink(live);
+	unlink(snap);
+	unlink(snap1);
+	return;
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	unlink(live);
 }
 
 /* ---- 15a3. EA $MFT EXTENSION (round 115, G61) ---- */
@@ -11006,7 +11179,7 @@ static void test_xattr_mft_second_extension_journaled(void)
 	char live[1024], snap[1024], snap1[1024];
 	struct ntfs_bdev *dev = NULL;
 	ntfs_volume_t *vol = NULL;
-	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL, *h = NULL;
 	struct xattr_ext_seen s;
 	struct ntfs_logfile_analysis an;
 	uint64_t ino = 0, ext_mft = 0;
@@ -11027,6 +11200,39 @@ static void test_xattr_mft_second_extension_journaled(void)
 	CHECK_EQ(err, 0);
 	if (err) { unlink(live); return; }
 	CHECK(ino > 16);
+	/* Round 130, G72: pre-grow $MFT past BOTH extension
+	 * records — create two dummy files and HOLD them
+	 * simultaneously, then delete both and sync (the round-126
+	 * list-pairs pattern: sequential create+delete reuses one
+	 * record and grows $MFT by only one). j.txt is record 32
+	 * and the fresh image's $MFT covers records 0-32, so the
+	 * first extension takes 33 and the second 34; without
+	 * this each extension op grows $MFT mid-op and the (now
+	 * seeing) growth check aborts its transaction D7. */
+	err = ntfs_create(d, "grow1.tmp", 0100644, &g);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow2;
+	err = ntfs_create(d, "grow2.tmp", 0100644, &h);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow2;
+	ntfs_inode_put(g);
+	g = NULL;
+	ntfs_inode_put(h);
+	h = NULL;
+	err = ntfs_unlink(d, "grow1.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow2;
+	err = ntfs_unlink(d, "grow2.tmp");
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow2;
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out_grow2;
 	for (i = 0; i < 25; i++) {
 		char aname[32];
 
@@ -11035,6 +11241,15 @@ static void test_xattr_mft_second_extension_journaled(void)
 		CHECK_EQ(err, 0);
 		if (err)
 			break;
+	}
+out_grow2:
+	if (g) {
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	if (h) {
+		ntfs_inode_put(h);
+		h = NULL;
 	}
 	ntfs_inode_put(f);
 	f = NULL;
@@ -21556,6 +21771,7 @@ int main(void)
 	test_truncate_filename_times_journaled();
 	test_xattr_filename_times_journaled();
 	test_xattr_mft_extension_journaled();
+	test_g72_xattr_mft_growth_abort_journaled();
 	test_ea_mft_extension_journaled();
 	test_g70_ea_teardown_recreate_live();
 	test_g71_remove_pairless_ea_journaled();

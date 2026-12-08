@@ -11659,15 +11659,26 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	/* Round 107, G42: snapshot $MFT's sizes and list length,
 	 * the growth check's begin side. Read without the $MFT
 	 * lock: the values only change on $MFT growth, and any
-	 * imprecision fails closed (a spurious abort). */
+	 * imprecision fails closed (a spurious abort). The
+	 * data_size is the VFS i_size, NOT ni->data_size (round
+	 * 130, G72): ntfs_mft_record_alloc() extends the
+	 * $MFT/$BITMAP data size via i_size_write() and the
+	 * attribute record, and never touches ni->data_size — so
+	 * ni->data_size is stale after any $MFT growth (measured:
+	 * the round-107 fixture's extension op grew $MFT
+	 * data_size 33792 -> 34816 for record 33 while
+	 * ni->data_size stayed at 27648, and the transaction
+	 * committed with the growth unstaged). i_size_read() is
+	 * the value map_mft_record_folio() enforces. The EA
+	 * class's shape (round 115, G61). */
 	{
 		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
 		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
 
 		xt->mft_data_alloc = mft_ni->allocated_size;
-		xt->mft_data_size = mft_ni->data_size;
+		xt->mft_data_size = i_size_read(vol->mft_ino);
 		xt->mft_bmp_alloc = bmp_ni->allocated_size;
-		xt->mft_bmp_size = bmp_ni->data_size;
+		xt->mft_bmp_size = i_size_read(vol->mftbmp_ino);
 		xt->mft_list_len = mft_ni->attr_list_size;
 	}
 	unmap_mft_record(ni);
@@ -12407,15 +12418,18 @@ static int stage_xattr_mft_extension(struct ntfs_journal_xattr *xt,
 	 * Initialize the replay cannot apply (its $MFT vcn is
 	 * described nowhere). The $MFT scalars are the begin
 	 * snapshot; any difference is a growth (a concurrent
-	 * unjournaled growth fails closed the same way). */
+	 * unjournaled growth fails closed the same way). The
+	 * data_size is i_size_read(), not ni->data_size (see the
+	 * begin snapshot: the allocator never updates
+	 * ni->data_size). */
 	{
 		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
 		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
 
 		if (mft_ni->allocated_size != xt->mft_data_alloc ||
-		    mft_ni->data_size != xt->mft_data_size ||
+		    i_size_read(vol->mft_ino) != xt->mft_data_size ||
 		    bmp_ni->allocated_size != xt->mft_bmp_alloc ||
-		    bmp_ni->data_size != xt->mft_bmp_size ||
+		    i_size_read(vol->mftbmp_ino) != xt->mft_bmp_size ||
 		    mft_ni->attr_list_size != xt->mft_list_len) {
 						return -EAGAIN;
 		}
