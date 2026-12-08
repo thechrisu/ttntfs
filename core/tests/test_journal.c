@@ -6751,6 +6751,279 @@ out:
 	unlink(snap1);
 }
 
+/* Round 136 (CREATE-split first-segment, G66 SPLIT follow-up):
+ * creating into a huge directory whose $INDEX_ALLOCATION first
+ * segment has left the base record (D14 relocation) went
+ * unjournaled. The create path shared the base-record assumption
+ * in four places: the spill snapshot's $IA-presence check (which
+ * then looked for the $INDEX_ROOT in the base record too and
+ * failed -ENOENT, aborting the whole transaction before the
+ * split snapshot even ran), the split snapshot's first-segment
+ * snapshot, ia_grew_by_blocks, and stage_index_split's
+ * first-segment guard + sizes staging. Pre-fix every create
+ * into the directory is unjournaled: the splitting create and
+ * the plain fills alike are gone after replay. Post-fix the
+ * splitting create stages the split and survives replay.
+ * Fixture mirrors the round-135 test exactly (6000 files in
+ * "big"); the probe measured the first segment in extent
+ * record 2029 (base record 27 holds no $IA and no $INDEX_ROOT
+ * at all). The target is the predicted splitting create:
+ * the leaf's free space plus the entry sizes (entry =
+ * 16 + 66 + 2L bytes, aligned to 8; the driver splits when
+ * index_length + entry_length > allocated_size) pin it
+ * exactly (leaf vcn 0: used 3768, alloc 4072, j* = 3). */
+static int g136_first_segment_record(const char *path, uint64_t dir_mft_no,
+				     uint64_t *first_rec_out)
+{
+	uint8_t *r0 = NULL;
+	uint32_t rec_size = 0;
+	uint64_t n_mft = 0, m;
+	int off, found = 0;
+	uint64_t first_rec = (uint64_t)-1;
+
+	if (read_mft_record_raw(path, 0, &r0, &rec_size) != 0)
+		return -EIO;
+	off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+	if (off < 0 || r0[off + 8] == 0) {
+		free(r0);
+		return -EIO;
+	}
+	n_mft = g66_get64(r0 + off + 48) / rec_size;
+	free(r0);
+	for (m = 0; m < n_mft; m++) {
+		uint8_t *rec = NULL;
+		uint32_t rs = 0;
+		uint64_t base;
+		int aoff;
+
+		if (read_mft_record_raw(path, m, &rec, &rs) != 0)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0) {
+			free(rec);
+			continue;
+		}
+		base = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (m != dir_mft_no && base != dir_mft_no) {
+			free(rec);
+			continue;
+		}
+		aoff = g66_find_attr_named(rec, rs, 0xA0, "$I30");
+		if (aoff < 0 || rec[aoff + 8] == 0) {
+			free(rec);
+			continue;
+		}
+		if (g66_get64(rec + aoff + 16) == 0) {
+			first_rec = m;
+			found = 1;
+		}
+		free(rec);
+	}
+	if (!found)
+		return -ENOENT;
+	*first_rec_out = first_rec;
+	return 0;
+}
+
+/* Find a leaf with adjacent entries (a, b) where a is a 6-char short
+ * name and a + "-" sorts strictly between a and b. Outputs the stem
+ * a and the leaf's used/allocated sizes. */
+static int g136_find_fill_pair(char *stem_out, size_t stem_n,
+			       uint32_t *used_out, uint32_t *alloc_out)
+{
+	int i, j;
+
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (!blk->is_leaf)
+			continue;
+		for (j = 0; j + 1 < blk->n_entries; j++) {
+			const char *a = blk->entries[j].name;
+			const char *b = blk->entries[j + 1].name;
+
+			if (strlen(a) != 6)
+				continue;
+			if (blk->entries[j].flags & 0x02)
+				continue;
+			if (blk->entries[j + 1].flags & 0x02)
+				continue;
+			if (strncmp(b, a, 6) == 0 &&
+			    (unsigned char)b[6] <= (unsigned char)'-')
+				continue;
+			snprintf(stem_out, stem_n, "%s", a);
+			*used_out = blk->index_length;
+			*alloc_out = blk->allocated_size;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+/* Index-entry length for a name of @nlen UTF-16 units (driver
+ * formula: ie_size = (16 + 66 + 2*nlen + 7) & ~7). */
+static uint32_t g136_entry_len(int nlen)
+{
+	return (uint32_t)((16 + 66 + 2 * nlen + 7) & ~7);
+}
+
+/* First fill index j (name = stem + '-'*(j+1)) whose entry no
+ * longer fits the leaf: the driver splits when index_length +
+ * ie->length > allocated_size. Returns -1 if the leaf never fills
+ * within 60 names. */
+static int g136_predict_splitter(uint32_t used, uint32_t alloc)
+{
+	int j;
+
+	for (j = 0; j < 60; j++) {
+		uint32_t el = g136_entry_len(7 + j);
+
+		if (used + el > alloc)
+			return j;
+		used += el;
+	}
+	return -1;
+}
+
+static void test_g66_create_split_first_segment_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char stem[256], target[256], first_fill[256];
+	uint64_t first_rec = 0, dir_mft_no = 0;
+	uint32_t leaf_used = 0, leaf_alloc = 0;
+	uint8_t wbuf[8192];
+	int err, k, j, j_star;
+
+	printf("test_g66_create_split_first_segment_journaled\n");
+	scratch_path(orig, sizeof(orig), "g136orig");
+	scratch_path(snap, sizeof(snap), "g136snap");
+	scratch_path(snap1, sizeof(snap1), "g136snap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g66_create_split_first_segment_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 6000; k++) {
+		int idx = (int)(((long)k * 7919) % 6000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			char stem2[16];
+			int m;
+
+			snprintf(stem2, sizeof(stem2), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem2);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		dir_mft_no = ntfs_inode_number(d);
+
+		/* The relocated shape: the $IA first segment lives
+		 * in an extent record, not the base record. */
+		err = g136_first_segment_record(orig, dir_mft_no,
+						&first_rec);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		CHECK(first_rec != dir_mft_no);
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g136_find_fill_pair(stem, sizeof(stem),
+					  &leaf_used, &leaf_alloc);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		j_star = g136_predict_splitter(leaf_used, leaf_alloc);
+		CHECK(j_star >= 0);
+		if (j_star < 0) { goto out; }
+	}
+	/* Fill the leaf through the predicted splitter. */
+	for (j = 0; j <= j_star; j++) {
+		int m;
+		char name[256];
+
+		snprintf(name, sizeof(name), "%s", stem);
+		for (m = 0; m <= j && strlen(name) < sizeof(name) - 2; m++)
+			strcat(name, "-");
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+		if (j == 0)
+			snprintf(first_fill, sizeof(first_fill), "%s", name);
+		if (j == j_star)
+			snprintf(target, sizeof(target), "%s", name);
+	}
+
+	/* Phase B: crash snapshot (no sync after the fills), replay,
+	 * the splitting create and the first fill survived, and
+	 * ntfsck is clean. Create a file first (as the round-135
+	 * test does): without a post-fill create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports.
+	 * The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "g136after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", first_fill), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g136after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 109 (the unlink-IA gap, F27 construction): the fragment
  * phase fills the root's index, splits it, then unlinks every other
  * file; each batch of 5 root mkdirs then replays against
@@ -23049,6 +23322,7 @@ int main(void)
 	test_unlink_in_alloc_journaled();
 	test_g66_separator_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_split_journaled();
+	test_g66_create_split_first_segment_journaled();
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();

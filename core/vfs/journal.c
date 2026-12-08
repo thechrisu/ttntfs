@@ -1691,6 +1691,13 @@ static int resolve_index_allocation(struct ntfs_inode *dir_ni,
 				    const struct attr_record **attr_out,
 				    u16 *attr_off_out, u64 *mft_no_out,
 				    struct ntfs_attr_search_ctx **ctx_out);
+static int resolve_index_allocation_first(struct ntfs_inode *dir_ni,
+					  const struct mft_record *dir_mrec,
+					  const struct attr_record **attr_out,
+					  u16 *attr_off_out, u64 *mft_no_out,
+					  struct ntfs_attr_search_ctx **ctx_out);
+static int ia_first_segment(struct ntfs_inode *dir_ni, u64 *mref_out,
+			    u64 *lowest_vcn_out);
 
 /* Did the directory's $INDEX_ALLOCATION grow by exactly one index
  * block since the split snapshot? (round 88, G33.) A split can
@@ -1704,22 +1711,33 @@ static int ia_grew_by_blocks(struct ntfs_journal_txn *t,
 			     u32 block_size)
 {
 	const struct attr_record *a_first;
+	struct ntfs_attr_search_ctx *first_ctx = NULL;
 	u16 first_off = 0;
-	u64 alloc;
+	u64 first_mft_no = 0, alloc;
+	int err;
 
 	/* The first segment's sizes (round 90, G48): the
 	 * whole-attribute sizes live in the first segment
-	 * (lowest_vcn 0, in the base record); the last segment
-	 * carries 0, so the resolver's answer never grows and
-	 * this signal never fired for a multi-segment IA. */
+	 * (lowest_vcn 0); the last segment carries 0, so the
+	 * resolver's answer never grows and this signal never
+	 * fired for a multi-segment IA. Resolve it through the
+	 * $ATTRIBUTE_LIST (round 136): the first segment is not
+	 * always in the base record (D14 relocation) — a
+	 * base-record lookup fails -ENOENT there and the split
+	 * aborts unjournaled. */
 	if (!t->snap_split_ia_first.pairs)
 		return 0;
-	a_first = find_attr(dir_mrec, AT_INDEX_ALLOCATION, I30, 4,
-			    &first_off);
-	if (!a_first || !a_first->non_resident ||
-	    le64_to_cpu(a_first->data.non_resident.lowest_vcn) != 0)
+	err = resolve_index_allocation_first(dir_ni, dir_mrec, &a_first,
+					     &first_off, &first_mft_no,
+					     &first_ctx);
+	if (err) {
+		if (first_ctx)
+			ntfs_attr_put_search_ctx(first_ctx);
 		return -ENOENT;
+	}
 	alloc = le64_to_cpu(a_first->data.non_resident.allocated_size);
+	if (first_ctx)
+		ntfs_attr_put_search_ctx(first_ctx);
 	/* Returns the number of blocks grown (round 92, G49): a
 	 * cascade/reparent split grows the IA by two or three
 	 * blocks, and the old one-block test missed those when the
@@ -1994,9 +2012,27 @@ int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 	mrec = map_mft_record(dir_ni);
 	if (IS_ERR(mrec))
 		return PTR_ERR(mrec);
-	/* $INDEX_ALLOCATION already present: no spill can occur. */
-	if (find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL))
+	/* $INDEX_ALLOCATION already present: no spill can occur.
+	 * Resolve through the $ATTRIBUTE_LIST (round 136): the
+	 * first segment is not always in the base record (D14
+	 * relocation) — a base-record lookup misses the $IA
+	 * entirely, the snapshot then looks for the $INDEX_ROOT
+	 * in the base record too, fails -ENOENT, and the whole
+	 * create goes unjournaled. */
+	if (NInoAttrList(dir_ni)) {
+		u64 first_mref, first_vcn;
+		int lerr = ia_first_segment(dir_ni, &first_mref,
+					    &first_vcn);
+
+		if (!lerr)
+			goto out;
+		if (lerr != -ENOENT) {
+			unmap_mft_record(dir_ni);
+			return -ENOENT;
+		}
+	} else if (find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL)) {
 		goto out;
+	}
 	a = find_attr(mrec, AT_INDEX_ROOT, I30, 4, &off);
 	if (!a || a->non_resident) {
 		unmap_mft_record(dir_ni);
@@ -2215,8 +2251,25 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	if (IS_ERR(mrec))
 		return PTR_ERR(mrec);
 	/* No $INDEX_ALLOCATION: no split can occur (a first spill is
-	 * the root snapshot's case). */
-	if (!find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL)) {
+	 * the root snapshot's case). Resolve through the
+	 * $ATTRIBUTE_LIST (round 136): the first segment is not
+	 * always in the base record (D14 relocation) — a
+	 * base-record lookup misses the $IA entirely, the
+	 * snapshot is skipped, and the split goes unjournaled. */
+	if (NInoAttrList(dir_ni)) {
+		u64 first_mref, first_vcn;
+		int lerr = ia_first_segment(dir_ni, &first_mref,
+					    &first_vcn);
+
+		if (lerr == -ENOENT) {
+			unmap_mft_record(dir_ni);
+			return 0;
+		}
+		if (lerr) {
+			unmap_mft_record(dir_ni);
+			return -ENOENT;
+		}
+	} else if (!find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL)) {
 		unmap_mft_record(dir_ni);
 		return 0;
 	}
@@ -2303,14 +2356,35 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	if (err)
 		goto out_unmap;
 	/* The IA sizes from the FIRST segment (round 90, G48): the
-	 * whole-attribute sizes live there (lowest_vcn 0, in the
-	 * base record); the last segment carries 0. The staging's
-	 * sizes record targets the first segment. */
-	err = snapshot_mft_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, 0,
-				&t->snap_split_ia_first);
-	if (!err) {
-		t->snap_split_ia_first.mft_no = dir_ni->mft_no;
-		t->snap_split_ia_first.lowest_vcn = 0;
+	 * whole-attribute sizes live there (lowest_vcn 0); the
+	 * last segment carries 0. The staging's sizes record
+	 * targets the first segment. Resolve it through the
+	 * $ATTRIBUTE_LIST (round 136, G66 SPLIT follow-up): the
+	 * first segment is not always in the base record (D14
+	 * relocation) — a base-record snapshot fails -ENOENT
+	 * there and the create aborts unjournaled. */
+	{
+		struct ntfs_attr_search_ctx *first_ctx = NULL;
+		const struct attr_record *a_first = NULL;
+		u16 first_off = 0;
+		u64 first_mft_no = 0;
+
+		err = resolve_index_allocation_first(dir_ni, mrec,
+						     &a_first, &first_off,
+						     &first_mft_no,
+						     &first_ctx);
+		if (!err)
+			err = snapshot_mft_attr(first_ctx ?
+						first_ctx->mrec : mrec,
+						AT_INDEX_ALLOCATION, I30, 4,
+						0,
+						&t->snap_split_ia_first);
+		if (!err) {
+			t->snap_split_ia_first.mft_no = first_mft_no;
+			t->snap_split_ia_first.lowest_vcn = 0;
+		}
+		if (first_ctx)
+			ntfs_attr_put_search_ctx(first_ctx);
 	}
 	if (err)
 		goto out_unmap;
@@ -5946,7 +6020,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	u32 root_vlen, used_old, used_new, snap_used;
 	s32 root_delta;
 	u16 root_off = 0, ia_off = 0, first_ia_off = 0, ncl, i;
-	u64 root_mft_no = 0, ia_mft_no = 0, old_vcn, entry_vcn;
+	u64 root_mft_no = 0, ia_mft_no = 0, first_mft_no = 0, old_vcn,
+	    entry_vcn;
 	u64 vcn, page_lcn, blk_lcns[16], blk_vcn;
 	u16 cluster_off;
 	u32 attr_id;
@@ -5954,7 +6029,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	u64 growth_blocks = 0;
 	u16 live_pairs_off, live_pairs_len;
 	u16 leaf_median_len = 0, parent_median_len = 0;
-	struct ntfs_attr_search_ctx *root_ctx = NULL, *ia_ctx = NULL;
+	struct ntfs_attr_search_ctx *root_ctx = NULL, *ia_ctx = NULL,
+				      *first_ctx = NULL;
 	u8 *old_blk = NULL, *parent_blk = NULL, *grandparent_blk = NULL;
 	u8 *new_blks[3] = { NULL, NULL, NULL };
 	u32 new_used[3] = { 0, 0, 0 };
@@ -6192,21 +6268,29 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	}
 	/* The first segment's $INDEX_ALLOCATION (round 90, G48):
 	 * the whole-attribute sizes live in the first segment
-	 * (lowest_vcn 0, in the base record); the last segment
-	 * above carries 0. The sizes guard and the sizes record
-	 * below use this segment, not the last. Its offset moves
-	 * only by the root change, as above. */
-	a_first = find_attr(dir_mrec, AT_INDEX_ALLOCATION, I30, 4,
-			    &first_ia_off);
-	if (!a_first || !a_first->non_resident ||
-	    le64_to_cpu(a_first->data.non_resident.lowest_vcn) != 0) {
+	 * (lowest_vcn 0); the last segment above carries 0. The
+	 * sizes guard and the sizes record below use this
+	 * segment, not the last. Resolve it through the
+	 * $ATTRIBUTE_LIST (round 136): the first segment is not
+	 * always in the base record (D14 relocation). Its offset
+	 * moves only by the root change when it sits in the same
+	 * record as the root — hence first_mft_no, not the base
+	 * record number, in the guard below. A first segment
+	 * that moved mid-transaction is unhandled, like the G40b
+	 * last-segment move — abort. */
+	err = resolve_index_allocation_first(dir_ni, dir_mrec, &a_first,
+					     &first_ia_off, &first_mft_no,
+					     &first_ctx);
+	if (err)
+		goto out;
+	if (first_mft_no != t->snap_split_ia_first.mft_no) {
 		err = -ENOENT;
 		goto out;
 	}
 	{
 		u16 expect_off = t->snap_split_ia_first.attr_off;
 
-		if (dir_ni->mft_no == root_mft_no &&
+		if (first_mft_no == root_mft_no &&
 		    t->snap_split_ia_first.attr_off > t->snap_split_root_off)
 			expect_off = (u16)((int)expect_off + root_delta);
 		/* Round 94, G40a: as above — the replacement
@@ -6983,8 +7067,9 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * staged against the FIRST segment (round 90, G48) — the
 	 * whole-attribute sizes live there; the last segment's are
 	 * 0, and staging them left the replayed $IA short of its
-	 * pairs. */
-	err = mft_coords(t->vol, dir_ni->mft_no, &vcn, &cluster_off,
+	 * pairs. The coords target the first segment's record
+	 * (round 136): it is not always the base record. */
+	err = mft_coords(t->vol, first_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_set_attr_sizes(
@@ -7112,6 +7197,8 @@ out:
 		ntfs_attr_put_search_ctx(root_ctx);
 	if (ia_ctx)
 		ntfs_attr_put_search_ctx(ia_ctx);
+	if (first_ctx)
+		ntfs_attr_put_search_ctx(first_ctx);
 	kfree(old_blk);
 	for (i = 0; i < 3; i++)
 		kfree(new_blks[i]);
