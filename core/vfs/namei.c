@@ -300,6 +300,11 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * must remove the live-added entry in err_out, or it dangles
 	 * pointing at the freed record. */
 	bool index_added = false;
+	/* G77 (round 137): true once dir_ni's parent lock is
+	 * held — err_out is reachable before the take (the
+	 * journal_stage failure above), so the unlock there
+	 * must be conditional, or the owner depth underflows. */
+	bool dir_locked = false;
 	struct file_name_attr *fn = NULL;
 	struct standard_information *si = NULL;
 	int err = 0, fn_len, si_len;
@@ -471,7 +476,8 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	insert_inode_hash(vi);
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	ntfs_parent_mrec_lock(dir_ni, NTFS_INODE_MUTEX_PARENT);
+	dir_locked = true;
 	if (NInoBeingDeleted(dir_ni)) {
 		err = -ENOENT;
 		goto err_out;
@@ -949,7 +955,7 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	}
 
 	unmap_mft_record(ni);
-	mutex_unlock(&dir_ni->mrec_lock);
+	ntfs_parent_mrec_unlock(dir_ni);
 	mutex_unlock(&ni->mrec_lock);
 
 	ni->flags = fn->file_attributes |
@@ -977,7 +983,7 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 */
 	if (txn_begun && !txn_committed) {
 		ntfs_test_s7_aborted_creates++;
-		__ntfs_write_inode(vi, 1);
+		__ntfs_write_inode(vi, 1, false);
 	}
 
 	/* Done! */
@@ -1057,7 +1063,8 @@ err_out:
 	kfree(fn);
 	kfree(si);
 
-	mutex_unlock(&dir_ni->mrec_lock);
+	if (dir_locked)
+		ntfs_parent_mrec_unlock(dir_ni);
 	mutex_unlock(&ni->mrec_lock);
 
 	/* PORT: discard_new_inode(): unhash, wake waiters, drop. i_nlink is
@@ -1143,7 +1150,7 @@ static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 
 	if (need_lock == true) {
 		mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-		mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		ntfs_parent_mrec_lock(dir_ni, NTFS_INODE_MUTEX_PARENT);
 	}
 
 	sb = dir_ni->vol->sb;
@@ -1179,7 +1186,7 @@ static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	if (!actx) {
 		ntfs_error(sb, "%s, Failed to get search context", __func__);
 		if (need_lock) {
-			mutex_unlock(&dir_ni->mrec_lock);
+			ntfs_parent_mrec_unlock(dir_ni);
 			mutex_unlock(&ni->mrec_lock);
 		}
 		return -ENOMEM;
@@ -1375,7 +1382,7 @@ search:
 
 	ntfs_attr_put_search_ctx(actx);
 	if (need_lock == true) {
-		mutex_unlock(&dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
 	}
 
@@ -1398,7 +1405,7 @@ search:
 err_out:
 	ntfs_attr_put_search_ctx(actx);
 	if (need_lock) {
-		mutex_unlock(&dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
 	}
 	return err;
@@ -1786,7 +1793,7 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 			   err);
 
 	mutex_lock_nested(&NTFS_I(vi)->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&NTFS_I(dir)->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	ntfs_parent_mrec_lock(NTFS_I(dir), NTFS_INODE_MUTEX_PARENT);
 	err = ntfs_delete(NTFS_I(vi), NTFS_I(dir), uname, uname_len, false,
 			  &ut);
 	kmem_cache_free(ntfs_name_cache, uname);
@@ -1821,7 +1828,7 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	if (vi->i_nlink)
 		mark_inode_dirty(vi);
 out_unlock:
-	mutex_unlock(&NTFS_I(dir)->mrec_lock);
+	ntfs_parent_mrec_unlock(NTFS_I(dir));
 	mutex_unlock(&NTFS_I(vi)->mrec_lock);
 out:
 	iput(vi);
@@ -1857,10 +1864,10 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 	ntfs_vfs_set_dirty(vol);
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	ntfs_parent_mrec_lock(dir_ni, NTFS_INODE_MUTEX_PARENT);
 	err = __ntfs_link(ni, dir_ni, uname, uname_len);
 	if (err) {
-		mutex_unlock(&dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
 		pr_err("failed to create link, err = %d\n", err);
 		goto out;
@@ -1874,7 +1881,7 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 	inode_set_ctime_current(vi);
 	mark_inode_dirty(vi);
 
-	mutex_unlock(&dir_ni->mrec_lock);
+	ntfs_parent_mrec_unlock(dir_ni);
 	mutex_unlock(&ni->mrec_lock);
 out:
 	kmem_cache_free(ntfs_name_cache, uname);
@@ -2001,13 +2008,13 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	}
 
 	if (old_dir == new_dir) {
-		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		ntfs_parent_mrec_lock(old_dir_ni, NTFS_INODE_MUTEX_PARENT);
 	} else if (new_dir_first) {
-		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
-		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+		ntfs_parent_mrec_lock(new_dir_ni, NTFS_INODE_MUTEX_PARENT);
+		ntfs_parent_mrec_lock(old_dir_ni, NTFS_INODE_MUTEX_PARENT_2);
 	} else {
-		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
-		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+		ntfs_parent_mrec_lock(old_dir_ni, NTFS_INODE_MUTEX_PARENT);
+		ntfs_parent_mrec_lock(new_dir_ni, NTFS_INODE_MUTEX_PARENT_2);
 	}
 	if (ntfs_test_lock_hook)
 		ntfs_test_lock_hook("rename:old_dir");
@@ -2131,13 +2138,13 @@ err_out:
 	 * reverse take order, then the target inode, then the old
 	 * inode. */
 	if (old_dir == new_dir) {
-		mutex_unlock(&old_dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(old_dir_ni);
 	} else if (new_dir_first) {
-		mutex_unlock(&old_dir_ni->mrec_lock);
-		mutex_unlock(&new_dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(old_dir_ni);
+		ntfs_parent_mrec_unlock(new_dir_ni);
 	} else {
-		mutex_unlock(&new_dir_ni->mrec_lock);
-		mutex_unlock(&old_dir_ni->mrec_lock);
+		ntfs_parent_mrec_unlock(new_dir_ni);
+		ntfs_parent_mrec_unlock(old_dir_ni);
 	}
 	if (new_ni)
 		mutex_unlock(&new_ni->mrec_lock);

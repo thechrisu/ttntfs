@@ -621,6 +621,42 @@ static void shrink_lru(struct super_block *sb)
 	}
 }
 
+/* G77 (round 137) test hook: evict the oldest cached inode for @sb,
+ * regardless of the LRU cap. The G77 test uses it to force the
+ * victim's eviction deterministically while the WAL gate is held.
+ * The LRU-fill approach cannot reach the victim twice within the
+ * gate-held restart-table budget: the table dump caps at 64 KiB
+ * (lw_dump_table -E2BIG at ~6000 fills), and the fill count that
+ * discriminates (~5000, flaky) is also the count that -E2BIGs.
+ * One call evicts one (the oldest claimable) entry; returns 0 if an
+ * entry was evicted, -ENOENT if the LRU is empty. Modelled on
+ * shrink_lru(): a popped entry whose claim fails (revived, or a
+ * pinned system inode) is dropped from the LRU and the next is
+ * tried, exactly as the shrink does. */
+int ntfs_test_evict_oldest(struct super_block *sb)
+{
+	for (;;) {
+		struct inode *victim;
+
+		sb_lock(sb);
+		pthread_mutex_lock(&lru_lock);
+		if (list_empty(&sb->s_inode_lru)) {
+			pthread_mutex_unlock(&lru_lock);
+			sb_unlock(sb);
+			return -ENOENT;
+		}
+		victim = list_first_entry(&sb->s_inode_lru, struct inode, i_lru);
+		__lru_remove_locked(victim);
+		pthread_mutex_unlock(&lru_lock);
+		if (!claim_for_eviction(victim)) {
+			sb_unlock(sb);
+			continue;
+		}
+		evict_unreferenced_locked(victim, victim->i_nlink != 0);
+		return 0;
+	}
+}
+
 void iput(struct inode *inode)
 {
 	struct super_block *sb;

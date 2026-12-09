@@ -2336,7 +2336,7 @@ static void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 			return;
 		}
 	}
-	err = __ntfs_write_inode(vi, 1);
+	err = __ntfs_write_inode(vi, 1, false);
 	if (!err)
 		err = write_inode_now(vol->mftbmp_ino, 1);
 	/* Round 107, G42: the volume $Bitmap too. A moved

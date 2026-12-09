@@ -444,6 +444,15 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->vol = NTFS_SB(sb);
 	ntfs_init_runlist(&ni->runlist);
 	mutex_init(&ni->mrec_lock);
+	/* G77 (round 137): the parent-lock owner/depth must start
+	 * clear — the inode comes from a reused cache slot, so
+	 * without this they carry the previous occupant's bytes
+	 * and the helper never records the owner (it only sets it
+	 * when depth is 0), so the evict force-write's filename
+	 * sync can never tell that the current thread holds the
+	 * parent lock and skips every parent entry. */
+	ni->mrec_lock_owner = (pthread_t)0;
+	ni->mrec_lock_depth = 0;
 	if (ni->type == AT_ATTRIBUTE_LIST) {
 		lockdep_set_class(&ni->mrec_lock,
 				  &attr_list_inode_mrec_lock_class);
@@ -2414,10 +2423,35 @@ void ntfs_evict_big_inode(struct inode *vi)
 		if (NInoDirty(ni) ||
 		    (inode_state_read_once(vi) &
 		     (I_DIRTY_SYNC | I_DIRTY_DATASYNC))) {
-			ntfs_debug("Failed to commit dirty inode 0x%llx.  Losing data!",
-				   ni->mft_no);
-			NInoClearAttrListDirty(ni);
-			NInoClearDirty(ni);
+			/*
+			 * G77 (round 137): the commit above can defer
+			 * on the WAL gate — a transaction is open —
+			 * and return 0 without writing, leaving the
+			 * record dirty. Eviction is terminal: there
+			 * is no next writeback, and the old code
+			 * cleared NInoDirty here and freed the inode,
+			 * losing the record's bytes for good (a
+			 * committed create's record stayed all zeros
+			 * on disk after a clean unmount: the LRU
+			 * evicted it mid-transaction, 61 records in
+			 * the 6000-file fixture). Force the write
+			 * past the gate instead — an evictable inode
+			 * cannot be a transaction subject (see
+			 * __ntfs_write_inode), so the forced write
+			 * puts only this inode's own bytes on the
+			 * disk. Only a real I/O failure still loses
+			 * it, and that takes the warning below.
+			 * The re-check is NInoDirty only: the VFS
+			 * flags above were already cleared by the
+			 * pre-evict writeback and say nothing about
+			 * the record's bytes.
+			 */
+			if (ntfs_commit_inode_force(vi) || NInoDirty(ni)) {
+				ntfs_debug("Failed to commit dirty inode 0x%llx.  Losing data!",
+					   ni->mft_no);
+				NInoClearAttrListDirty(ni);
+				NInoClearDirty(ni);
+			}
 		}
 	}
 
@@ -2903,12 +2937,22 @@ static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_rec
 /*
  * ntfs_inode_sync_filename - update FILE_NAME attributes
  * @ni:	ntfs inode to update FILE_NAME attributes
+ * @try_parent_lock: when true, take the parent's mrec_lock with
+ *	trylock instead of blocking: if it is busy, skip that
+ *	parent's index entry (the record's own $FILE_NAME was
+ *	already updated above, so the record stays self-consistent;
+ *	the parent entry keeps its old times/sizes until the file
+ *	is next modified). Only the evict force-write (G77) sets
+ *	it: eviction runs on the evicting thread, which may itself
+ *	hold the parent's lock (an $INDEX_ALLOCATION iput inside a
+ *	create triggers the shrink) — a blocking lock there
+ *	self-deadlocks.
  *
  * Update all FILE_NAME attributes for inode @ni in the index.
  *
  * Return 0 on success or error.
  */
-int ntfs_inode_sync_filename(struct ntfs_inode *ni)
+int ntfs_inode_sync_filename(struct ntfs_inode *ni, bool try_parent_lock)
 {
 	struct inode *index_vi;
 	struct super_block *sb = VFS_I(ni)->i_sb;
@@ -2994,9 +3038,47 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 
 		index_ni = NTFS_I(index_vi);
 
-		mutex_lock_nested(&index_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		/* G77 (round 137): take the parent's lock, or work
+		 * out that the current thread already holds it. A
+		 * blocking take here would self-deadlock when the
+		 * eviction that brought us here was triggered by an
+		 * $IA iput inside this thread's own dir-op (the
+		 * parent lock is held across the op). trylock first:
+		 * on success the lock is ours (record the owner, as
+		 * the helper does, so a nested eviction sees it);
+		 * on failure, if the current thread holds it (the
+		 * dir-op's helper recorded it), update the entry
+		 * without taking the lock — the holder serialises
+		 * the index, so the update is safe — and do not
+		 * unlock it below; otherwise the lock is held by
+		 * another thread doing a structure change, and the
+		 * entry is skipped (it keeps its old times/sizes
+		 * until the file is next modified). The record's
+		 * own $FILE_NAME was already updated above, so the
+		 * record stays self-consistent either way.
+		 * @parent_locked tracks whether this call took the
+		 * lock (true) or is running under the current
+		 * thread's own dir-op hold (false: do not unlock). */
+		bool parent_locked;
+
+		if (try_parent_lock) {
+			if (mutex_trylock(&index_ni->mrec_lock)) {
+				if (index_ni->mrec_lock_depth++ == 0)
+					index_ni->mrec_lock_owner = pthread_self();
+				parent_locked = true;
+			} else if (ntfs_parent_mrec_held_by_self(index_ni)) {
+				parent_locked = false;
+			} else {
+				iput(index_vi);
+				continue;
+			}
+		} else {
+			ntfs_parent_mrec_lock(index_ni, NTFS_INODE_MUTEX_PARENT);
+			parent_locked = true;
+		}
 		if (NInoBeingDeleted(ni)) {
-			mutex_unlock(&index_ni->mrec_lock);
+			if (parent_locked)
+				ntfs_parent_mrec_unlock(index_ni);
 			iput(index_vi);
 			continue;
 		}
@@ -3005,7 +3087,8 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 		if (!ictx) {
 			ntfs_error(sb, "Failed to get index ctx, inode %llu",
 					index_ni->mft_no);
-			mutex_unlock(&index_ni->mrec_lock);
+			if (parent_locked)
+				ntfs_parent_mrec_unlock(index_ni);
 			iput(index_vi);
 			continue;
 		}
@@ -3015,7 +3098,8 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 			ntfs_debug("Index lookup failed, inode %llu",
 					index_ni->mft_no);
 			ntfs_index_ctx_put(ictx);
-			mutex_unlock(&index_ni->mrec_lock);
+			if (parent_locked)
+				ntfs_parent_mrec_unlock(index_ni);
 			iput(index_vi);
 			continue;
 		}
@@ -3071,7 +3155,8 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 			ntfs_icx_ib_sync_write(ictx);
 		NInoSetDirty(ctx->ntfs_ino);
 		ntfs_index_ctx_put(ictx);
-		mutex_unlock(&index_ni->mrec_lock);
+		if (parent_locked)
+			ntfs_parent_mrec_unlock(index_ni);
 		iput(index_vi);
 	}
 	/* Check for real error occurred. */
@@ -3131,8 +3216,25 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
  * completion.
  *
  * Return 0 on success and -errno on error.
+ *
+ * G77 (round 137): @force skips the WAL gate below (all three
+ * checks). It is set only by the evict path, for an inode no
+ * transaction can be staging: eviction claims the inode at
+ * refcount 0 with I_WILL_FREE set, and a transaction holds its
+ * subjects, so the open transaction (if any) belongs to another
+ * inode's op. The inner WAL protections still apply with a
+ * transaction open — ntfs_inode_sync_filename() skips its index
+ * block sync write (G54) and write_mft_record_nolock() skips the
+ * cluster coalescer and the flush notification (G54) — so the
+ * forced write puts only this inode's own already-committed (or
+ * unjournaled) bytes on the disk, never another transaction's.
+ * The filename sync also takes the parent's lock with trylock
+ * under @force: eviction runs on the evicting thread, which may
+ * itself hold that lock (an $INDEX_ALLOCATION iput inside a
+ * create triggers the shrink) — a blocking lock there
+ * self-deadlocks, and the parent entry is skipped instead.
  */
-int __ntfs_write_inode(struct inode *vi, int sync)
+int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *mft_ni;
@@ -3186,9 +3288,11 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	 * after the commit, picks it up — including the $SI sync below,
 	 * which is why the gate sits before it. Do not gate inside
 	 * write_mft_record_nolock itself: the alloc rollback paths call
-	 * it directly and must complete.
+	 * it directly and must complete. G77 (round 137): @force
+	 * skips this gate (see the function header) — eviction is
+	 * terminal, there is no next writeback.
 	 */
-	if (atomic_read(&ni->vol->log_txn_open) > 0)
+	if (!force && atomic_read(&ni->vol->log_txn_open) > 0)
 		return 0;
 
 	/* G54 test hook (round 117): the regression test rendezvous
@@ -3235,7 +3339,7 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	 * the absent of SB_ACTIVE means umounting.
 	 */
 	if ((vi->i_sb->s_flags & SB_ACTIVE) && NInoTestClearFileNameDirty(ni))
-		ntfs_inode_sync_filename(ni);
+		ntfs_inode_sync_filename(ni, force);
 
 	/* Now the access times are updated, write the base mft record. */
 	if (NInoDirty(ni)) {
@@ -3257,8 +3361,9 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		 * the check and the write. Defer instead: skip the
 		 * write, leave NInoDirty set, and the next writeback
 		 * after the commit picks it up — as the entry gate
-		 * above already does. */
-		if (atomic_read(&ni->vol->log_txn_open) > 0)
+		 * above already does. G77 (round 137): @force skips
+		 * this re-check too (see the function header). */
+		if (!force && atomic_read(&ni->vol->log_txn_open) > 0)
 			goto defer_wal;
 		err = write_mft_record(ni, m, sync);
 		if (err)
@@ -3338,8 +3443,10 @@ defer_wal:
 				 * have opened after the base write. Skip
 				 * the write and leave the extent dirty;
 				 * the next writeback after the commit
-				 * picks it up. */
-				if (atomic_read(&ni->vol->log_txn_open) > 0) {
+				 * picks it up. G77 (round 137): @force
+				 * skips this re-check too (see the
+				 * function header). */
+				if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
 					unmap_mft_record(tni);
 					mutex_unlock(&tni->mrec_lock);
 					atomic_dec(&tni->count);

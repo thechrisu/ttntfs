@@ -846,11 +846,11 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 	if (unlikely(!name))
 		return -ENOMEM;
 
-	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	ntfs_parent_mrec_lock(ndir, NTFS_INODE_MUTEX_PARENT);
 	ictx = ntfs_index_ctx_get(ndir, I30, 4);
 	if (!ictx) {
 		kfree(name);
-		mutex_unlock(&ndir->mrec_lock);
+		ntfs_parent_mrec_unlock(ndir);
 		return -ENOMEM;
 	}
 
@@ -858,7 +858,7 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 	if (!ra) {
 		kfree(name);
 		ntfs_index_ctx_put(ictx);
-		mutex_unlock(&ndir->mrec_lock);
+		ntfs_parent_mrec_unlock(ndir);
 		return -ENOMEM;
 	}
 	file_ra_state_init(ra, vol->mft_ino->i_mapping);
@@ -1093,7 +1093,7 @@ out:
 	kfree(name);
 	kfree(nir);
 	kfree(ra);
-	mutex_unlock(&ndir->mrec_lock);
+	ntfs_parent_mrec_unlock(ndir);
 	return err;
 }
 
@@ -1255,7 +1255,7 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 		write_inode_now(bmp_vi, !datasync);
 		iput(bmp_vi);
 	}
-	ret = __ntfs_write_inode(vi, 1);
+	ret = __ntfs_write_inode(vi, 1, false);
 
 	write_inode_now(vi, !datasync);
 

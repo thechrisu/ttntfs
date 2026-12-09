@@ -1101,6 +1101,18 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 	kfree(t);
 }
 
+/* G77 (round 137) test hook: hold / release the WAL gate without
+ * opening a log transaction. See vfs.h. */
+void ntfs_test_hold_wal_gate(struct ntfs_volume *vol)
+{
+	atomic_inc(&vol->log_txn_open);
+}
+
+void ntfs_test_release_wal_gate(struct ntfs_volume *vol)
+{
+	atomic_dec(&vol->log_txn_open);
+}
+
 /* Stamp MR_LSN into $Reparse's record. A transaction that added or
  * removed a $R index entry there must stamp it, or a post-commit
  * flush + crash replays the entry record onto a record that already
@@ -10372,7 +10384,7 @@ static int stage_filename_dup(struct ntfs_volume *vol, ntfs_log_txn_t *t,
 	if (IS_ERR(index_vi))
 		return -ENOENT;
 	index_ni = NTFS_I(index_vi);
-	mutex_lock_nested(&index_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	ntfs_parent_mrec_lock(index_ni, NTFS_INODE_MUTEX_PARENT);
 	dir_mrec = map_mft_record(index_ni);
 	if (IS_ERR(dir_mrec)) {
 		err = -ENOENT;
@@ -10516,7 +10528,7 @@ out_unmap:
 	}
 	unmap_mft_record(index_ni);
 out_unlock:
-	mutex_unlock(&index_ni->mrec_lock);
+	ntfs_parent_mrec_unlock(index_ni);
 	iput(index_vi);
 	return err;
 }

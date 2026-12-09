@@ -219,6 +219,22 @@ extern unsigned long ntfs_test_s7_aborted_creates;
 extern unsigned long ntfs_test_s7_last_abort_nstaged;
 extern unsigned long ntfs_test_s7_begin_syncs;
 
+/* G77 (round 137): hold a journal transaction open across an
+ * eviction, to reproduce the evict-while-a-transaction-is-open
+ * loss deterministically. The hold is the WAL gate itself
+ * (ntfs_test_hold_wal_gate), not a bare log transaction: a bare
+ * transaction would pin the checkpoint and fill the 1.28 MB log
+ * after ~800 creates, and every later commit would pay a flush
+ * + checkpoint that frees nothing. Declared in core/vfs/vfs.h;
+ * re-declared here (the test TU does not include vfs.h). */
+extern void ntfs_test_hold_wal_gate(struct ntfs_volume *vol);
+extern void ntfs_test_release_wal_gate(struct ntfs_volume *vol);
+/* G77 evict hook (platform/src/inode.c): evict the oldest cached
+ * inode regardless of the LRU cap. Takes the volume's super_block
+ * (h->sb from the handle). */
+struct super_block;
+extern int ntfs_test_evict_oldest(struct super_block *sb);
+
 /* Pre-force-write test hook (round 131, G73; api.c). Declared in
  * core/vfs/vfs.h; re-declared here (the test TU does not include
  * vfs.h). */
@@ -7022,6 +7038,147 @@ out:
 	unlink(orig);
 	unlink(snap);
 	unlink(snap1);
+}
+
+/* G77 (round 137): a dirty $MFT record evicted while a journal
+ * transaction is open was lost. The WAL gate in __ntfs_write_inode
+ * defers the write (returns 0, "the next writeback picks it up"),
+ * write_inode_now clears the VFS dirty flags on that 0, and the
+ * evict path's commit deferred the same way — then the old evict
+ * code cleared NInoDirty and freed the inode, so the record's
+ * bytes never reached the disk. In the 6000-file fixture 61
+ * committed creates (records 1900–2027: past the LRU eviction
+ * start, before the D14 relocation that makes later creates
+ * abort and take the round-76 force-write) stayed all zeros on
+ * disk after a clean unmount. The fixture alone does not
+ * reproduce on the fixed tree (its evictions land with the gate
+ * down), so this test pins the hole directly: it dirties one
+ * victim record with a plain write (no op-end force-write for
+ * plain writes), holds a bare transaction open, and fills the
+ * LRU past the cap so the victim is evicted mid-transaction.
+ * Pre-fix the victim's record is zeros on disk (and the
+ * evicted fills' records too); post-fix the evict path
+ * force-writes it and the image is ntfsck-clean. The gate is
+ * held with ntfs_test_hold_wal_gate (the counter itself, not a
+ * log transaction) so the log keeps checkpointing while it is
+ * held. */
+static void test_g77_evict_dirty_record_journaled(void)
+{
+	char orig[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_volume_handle_test *h;
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	uint64_t victim_mft_no = 0;
+	bool gate_held = false;
+	int err, k;
+
+	printf("test_g77_evict_dirty_record_journaled\n");
+	scratch_path(orig, sizeof(orig), "g77orig");
+	/* 4096 MB: the $LogFile is ~1/200 of the volume (~20 MB).
+	 * The gate-held fill appends log records while the gate is
+	 * held — the dirty pages cannot flush (writeback defers), so
+	 * their DPT entries pin first_lsn and the checkpoint frees
+	 * nothing until the gate is released. A 256 MB image
+	 * (1.28 MB log) fails the fill with -ENOSPC. */
+	if (make_image_mb(orig, 4096) != 0) {
+		fprintf(stderr, "SKIP test_g77_evict_dirty_record_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+
+	/* The victim: a plain empty create. The create is journaled
+	 * and committed, but a committed create has no op-end
+	 * force-write — so the record is dirty only in memory
+	 * (NInoDirty), with nothing left to write it except
+	 * writeback. No data write: a write creates a $DATA attr
+	 * inode that igrabs the base (ntfs_read_locked_attr_inode),
+	 * holding the victim off the LRU so neither the hook nor
+	 * the fill can evict it (the attr inode itself is held by
+	 * the page cache). An empty victim has no such hold. */
+	err = ntfs_create(root, "g77victim", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	victim_mft_no = ntfs_inode_number(f);
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Hold the WAL gate for the whole fill: every writeback
+	 * attempt defers. The gate is the log_txn_open counter, not
+	 * a log transaction, so the log keeps checkpointing and
+	 * cannot fill. */
+	h = (struct ntfs_volume_handle_test *)vol;
+	CHECK(h->vol != NULL);
+	if (!h->vol) { goto out; }
+	ntfs_test_hold_wal_gate(h->vol);
+	gate_held = true;
+
+	/* Force the oldest entries out first (hook, platform/src/inode.c):
+	 * the victim's $DATA attr inode holds a reference on it (igrab in
+	 * ntfs_read_locked_attr_inode), so the victim itself is not on
+	 * the LRU until the attr inode is evicted. The hook pops the
+	 * oldest entries, which includes the attr inode; evicting it
+	 * drops the base's reference and puts the victim on the LRU.
+	 * Then the fill below evicts it. Neither step alone
+	 * discriminates reliably (the hook alone leaves the victim
+	 * held; the fill alone needs ~5000 fills, flaky, and ~6000
+	 * -E2BIGs on the gate-held restart-table dump). */
+	for (k = 0; k < 32; k++) {
+		err = ntfs_test_evict_oldest(h->sb);
+		if (err == -ENOENT)
+			break;
+		CHECK_EQ(err, 0);
+		if (err) { goto out_abort; }
+	}
+
+	/* Fill the LRU past its 4096 cap to evict the (now released)
+	 * victim. 4000 creates pop ~8000 entries, far past the
+	 * victim's position. The fills are EMPTY files (no data
+	 * write) to keep the gate-held DPT small. */
+	for (k = 0; k < 4000; k++) {
+		char name[256];
+
+		snprintf(name, sizeof(name), "g77fill%05d", k);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out_abort; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	ntfs_test_release_wal_gate(h->vol);
+	gate_held = false;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+out_abort:
+	if (gate_held) { ntfs_test_release_wal_gate(h->vol); gate_held = false; }
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); return; }
+
+	/* The victim's record must be FILE on disk, not zeros. */
+	CHECK_EQ(read_mft_record_raw(orig, victim_mft_no, &rec, &rec_size), 0);
+	if (rec) {
+		CHECK(rec_size >= 4 && memcmp(rec, "FILE", 4) == 0);
+		free(rec);
+		rec = NULL;
+	}
+	/* And the whole image — victim plus evicted fills — clean. */
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(orig), 0);
+
+	unlink(orig);
 }
 
 /* Round 109 (the unlink-IA gap, F27 construction): the fragment
@@ -23323,6 +23480,7 @@ int main(void)
 	test_g66_separator_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_create_split_first_segment_journaled();
+	test_g77_evict_dirty_record_journaled();
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();

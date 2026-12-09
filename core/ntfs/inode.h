@@ -114,6 +114,23 @@ struct ntfs_inode {
 	struct timespec64 i_crtime;
 	void *mrec;
 	struct mutex mrec_lock;
+	/*
+	 * G77 (round 137): owner of a PARENT hold on @mrec_lock.
+	 * Only the dir-op paths (create/unlink/rename/link/mkdir,
+	 * via ntfs_parent_mrec_lock/unlock below) maintain these:
+	 * a NORMAL hold does not set them, so they read 0/depth 0
+	 * for a normal hold. A parent hold spans the index
+	 * operations that can trigger an eviction (an $IA iput
+	 * inside a create runs the shrink), and the evict
+	 * force-write's filename sync must know whether the
+	 * current thread already holds the parent's lock — a
+	 * blocking take there would self-deadlock. @mrec_lock_depth
+	 * counts nested parent takes (rename takes two dirs, and
+	 * the same dir twice); the owner is cleared when it
+	 * reaches 0.
+	 */
+	pthread_t mrec_lock_owner;
+	unsigned int mrec_lock_depth;
 	struct folio *folio;
 	int folio_ofs;
 	s64 mft_lcn[2];
@@ -164,6 +181,44 @@ struct ntfs_inode {
 	 */
 	unsigned int sd_perm;
 };
+
+/*
+ * G77 (round 137): parent-lock owner tracking for @mrec_lock.
+ * The dir-op paths (create/unlink/rename/link/mkdir in namei.c,
+ * and ntfs_inode_sync_filename for nesting) take a directory's
+ * mrec_lock through ntfs_parent_mrec_lock() and release it
+ * through ntfs_parent_mrec_unlock(), which maintain
+ * @mrec_lock_owner/@mrec_lock_depth. NORMAL takes do not touch
+ * these fields. ntfs_parent_mrec_held_by_self() tells the evict
+ * force-write's filename sync whether the current thread already
+ * holds the parent's lock: if so it may update the parent's
+ * index entry without taking the lock (taking it would
+ * self-deadlock — the eviction was triggered by an $IA iput
+ * inside this thread's own dir-op); if not, it takes the lock
+ * normally, or skips the entry when trylock fails. The depth
+ * counts nested takes of the same inode (rename takes a dir
+ * twice); the owner is cleared only at depth 0.
+ */
+static inline void ntfs_parent_mrec_lock(struct ntfs_inode *dir_ni,
+					 int subclass)
+{
+	mutex_lock_nested(&dir_ni->mrec_lock, subclass);
+	if (dir_ni->mrec_lock_depth++ == 0)
+		dir_ni->mrec_lock_owner = pthread_self();
+}
+
+static inline void ntfs_parent_mrec_unlock(struct ntfs_inode *dir_ni)
+{
+	if (--dir_ni->mrec_lock_depth == 0)
+		dir_ni->mrec_lock_owner = (pthread_t)0;
+	mutex_unlock(&dir_ni->mrec_lock);
+}
+
+static inline bool ntfs_parent_mrec_held_by_self(struct ntfs_inode *dir_ni)
+{
+	return dir_ni->mrec_lock_depth > 0 &&
+		pthread_equal(dir_ni->mrec_lock_owner, pthread_self());
+}
 
 /*
  * Defined bits for the state field in the ntfs_inode structure.
@@ -376,7 +431,13 @@ int ntfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		unsigned int query_flags);
 
 int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni);
-int __ntfs_write_inode(struct inode *vi, int sync);
+/*
+ * G77 (round 137): @force skips the WAL gate (see
+ * __ntfs_write_inode). Only the evict path uses it, via
+ * ntfs_commit_inode_force() below; every other caller passes
+ * false and keeps the gate.
+ */
+int __ntfs_write_inode(struct inode *vi, int sync, bool force);
 int ntfs_inode_attach_all_extents(struct ntfs_inode *ni);
 int ntfs_inode_add_attrlist(struct ntfs_inode *ni);
 int ntfs_inode_free_empty_extents(struct ntfs_inode *ni);
@@ -401,10 +462,23 @@ int ntfs_inode_close(struct ntfs_inode *ni);
 
 static inline void ntfs_commit_inode(struct inode *vi)
 {
-	__ntfs_write_inode(vi, 1);
+	__ntfs_write_inode(vi, 1, false);
 }
 
-int ntfs_inode_sync_filename(struct ntfs_inode *ni);
+/*
+ * G77 (round 137): evict-path commit. Like ntfs_commit_inode, but
+ * the write is forced past the WAL gate: eviction is terminal, so
+ * a deferred write is a lost record (see ntfs_evict_big_inode).
+ * Returns __ntfs_write_inode's error (0 when the record reached
+ * the disk); a failure leaves the record dirty only for -ENOMEM,
+ * every other error having cleared NInoDirty in the write itself.
+ */
+static inline int ntfs_commit_inode_force(struct inode *vi)
+{
+	return __ntfs_write_inode(vi, 1, true);
+}
+
+int ntfs_inode_sync_filename(struct ntfs_inode *ni, bool try_parent_lock);
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		const loff_t new_size, bool bsync);
 void ntfs_set_vfs_operations(struct inode *inode, mode_t mode, dev_t dev);

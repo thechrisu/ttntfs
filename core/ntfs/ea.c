@@ -791,7 +791,7 @@ void ntfs_migrate_symlink_ea(struct inode *vi)
 	/* A later writeback re-syncs the index too if the direct sync below
 	 * fails partway (e.g. the parent is gone). */
 	NInoSetFileNameDirty(ni);
-	err = ntfs_inode_sync_filename(ni);
+	err = ntfs_inode_sync_filename(ni, false);
 	if (err)
 		ntfs_debug("Symlink 0x%llx migrated off $EA; index sync deferred (%d).\n",
 			   (unsigned long long)ni->mft_no, err);

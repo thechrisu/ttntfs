@@ -325,7 +325,7 @@ static int ntfs_glue_write_cleared_dirty(struct ntfs_volume *vol)
 	if (err)
 		return err;
 	mark_mft_record_dirty(NTFS_I(vol->vol_ino));
-	return __ntfs_write_inode(vol->vol_ino, 1);
+	return __ntfs_write_inode(vol->vol_ino, 1, false);
 }
 
 /*
@@ -616,7 +616,7 @@ static void ntfs_glue_stop_writes(struct ntfs_volume_handle *h, struct ntfs_volu
 		 */
 		if (!err) {
 			mark_mft_record_dirty(NTFS_I(vol->vol_ino));
-			err = __ntfs_write_inode(vol->vol_ino, 1);
+			err = __ntfs_write_inode(vol->vol_ino, 1, false);
 		}
 		if (err)
 			platform_log(PLATFORM_LOG_ERR,

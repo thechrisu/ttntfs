@@ -694,7 +694,7 @@ int main(void)
 	/* P7: flush G alone. With the fix the coalescer writes E
 	 * first, so E is clean and the notification may fire; without
 	 * the fix the notification fires while E is still dirty. */
-	err = __ntfs_write_inode((struct inode *)g, 1);
+	err = __ntfs_write_inode((struct inode *)g, 1, false);
 	CHECK(err == 0, "__ntfs_write_inode(G,1) failed (%d)", err);
 	printf("P7: __ntfs_write_inode(G,1) err=%d; G dirty=%d E dirty=%d\n",
 	       err, NInoDirty(h2ni(g)) ? 1 : 0, extent_dirty(f, e_rec));

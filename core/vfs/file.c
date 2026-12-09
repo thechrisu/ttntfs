@@ -142,7 +142,7 @@ int ntfs_vfs_fsync(struct inode *vi, bool datasync)
 		return err;
 
 	if (!datasync || !NInoNonResident(NTFS_I(vi)))
-		ret = __ntfs_write_inode(vi, 1);
+		ret = __ntfs_write_inode(vi, 1, false);
 	write_inode_now(vi, !datasync);
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);

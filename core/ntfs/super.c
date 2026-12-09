@@ -459,7 +459,7 @@ int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
 	    !(vol->vol_flags & VOLUME_IS_DIRTY) || !vol->vol_ino ||
 	    sb_rdonly(vol->sb))
 		return 0;
-	(void)__ntfs_write_inode(vol->vol_ino, 1);
+	(void)__ntfs_write_inode(vol->vol_ino, 1, false);
 	return 0;
 }
 
@@ -2162,7 +2162,7 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 		 * reports an error, so the failure sets NVolErrors and
 		 * folds into err.
 		 */
-		if (__ntfs_write_inode(vol->vol_ino, 1)) {
+		if (__ntfs_write_inode(vol->vol_ino, 1, false)) {
 			NVolSetErrors(vol);
 			if (!err)
 				err = -EIO;
@@ -2474,7 +2474,7 @@ static int ntfs_statfs(struct dentry *dentry, struct kstatfs *sfs)
 
 static int ntfs_write_inode(struct inode *vi, struct writeback_control *wbc)
 {
-	return __ntfs_write_inode(vi, wbc->sync_mode == WB_SYNC_ALL);
+	return __ntfs_write_inode(vi, wbc->sync_mode == WB_SYNC_ALL, false);
 }
 
 /*

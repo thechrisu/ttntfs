@@ -152,6 +152,21 @@ extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 extern void (*ntfs_test_pre_force_write_hook)(void);
 
 /*
+ * WAL-gate hold (round 137, G77). Test-only: raises / lowers
+ * vol->log_txn_open directly, holding the WAL gate up without
+ * opening a log transaction — so no log records are appended, no
+ * checkpoint is pinned, and the log cannot fill while the gate
+ * is held. The G77 test holds it across an LRU fill so the
+ * victim's eviction lands with the gate up, deterministically.
+ * Holding a bare log transaction instead would pin the checkpoint
+ * and fill the 1.28 MB log after ~800 creates (each commit's
+ * retry then pays a flush + checkpoint that frees nothing).
+ * Defined in journal.c. Callers must release exactly once.
+ */
+void ntfs_test_hold_wal_gate(struct ntfs_volume *vol);
+void ntfs_test_release_wal_gate(struct ntfs_volume *vol);
+
+/*
  * Split-staging guard-abort counter (round 92, G49). Incremented
  * whenever stage_index_split refuses to describe a split
  * (-ENOENT); the G32 and F28 tests bracket it and assert no guard
