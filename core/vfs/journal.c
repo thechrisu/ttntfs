@@ -8680,11 +8680,16 @@ out:
  * Any failure aborts the transaction and the unlink proceeds
  * unjournaled, as before — the live split already in the tree is a
  * valid (if unneeded) transformation, and the live removal then
- * completes on the split tree. The BOTH shape (split + leaf freed)
- * is not staged here: the leaf-free handling needs the leaf's
- * location, which ntfs_index_separator_successor does not report
- * on the -ENOSPC path, so it still aborts.
- */
+ * completes on the split tree.
+ *
+ * Round 139 (G66 BOTH): the BOTH shape (split + leaf freed) is
+ * staged here too. The first separator_successor call reports
+ * -ENOSPC with leaf_freed set, but no leaf location — that is
+ * fine, because the leaf is a descendant of the split parent and
+ * the split does not touch it: after the split the promotion is
+ * re-derived against the post-split layout, which reports the
+ * leaf (location included) again, and the existing leaf-free
+ * staging below applies unchanged. */
 #define R135_MAX_ANC 8
 #define R135_MAX_NEW 8
 
@@ -9368,25 +9373,30 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	 * them in LSN order onto whatever the disk holds, and each
 	 * record's own undo restores it, so a loser transaction
 	 * un-promotes exactly. When the promotion is unstageable (it
-	 * would split the parent or empty the leaf) this fails here,
-	 * before any record is staged, and the unlink proceeds
-	 * unjournaled. */
+	 * would split the parent even after the round-135
+	 * in-staging split, or the successor lookup itself fails)
+	 * this fails here, before any record is staged, and the
+	 * unlink proceeds unjournaled. */
 	if (icx->entry->flags & INDEX_ENTRY_NODE) {
 		err = ntfs_index_separator_successor(icx, &leaf_vcn, &leaf_off,
 						     &leaf_entry, &promoted,
 						     &leaf_freed);
-		if (err == -ENOSPC && !leaf_freed) {
+		if (err == -ENOSPC) {
 			/* Round 135 (G66 SPLIT): the promotion would
 			 * split the parent. Split it live, in staging,
 			 * and stage the split (whole-block records) —
 			 * then re-derive the promotion against the
-			 * post-split layout below. The BOTH shape
-			 * (leaf_freed) still aborts: the leaf's
-			 * location is not reported on this path. A
-			 * median split halves the block, so the
-			 * promotion fits after one split; if the
-			 * re-derived successor still reports -ENOSPC
-			 * the unlink aborts to unjournaled, as before. */
+			 * post-split layout below. Round 139 (G66
+			 * BOTH): this covers the leaf_freed case too —
+			 * the leaf is a descendant of the split
+			 * parent, untouched by the split, so the
+			 * re-derived call reports it (and its location)
+			 * again and the leaf-free staging below
+			 * applies. A median split halves the block,
+			 * so the promotion fits after one split; if
+			 * the re-derived successor still reports
+			 * -ENOSPC the unlink aborts to unjournaled,
+			 * as before. */
 			struct r135_split_snap snap;
 
 			/* The writer attr first: the split staging
