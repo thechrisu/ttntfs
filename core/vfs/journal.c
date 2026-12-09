@@ -9541,6 +9541,72 @@ out_ctx:
 	return err;
 }
 
+/* Round 142: stage the promotion of a separator that already sits in
+ * the $INDEX_ROOT at the initial lookup (no split involved) — the
+ * no-split variant of round 141's Shape-B. @icx is positioned at the
+ * root separator (is_in_root). Derives the successor (which
+ * ntfs_index_separator_successor accepts for root entries since
+ * round 141), gates on the root record's free space, opens the $IA
+ * writer attr the leaf delete needs, and stages the root promotion
+ * via r141_stage_root_promotion (DeleteIndexEntryRoot for the
+ * separator, DeleteIndexEntryAllocation for the leaf successor,
+ * AddIndexEntryRoot for the promoted entry at the separator's
+ * offset; leaf_freed handled inside). When the promotion cannot be
+ * staged (successor derivation fails, or the root record has no
+ * room) returns the error and the unlink proceeds unjournaled, as
+ * before — the live removal reparents the root then, which this
+ * staging cannot describe. */
+static int r142_stage_root_sep(struct ntfs_journal_unlink *u,
+			       struct ntfs_inode *dir_ni,
+			       const struct mft_record *dir_mrec,
+			       struct ntfs_index_context *icx,
+			       const struct file_name_attr *fn,
+			       u32 fn_len, u32 block_size)
+{
+	s64 leaf_vcn = 0;
+	u16 leaf_off = 0;
+	struct index_entry *leaf_entry = NULL, *promoted = NULL;
+	bool leaf_freed = false;
+	u32 attr_id;
+	int err;
+
+	err = ntfs_index_separator_successor(icx, &leaf_vcn, &leaf_off,
+					     &leaf_entry, &promoted,
+					     &leaf_freed);
+	if (err)
+		return err;
+	err = r141_check_root_room(dir_ni, dir_mrec, promoted, icx->entry);
+	if (err) {
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	err = ntfs_log_writer_open_attr(u->vol->log_writer,
+					AT_INDEX_ALLOCATION,
+					dir_ni->mft_no,
+					le16_to_cpu(dir_mrec->sequence_number),
+					I30, 4, &attr_id);
+	if (err) {
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	err = ntfs_log_writer_set_bytes_per_index(u->vol->log_writer,
+						  attr_id, block_size);
+	if (err) {
+		kfree(leaf_entry);
+		kfree(promoted);
+		return err;
+	}
+	err = r141_stage_root_promotion(u, dir_ni, dir_mrec, icx,
+					fn, fn_len, attr_id,
+					leaf_vcn, leaf_off, leaf_entry,
+					promoted, leaf_freed, block_size);
+	kfree(leaf_entry);
+	kfree(promoted);
+	return err;
+}
+
 static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 					 struct ntfs_inode *dir_ni,
 					 const struct mft_record *dir_mrec,
@@ -9592,11 +9658,24 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		ntfs_index_ctx_put(icx);
 		return err;
 	}
-	if (icx->is_in_root || !icx->ib || !icx->ia_ni) {
-		/* The walk found the entry in the root after all: the
-		 * root-relocated-to-an-extent-record shape, which the
-		 * Root record cannot address — abort, as today
-		 * (G32/G47 territory, not this round). */
+	if (icx->is_in_root) {
+		/* Round 142: the walk found the entry in the root after
+		 * all — the $INDEX_ROOT lives in an extent record
+		 * (find_index_entry_by_key is base-only), and the
+		 * entry is a separator there. Stage its promotion
+		 * against the root, as the root path does. A plain
+		 * entry in an extent root still aborts (G32/G47
+		 * territory, not this round). */
+		if (!(icx->entry->flags & INDEX_ENTRY_NODE)) {
+			ntfs_index_ctx_put(icx);
+			return -ENOENT;
+		}
+		err = r142_stage_root_sep(u, dir_ni, dir_mrec, icx,
+					  fn, fn_len, icx->block_size);
+		ntfs_index_ctx_put(icx);
+		return err;
+	}
+	if (!icx->ib || !icx->ia_ni) {
 		ntfs_index_ctx_put(icx);
 		return -ENOENT;
 	}
@@ -10048,6 +10127,44 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 	}
 	if (err)
 		goto out;
+	if (e->flags & INDEX_ENTRY_NODE) {
+		/* Round 142: the entry in the root is a separator — the
+		 * live removal promotes its successor into the slot
+		 * (ntfs_index_rm_node), but the plain delete below
+		 * stages no promotion, so after replay the separator
+		 * is gone, its child is orphaned, and every file in
+		 * that child's key range is unreachable by name
+		 * (ntfsck reports them orphaned). Stage the promotion
+		 * against the root instead, or abort unjournaled if it
+		 * cannot be staged. The collation pre-check mirrors
+		 * stage_unlink_index_allocation: a name the filename
+		 * collation rejects makes ntfs_index_lookup call
+		 * ntfs_error, which remounts the volume read-only. */
+		struct ntfs_index_context *icx;
+
+		if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+				 fn, fn_len, fn, fn_len) == -EINVAL) {
+			err = -ENOENT;
+			goto out;
+		}
+		icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+		if (!icx) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = ntfs_index_lookup(fn, fn_len, icx);
+		if (err || !icx->is_in_root || !icx->entry ||
+		    !(icx->entry->flags & INDEX_ENTRY_NODE)) {
+			ntfs_index_ctx_put(icx);
+			if (!err)
+				err = -ENOENT;
+			goto out;
+		}
+		err = r142_stage_root_sep(u, dir_ni, dir_mrec, icx,
+					  fn, fn_len, icx->block_size);
+		ntfs_index_ctx_put(icx);
+		goto out;
+	}
 	copy = kmalloc(len, GFP_NOFS);
 	if (!copy) {
 		err = -ENOMEM;
