@@ -97,6 +97,19 @@ struct mft_list_snapshot {
 unsigned long ntfs_test_s7_last_abort_nstaged = 0;
 unsigned long ntfs_test_s7_begin_syncs = 0;
 
+/* Round 145: bounds for the generalised split staging. The
+ * ancestor chain a split can cascade through is bounded by the
+ * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
+ * by one per split level plus a possible evac block. A deeper
+ * cascade aborts the snapshot/staging (safe, unjournaled) rather
+ * than overflowing. In practice the chain is far shorter: 4 KiB
+ * blocks and >=84-byte entries give branching >= 8, so depth 32
+ * needs more files than any volume holds. */
+#define R145_MAX_ANC 32
+#define R145_MAX_NEW (R145_MAX_ANC + 2)
+#define R145_MAX_LVL (R145_MAX_ANC + 1)
+#define R145_MAX_STAMP 80
+
 struct ntfs_journal_txn {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
@@ -259,27 +272,22 @@ struct ntfs_journal_txn {
 	u64 snap_split_bmp_mft_no;
 	u8 *snap_split_blk;
 	u64 snap_split_blk_vcn;
-	/* The split target's PARENT block (round 88, G33): the median
-	 * goes into the parent. When the parent is the $INDEX_ROOT
-	 * (snap_split_parent_is_root) there is no parent block to
-	 * snapshot and the root grows. When the parent is an
-	 * intermediate $INDEX_ALLOCATION block (depth >= 2), its
-	 * pre-split bytes live here and the root is unchanged. NULL
-	 * when the parent is the root. */
-	u8 *snap_split_parent;
-	u64 snap_split_parent_vcn;
+	/* The split target's ANCESTOR blocks (round 145): the full
+	 * chain from the leaf's parent upward. anc[0] is the parent
+	 * (parent_vcn[pindex-1]), anc[1] the grandparent, and so on
+	 * up to the root's child; anc_vcn[k] is its block vcn.
+	 * Replaces the single parent/grandparent snapshots of
+	 * rounds 88/92, which could only describe a two-level
+	 * cascade. When the parent is the $INDEX_ROOT
+	 * (snap_split_parent_is_root) there is no ancestor block
+	 * and the root grows. NULL entries when the chain is
+	 * shorter than the array. (Round 145 also fixes a leak
+	 * the array replaces: the grandparent snapshot was never
+	 * freed at txn end, nor initialised at begin.) */
+	u8 *snap_split_anc[R145_MAX_ANC];
+	u64 snap_split_anc_vcn[R145_MAX_ANC];
+	int snap_split_nanc;
 	bool snap_split_parent_is_root;
-	/* The split target's GRANDPARENT block (round 92, G49):
-	 * when the parent splits (a cascade) its median goes into
-	 * the grandparent. When the snapshot lookup was deep
-	 * enough (snap_split_pindex >= 3) the grandparent is an
-	 * intermediate $INDEX_ALLOCATION block and its pre-split
-	 * bytes live here; at pindex 2 the grandparent is the
-	 * $INDEX_ROOT (no block snapshot — the root value snapshot
-	 * above covers it). NULL when the grandparent is the root
-	 * or there is none. */
-	u8 *snap_split_grandparent;
-	u64 snap_split_grandparent_vcn;
 	/* The snapshot lookup's depth (round 92, G49): the leaf
 	 * block's level. The parent is parent_vcn[pindex - 1] and
 	 * the grandparent parent_vcn[pindex - 2]; pindex 1 means
@@ -297,11 +305,11 @@ struct ntfs_journal_txn {
 	 * MFT records get MR_LSN stamps), so a flushed block has LSN
 	 * 0 and the replay re-applies the Add — duplicating the entry
 	 * when there is room, or refusing (validation/bounds) when
-	 * the block has moved on. At most 6 blocks per create (a
-	 * cascade+reparent split touches old leaf, new leaf, old
-	 * parent, new parent, evac block, grandparent); 8 leaves
-	 * room, deduped. */
-	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[8];
+	 * the block has moved on. At most 2d+2 blocks per create for
+	 * a cascade with d new blocks (d old halves, d new blocks,
+	 * the grown top level, a possible evac block); d is bounded
+	 * by R145_MAX_NEW, so R145_MAX_STAMP leaves room, deduped. */
+	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[R145_MAX_STAMP];
 	int n_stamp_ib;
 	/* Records staged by ntfs_journal_create_mft_sizes for the
 	 * $MFT extension this create performed (round 76): the $MFT
@@ -733,9 +741,12 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	kfree(t->snap_split_blk);
 	t->snap_split_blk = NULL;
 	t->snap_split_blk_vcn = 0;
-	kfree(t->snap_split_parent);
-	t->snap_split_parent = NULL;
-	t->snap_split_parent_vcn = 0;
+	for (i = 0; i < R145_MAX_ANC; i++) {
+		kfree(t->snap_split_anc[i]);
+		t->snap_split_anc[i] = NULL;
+		t->snap_split_anc_vcn[i] = 0;
+	}
+	t->snap_split_nanc = 0;
 	t->snap_split_parent_is_root = false;
 	t->snap_split_ok = false;
 }
@@ -1052,8 +1063,15 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_split_bmp_mft_no = 0;
 	jt->snap_split_blk = NULL;
 	jt->snap_split_blk_vcn = 0;
-	jt->snap_split_parent = NULL;
-	jt->snap_split_parent_vcn = 0;
+	{
+		int i;
+
+		for (i = 0; i < R145_MAX_ANC; i++) {
+			jt->snap_split_anc[i] = NULL;
+			jt->snap_split_anc_vcn[i] = 0;
+		}
+	}
+	jt->snap_split_nanc = 0;
 	jt->snap_split_parent_is_root = false;
 	jt->snap_split_ok = false;
 	jt->n_stamp_ib = 0;
@@ -1290,7 +1308,7 @@ static void record_stamp_ib(struct ntfs_journal_txn *t, u64 mft_no,
 		if (t->stamp_ib[i].mft_no == mft_no &&
 		    t->stamp_ib[i].vcn == vcn)
 			return;
-	if (t->n_stamp_ib < 8) {
+	if (t->n_stamp_ib < R145_MAX_STAMP) {
 		t->stamp_ib[t->n_stamp_ib].mft_no = mft_no;
 		t->stamp_ib[t->n_stamp_ib].vcn = vcn;
 		t->stamp_ib[t->n_stamp_ib].block_size = block_size;
@@ -2403,6 +2421,52 @@ static int ia_first_segment(struct ntfs_inode *dir_ni, u64 *mref_out,
 }
 
 /*
+ * snapshot_index_block - read one $INDEX_ALLOCATION block's
+ * deprotected bytes for the split snapshot (round 145): the
+ * ancestor-chain loop's per-block read, factored out of the
+ * parent/grandparent copies it replaces. Returns 0 with
+ * @copy_out holding a kmalloc'd block_size buffer, or an errno
+ * (the buffer is freed internally on failure).
+ */
+static int snapshot_index_block(struct ntfs_index_context *icx,
+				u64 vcn, u8 **copy_out)
+{
+	u8 *copy;
+	u32 used;
+	s64 nread;
+	int err;
+
+	copy = kmalloc(icx->block_size, GFP_NOFS);
+	if (!copy)
+		return -ENOMEM;
+	nread = ntfs_inode_attr_pread(VFS_I(icx->ia_ni),
+				      (s64)vcn * (s64)icx->block_size,
+				      (s64)icx->block_size, copy);
+	if (nread != (s64)icx->block_size) {
+		kfree(copy);
+		return -ENOENT;
+	}
+	err = post_read_mst_fixup((struct ntfs_record *)copy,
+				  icx->block_size);
+	if (err) {
+		kfree(copy);
+		return err;
+	}
+	used = (u32)offsetof(struct index_block, index) +
+		le32_to_cpu(((const struct index_block *)copy)->index.index_length);
+	if (le32_to_cpu(((const struct index_block *)copy)->magic) !=
+	    LFS_MAGIC_INDX ||
+	    used > (u32)icx->block_size ||
+	    le32_to_cpu(((const struct index_block *)copy)->index.index_length) <
+	    le32_to_cpu(((const struct index_block *)copy)->index.entries_offset)) {
+		kfree(copy);
+		return -ENOENT;
+	}
+	*copy_out = copy;
+	return 0;
+}
+
+/*
  * Snapshot the parent directory @dir_ni's pre-split index state
  * before the add (round 88, G33): if the add splits an
  * $INDEX_ALLOCATION block, the split staging needs the pre-split
@@ -2631,133 +2695,52 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		err = -ENOENT;
 		goto out_unmap;
 	}
-	/* The parent block: the split's median goes into it. The
-	 * lookup's parent stack gives its vcn (or
-	 * VCN_INDEX_ROOT_PARENT when the parent is the $INDEX_ROOT).
-	 * The parent is parent_vcn[pindex - 1]: ntfs_ib_split
-	 * decrements pindex before reading the parent vcn, so at
-	 * lookup time the parent sits one slot below the leaf's.
-	 * An intermediate parent block is snapshotted like the
-	 * target leaf, so its median insert can be staged; a root
-	 * parent needs no block snapshot (the root value snapshot
-	 * above covers it). */
+	/* The ancestor blocks (round 145): the full chain from
+	 * the leaf's parent upward, so a cascade of any depth can
+	 * be staged. The lookup's parent stack gives each vcn:
+	 * anc[k] is parent_vcn[pindex-1-k] (anc[0] the parent,
+	 * anc[1] the grandparent). When the parent is the
+	 * $INDEX_ROOT (pindex 1) there is no ancestor block and
+	 * the root value snapshot above covers it. Each block is
+	 * read like the target leaf (pread + MST fixup +
+	 * well-formed check); a failure aborts the snapshot and
+	 * the split goes unjournaled, as before. */
 	{
 		s64 pvcn = icx->parent_vcn[icx->pindex - 1];
-		u8 *pcopy;
-		u32 pused;
+		int k;
 
+		t->snap_split_nanc = 0;
 		if (pvcn == VCN_INDEX_ROOT_PARENT) {
 			t->snap_split_parent_is_root = true;
-		} else if (pvcn >= 0) {
-			pcopy = kmalloc(icx->block_size, GFP_NOFS);
-			if (!pcopy) {
-				kfree(copy);
-				err = -ENOMEM;
-				goto out_unmap;
-			}
-			nread = ntfs_inode_attr_pread(
-				VFS_I(icx->ia_ni),
-				pvcn * (s64)icx->block_size,
-				(s64)icx->block_size, pcopy);
-			if (nread != (s64)icx->block_size) {
-				kfree(pcopy);
-				kfree(copy);
-				err = -ENOENT;
-				goto out_unmap;
-			}
-			err = post_read_mst_fixup(
-				(struct ntfs_record *)pcopy,
-				icx->block_size);
-			if (err) {
-				kfree(pcopy);
-				kfree(copy);
-				err = -ENOENT;
-				goto out_unmap;
-			}
-			pused = (u32)offsetof(struct index_block, index) +
-				le32_to_cpu(((const struct index_block *)
-					     pcopy)->index.index_length);
-			if (le32_to_cpu(((const struct index_block *)
-					 pcopy)->magic) != LFS_MAGIC_INDX ||
-			    pused > (u32)icx->block_size ||
-			    le32_to_cpu(((const struct index_block *)
-					 pcopy)->index.index_length) <
-			    le32_to_cpu(((const struct index_block *)
-					 pcopy)->index.entries_offset)) {
-				kfree(pcopy);
-				kfree(copy);
-				err = -ENOENT;
-				goto out_unmap;
-			}
-			t->snap_split_parent = pcopy;
-			t->snap_split_parent_vcn = (u64)pvcn;
-			t->snap_split_parent_is_root = false;
 		} else {
-			kfree(copy);
-			err = -ENOENT;
-			goto out_unmap;
-		}
-	}
-	/* The grandparent block (round 92, G49): when the parent
-	 * splits (a cascade) its median goes into the grandparent.
-	 * The lookup's parent stack gives its vcn: the grandparent
-	 * is parent_vcn[pindex - 2] (the parent is pindex - 1, see
-	 * above). At pindex 2 the grandparent is the $INDEX_ROOT
-	 * (no block snapshot — the root value snapshot above
-	 * covers it); at pindex 1 there is no grandparent. An
-	 * intermediate grandparent is snapshotted like the parent,
-	 * so its median insert can be staged. */
-	if (icx->pindex >= 3) {
-		s64 gvcn = icx->parent_vcn[icx->pindex - 2];
-		u8 *gcopy;
-		u32 gused;
+			t->snap_split_parent_is_root = false;
+			if (icx->pindex - 1 > R145_MAX_ANC) {
+				kfree(copy);
+				err = -ENOENT;
+				goto out_unmap;
+			}
+			for (k = 0; k < icx->pindex - 1; k++) {
+				s64 vcn =
+					icx->parent_vcn[icx->pindex - 1 - k];
+				u8 *acopy;
 
-		if (gvcn < 0) {
-			kfree(copy);
-			err = -ENOENT;
-			goto out_unmap;
+				if (vcn == VCN_INDEX_ROOT_PARENT ||
+				    vcn < 0) {
+					kfree(copy);
+					err = -ENOENT;
+					goto out_unmap;
+				}
+				err = snapshot_index_block(
+					icx, (u64)vcn, &acopy);
+				if (err) {
+					kfree(copy);
+					goto out_unmap;
+				}
+				t->snap_split_anc[k] = acopy;
+				t->snap_split_anc_vcn[k] = (u64)vcn;
+				t->snap_split_nanc = k + 1;
+			}
 		}
-		gcopy = kmalloc(icx->block_size, GFP_NOFS);
-		if (!gcopy) {
-			kfree(copy);
-			err = -ENOMEM;
-			goto out_unmap;
-		}
-		nread = ntfs_inode_attr_pread(
-			VFS_I(icx->ia_ni),
-			gvcn * (s64)icx->block_size,
-			(s64)icx->block_size, gcopy);
-		if (nread != (s64)icx->block_size) {
-			kfree(gcopy);
-			kfree(copy);
-			err = -ENOENT;
-			goto out_unmap;
-		}
-		err = post_read_mst_fixup(
-			(struct ntfs_record *)gcopy,
-			icx->block_size);
-		if (err) {
-			kfree(gcopy);
-			kfree(copy);
-			goto out_unmap;
-		}
-		gused = (u32)offsetof(struct index_block, index) +
-			le32_to_cpu(((const struct index_block *)
-				     gcopy)->index.index_length);
-		if (le32_to_cpu(((const struct index_block *)
-				 gcopy)->magic) != LFS_MAGIC_INDX ||
-		    gused > (u32)icx->block_size ||
-		    le32_to_cpu(((const struct index_block *)
-				 gcopy)->index.index_length) <
-		    le32_to_cpu(((const struct index_block *)
-				 gcopy)->index.entries_offset)) {
-			kfree(gcopy);
-			kfree(copy);
-			err = -ENOENT;
-			goto out_unmap;
-		}
-		t->snap_split_grandparent = gcopy;
-		t->snap_split_grandparent_vcn = (u64)gvcn;
 	}
 	t->snap_split_blk = copy;
 	t->snap_split_blk_vcn = target_vcn;
@@ -3797,7 +3780,8 @@ unsigned long ntfs_test_split_aborts_ia_bitmap = 0;
 
 /*
  * pairs_grew_by_runs - verify the live mapping pairs are the snapshot
- * pairs plus one to three new blocks (round 92, G49).
+ * pairs plus new blocks (round 92, G49; cap raised to R145_MAX_NEW
+ * by round 145 for multi-level cascades).
  *
  * Both sides are decoded (not compared byte-wise) because the pairs
  * can be re-encoded (a run's length/offset field widening shifts the
@@ -3950,7 +3934,7 @@ static int pairs_maps_grew_by_runs(const u64 *s_map, u64 s_total,
 			if ((b - a) % ncl)
 				return -ENOENT;
 			nb = (int)((b - a) / ncl);
-			if (n_new + nb > 3)
+			if (n_new + nb > R145_MAX_NEW)
 				return -ENOENT;
 			for (k = 0; k < nb; k++) {
 				u64 fvcn = lowest_vcn + a + (u64)k * ncl;
@@ -6164,36 +6148,246 @@ static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
 }
 
 /*
+ * r145_find_key_subvcn - find one keyed entry's sub-node vcn in an
+ * index-entry sequence (round 145): scan @entries..@end for an
+ * entry whose key equals @key (index_entry_key_equal) and return
+ * its trailing sub-node vcn in @vcn_out. The entry must be a NODE
+ * entry (length >= 24) to carry a vcn. Used by the flip-on-median
+ * check: the median that moved up a level lives in the next
+ * level's block, and its sub-vcn there must point at the old half
+ * of the level it left. Returns 0 or -ENOENT.
+ */
+static int r145_find_key_subvcn(const u8 *entries, const u8 *end,
+				const struct index_entry *key,
+				u64 *vcn_out)
+{
+	const u8 *p = entries;
+
+	while (p + 16 <= end) {
+		const struct index_entry *e =
+			(const struct index_entry *)p;
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 16 || p + elen > end)
+			return -ENOENT;
+		if (index_entry_key_equal(e, key)) {
+			if (!(e->flags & INDEX_ENTRY_NODE) || elen < 24)
+				return -ENOENT;
+			*vcn_out = le64_to_cpu(
+				*(__le64 *)(p + elen - 8));
+			return 0;
+		}
+		if (e->flags & INDEX_ENTRY_END)
+			break;
+		p += elen;
+	}
+	return -ENOENT;
+}
+
+/*
+ * r145_diff_split_level - validate one split level of a cascade
+ * (round 145): the live old half and new half of the level against
+ * the snapshot slices around the level's median @med, with the
+ * lower level's median @lower_med inserted (want_len @want_len:
+ * the leaf median gains 8 bytes for its sub-node vcn when it
+ * moves up; a NODE median keeps its length) and one pointer flip
+ * (lower_old_vcn -> lower_new_vcn) across the two halves. This is
+ * the round-92 parent-precise diff, parameterised by level: the
+ * old-half slice is [entries, median), the new-half slice
+ * (median, end], and the inserted entry is the lower median.
+ * On success returns 0. When the insert is present but no flip
+ * is found in either half and the END-entry escape does not
+ * apply, the flip sits on the level's median itself (it sorts
+ * immediately before the median, so the median — excluded from
+ * both slices — is the entry after the insert); that is NOT an
+ * error here: *flip_missing_out is set and the caller verifies
+ * the median in its new home instead. Any other mismatch
+ * returns -ENOENT.
+ */
+static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
+				 const u8 *live_new, u32 live_new_used,
+				 const u8 *snap, u32 snap_used,
+				 const struct index_entry *med, u16 med_len,
+				 const struct index_entry *lower_med,
+				 u16 want_len,
+				 u64 lower_old_vcn, u64 lower_new_vcn,
+				 bool *flip_missing_out)
+{
+	const struct index_block *spb = (const struct index_block *)snap;
+	const struct index_block *npb =
+		(const struct index_block *)live_new;
+	const u8 *snap_entries, *snap_med, *snap_end;
+	const u8 *live_old_entries, *live_old_end;
+	const u8 *live_new_entries, *live_new_end;
+	u16 ins_old = 0, ins_new = 0;
+	long ins_off_old = -1, ins_off_new = -1;
+	bool flip_old = false, flip_new = false;
+	int err;
+
+	*flip_missing_out = false;
+	snap_entries = (const u8 *)spb +
+		offsetof(struct index_block, index) +
+		le32_to_cpu(spb->index.entries_offset);
+	snap_med = (const u8 *)med;
+	snap_end = (const u8 *)spb + snap_used;
+	live_old_entries = (const u8 *)live_old +
+		offsetof(struct index_block, index) +
+		le32_to_cpu(((const struct index_block *)live_old)->index.entries_offset);
+	live_old_end = (const u8 *)live_old + live_old_used;
+	live_new_entries = (const u8 *)npb +
+		offsetof(struct index_block, index) +
+		le32_to_cpu(npb->index.entries_offset);
+	live_new_end = (const u8 *)live_new + live_new_used;
+	/* The level split removes the median from both halves
+	 * (ntfs_ib_copy_tail copies only the entries AFTER the
+	 * median to the new half, and the median itself goes up
+	 * to the next level), so the new-half snapshot slice
+	 * starts past the median. The old-half slice ends at
+	 * the median. The END entries stay in the slices — the
+	 * diff tolerates a trailing END entry on either side
+	 * (see index_entries_diff), since the old half's END
+	 * moved to the median's place and the slices' END
+	 * entries no longer line up by position. */
+	err = index_entries_diff(live_old_entries, live_old_end,
+				 snap_entries, snap_med,
+				 lower_old_vcn, lower_new_vcn,
+				 &ins_old, &ins_off_old, &flip_old);
+	if (err)
+		return err;
+	err = index_entries_diff(live_new_entries, live_new_end,
+				 snap_med + med_len,
+				 snap_end,
+				 lower_old_vcn, lower_new_vcn,
+				 &ins_new, &ins_off_new, &flip_new);
+	if (err)
+		return err;
+	{
+		int ins_total = (ins_old ? 1 : 0) + (ins_new ? 1 : 0);
+		int flip_total = (flip_old ? 1 : 0) + (flip_new ? 1 : 0);
+
+		if (ins_total != 1)
+			return -ENOENT;
+		if (flip_total > 1)
+			return -ENOENT;
+		if (flip_total == 0) {
+			/* A missing flip is valid when it sits on
+			 * the new half's END entry: the old block
+			 * was the level's rightmost child, so the
+			 * entry that flipped is the END entry
+			 * (key_length 0), which the diff strips and
+			 * so never sees. The new half inherits that
+			 * END entry (copied with the tail), so its
+			 * vcn is the new block while the snapshot's
+			 * END entry still points at the old block.
+			 * That is exactly a flip. Anything else (a
+			 * missing flip with the END entries not
+			 * showing it) is the flip-on-median shape:
+			 * the caller verifies the median in its new
+			 * home. The END entry must be a NODE entry
+			 * (length >= 24) to carry a vcn; a plain
+			 * 16-byte END has none. */
+			u64 new_end_vcn = (u64)-1, snap_end_vcn = (u64)-1;
+			const u8 *q;
+
+			for (q = live_new_entries; q + 16 <= live_new_end;) {
+				const struct index_entry *e =
+					(const struct index_entry *)q;
+				u16 el = le16_to_cpu(e->length);
+
+				if (el < 16 || q + el > live_new_end)
+					break;
+				if ((e->flags & INDEX_ENTRY_END) &&
+				    (e->flags & INDEX_ENTRY_NODE) && el >= 24) {
+					new_end_vcn = le64_to_cpu(
+						*(__le64 *)(q + el - 8));
+					break;
+				}
+				q += el;
+			}
+			for (q = snap_entries; q + 16 <= snap_end;) {
+				const struct index_entry *e =
+					(const struct index_entry *)q;
+				u16 el = le16_to_cpu(e->length);
+
+				if (el < 16 || q + el > snap_end)
+					break;
+				if ((e->flags & INDEX_ENTRY_END) &&
+				    (e->flags & INDEX_ENTRY_NODE) && el >= 24) {
+					snap_end_vcn = le64_to_cpu(
+						*(__le64 *)(q + el - 8));
+					break;
+				}
+				q += el;
+			}
+			if (new_end_vcn == lower_new_vcn &&
+			    snap_end_vcn == lower_old_vcn) {
+				/* The END entry flipped: pass, and fall
+				 * through to the insert check below. */
+			} else {
+				*flip_missing_out = true;
+			}
+		}
+	}
+	/* The inserted entry is the lower median (as a NODE entry,
+	 * 8 bytes longer than the leaf's data entry, same key). */
+	{
+		const struct index_entry *ins;
+
+		if (ins_old) {
+			if (ins_old != want_len)
+				return -ENOENT;
+			ins = (const struct index_entry *)
+				(live_old_entries + ins_off_old);
+		} else {
+			if (ins_new != want_len)
+				return -ENOENT;
+			ins = (const struct index_entry *)
+				(live_new_entries + ins_off_new);
+		}
+		if (!index_entry_key_equal(ins, lower_med))
+			return -ENOENT;
+	}
+	return 0;
+}
+
+/*
  * Stage an index-block split (round 88, G33; guard redesign round
- * 92, G49): the create just split an $INDEX_ALLOCATION leaf block
- * (the snapshot's target block) and added the entry to the new
- * block — or, in the cascade/reparent shapes, split the parent
- * block too and/or evacuated the $INDEX_ROOT. Stage, in order (see
+ * 92, G49; cascade generalisation round 145): the create just split
+ * an $INDEX_ALLOCATION leaf block (the snapshot's target block) and
+ * added the entry to the new block — or, in the cascade/reparent
+ * shapes, split one or more ancestor blocks too and/or evacuated
+ * the $INDEX_ROOT. The split is staged as levels: level 0 is the
+ * target leaf, level k >= 1 the k-th ancestor up the snapshot
+ * chain, and the cascade is the prefix of levels that split, with
+ * the next level up taking the top median (or the root taking it,
+ * or reparenting). Stage, in order (see
  * docs/G33-INDEX-SPLIT-DESIGN.md): UpdateResidentValue on the whole
  * $INDEX_ROOT value when it changed (old = pre-split snapshot, new
  * = current — a median the split inserted, or the reparent stub),
  * UpdateMappingPairs on the $INDEX_ALLOCATION (old = snapshot
- * pairs, new = current — one to three new blocks), SetNewAttribute
- * Sizes on the $INDEX_ALLOCATION (one block larger per extending
- * new block), UpdateNonresidentValue carrying the old block's used
- * portion with a REAL undo (the snapshot block bytes — the old
- * block persists, so a rollback must restore the moved entries),
+ * pairs, new = current — one new block per split level, plus an
+ * evac block when the root reparented), SetNewAttribute Sizes on
+ * the $INDEX_ALLOCATION (one block larger per extending new block),
+ * UpdateNonresidentValue carrying the old block's used portion
+ * with a REAL undo (the snapshot block bytes — the old block
+ * persists, so a rollback must restore the moved entries),
  * UpdateNonresidentValue carrying each new block's used portion
  * with a Noop undo (including the new entry, so the
  * AddIndexEntryAllocation is subsumed and NOT staged — the paired
  * SetBits undo frees the cluster on rollback, as in the spill),
  * SetBits for each new block's clusters in $Bitmap, an
  * UpdateResidentValue on the $IA $BITMAP bit for each new block,
- * UpdateNonresidentValue for the parent block (real undo when it
- * grew by the median; real undo for the old half and Noop undo for
- * the new half when it split — a cascade), and, when the cascade
- * reaches an intermediate grandparent, UpdateNonresidentValue for
- * it with a real undo. @icx is the live lookup context: its block
- * is the deprotected in-memory new block, its ia_ni the
- * $INDEX_ALLOCATION inode. The IA $BITMAP SetBits for the new
- * clusters is already staged by the cluster-allocation staging and
- * is not duplicated here. Returns -ENOENT when the split cannot be
- * described; the caller then aborts and proceeds unjournaled.
+ * and, for each split ancestor level (bottom-up), an
+ * UpdateNonresidentValue for the old half with a real undo and
+ * one for the new half with a Noop undo, followed by an
+ * UpdateNonresidentValue with a real undo for the grown top
+ * level when it is an intermediate block. @icx is the live lookup
+ * context: its block is the deprotected in-memory new block, its
+ * ia_ni the $INDEX_ALLOCATION inode. The IA $BITMAP SetBits for
+ * the new clusters is already staged by the cluster-allocation
+ * staging and is not duplicated here. Returns -ENOENT when the
+ * split cannot be described; the caller then aborts and proceeds
+ * unjournaled.
  * A plain Add is NOT staged as a fallback for an undescribable
  * split (round 92, G49 §9): the Add targets a block that is
  * nearly-full in the snapshot image (entry in the old block) or
@@ -6209,7 +6403,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 {
 	const struct attr_record *a_root, *a_ia, *a_first;
 	const u8 *root_val, *live_pairs;
-	const struct index_entry *leaf_med = NULL, *parent_med = NULL;
+	const struct index_entry *leaf_med = NULL;
 	u32 root_vlen, used_old, used_new, snap_used;
 	s32 root_delta;
 	u16 root_off = 0, ia_off = 0, first_ia_off = 0, ncl, i;
@@ -6221,20 +6415,43 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	u64 alloc, valid, data, total;
 	u64 growth_blocks = 0;
 	u16 live_pairs_off, live_pairs_len;
-	u16 leaf_median_len = 0, parent_median_len = 0;
+	u16 leaf_median_len = 0;
 	struct ntfs_attr_search_ctx *root_ctx = NULL, *ia_ctx = NULL,
 				      *first_ctx = NULL;
-	u8 *old_blk = NULL, *parent_blk = NULL, *grandparent_blk = NULL;
-	u8 *new_blks[3] = { NULL, NULL, NULL };
-	u32 new_used[3] = { 0, 0, 0 };
+	u8 *old_blk = NULL;
+	u8 *new_blks[R145_MAX_NEW] = { NULL };
+	u32 new_used[R145_MAX_NEW] = { 0 };
 	s64 nread;
 	int err;
-	u32 used_parent = 0, snap_used_parent = 0;
-	u32 used_grandparent = 0, snap_used_grandparent = 0;
+	/* Round 145: the cascade as levels. Level 0 is the target
+	 * leaf (old_blk); level k >= 1 is the ancestor
+	 * snap_split_anc[k-1] (level 1 the parent). level_blk[k]
+	 * is the live block bytes, level_used[k] its used length,
+	 * level_snap[k] the snapshot's, level_vcn[k] its block
+	 * vcn. level_split[k] says the level split (its median
+	 * went up one level); level_med[k]/level_med_len[k] is
+	 * the level's snapshot median (only when it split);
+	 * level_new[k] is the index into new_vcns[] of the
+	 * level's new half (-1 when it did not split);
+	 * level_flip_missing[k] is set by the level diff when
+	 * the flip sits on the level's median (resolved after
+	 * the diffs, against the median's new home). top_split
+	 * is the highest split level; level top_split+1 grew
+	 * (or is the root). n_levels = 1 + snap_split_nanc. */
+	u8 *level_blk[R145_MAX_LVL];
+	u32 level_used[R145_MAX_LVL];
+	u32 level_snap[R145_MAX_LVL];
+	u64 level_vcn[R145_MAX_LVL];
+	bool level_split[R145_MAX_LVL];
+	const struct index_entry *level_med[R145_MAX_LVL];
+	u16 level_med_len[R145_MAX_LVL];
+	int level_new[R145_MAX_LVL];
+	bool level_flip_missing[R145_MAX_LVL];
+	int top_split = -1;
+	int n_levels = 0;
 	bool entry_in_new;
-	bool root_is_stub = false, parent_split = false;
+	bool root_is_stub = false;
 	bool root_reparented = false;
-	bool grandparent_is_root = false;
 	/* Round 94, G40a: the $INDEX_ROOT moved mid-transaction
 	 * and the relocation validated as shape A — the split is
 	 * staged with a whole-record replacement instead of
@@ -6253,11 +6470,11 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * bitmap staging instead of aborted. */
 	bool ia_bitmap_moved = false;
 	struct r96_bmp_change bmp_chg = { 0 };
-	u64 evac_vcn = 0, parent_vcn = 0, grandparent_vcn = 0;
-	u64 new_vcns[3], new_lcns[3];
-	bool new_extends[3];
+	u64 evac_vcn = 0;
+	u64 new_vcns[R145_MAX_NEW], new_lcns[R145_MAX_NEW];
+	bool new_extends[R145_MAX_NEW];
 	int n_new = 0, n_extending = 0;
-	int new_leaf_idx = -1, new_parent_idx = -1, evac_idx = -1;
+	int new_leaf_idx = -1, evac_idx = -1;
 
 	if (!t->snap_split_ok || !t->snap_split_root ||
 	    !t->snap_split_blk || !t->snap_split_ia.pairs)
@@ -6293,31 +6510,51 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* The leaf median: the first entry of the new leaf block
 	 * (ntfs_ib_copy_tail), and the entry inserted into the
 	 * parent — there as a NODE entry, 8 bytes longer
-	 * (ntfs_ie_add_vcn). The parent median likewise, already a
-	 * NODE entry in the parent, so its length is unchanged when
+	 * (ntfs_ie_add_vcn). An ancestor median likewise, already a
+	 * NODE entry in its block, so its length is unchanged when
 	 * it moves up. A snapshot block with fewer than two entries
 	 * has no median; a split only happens on a full block, so
-	 * this is defensive. */
+	 * this is defensive. The leaf median is needed always (the
+	 * leaf split — that is the premise); an ancestor median is
+	 * computed lazily below, only for a level that split — a
+	 * level with fewer than two snapshot entries cannot have
+	 * split, so demanding its median up front aborted plain
+	 * splits under a one-entry parent (round 145). */
 	leaf_med = index_block_median_entry(t->snap_split_blk, snap_used,
 					    &leaf_median_len);
 	if (!leaf_med) {
 		err = -ENOENT;
 		goto out;
 	}
-	if (!t->snap_split_parent_is_root) {
-		snap_used_parent =
-			(u32)offsetof(struct index_block, index) +
+	/* The levels' snapshot geometry, from the ancestor chain:
+	 * level 0 is the target leaf, level k >= 1 the ancestor
+	 * anc[k-1]. The live blocks and the split/grew
+	 * classification are filled in below, once the old block
+	 * is read. */
+	n_levels = 1 + t->snap_split_nanc;
+	level_blk[0] = NULL; /* filled by the old-block read below */
+	level_used[0] = 0;
+	level_snap[0] = snap_used;
+	level_vcn[0] = old_vcn;
+	level_split[0] = true; /* the leaf split: the premise */
+	level_med[0] = leaf_med;
+	level_med_len[0] = leaf_median_len;
+	level_new[0] = -1;
+	level_flip_missing[0] = false;
+	for (i = 1; i < n_levels; i++) {
+		level_blk[i] = NULL;
+		level_used[i] = 0;
+		level_snap[i] = (u32)offsetof(struct index_block, index) +
 			le32_to_cpu(((const struct index_block *)
-				     t->snap_split_parent)->index.index_length);
-		parent_med = index_block_median_entry(
-			t->snap_split_parent, snap_used_parent,
-			&parent_median_len);
-		if (!parent_med) {
-			err = -ENOENT;
-			goto out;
-		}
-		parent_vcn = t->snap_split_parent_vcn;
+				     t->snap_split_anc[i - 1])->index.index_length);
+		level_vcn[i] = t->snap_split_anc_vcn[i - 1];
+		level_split[i] = false;
+		level_med[i] = NULL;
+		level_med_len[i] = 0;
+		level_new[i] = -1;
+		level_flip_missing[i] = false;
 	}
+	top_split = 0;
 	/* The root: it grows by the median only when the parent IS
 	 * the root, or when the parent split and the grandparent is
 	 * the root (cascade); it shrinks to a reparent stub when
@@ -6561,13 +6798,14 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		growth_bytes = alloc - t->snap_split_ia_first.alloc;
 		if (!growth_bytes ||
 		    growth_bytes % (u64)icx->block_size ||
-		    growth_bytes / (u64)icx->block_size > 3) {
+		    growth_bytes / (u64)icx->block_size > R145_MAX_NEW) {
 			err = -ENOENT;
 			goto out;
 		}
 		growth_blocks = growth_bytes / (u64)icx->block_size;
 	}
-	/* The pairs grew by one to three new blocks: compared
+	/* The pairs grew by new blocks (at most R145_MAX_NEW):
+	 * compared
 	 * DECODED, not byte-wise — the pairs can be re-encoded (a
 	 * run's length/offset field widening shifts the bytes)
 	 * without changing the logical runs. Skipped when the
@@ -6656,111 +6894,93 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		err = -ENOENT;
 		goto out;
 	}
-	/* The parent block (intermediate parent only): it grew by
-	 * the leaf median (a plain split) or shrank (it split too
-	 * — a cascade). A parent that is unchanged, or grew by
-	 * anything but the median, aborts to unjournaled. */
-	if (!t->snap_split_parent_is_root) {
-		const struct index_block *pb;
+	/* The ancestor blocks, live (post-split) bytes via pread,
+	 * deprotected. Each level either split (shrunk: its median
+	 * went up), grew (took the level below's median), or is
+	 * unchanged. The split levels must be a prefix 0..top_split
+	 * (level 0, the leaf, always split — that is the premise);
+	 * the level above the top split grew, or is the root; levels
+	 * above that are unchanged. Anything else (a level that
+	 * neither split nor grew below the top, a split above a
+	 * grown level) is not a cascade this staging describes and
+	 * aborts to unjournaled. */
+	level_blk[0] = old_blk;
+	level_used[0] = used_old;
+	for (i = 1; i < n_levels; i++) {
+		const struct index_block *lb;
+		u8 *blk;
 
-		parent_blk = kmalloc(icx->block_size, GFP_NOFS);
-		if (!parent_blk) {
+		blk = kmalloc(icx->block_size, GFP_NOFS);
+		if (!blk) {
 			err = -ENOMEM;
 			goto out;
 		}
 		nread = ntfs_inode_attr_pread(VFS_I(icx->ia_ni),
-					      (s64)parent_vcn *
+					      (s64)level_vcn[i] *
 					      (s64)icx->block_size,
-					      (s64)icx->block_size,
-					      parent_blk);
+					      (s64)icx->block_size, blk);
 		if (nread != (s64)icx->block_size) {
+			kfree(blk);
 			err = -ENOENT;
 			goto out;
 		}
-		err = post_read_mst_fixup((struct ntfs_record *)parent_blk,
+		err = post_read_mst_fixup((struct ntfs_record *)blk,
 					  icx->block_size);
 		if (err) {
+			kfree(blk);
 			goto out;
 		}
-		pb = (const struct index_block *)parent_blk;
-		if (le32_to_cpu(pb->magic) != LFS_MAGIC_INDX) {
+		lb = (const struct index_block *)blk;
+		if (le32_to_cpu(lb->magic) != LFS_MAGIC_INDX) {
+			kfree(blk);
 			err = -ENOENT;
 			goto out;
 		}
-		used_parent = (u32)offsetof(struct index_block, index) +
-			le32_to_cpu(pb->index.index_length);
-		if (used_parent > (u32)icx->block_size ||
-		    le32_to_cpu(pb->index.index_length) <
-		    le32_to_cpu(pb->index.entries_offset) ||
-		    used_parent == snap_used_parent) {
+		level_used[i] = (u32)offsetof(struct index_block, index) +
+			le32_to_cpu(lb->index.index_length);
+		if (level_used[i] > (u32)icx->block_size ||
+		    le32_to_cpu(lb->index.index_length) <
+		    le32_to_cpu(lb->index.entries_offset)) {
+			kfree(blk);
 			err = -ENOENT;
 			goto out;
 		}
-		parent_split = (used_parent < snap_used_parent);
-		/* The median diff (single split) and the halves diff
-		 * (cascade) run below, once the new leaf block is
-		 * identified — the flipped entry points at it. */
+		level_blk[i] = blk;
+		level_split[i] = (level_used[i] < level_snap[i]);
+		if (level_split[i])
+			top_split = i;
 	}
-	/* The grandparent block (cascade only, intermediate
-	 * grandparent): the parent's median goes into it. The
-	 * snapshot holds its pre-split bytes when the snapshot
-	 * lookup was deep enough (pindex >= 3); at pindex 2 the
-	 * grandparent is the $INDEX_ROOT (no block snapshot) and
-	 * at pindex < 2 there is no grandparent at all. A
-	 * grandparent that shrank (a three-level cascade — the
-	 * grandparent split too) is not describable here and
-	 * aborts; its median check runs below, once the new
-	 * parent block is identified. */
-	if (parent_split) {
-		if (t->snap_split_pindex >= 3) {
-			const struct index_block *gb;
-
-			if (!t->snap_split_grandparent) {
+	/* The prefix property: every level at or below the top split
+	 * split; the level above it grew (or is the root); levels
+	 * above that are unchanged. */
+	for (i = 1; i <= top_split; i++) {
+		if (!level_split[i]) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	if (top_split + 1 < n_levels) {
+		if (level_used[top_split + 1] <= level_snap[top_split + 1]) {
+			err = -ENOENT;
+			goto out;
+		}
+		for (i = top_split + 2; i < n_levels; i++) {
+			if (level_used[i] != level_snap[i]) {
 				err = -ENOENT;
 				goto out;
 			}
-			grandparent_vcn = t->snap_split_grandparent_vcn;
-			snap_used_grandparent =
-				(u32)offsetof(struct index_block, index) +
-				le32_to_cpu(((const struct index_block *)
-					     t->snap_split_grandparent)->index.index_length);
-			grandparent_blk = kmalloc(icx->block_size, GFP_NOFS);
-			if (!grandparent_blk) {
-				err = -ENOMEM;
-				goto out;
-			}
-			nread = ntfs_inode_attr_pread(
-				VFS_I(icx->ia_ni),
-				(s64)grandparent_vcn * (s64)icx->block_size,
-				(s64)icx->block_size, grandparent_blk);
-			if (nread != (s64)icx->block_size) {
-				err = -ENOENT;
-				goto out;
-			}
-			err = post_read_mst_fixup(
-				(struct ntfs_record *)grandparent_blk,
-				icx->block_size);
-			if (err) {
-				goto out;
-			}
-			gb = (const struct index_block *)grandparent_blk;
-			if (le32_to_cpu(gb->magic) != LFS_MAGIC_INDX) {
-				err = -ENOENT;
-				goto out;
-			}
-			used_grandparent =
-				(u32)offsetof(struct index_block, index) +
-				le32_to_cpu(gb->index.index_length);
-			if (used_grandparent > (u32)icx->block_size ||
-			    le32_to_cpu(gb->index.index_length) <
-			    le32_to_cpu(gb->index.entries_offset) ||
-			    used_grandparent <= snap_used_grandparent) {
-				err = -ENOENT;
-				goto out;
-			}
-		} else if (t->snap_split_pindex == 2) {
-			grandparent_is_root = true;
-		} else {
+		}
+	}
+	/* Each split level's median, from its snapshot bytes — the
+	 * diff slices below are cut around it. A split level with
+	 * fewer than two snapshot entries has no median and cannot
+	 * have split; this is defensive (a one-entry block is not
+	 * full). Levels that did not split need no median. */
+	for (i = 1; i <= top_split; i++) {
+		level_med[i] = index_block_median_entry(
+			t->snap_split_anc[i - 1], level_snap[i],
+			&level_med_len[i]);
+		if (!level_med[i]) {
 			err = -ENOENT;
 			goto out;
 		}
@@ -6824,9 +7044,15 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * sub-node vcn — but only when THIS split reparented the
 	 * root (root_reparented); an already-stub root has no new
 	 * evac block. The new leaf block is the one whose index
-	 * header is a leaf (LEAF_NODE); the new parent and evac
-	 * blocks are intermediate. The entry's block is the new
-	 * leaf when the entry moved. */
+	 * header is a leaf (LEAF_NODE); the other new blocks are
+	 * intermediate. The entry's block is the new leaf when the
+	 * entry moved. Each split ancestor level's new half is the
+	 * new block whose first entry has the key of the entry
+	 * after that level's median in the snapshot (ntfs_ib_copy_tail
+	 * copies only the entries after the median to the new half,
+	 * so the new half starts there; the key is unchanged by the
+	 * flip, which only moves a sub-node vcn). Keys are unique
+	 * within a level, so the match is exact. */
 	if (root_reparented) {
 		for (i = 0; i < (u16)n_new; i++) {
 			if (new_vcns[i] == evac_vcn)
@@ -6857,57 +7083,127 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			goto out;
 		}
 	}
-	if (parent_split) {
-		for (i = 0; i < (u16)n_new; i++) {
-			if (i != new_leaf_idx && i != evac_idx) {
-				if (new_parent_idx >= 0) {
+	level_new[0] = new_leaf_idx;
+	for (i = 1; i <= top_split; i++) {
+		const u8 *snap = t->snap_split_anc[i - 1];
+		const struct index_block *sb =
+			(const struct index_block *)snap;
+		const u8 *e, *end;
+		const struct index_entry *after_med = NULL;
+		int j;
+
+		/* The entry after this level's median in the snapshot:
+		 * the new half's first entry. Walk from the first
+		 * entry to the median, then one more. */
+		e = snap + offsetof(struct index_block, index) +
+			le32_to_cpu(sb->index.entries_offset);
+		end = snap + level_snap[i];
+		while (e + 16 <= end) {
+			const struct index_entry *ie =
+				(const struct index_entry *)e;
+			u16 elen = le16_to_cpu(ie->length);
+
+			if (elen < 16 || e + elen > end) {
+				err = -ENOENT;
+				goto out;
+			}
+			if (ie == level_med[i])
+				break;
+			e += elen;
+		}
+		if (e + 16 > end ||
+		    (const struct index_entry *)e != level_med[i]) {
+			err = -ENOENT;
+			goto out;
+		}
+		e += le16_to_cpu(level_med[i]->length);
+		if (e + 16 > end) {
+			err = -ENOENT;
+			goto out;
+		}
+		after_med = (const struct index_entry *)e;
+		if (after_med->flags & INDEX_ENTRY_END) {
+			err = -ENOENT;
+			goto out;
+		}
+		for (j = 0; j < (u16)n_new; j++) {
+			const struct index_block *nb =
+				(const struct index_block *)new_blks[j];
+			const u8 *fe;
+			const struct index_entry *first;
+			const struct index_entry *lower_med =
+				i == 1 ? leaf_med : level_med[i - 1];
+
+			if (j == evac_idx || j == new_leaf_idx)
+				continue;
+			if (level_new[0] >= 0 && j == level_new[0])
+				continue;
+			fe = (const u8 *)nb +
+				offsetof(struct index_block, index) +
+				le32_to_cpu(nb->index.entries_offset);
+			first = (const struct index_entry *)fe;
+			/* The new half starts with the entry after
+			 * the level median — unless the lower median
+			 * was inserted at its front (it sorts before
+			 * that entry). Either key identifies it;
+			 * keys are unique across the tree, so at
+			 * most one new block matches. */
+			if (index_entry_key_equal(first, after_med) ||
+			    index_entry_key_equal(first, lower_med)) {
+				if (level_new[i] >= 0) {
 					err = -ENOENT;
 					goto out;
 				}
-				new_parent_idx = i;
+				level_new[i] = j;
 			}
 		}
-		if (new_parent_idx < 0) {
+		if (level_new[i] < 0) {
 			err = -ENOENT;
 			goto out;
 		}
 	}
-	/* The block count must match the shapes: one new leaf,
-	 * plus a new parent when the parent split, plus an evac
-	 * block when THIS split reparented the root. The roles
-	 * must be distinct blocks. */
-	if (n_new != 1 + (parent_split ? 1 : 0) +
-	    (root_reparented ? 1 : 0) ||
-	    (evac_idx >= 0 && new_leaf_idx == evac_idx) ||
-	    (new_parent_idx >= 0 && new_parent_idx == evac_idx) ||
-	    (new_parent_idx >= 0 &&
-	     new_parent_idx == new_leaf_idx)) {
+	/* The block count must match the shapes: one new block per
+	 * split level (the leaf plus one per split ancestor), plus
+	 * an evac block when THIS split reparented the root. Every
+	 * new block must have a role (new leaf, a split level's new
+	 * half, or evac); the per-level identification above assigns
+	 * each split level exactly one, so an unassigned block means
+	 * the count is wrong. */
+	if (n_new != (top_split + 1) + (root_reparented ? 1 : 0)) {
 		err = -ENOENT;
 		goto out;
 	}
+	for (i = 0; i < (u16)n_new; i++) {
+		bool assigned = (i == new_leaf_idx) || (i == evac_idx);
+		int k;
+
+		for (k = 1; k <= top_split && !assigned; k++)
+			assigned = (level_new[k] == i);
+		if (!assigned) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
 	/* The root, precisely: how much it changed must match the
 	 * median that moved into it. A leaf median gains 8 bytes
-	 * (the sub-node vcn) when it moves up; a parent median is
-	 * already a NODE entry and keeps its length. */
+	 * (the sub-node vcn) when it moves up; an ancestor median is
+	 * already a NODE entry and keeps its length. The root grows
+	 * only when the top split level's parent is the root — that
+	 * is, when the cascade reached the top of the snapshot
+	 * chain (top_split == nanc) — or when the parent IS the
+	 * root (nanc == 0). Otherwise it is untouched. */
 	if (!root_is_stub) {
-		if (t->snap_split_parent_is_root) {
+		if (t->snap_split_nanc == 0) {
 			if (root_delta !=
 			    (s32)leaf_median_len + 8) {
 				err = -ENOENT;
 				goto out;
 			}
-		} else if (parent_split) {
-			if (t->snap_split_pindex == 2) {
-				if (root_delta !=
-				    (s32)parent_median_len) {
-					err = -ENOENT;
-					goto out;
-				}
-			} else {
-				if (root_delta != 0) {
-					err = -ENOENT;
-					goto out;
-				}
+		} else if (top_split == t->snap_split_nanc) {
+			if (root_delta !=
+			    (s32)level_med_len[top_split]) {
+				err = -ENOENT;
+				goto out;
 			}
 		} else {
 			if (root_delta != 0) {
@@ -6917,9 +7213,10 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		}
 	}
 	/* The evac block's content: the old root entries plus the
-	 * median that moved into it (the leaf median for a plain
-	 * reparent, the parent median for cascade+reparent) —
-	 * the median was in the root when it was evacuated, so it
+	 * median that moved into it — the median that was in the
+	 * root when it was evacuated, which is the top split
+	 * level's median (the leaf median for a plain reparent,
+	 * an ancestor median for cascade+reparent) — so it
 	 * travelled into the block and the live root is a bare
 	 * stub. The entries_offset also changes: the root's is
 	 * 16, the block's is 40 (USA), so the block's
@@ -6942,7 +7239,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 				     new_blks[evac_idx])->index.entries_offset);
 		u32 expect = snap_root_index_len - snap_root_entries_off +
 			evac_entries_off +
-			(parent_split ? parent_median_len :
+			(top_split >= 1 ?
+			 (u32)level_med_len[top_split] :
 			 (u32)leaf_median_len + 8);
 
 		if (evac_index_len != expect) {
@@ -6950,188 +7248,128 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			goto out;
 		}
 	}
-	/* The parent, precisely. A plain split grew it by the leaf
-	 * median (one inserted entry plus one sub-node vcn flip).
-	 * A cascade split it: the old half keeps the snapshot's
-	 * entries up to the parent median, the new half keeps them
-	 * from the parent median on, and the leaf median (one
-	 * insert) plus the old-leaf pointer flip (one flip) sit
-	 * across the two halves — exactly one of each in total,
-	 * and the inserted entry is the leaf median. */
-	if (!t->snap_split_parent_is_root && !parent_split) {
-		int mlen = parent_block_median_len(parent_blk,
-						   used_parent,
-						   t->snap_split_parent,
-						   snap_used_parent,
-						   old_vcn,
-						   new_vcns[new_leaf_idx]);
+	/* Each split level, precisely. A level that split keeps
+	 * the snapshot's entries up to its median in the old half
+	 * and from its median on in the new half, and the level
+	 * below's median (one insert) plus the old-half pointer
+	 * flip (one flip) sit across the two halves — exactly
+	 * one of each in total, and the inserted entry is the
+	 * level below's median. For level 1 the insert is the
+	 * leaf median as a NODE entry (+8); for a higher level
+	 * the insert is the level below's median, already a NODE
+	 * entry, unchanged in length. A level whose flip is
+	 * missing is resolved just below: the flip may sit on
+	 * the level's own median, which moved up with the
+	 * sub-vcn of the level's old half. */
+	for (i = 1; i <= top_split; i++) {
+		err = r145_diff_split_level(
+			level_blk[i], level_used[i],
+			new_blks[level_new[i]], new_used[level_new[i]],
+			t->snap_split_anc[i - 1], level_snap[i],
+			level_med[i], level_med_len[i],
+			i == 1 ? leaf_med : level_med[i - 1],
+			i == 1 ? leaf_median_len + 8 :
+				level_med_len[i - 1],
+			level_vcn[i - 1],
+			new_vcns[level_new[i - 1]],
+			&level_flip_missing[i]);
+		if (err)
+			goto out;
+	}
+	/* A missing flip is valid when it sits on the level's own
+	 * median: the level's median moved up with the sub-vcn
+	 * of the level's old half, so the flip is on the median
+	 * itself in its new home — the next level up's live old
+	 * half, its new half, the root value, or the evac block.
+	 * Scan each home in turn; the first match decides.
+	 * Anything else is undescribable. */
+	for (i = 1; i <= top_split; i++) {
+		u64 home_vcn = (u64)-1;
+		bool found = false;
 
-		if (mlen != (int)leaf_median_len + 8) {
+		if (!level_flip_missing[i])
+			continue;
+		if (i + 1 < n_levels) {
+			const struct index_block *hb =
+				(const struct index_block *)level_blk[i + 1];
+			const u8 *entries = (const u8 *)hb +
+				offsetof(struct index_block, index) +
+				le32_to_cpu(hb->index.entries_offset);
+
+			found = r145_find_key_subvcn(entries,
+					level_blk[i + 1] +
+					level_used[i + 1],
+					level_med[i],
+					&home_vcn) == 0;
+		}
+		if (!found && i + 1 <= top_split) {
+			const struct index_block *hb =
+				(const struct index_block *)
+				new_blks[level_new[i + 1]];
+			const u8 *entries = (const u8 *)hb +
+				offsetof(struct index_block, index) +
+				le32_to_cpu(hb->index.entries_offset);
+
+			found = r145_find_key_subvcn(entries,
+					new_blks[level_new[i + 1]] +
+					new_used[level_new[i + 1]],
+					level_med[i],
+					&home_vcn) == 0;
+		}
+		if (!found && !root_is_stub) {
+			const struct index_root *hr =
+				(const struct index_root *)root_val;
+			const u8 *entries = root_val +
+				offsetof(struct index_root, index) +
+				le32_to_cpu(hr->index.entries_offset);
+			u32 rused =
+				(u32)offsetof(struct index_root, index) +
+				le32_to_cpu(hr->index.index_length);
+
+			found = r145_find_key_subvcn(entries,
+					root_val + rused,
+					level_med[i],
+					&home_vcn) == 0;
+		}
+		if (!found && root_reparented) {
+			const struct index_block *hb =
+				(const struct index_block *)
+				new_blks[evac_idx];
+			const u8 *entries = (const u8 *)hb +
+				offsetof(struct index_block, index) +
+				le32_to_cpu(hb->index.entries_offset);
+
+			found = r145_find_key_subvcn(entries,
+					new_blks[evac_idx] +
+					new_used[evac_idx],
+					level_med[i],
+					&home_vcn) == 0;
+		}
+		if (!found || home_vcn != level_vcn[i]) {
 			err = -ENOENT;
 			goto out;
 		}
 	}
-	if (parent_split) {
-		const struct index_block *spb =
-			(const struct index_block *)t->snap_split_parent;
-		const struct index_block *npb =
-			(const struct index_block *)new_blks[new_parent_idx];
-		const u8 *snap_entries, *snap_med, *snap_end;
-		const u8 *live_old_entries, *live_old_end;
-		const u8 *live_new_entries, *live_new_end;
-		u16 ins_old = 0, ins_new = 0;
-		long ins_off_old = -1, ins_off_new = -1;
-		bool flip_old = false, flip_new = false;
+	/* The grown top level, precisely: the level above the top
+	 * split grew by exactly the top split level's median (one
+	 * inserted entry plus one sub-node vcn flip). When the top
+	 * split level's parent is the root, the root checks above
+	 * already pin it. The leaf median gains 8 bytes moving
+	 * up; an ancestor median keeps its length. */
+	if (top_split + 1 < n_levels) {
+		int mlen = parent_block_median_len(
+				level_blk[top_split + 1],
+				level_used[top_split + 1],
+				t->snap_split_anc[top_split],
+				level_snap[top_split + 1],
+				level_vcn[top_split],
+				new_vcns[level_new[top_split]]);
+		u16 want = level_med_len[top_split] +
+			(top_split == 0 ? 8 : 0);
 
-		snap_entries = (const u8 *)spb +
-			offsetof(struct index_block, index) +
-			le32_to_cpu(spb->index.entries_offset);
-		snap_med = (const u8 *)parent_med;
-		snap_end = (const u8 *)spb + snap_used_parent;
-		live_old_entries = (const u8 *)parent_blk +
-			offsetof(struct index_block, index) +
-			le32_to_cpu(((const struct index_block *)
-				     parent_blk)->index.entries_offset);
-		live_old_end = (const u8 *)parent_blk + used_parent;
-		live_new_entries = (const u8 *)npb +
-			offsetof(struct index_block, index) +
-			le32_to_cpu(npb->index.entries_offset);
-		live_new_end = (const u8 *)new_blks[new_parent_idx] +
-			new_used[new_parent_idx];
-	/* The parent split removes the median from both halves
-	 * (ntfs_ib_copy_tail copies only the entries AFTER the
-	 * median to the new half, and the median itself goes up
-	 * to the grandparent), so the new-half snapshot slice
-	 * starts past the median. The old-half slice ends at
-	 * the median. The END entries stay in the slices — the
-	 * diff tolerates a trailing END entry on either side
-	 * (see index_entries_diff), since the old half's END
-	 * moved to the median's place and the slices' END
-	 * entries no longer line up by position. */
-		err = index_entries_diff(live_old_entries, live_old_end,
-					 snap_entries, snap_med,
-					 old_vcn,
-					 new_vcns[new_leaf_idx],
-					 &ins_old, &ins_off_old, &flip_old);
-		if (err) {
+		if (mlen != (int)want) {
+			err = -ENOENT;
 			goto out;
-		}
-		err = index_entries_diff(live_new_entries, live_new_end,
-					 snap_med + parent_median_len,
-					 snap_end,
-					 old_vcn,
-					 new_vcns[new_leaf_idx],
-					 &ins_new, &ins_off_new, &flip_new);
-		if (err) {
-			goto out;
-		}
-		if ((ins_old ? 1 : 0) + (ins_new ? 1 : 0) != 1 ||
-		    (flip_old ? 1 : 0) + (flip_new ? 1 : 0) != 1) {
-			/* A missing flip is valid when it sits on
-			 * the new half's END entry: the old leaf
-			 * was the parent's rightmost child, so the
-			 * entry that flipped is the END entry
-			 * (key_length 0), which the diff strips and
-			 * so never sees. The new half inherits that
-			 * END entry (copied with the tail), so its
-			 * vcn is the new leaf while the snapshot's
-			 * END entry still points at the old leaf.
-			 * That is exactly a flip. Anything else (a
-			 * missing insert, or a missing flip with
-			 * the END entries not showing it) is
-			 * undescribable. The END entry must be a
-			 * NODE entry (length >= 24) to carry a vcn;
-			 * a plain 16-byte END has none. */
-			int ins_total = (ins_old ? 1 : 0) +
-				(ins_new ? 1 : 0);
-			int flip_total = (flip_old ? 1 : 0) +
-				(flip_new ? 1 : 0);
-			u64 new_end_vcn = (u64)-1, snap_end_vcn = (u64)-1;
-			const u8 *q;
-
-			for (q = live_new_entries; q + 16 <= live_new_end;) {
-				const struct index_entry *e =
-					(const struct index_entry *)q;
-				u16 el = le16_to_cpu(e->length);
-
-				if (el < 16 || q + el > live_new_end)
-					break;
-				if ((e->flags & INDEX_ENTRY_END) &&
-				    (e->flags & INDEX_ENTRY_NODE) && el >= 24) {
-					new_end_vcn = le64_to_cpu(
-						*(__le64 *)(q + el - 8));
-					break;
-				}
-				q += el;
-			}
-			for (q = snap_entries; q + 16 <= snap_end;) {
-				const struct index_entry *e =
-					(const struct index_entry *)q;
-				u16 el = le16_to_cpu(e->length);
-
-				if (el < 16 || q + el > snap_end)
-					break;
-				if ((e->flags & INDEX_ENTRY_END) &&
-				    (e->flags & INDEX_ENTRY_NODE) && el >= 24) {
-					snap_end_vcn = le64_to_cpu(
-						*(__le64 *)(q + el - 8));
-					break;
-				}
-				q += el;
-			}
-			if (ins_total != 1 ||
-			    (flip_total != 1 &&
-			     !(flip_total == 0 &&
-			       new_end_vcn == new_vcns[new_leaf_idx] &&
-			       snap_end_vcn == old_vcn))) {
-				err = -ENOENT;
-				goto out;
-			}
-		}
-		/* The inserted entry is the leaf median (as a NODE
-		 * entry, 8 bytes longer than the leaf's data
-		 * entry, same key). */
-		{
-			const struct index_entry *ins;
-			u16 want_len = leaf_median_len + 8;
-
-			if (ins_old) {
-				if (ins_old != want_len) {
-					err = -ENOENT;
-					goto out;
-				}
-				ins = (const struct index_entry *)
-					(live_old_entries + ins_off_old);
-			} else {
-				if (ins_new != want_len) {
-					err = -ENOENT;
-					goto out;
-				}
-				ins = (const struct index_entry *)
-					(live_new_entries + ins_off_new);
-			}
-			if (!index_entry_key_equal(ins, leaf_med)) {
-				err = -ENOENT;
-				goto out;
-			}
-		}
-		/* The grandparent, precisely: when it is an
-		 * intermediate block it grew by the parent median
-		 * (one inserted entry plus one flip); when it is
-		 * the root, the root checks above (growth by the
-		 * parent median, or the stub) already pin it. */
-		if (!grandparent_is_root) {
-			int mlen = parent_block_median_len(
-				grandparent_blk, used_grandparent,
-				t->snap_split_grandparent,
-				snap_used_grandparent,
-				parent_vcn,
-				new_vcns[new_parent_idx]);
-
-			if (mlen != (int)parent_median_len) {
-				err = -ENOENT;
-				goto out;
-			}
 		}
 	}
 	/* The $IA $BITMAP went non-resident mid-transaction (round
@@ -7324,46 +7562,43 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			goto out;
 		}
 	}
-	/* 6. The parent block (intermediate parent only). A plain
-	 * split grew it by the median; stage it with a real undo
-	 * (the snapshot bytes). A cascade split it: stage the old
-	 * half with a real undo and the new half with a Noop undo.
-	 * Last for the parent, so the new block it points at
-	 * (record 5, and the pairs in record 2) already exists on
-	 * replay. */
-	if (!t->snap_split_parent_is_root) {
+	/* 6/9. The ancestor levels, bottom-up. Each split level
+	 * stages its old half with a real undo (the snapshot
+	 * bytes) and its new half with a Noop undo; then the grown
+	 * top level, when it is an intermediate block, stages
+	 * with a real undo. Last for each level, so the new block
+	 * it points at already exists on replay. When the top
+	 * split level's parent is the root there is no
+	 * intermediate level to stage — the root staging (step 0)
+	 * already covers it. */
+	for (i = 1; i <= top_split; i++) {
 		err = stage_index_block_bytes(t, attr_id, icx, ncl,
-					      parent_vcn,
-					      parent_blk, (u16)used_parent,
-					      t->snap_split_parent,
-					      (u16)snap_used_parent,
+					      level_vcn[i],
+					      level_blk[i],
+					      (u16)level_used[i],
+					      t->snap_split_anc[i - 1],
+					      (u16)level_snap[i],
 					      blk_lcns);
 		if (err) {
 			goto out;
 		}
-		if (parent_split) {
-			err = stage_index_block_bytes(
-				t, attr_id, icx, ncl,
-				new_vcns[new_parent_idx],
-				new_blks[new_parent_idx],
-				(u16)new_used[new_parent_idx],
-				NULL, 0, blk_lcns);
-			if (err) {
-				goto out;
-			}
+		err = stage_index_block_bytes(
+			t, attr_id, icx, ncl,
+			new_vcns[level_new[i]],
+			new_blks[level_new[i]],
+			(u16)new_used[level_new[i]],
+			NULL, 0, blk_lcns);
+		if (err) {
+			goto out;
 		}
 	}
-	/* 9. The grandparent block (cascade to an intermediate
-	 * grandparent only), with a real undo (the snapshot
-	 * bytes). Last, so the parent blocks it points at
-	 * (record 6) already exist on replay. */
-	if (parent_split && !grandparent_is_root) {
+	if (top_split + 1 < n_levels) {
 		err = stage_index_block_bytes(t, attr_id, icx, ncl,
-					      grandparent_vcn,
-					      grandparent_blk,
-					      (u16)used_grandparent,
-					      t->snap_split_grandparent,
-					      (u16)snap_used_grandparent,
+					      level_vcn[top_split + 1],
+					      level_blk[top_split + 1],
+					      (u16)level_used[top_split + 1],
+					      t->snap_split_anc[top_split],
+					      (u16)level_snap[top_split + 1],
 					      blk_lcns);
 		if (err) {
 			goto out;
@@ -7376,11 +7611,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	for (i = 0; i < (u16)n_new; i++)
 		record_stamp_ib(t, dir_ni->mft_no, new_vcns[i],
 				icx->block_size);
-	if (!t->snap_split_parent_is_root)
-		record_stamp_ib(t, dir_ni->mft_no, parent_vcn,
+	for (i = 1; i <= top_split; i++)
+		record_stamp_ib(t, dir_ni->mft_no, level_vcn[i],
 				icx->block_size);
-	if (parent_split && !grandparent_is_root)
-		record_stamp_ib(t, dir_ni->mft_no, grandparent_vcn,
+	if (top_split + 1 < n_levels)
+		record_stamp_ib(t, dir_ni->mft_no,
+				level_vcn[top_split + 1],
 				icx->block_size);
 	err = 0;
 out:
@@ -7393,10 +7629,13 @@ out:
 	if (first_ctx)
 		ntfs_attr_put_search_ctx(first_ctx);
 	kfree(old_blk);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < R145_MAX_NEW; i++)
 		kfree(new_blks[i]);
-	kfree(parent_blk);
-	kfree(grandparent_blk);
+	/* level_blk[0] is old_blk (freed above); free the live
+	 * ancestor blocks 1..n_levels-1. Levels never read stay
+	 * NULL. */
+	for (i = 1; i < n_levels; i++)
+		kfree(level_blk[i]);
 	kfree(bmp_chg.live_bytes);
 	kfree(bmp_chg.page_lcns);
 	kfree(bmp_chg.list_page_lcns);

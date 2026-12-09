@@ -7710,6 +7710,359 @@ out:
 	unlink(snap1);
 }
 
+/* Round 145 (create-side 3+-level cascade): creating into a leaf
+ * whose parent and grandparent are both full splits three levels,
+ * and the old fixed-shape stage_index_split (parent/grandparent
+ * only) aborted staging, so the create went unjournaled. The
+ * probe (probe_r145a.c, 6000 files, step 104729, every other name
+ * long) measured this create aborting: k=2643 (name d00747_ + 200
+ * x's) splits the leaf, its parent and its grandparent (pindex=4,
+ * n_new=3). The fixture prefix k=0..2642 reproduces the tree
+ * state; the targeted create is the cascade. Pre-fix the staging
+ * aborts, so the tail holds no commit for the create and the file
+ * is gone after replay. Post-fix the trailing transaction holds
+ * the whole cascade (old leaf + 3 new blocks + both split levels'
+ * halves + the grown great-grandparent: 9 UpdateNonresidentValue
+ * records) and the file survives replay. */
+static void test_g145_create_cascade_three_level_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g145_create_cascade_three_level_journaled\n");
+	scratch_path(orig, sizeof(orig), "g145orig");
+	scratch_path(snap, sizeof(snap), "g145snap");
+	scratch_path(snap1, sizeof(snap1), "g145snap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g145_create_cascade_three_level_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..2642 of the 6000-file
+	 * shuffled build (step 104729 mod 6000, every other name
+	 * long with 200 x's). The index tree after this prefix is
+	 * exactly the probe's state before its k=2643 create. */
+	for (k = 0; k < 2643; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The cascade trigger: the probe's k=2643 name. */
+	{
+		int m;
+
+		snprintf(target, sizeof(target), "d00747_");
+		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+			strcat(target, "x");
+	}
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * cascade — the whole-block UpdateNonresidentValue records
+	 * for the old leaf, the three new blocks, both split
+	 * levels' halves and the grown great-grandparent (9 in
+	 * total; >= 8 pinned to leave one record of slack). The
+	 * new entry is subsumed in its new block's Noop-undo
+	 * record, so no separate Add/DeleteIndexEntryAllocation
+	 * is staged. Pre-fix the staging aborts, so the tail's
+	 * last commit belongs to the previous create (a plain
+	 * split at most: 3 UpdateNonresidentValue records). */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+		}
+	}
+	CHECK_EQ(del, 0);
+	CHECK_EQ(add, 0);
+	CHECK(upd >= 8);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. Create a
+	 * file first (as the split tests do): without a post-create
+	 * file the crash snapshot carries a pre-existing $Bitmap lag
+	 * that ntfsck reports. The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "g145after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g145after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 145 (flip-on-median): a two-level cascade where the leaf
+ * median sorts immediately before the parent median aborts the
+ * old parent-precise diff — the insert is the last entry of the
+ * old-half slice, so the entry after it in the snapshot parent is
+ * the parent median itself, which the diff slices exclude, and the
+ * flip lands transiently on the parent median. The probe measured
+ * this create aborting: k=133 (name d02957_ + 200 x's) in the same
+ * 6000-file fixture. The fix resolves the missing flip by finding
+ * the median's key with the old-half sub-vcn in its new home. The
+ * trailing transaction holds the old leaf, the two new blocks,
+ * the split parent's halves and the grown grandparent (6
+ * UpdateNonresidentValue records; >= 5 pinned). */
+static void test_g145_create_cascade_flip_median_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g145_create_cascade_flip_median_journaled\n");
+	scratch_path(orig, sizeof(orig), "g145borig");
+	scratch_path(snap, sizeof(snap), "g145bsnap");
+	scratch_path(snap1, sizeof(snap1), "g145bsnap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g145_create_cascade_flip_median_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..132 of the 6000-file
+	 * shuffled build (step 104729 mod 6000, every other name
+	 * long with 200 x's). */
+	for (k = 0; k < 133; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The flip-on-median trigger: the probe's k=133 name. */
+	{
+		int m;
+
+		snprintf(target, sizeof(target), "d02957_");
+		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+			strcat(target, "x");
+	}
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * cascade (old leaf + 2 new blocks + split parent halves
+	 * + grown grandparent: 6 UpdateNonresidentValue records;
+	 * >= 5 pinned). No separate Add/DeleteIndexEntryAllocation:
+	 * the new entry is subsumed in its new block's record. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+		}
+	}
+	CHECK_EQ(del, 0);
+	CHECK_EQ(add, 0);
+	CHECK(upd >= 5);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. */
+	err = ntfs_create(root, "g145bafter", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g145bafter"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 141 (Shape-B, round-140 follow-up (a)): after a split, the
  * re-lookup for the promoted successor can land in the $INDEX_ROOT,
  * and that aborted staging with -ENOENT — the transaction went
@@ -25280,6 +25633,8 @@ int main(void)
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
 	test_g140_separator_unlink_second_split_journaled();
+	test_g145_create_cascade_three_level_journaled();
+	test_g145_create_cascade_flip_median_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
