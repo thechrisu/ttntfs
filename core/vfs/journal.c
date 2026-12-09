@@ -1195,6 +1195,36 @@ static void stamp_reparse_mft_lsn(struct ntfs_volume *vol,
 	iput(rp_vi);
 }
 
+/* Round 141 (Shape-B): stamp MR_LSN into the $INDEX_ROOT's extent
+ * record. A transaction that staged root Delete/Add records against
+ * an extent root must stamp it, or a post-commit flush + crash
+ * replays the offset-based root records onto a record that already
+ * carries the promotion — the delete is offset-based, so it would
+ * excise whatever entry now sits at that offset. The base record's
+ * stamp does not cover an extent. Maps the extent via its full mref
+ * (as the attribute code does) and locks its record with the parent
+ * subclass, mirroring stamp_reparse_mft_lsn. Returns 0 or the map
+ * error (a volume error, reported by the caller like the base
+ * stamp). */
+static int stamp_root_extent_mft_lsn(struct ntfs_inode *dir_ni, u64 mref,
+				     u64 last_lsn)
+{
+	struct ntfs_inode *ext_ni = NULL;
+	struct mft_record *m;
+
+	if (!mref)
+		return 0;
+	m = map_extent_mft_record(dir_ni, mref, &ext_ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	mutex_lock_nested(&ext_ni->mrec_lock, NTFS_EXTEND_MUTEX_PARENT);
+	m->lsn = cpu_to_le64(last_lsn);
+	mark_mft_record_dirty(ext_ni);
+	mutex_unlock(&ext_ni->mrec_lock);
+	unmap_extent_mft_record(ext_ni);
+	return 0;
+}
+
 /* Stamp MR_LSN into record 0 ($MFT's own record). A transaction that
  * staged $MFT $DATA/$BITMAP sizes or pairs records must stamp it, or
  * a post-commit flush + crash replays the pre-shift records onto a
@@ -8281,6 +8311,17 @@ struct ntfs_journal_unlink {
 	 * Initialized at begin. */
 	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[8];
 	int n_stamp_ib;
+	/* Round 141 (Shape-B): the full mft reference (number +
+	 * sequence) of the $INDEX_ROOT's extent record, when the
+	 * unlink staged root Delete/Add records against an extent
+	 * root: the commit stamps that record's MR_LSN too, so a
+	 * post-commit flush + crash skips the offset-based root
+	 * records instead of re-applying them onto the
+	 * already-promoted root. 0 when no root records were staged
+	 * against an extent (the base record's stamp covers a base
+	 * root). Initialized at begin: kmalloc does not zero
+	 * (round 25). */
+	u64 root_stamp_mref;
 };
 
 /* Record one $INDEX_ALLOCATION block for the commit-time IB_LSN
@@ -8320,6 +8361,7 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->vol = vol;
 	u->t = NULL;
 	u->reparse_mft_no = 0;
+	u->root_stamp_mref = 0;
 	u->n_stamp_ib = 0;
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
@@ -8400,6 +8442,14 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 		 * it would excise whatever bytes now sit at that
 		 * offset. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
+		/* Round 141 (Shape-B): the root's extent record, when
+		 * the unlink staged root Delete/Add records against
+		 * an extent root (the base record's stamp above does
+		 * not cover it). */
+		if (!err && u->root_stamp_mref)
+			err = stamp_root_extent_mft_lsn(dir_ni,
+							u->root_stamp_mref,
+							last_lsn);
 		/* An $INDEX_ALLOCATION block the unlink staged a
 		 * DeleteIndexEntryAllocation against (round 109): stamp
 		 * its IB_LSN too, or a post-commit flush + crash
@@ -9298,6 +9348,199 @@ out:
 	return err;
 }
 
+/* Round 141 (Shape-B): the promoted entry replaces the separator in
+ * the root value, so the record holding the root must have room for
+ * the growth (promoted length minus separator length) after the
+ * split. Resolve the root — it may live in an extent record — and
+ * compare against that record's free space. Returns 0 when it fits
+ * (or the promoted entry is no longer than the separator),
+ * -ENOENT when it does not fit or the root cannot be resolved. A
+ * no-fit aborts the staging (unjournaled): the live removal
+ * reparents the root instead, which this staging cannot describe. */
+static int r141_check_root_room(struct ntfs_inode *dir_ni,
+				const struct mft_record *dir_mrec,
+				const struct index_entry *promoted,
+				const struct index_entry *sep)
+{
+	const struct attr_record *a_root;
+	struct ntfs_attr_search_ctx *root_ctx = NULL;
+	const struct mft_record *root_mrec;
+	u16 root_off = 0;
+	u64 root_mft_no = 0;
+	u32 delta, free;
+	int err;
+
+	if (le16_to_cpu(promoted->length) <= le16_to_cpu(sep->length))
+		return 0;
+	delta = le16_to_cpu(promoted->length) -
+		le16_to_cpu(sep->length);
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &root_off,
+				 &root_mft_no, &root_ctx);
+	if (err)
+		return err;
+	root_mrec = root_ctx ? root_ctx->mrec : dir_mrec;
+	free = le32_to_cpu(root_mrec->bytes_allocated) -
+	       le32_to_cpu(root_mrec->bytes_in_use);
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	return delta <= free ? 0 : -ENOENT;
+}
+
+/* Round 141 (Shape-B): stage the promotion of a separator that the
+ * split moved into the $INDEX_ROOT. The split's records (staged by
+ * r135_stage_split just before this runs) already carry the root
+ * whole-value update with the median; these records apply against
+ * that post-split root: delete the separator from the root, delete
+ * the successor from its leaf, add the promoted entry at the
+ * separator's offset. When the successor was its leaf's only entry
+ * (@leaf_freed), also delete the next entry from the root (it
+ * pointed at the freed leaf) and clear the leaf's $IA $BITMAP bit.
+ * The root may live in an extent record: resolve it (not the
+ * base-only find) and record its full mref for the commit-time LSN
+ * stamp, so a post-commit flush + crash does not replay the
+ * offset-based root records onto the already-promoted root. The
+ * leaf delete uses the $INDEX_ALLOCATION writer attr @attr_id (the
+ * split path opened it). Returns 0 or the staging error (abort
+ * unjournaled). */
+static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
+				     struct ntfs_inode *dir_ni,
+				     const struct mft_record *dir_mrec,
+				     struct ntfs_index_context *icx,
+				     const struct file_name_attr *fn,
+				     u32 fn_len, u32 attr_id,
+				     s64 leaf_vcn, u16 leaf_off,
+				     struct index_entry *leaf_entry,
+				     struct index_entry *promoted,
+				     bool leaf_freed, u32 block_size)
+{
+	const struct attr_record *a_root;
+	struct ntfs_attr_search_ctx *root_ctx = NULL;
+	const struct mft_record *root_mrec;
+	const struct index_entry *e = NULL;
+	u16 attr_off = 0, entry_off = 0;
+	u32 len = 0;
+	u64 root_mft_no = 0, root_vcn = 0, root_page_lcn = 0;
+	u64 leaf_target_vcn = 0, leaf_page_lcn = 0;
+	u16 root_cluster_off = 0, leaf_cluster_off = 0;
+	u8 *copy = NULL, *next_copy = NULL;
+	u32 next_len = 0;
+	u16 next_off = 0;
+	int err;
+
+	/* The root (extent-aware) and the separator's coords in it. */
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &attr_off,
+				 &root_mft_no, &root_ctx);
+	if (err)
+		return err;
+	root_mrec = root_ctx ? root_ctx->mrec : dir_mrec;
+	err = find_index_entry_by_key(root_mrec, fn, fn_len, &attr_off,
+				      &entry_off, &len, &e);
+	if (err)
+		goto out_ctx;
+	copy = kmalloc(len, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out_ctx;
+	}
+	memcpy(copy, e, len);
+	/* The next entry (leaf_freed only): it follows the separator
+	 * in the root value, so its offset within the attribute is
+	 * entry_off + the separator's length. Bounds-checked against
+	 * the value; a missing or END next entry means the separator
+	 * was the root's last entry (no next entry to remove). */
+	if (leaf_freed) {
+		const u8 *val = (const u8 *)a_root +
+			le16_to_cpu(a_root->data.resident.value_offset);
+		u32 vlen = le32_to_cpu(a_root->data.resident.value_length);
+		u32 val_off = le16_to_cpu(a_root->data.resident.value_offset);
+		u32 e_off_in_val = (u32)entry_off - val_off;
+		u32 nx_off_in_val = e_off_in_val + len;
+		const struct index_entry *nx;
+		u16 nx_len;
+
+		if (nx_off_in_val + 16 <= vlen) {
+			nx = (const struct index_entry *)(val + nx_off_in_val);
+			nx_len = le16_to_cpu(nx->length);
+			if (nx_len >= 16 &&
+			    nx_off_in_val + nx_len <= vlen &&
+			    !(nx->flags & INDEX_ENTRY_END)) {
+				next_off = (u16)(entry_off + len);
+				next_len = nx_len;
+				next_copy = kmalloc(next_len, GFP_NOFS);
+				if (!next_copy) {
+					err = -ENOMEM;
+					goto out_ctx;
+				}
+				memcpy(next_copy, nx, next_len);
+			}
+		}
+	}
+	/* The leaf block's disk location (same runs as the IA path). */
+	err = attr_coords(u->vol, icx->ia_ni,
+			  (u64)leaf_vcn * (u64)block_size,
+			  &leaf_target_vcn, &leaf_cluster_off,
+			  &leaf_page_lcn);
+	if (err)
+		goto out_ctx;
+	/* The root record's disk location. */
+	err = mft_coords(u->vol, root_mft_no, &root_vcn, &root_cluster_off,
+			 &root_page_lcn);
+	if (err)
+		goto out_ctx;
+	/* The root lives in an extent record: stamp its LSN at commit
+	 * (the base record's stamp does not cover it). */
+	if (root_ctx && root_ctx->al_entry)
+		u->root_stamp_mref =
+			le64_to_cpu(root_ctx->al_entry->mft_reference);
+	/* Delete the next entry first (higher offset), then the
+	 * separator — the offsets below stay valid. */
+	if (leaf_freed && next_copy) {
+		err = ntfs_log_txn_delete_index_root(
+			u->t, u->vol->log_mft_data_attr,
+			root_vcn, root_cluster_off, root_page_lcn,
+			attr_off, next_off, next_copy, next_len);
+		if (err)
+			goto out_ctx;
+	}
+	err = ntfs_log_txn_delete_index_root(
+		u->t, u->vol->log_mft_data_attr,
+		root_vcn, root_cluster_off, root_page_lcn,
+		attr_off, entry_off, copy, len);
+	if (err)
+		goto out_ctx;
+	err = ntfs_log_txn_delete_index_allocation(
+		u->t, attr_id, leaf_target_vcn, leaf_cluster_off,
+		leaf_page_lcn, 0, leaf_off, leaf_entry,
+		le16_to_cpu(leaf_entry->length));
+	if (err)
+		goto out_ctx;
+	err = ntfs_log_txn_add_index_root(
+		u->t, u->vol->log_mft_data_attr,
+		root_vcn, root_cluster_off, root_page_lcn,
+		attr_off, entry_off, promoted,
+		le16_to_cpu(promoted->length));
+	if (err)
+		goto out_ctx;
+	/* The leaf's IB stamp (same as the IA path); the root is in
+	 * the dir's record (base) or its extent (stamped at commit
+	 * via root_stamp_mref), so no parent-block stamp is needed
+	 * here. */
+	record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn, block_size);
+	if (leaf_freed) {
+		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
+						 (u64)leaf_vcn);
+		if (err)
+			goto out_ctx;
+	}
+	err = 0;
+out_ctx:
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	kfree(copy);
+	kfree(next_copy);
+	return err;
+}
+
 static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 					 struct ntfs_inode *dir_ni,
 					 const struct mft_record *dir_mrec,
@@ -9325,6 +9568,11 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	 * attr early (the split staging needs its id); the open below
 	 * is then skipped. */
 	bool split_opened_attr = false;
+	/* Round 141 (Shape-B): the split moved the separator up into
+	 * the $INDEX_ROOT — the re-lookup lands there, and the
+	 * promotion is staged against the root instead of an
+	 * $INDEX_ALLOCATION block. */
+	bool in_root = false;
 	int err;
 
 	/* Collation pre-check (same as stage_index_entry_allocation):
@@ -9500,11 +9748,55 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 					return -ENOMEM;
 				}
 				err = ntfs_index_lookup(fn, fn_len, icx);
-				if (err || icx->is_in_root || !icx->ib ||
-				    !icx->ia_ni) {
+				if (err || !icx->entry) {
 					r135_free_snap(&snap);
 					ntfs_index_ctx_put(icx);
 					return err ? err : -ENOENT;
+				}
+				if (icx->is_in_root) {
+					/* Round 141 (Shape-B): the split
+					 * moved the separator up into the
+					 * $INDEX_ROOT. Derive the promotion
+					 * for the root entry
+					 * (separator_successor accepts root
+					 * entries since this round) and gate
+					 * on the root record's free space —
+					 * the promoted entry must fit there,
+					 * since the live removal grows the
+					 * root value in its record rather
+					 * than splitting it. Without room the
+					 * live removal reparents the root
+					 * instead, which this staging cannot
+					 * describe: abort unjournaled, as
+					 * before. */
+					err = ntfs_index_separator_successor(
+						icx, &leaf_vcn, &leaf_off,
+						&leaf_entry, &promoted,
+						&leaf_freed);
+					if (err) {
+						r135_free_snap(&snap);
+						ntfs_index_ctx_put(icx);
+						kfree(copy);
+						return err;
+					}
+					err = r141_check_root_room(
+						dir_ni, dir_mrec, promoted,
+						icx->entry);
+					if (err) {
+						r135_free_snap(&snap);
+						ntfs_index_ctx_put(icx);
+						kfree(copy);
+						kfree(leaf_entry);
+						kfree(promoted);
+						return err;
+					}
+					in_root = true;
+					break;
+				}
+				if (!icx->ib || !icx->ia_ni) {
+					r135_free_snap(&snap);
+					ntfs_index_ctx_put(icx);
+					return -ENOENT;
 				}
 				block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
 				len = le16_to_cpu(icx->entry->length);
@@ -9537,6 +9829,24 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			if (err) {
 				ntfs_index_ctx_put(icx);
 				kfree(copy);
+				return err;
+			}
+			if (in_root) {
+				/* Round 141 (Shape-B): the separator now
+				 * sits in the root — stage its promotion
+				 * against the root instead of the
+				 * $INDEX_ALLOCATION block the code below
+				 * addresses. */
+				err = r141_stage_root_promotion(
+					u, dir_ni, dir_mrec, icx,
+					fn, fn_len, attr_id,
+					leaf_vcn, leaf_off, leaf_entry,
+					promoted, leaf_freed, block_size);
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				kfree(next_entry_copy);
+				kfree(leaf_entry);
+				kfree(promoted);
 				return err;
 			}
 		}

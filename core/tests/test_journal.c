@@ -6038,6 +6038,12 @@ struct g66_idx_block {
 static struct g66_idx_block g66_blocks[G66_MAX_BLOCKS];
 static int g66_n_blocks;
 
+/* Round 141 (Shape-B): free space (bytes_allocated - bytes_in_use)
+ * of the MFT record holding the directory's $INDEX_ROOT, as seen by
+ * the last g66_collect_ia. -1 when the root was not found. The
+ * root promotion needs the promoted entry to fit there. */
+static int g141_root_rec_free = -1;
+
 static int g66_parse_indx_block(const uint8_t *b, uint64_t vcn)
 {
 	struct g66_idx_block *blk;
@@ -6138,6 +6144,7 @@ static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
 	int fd;
 
 	g66_n_blocks = 0;
+	g141_root_rec_free = -1;
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -EIO;
@@ -6184,6 +6191,24 @@ static int g66_collect_ia(const char *path, uint64_t dir_mft_no)
 		if (m != dir_mft_no && base != dir_mft_no) {
 			free(rec);
 			continue;
+		}
+		/* Round 141: capture the free space of the record
+		 * holding the $INDEX_ROOT ($I30, attr 0x90). The
+		 * root lives in exactly one record (base or an
+		 * extent); the check runs before the $IA filter
+		 * because the root and the $IA need not share a
+		 * record. */
+		{
+			int off90 = g66_find_attr_named(rec, rec_size,
+							0x90, "$I30");
+
+			if (off90 >= 0) {
+				uint32_t used = g66_get32(rec + 24);
+				uint32_t alloc = g66_get32(rec + 28);
+
+				g141_root_rec_free = (alloc > used) ?
+					(int)(alloc - used) : 0;
+			}
 		}
 		off = g66_find_attr_named(rec, rec_size, 0xA0, "$I30");
 		if (off < 0) {
@@ -6535,6 +6560,91 @@ static int g140_find_second_split_candidate(char *sep_out, size_t sep_n,
 			a_ins = par->index_length + e->len + 8;
 			if (a_new <= par->allocated_size ||
 			    a_ins > par->allocated_size)
+				continue;
+			snprintf(sep_out, sep_n, "%s", e->name);
+			snprintf(succ_out, succ_n, "%s", succ->name);
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+/* Round 141 (Shape-B): find a separator in a ROOT-CHILD block whose
+ * unlink splits the block and whose promoted successor lands in the
+ * $INDEX_ROOT. Mirror of g140_find_second_split_candidate, except
+ * the parent must be the root (no IA parent) and the root's record
+ * must have room for the promoted entry — the driver gates the
+ * root promotion on that space, and the live removal reparents the
+ * root instead when it does not fit. The leaf must hold at least
+ * two entries, so the successor is not its only entry (the round
+ * 139 BOTH shape, a different path). */
+static int g141_find_shape_b_candidate(char *sep_out, size_t sep_n,
+				       char *succ_out, size_t succ_n)
+{
+	int i, j;
+
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (blk->is_leaf)
+			continue;
+		for (j = 0; j + 1 < blk->n_entries; j++) {
+			struct g66_idx_entry *e = &blk->entries[j];
+			struct g66_idx_entry *next = &blk->entries[j + 1];
+			struct g66_idx_entry *succ;
+			struct g66_idx_block *leaf, *par, *b;
+			uint32_t promoted, delta;
+			int n_real, k, m;
+
+			if (!(e->flags & 0x01) || (e->flags & 0x02))
+				continue;
+			if (!(next->flags & 0x01))
+				continue;
+			if (g66_successor(blk, j, &succ, &leaf) != 0)
+				continue;
+			if (leaf->n_entries < 2)
+				continue;
+			promoted = (uint32_t)succ->len + 8;
+			if (promoted <= e->len)
+				continue;
+			delta = promoted - e->len;
+			if (blk->index_length + delta <=
+			    blk->allocated_size)
+				continue;
+			/* Median of P: the driver returns the entry
+			 * at index n_real/2. */
+			n_real = blk->n_entries - 1;
+			if (j != n_real / 2)
+				continue;
+			/* Parent: the IA block with an entry pointing
+			 * at P. None means P is a child of the root —
+			 * the Shape-B case. Any IA parent is a
+			 * round-140 case, not this finder. */
+			par = NULL;
+			for (k = 0; k < g66_n_blocks; k++) {
+				b = &g66_blocks[k];
+
+				for (m = 0; m < b->n_entries; m++) {
+					struct g66_idx_entry *pe = &b->entries[m];
+
+					if ((pe->flags & 0x01) &&
+					    !(pe->flags & 0x02) &&
+					    pe->subvcn == blk->vcn) {
+						par = b;
+						break;
+					}
+				}
+				if (par)
+					break;
+			}
+			if (par)
+				continue;
+			/* The root's record must fit the promoted
+			 * entry (the driver's r141_check_root_room
+			 * gate: promoted <= free, where free is the
+			 * post-split record space). */
+			if (g141_root_rec_free < 0 ||
+			    g141_root_rec_free < (int)promoted)
 				continue;
 			snprintf(sep_out, sep_n, "%s", e->name);
 			snprintf(succ_out, succ_n, "%s", succ->name);
@@ -7302,6 +7412,187 @@ out:
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", sep), -ENOENT);
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", succ), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g140after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 141 (Shape-B, round-140 follow-up (a)): after a split, the
+ * re-lookup for the promoted successor can land in the $INDEX_ROOT,
+ * and that aborted staging with -ENOENT — the transaction went
+ * unjournaled. The fix stages the root promotion (DeleteIndexEntryRoot
+ * for the separator, DeleteIndexEntryAllocation for the leaf
+ * successor, AddIndexEntryRoot for the promoted entry) when the
+ * root's record has room, gated on the promoted entry fitting
+ * there. Fixture: 475 files in "big", creation order step 7919,
+ * every other name long (60 'x' padding, 216-byte entries,
+ * promoted 224, delta 120). The probe found the candidate
+ * (separator 'd00238', block vcn 3, len 4016, median, successor
+ * 'd00239_...' in leaf vcn 17 with 23 entries) with the root
+ * record 288 bytes free — enough for the 224-byte promoted entry.
+ * Pre-fix the staging aborts, so the tail holds no index records
+ * at all. */
+static void test_g141_separator_unlink_root_promotion_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char sep[256], succ[256];
+	int err, i, k, start, del_root = 0, add_root = 0, del_ia = 0,
+	    upd = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g141_separator_unlink_root_promotion_journaled\n");
+	scratch_path(orig, sizeof(orig), "g141orig");
+	scratch_path(snap, sizeof(snap), "g141snap");
+	scratch_path(snap1, sizeof(snap1), "g141snap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g141_separator_unlink_root_promotion_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 475; k++) {
+		int idx = (int)(((long)k * 7919) % 475);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 60 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		uint64_t dir_mft_no = ntfs_inode_number(d);
+
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g141_find_shape_b_candidate(sep, sizeof(sep),
+						  succ, sizeof(succ));
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	err = ntfs_unlink(d, sep);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * split (whole-block UpdateNonresidentValue records) plus
+	 * the root promotion — one DeleteIndexEntryRoot (separator),
+	 * one DeleteIndexEntryAllocation (leaf successor) and one
+	 * AddIndexEntryRoot (promoted separator). Pre-fix the
+	 * staging aborts, so the tail holds no index records. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryRoot)
+				del_root++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryRoot)
+				add_root++;
+			else if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del_ia++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+		}
+	}
+	CHECK_EQ(del_root, 1);
+	CHECK_EQ(add_root, 1);
+	CHECK_EQ(del_ia, 1);
+	CHECK(upd >= 1);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the separator is gone, the successor survived the promotion,
+	 * and ntfsck is clean. Create a file first (as the split
+	 * test does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports.
+	 * The file goes in the ROOT, not "big": creating it in the
+	 * huge directory can itself split a leaf. */
+	err = ntfs_create(root, "g141after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", succ), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g141after"), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
 	/* Second replay is a no-op. */
 	CHECK_EQ(copy_file(snap1, snap), 0);
@@ -24518,6 +24809,7 @@ int main(void)
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
 	test_g140_separator_unlink_second_split_journaled();
+	test_g141_separator_unlink_root_promotion_journaled();
 	test_g66_create_split_first_segment_journaled();
 	test_g138_spill_extent_root_journaled();
 	test_g77_evict_dirty_record_journaled();

@@ -2062,11 +2062,16 @@ out:
  * records that still carry the deleted separator.
  *
  * Returns -ENOENT when the entry is not a separator in an
- * $INDEX_ALLOCATION block, -EIO when the descent finds an empty
- * block (as the live removal does), -ENOMEM on allocation failure,
- * and -ENOSPC when the promoted entry would split the parent (the
- * live -EAGAIN path, whose retry would move the staged offsets) —
- * that still aborts staging and the unlink proceeds unjournaled.
+ * $INDEX_ALLOCATION block or the $INDEX_ROOT, -EIO when the
+ * descent finds an empty block (as the live removal does),
+ * -ENOMEM on allocation failure, and -ENOSPC when the promoted
+ * entry would split the parent (the live -EAGAIN path, whose
+ * retry would move the staged offsets) — that still aborts
+ * staging and the unlink proceeds unjournaled. For a separator
+ * in the $INDEX_ROOT there is no -ENOSPC: the live removal
+ * grows the root value in its record instead of splitting, so
+ * the caller must check the record's free space before staging
+ * the promotion (round 141).
  * When the successor is its leaf's only entry the live removal
  * frees the leaf via ntfs_index_rm_leaf; that IS stageable, so it
  * is reported via @leaf_freed (the caller also deletes the next
@@ -2087,8 +2092,17 @@ int ntfs_index_separator_successor(struct ntfs_index_context *icx,
 
 	if (leaf_freed)
 		*leaf_freed = false;
-	if (!icx || !icx->ib || !icx->entry ||
-	    !(icx->entry->flags & INDEX_ENTRY_NODE) || icx->is_in_root)
+	/* Round 141 (Shape-B): a separator may also sit in the
+	 * $INDEX_ROOT (a split moved it up there). Accept root
+	 * entries: icx->ib is NULL then (the lookup stops at the
+	 * root) and icx->ir holds the root. The descent below works
+	 * off the entry itself and the $IA open below is done on
+	 * demand, so only the size check (which reads the parent's
+	 * header) is root-specific. */
+	if (!icx || !icx->entry ||
+	    !(icx->entry->flags & INDEX_ENTRY_NODE))
+		return -ENOENT;
+	if (!icx->is_in_root && !icx->ib)
 		return -ENOENT;
 	if (!icx->ia_ni) {
 		icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
@@ -2137,7 +2151,8 @@ descend:
 	if (ret)
 		goto out2;
 	ntfs_ie_set_vcn(ie, ntfs_ie_get_vcn(icx->entry));
-	if (le16_to_cpu(ie->length) > le16_to_cpu(icx->entry->length)) {
+	if (!icx->is_in_root &&
+	    le16_to_cpu(ie->length) > le16_to_cpu(icx->entry->length)) {
 		u32 new_size = le32_to_cpu(icx->ib->index.index_length) +
 			(le16_to_cpu(ie->length) -
 			 le16_to_cpu(icx->entry->length));
@@ -2149,6 +2164,15 @@ descend:
 			goto out2;
 		}
 	}
+	/* Round 141: for a root entry the parent header's
+	 * allocated_size tracks its index_length, so a longer
+	 * promoted entry would always report -ENOSPC here — but
+	 * the live removal grows the root value in the record
+	 * (ntfs_ir_make_space), it does not split the root. The
+	 * binding constraint is the record's free space, which
+	 * the caller (the unlink staging) checks before staging
+	 * the promotion; this function deliberately does not
+	 * return -ENOSPC for root entries. */
 	*leaf_vcn = vcn;
 	*leaf_off = (u16)((u8 *)ie_succ - (u8 *)ib);
 	/* The leaf form is the promoted entry without its VCN slot. */
