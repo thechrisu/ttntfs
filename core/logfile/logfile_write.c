@@ -117,6 +117,7 @@ struct ntfs_log_writer {
 	bool failed;
 	bool checkpointed;
 	bool in_checkpoint;		/* checkpoint appends: reserve-exempt */
+	bool in_retire;		/* DeleteDirtyClusters appends: reserve-exempt (round 144) */
 	bool closed;			/* clean close done: no more records */
 	/* Phase 4 step 2: guards all writer state (cursor, tables,
 	 * restart area). Recursive: checkpoint/commit nest appends.
@@ -746,7 +747,7 @@ static int lw_append(ntfs_log_writer_t *w, uint32_t record_type, uint32_t transa
 
 		if (need - 1 > free_after)
 			return -ENOSPC;
-		if (!w->in_checkpoint &&
+		if (!w->in_checkpoint && !w->in_retire &&
 		    free_after - (need - 1) < lw_reserve_pages(w))
 			return -ENOSPC;
 	}
@@ -1234,6 +1235,43 @@ uint32_t ntfs_log_writer_free_pages(ntfs_log_writer_t *w)
 	return n;
 }
 
+/* Round 144: free pages a flush-on-pressure must see before it starts,
+ * or the flush deadlocks the log it is trying to free. A flush
+ * (sync + checkpoint) consumes log space twice: once for the
+ * DeleteDirtyClusters record per flushed dirty page (one record per
+ * dirty-page-table entry, ~100 bytes each — LR_HEADER 48 + NR_HEADER
+ * 32 + 16 bytes of ranges — costed here at 256 bytes, 2.5x), and
+ * once for the checkpoint dump of the tables (lw_reserve_pages,
+ * which itself grows with the dirty-page table). The old fixed
+ * 32-page trigger left no room for either once the table grew: on a
+ * 1024 MB image the table reached ~800 entries, the retirement
+ * burst plus the dump needed ~33 pages against 31 free, the
+ * retirements of the oldest entries were refused, first_lsn stayed
+ * pinned at the oldest $MFT:$DATA page, the checkpoint freed
+ * nothing, and every later create failed -ENOSPC with 96% of
+ * clusters free (probe_r144a: stall at k=6257, free_after=12 vs
+ * reserve=13). The headroom scales with the table, so the flush
+ * always has room to complete; the fixed 32-page floor still
+ * governs small tables. Takes the writer lock. */
+uint32_t ntfs_log_writer_flush_headroom_pages(ntfs_log_writer_t *w)
+{
+	uint32_t dpt_total, ddc_pages, headroom;
+
+	if (!w)
+		return 0;
+	pthread_mutex_lock(&w->lock);
+	if (w->failed || w->closed || !w->log) {
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	dpt_total = w->dptbl.buf ? lfs_table_total(&w->dptbl) : 0;
+	ddc_pages = (dpt_total * 256u + w->log->page_size - 1) /
+		w->log->page_size;
+	headroom = lw_reserve_pages(w) + ddc_pages + 2;
+	pthread_mutex_unlock(&w->lock);
+	return headroom;
+}
+
 /* Phase 4 step 1: how often a commit carries a checkpoint. The default
  * is 1 (every commit, the Phase 2 behaviour); the design (§4.3) starts
  * the periodic policy at 128 once the driver flips it. 0 clamps to 1:
@@ -1353,7 +1391,16 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 	free(payload);
 	if (err)
 		goto out;
+	/* Round 144: a retirement append is log maintenance, like a
+	 * checkpoint append — it is what lets the next checkpoint
+	 * advance first_lsn and free log space. Refusing it for the
+	 * checkpoint reserve is self-defeating: the reserve exists to
+	 * keep a checkpoint emittable, and a checkpoint that cannot
+	 * advance first_lsn frees nothing. The wrap check above still
+	 * bounds it: it can never overwrite the oldest live page. */
+	w->in_retire = true;
 	err = lw_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c, n, NULL);
+	w->in_retire = false;
 	free(c);
 	if (err)
 		goto out;

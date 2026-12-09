@@ -7407,6 +7407,129 @@ out:
 	unlink(snap1);
 }
 
+/* Round 144 (log-space burst deadlock): creating 12000 files in
+ * one directory on a 1024 MiB image stalled at ~k=6250 with -ENOSPC
+ * and 96% of clusters free. The $MFT:$BITMAP suspect was refuted
+ * (record 0 has 616 bytes free, the bitmap is non-resident); the
+ * stall is a $LogFile-space deadlock. Each create dirties ~5 pages
+ * and the dirty-page table grows to ~800 entries per log epoch, but
+ * the flush-on-pressure trigger was a fixed 32 free pages, while
+ * the flush itself consumes log space — one DeleteDirtyClusters
+ * record per flushed page plus the checkpoint dump of the table,
+ * ~33 pages against 31 free — so the retirements of the oldest
+ * entries were refused, first_lsn stayed pinned at the oldest
+ * $MFT:$DATA page, the checkpoint freed nothing, and free pages
+ * (12) stayed below the checkpoint reserve (13) forever. Each
+ * refused retirement also recorded -EIO into s_wb_err (F25), so the
+ * sync reported -EIO with no disk error at all. The fix flushes
+ * when free pages fall below the larger of the fixed floor and the
+ * writer's flush headroom (checkpoint reserve + retirement records
+ * for every live dirty-page entry + margin), and exempts retirement
+ * appends from the reserve. Fixture mirrors the round-143 probe
+ * exactly: 12000 files in "big", names d%05d except every 5th long
+ * (200 x's), shuffled order (step 7919), 8192 bytes each, 1024 MiB
+ * image, NO sync during the build. Phase A: every create succeeds
+ * (pre-fix: -ENOSPC at k~6250). Phase B: crash snapshot (no sync),
+ * replay, the first and last created names survive and ntfsck is
+ * clean. Phase C: sync the live volume, 0, and ntfsck clean. */
+static void test_g144_log_space_burst_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char first_name[256], last_name[256];
+	int err, k;
+	uint8_t wbuf[8192];
+
+	printf("test_g144_log_space_burst_journaled\n");
+	scratch_path(orig, sizeof(orig), "g144orig");
+	scratch_path(snap, sizeof(snap), "g144snap");
+	scratch_path(snap1, sizeof(snap1), "g144snap1");
+	if (make_image_mb(orig, 1024) != 0) {
+		fprintf(stderr, "SKIP test_g144_log_space_burst_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* Phase A: the whole burst, no sync. Pre-fix this stalls at
+	 * k~6250 with -ENOSPC (free log pages below the checkpoint
+	 * reserve, first_lsn pinned at the oldest $MFT:$DATA page). */
+	for (k = 0; k < 12000; k++) {
+		int idx = (int)(((long)k * 7919) % 12000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		if (k == 0)
+			snprintf(first_name, sizeof(first_name), "%s", name);
+		if (k == 11999)
+			snprintf(last_name, sizeof(last_name), "%s", name);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Phase B: crash snapshot (no sync after the burst). */
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+	/* Phase C: sync the live volume (pre-fix: -EIO from the F25
+	 * recording of refused retirement appends). */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(orig), 0);
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", first_name), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", last_name), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", first_name), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", last_name), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 140 (second split / 3+-level cascade): unlinking a
  * separator whose promoted successor is longer than the separator
  * AND whose parent is still too full after the first median split
@@ -25160,6 +25283,7 @@ int main(void)
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
+	test_g144_log_space_burst_journaled();
 	test_g138_spill_extent_root_journaled();
 	test_g77_evict_dirty_record_journaled();
 	test_unlink_f27_no_resurrect();

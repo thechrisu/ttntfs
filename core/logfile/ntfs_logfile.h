@@ -368,6 +368,13 @@ int ntfs_log_writer_checkpoint(ntfs_log_writer_t *w, uint64_t *lsn_out);
  * via the flush notification + a checkpoint) before starting a
  * transaction that must append. Takes the writer lock. */
 uint32_t ntfs_log_writer_free_pages(ntfs_log_writer_t *w);
+/* Round 144: free pages a flush-on-pressure must see before it
+ * starts — the checkpoint reserve plus the DeleteDirtyClusters
+ * records for every live dirty-page-table entry plus margin. The
+ * VFS flushes when free pages fall below the larger of this and the
+ * fixed threshold, so a burst's retirement burst always fits.
+ * Takes the writer lock. */
+uint32_t ntfs_log_writer_flush_headroom_pages(ntfs_log_writer_t *w);
 /* Phase 4 step 3: the default checkpoint policy — 128 commits between
  * checkpoints (docs/JOURNAL-DESIGN.md §4.3). The first commit always
  * checkpoints regardless, so a log never has no checkpoint to walk

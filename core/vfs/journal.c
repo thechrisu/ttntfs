@@ -511,17 +511,36 @@ int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol, uint32_t n)
  * room for the checkpoint itself and a few transactions; the flush
  * only runs when the log is nearly full, so it costs nothing on
  * ordinary operations.
+ *
+ * Round 144: the fixed 32-page threshold does NOT leave room for
+ * the flush itself once the dirty-page table grows. The sync's
+ * flush notifications append one DeleteDirtyClusters record per
+ * flushed dirty page, and the checkpoint dumps a table whose size
+ * grows with that table — on a 1024 MB image the table reached
+ * ~800 entries, the retirement burst plus the dump needed ~33
+ * pages against 31 free, the retirements of the oldest entries
+ * were refused (and each refusal recorded -EIO into s_wb_err
+ * under F25, so the sync reported -EIO with no disk error), the
+ * checkpoint freed nothing, and every later create failed -ENOSPC
+ * with 96% of clusters free. The threshold is therefore the larger
+ * of the fixed floor and the writer's flush headroom (checkpoint
+ * reserve + retirement records for every live dirty-page entry +
+ * margin), so a flush always has room to complete and the log
+ * recovers instead of deadlocking.
  */
 #define NTFS_LOG_FLUSH_THRESHOLD_PAGES 32
 
 static void ntfs_journal_maybe_flush_log(struct ntfs_volume *vol)
 {
-	uint32_t free_pages;
+	uint32_t free_pages, threshold;
 
 	if (!vol || !vol->log_writer)
 		return;
 	free_pages = ntfs_log_writer_free_pages(vol->log_writer);
-	if (free_pages >= NTFS_LOG_FLUSH_THRESHOLD_PAGES)
+	threshold = ntfs_log_writer_flush_headroom_pages(vol->log_writer);
+	if (threshold < NTFS_LOG_FLUSH_THRESHOLD_PAGES)
+		threshold = NTFS_LOG_FLUSH_THRESHOLD_PAGES;
+	if (free_pages >= threshold)
 		return;
 	/* sync_filesystem (not ntfs_volume_sync, which takes the
 	 * public ntfs_volume_t handle): the internal volume's sb
