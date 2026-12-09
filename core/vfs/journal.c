@@ -9392,12 +9392,21 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			 * parent, untouched by the split, so the
 			 * re-derived call reports it (and its location)
 			 * again and the leaf-free staging below
-			 * applies. A median split halves the block,
-			 * so the promotion fits after one split; if
-			 * the re-derived successor still reports
-			 * -ENOSPC the unlink aborts to unjournaled,
-			 * as before. */
+			 * applies. Round 140: the re-derived successor
+			 * can still report -ENOSPC after one split —
+			 * the successor is longer than the separator
+			 * and the parent is still too full, or the
+			 * split was lopsided and the separator landed
+			 * in a still-nearly-full half — so loop split
+			 * + re-lookup + re-derive until the promotion
+			 * derives cleanly, staging once at the end
+			 * from the pre-split snapshot (the diff
+			 * machinery is generic over begin->live
+			 * state). Bounded by R135_MAX_ANC; each
+			 * iteration splits the block now holding the
+			 * separator. */
 			struct r135_split_snap snap;
+			int outer;
 
 			/* The writer attr first: the split staging
 			 * needs its id for the block records. */
@@ -9436,36 +9445,85 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			 * ntfs_index_remove). Bounded by the tree
 			 * height; the snapshot above still describes
 			 * the begin state, and the diff below captures
-			 * every level the retries split. */
-			{
-				int tries;
+			 * every level the retries split — and every
+			 * outer-loop split, since staging runs once
+			 * at the end. */
+			for (outer = 0; outer < R135_MAX_ANC; outer++) {
+				{
+					int tries;
 
-				for (tries = 0; ; tries++) {
-					err = ntfs_index_split_block(icx);
-					if (err != -EAGAIN)
-						break;
-					if (tries >= R135_MAX_ANC) {
-						err = -EAGAIN;
-						break;
-					}
-					ntfs_index_ctx_put(icx);
-					icx = ntfs_index_ctx_get(dir_ni,
-								 I30, 4);
-					if (!icx) {
-						r135_free_snap(&snap);
-						kfree(copy);
-						return -ENOMEM;
-					}
-					err = ntfs_index_lookup(fn, fn_len,
-								icx);
-					if (err || icx->is_in_root ||
-					    !icx->ib || !icx->ia_ni) {
-						r135_free_snap(&snap);
+					for (tries = 0; ; tries++) {
+						err = ntfs_index_split_block(icx);
+						if (err != -EAGAIN)
+							break;
+						if (tries >= R135_MAX_ANC) {
+							err = -EAGAIN;
+							break;
+						}
 						ntfs_index_ctx_put(icx);
-						kfree(copy);
-						return err ? err : -ENOENT;
+						icx = ntfs_index_ctx_get(dir_ni,
+									 I30, 4);
+						if (!icx) {
+							r135_free_snap(&snap);
+							kfree(copy);
+							return -ENOMEM;
+						}
+						err = ntfs_index_lookup(fn, fn_len,
+									icx);
+						if (err || icx->is_in_root ||
+						    !icx->ib || !icx->ia_ni) {
+							r135_free_snap(&snap);
+							ntfs_index_ctx_put(icx);
+							kfree(copy);
+							return err ? err : -ENOENT;
+						}
 					}
 				}
+				if (err) {
+					r135_free_snap(&snap);
+					ntfs_index_ctx_put(icx);
+					kfree(copy);
+					return err;
+				}
+				/* The separator moved (P' or the new
+				 * block): re-look it up and re-derive
+				 * the promotion against the post-split
+				 * layout. A -ENOSPC here loops: the next
+				 * iteration splits the block now holding
+				 * the separator. */
+				ntfs_index_ctx_put(icx);
+				kfree(copy);
+				copy = NULL;
+				icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+				if (!icx) {
+					r135_free_snap(&snap);
+					return -ENOMEM;
+				}
+				err = ntfs_index_lookup(fn, fn_len, icx);
+				if (err || icx->is_in_root || !icx->ib ||
+				    !icx->ia_ni) {
+					r135_free_snap(&snap);
+					ntfs_index_ctx_put(icx);
+					return err ? err : -ENOENT;
+				}
+				block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+				len = le16_to_cpu(icx->entry->length);
+				entry_off = (u16)((const u8 *)icx->entry -
+						  (const u8 *)icx->ib);
+				copy = kmalloc(len, GFP_NOFS);
+				if (!copy) {
+					r135_free_snap(&snap);
+					ntfs_index_ctx_put(icx);
+					return -ENOMEM;
+				}
+				memcpy(copy, icx->entry, len);
+				err = ntfs_index_separator_successor(icx, &leaf_vcn,
+								     &leaf_off,
+								     &leaf_entry,
+								     &promoted,
+								     &leaf_freed);
+				if (err != -ENOSPC)
+					break;
 			}
 			if (err) {
 				r135_free_snap(&snap);
@@ -9476,40 +9534,6 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			err = r135_stage_split(u, dir_ni, dir_mrec, icx,
 					       attr_id, &snap);
 			r135_free_snap(&snap);
-			if (err) {
-				ntfs_index_ctx_put(icx);
-				kfree(copy);
-				return err;
-			}
-			/* The separator moved (P' or the new block):
-			 * re-look it up and re-derive the promotion. */
-			ntfs_index_ctx_put(icx);
-			kfree(copy);
-			copy = NULL;
-			icx = ntfs_index_ctx_get(dir_ni, I30, 4);
-			if (!icx)
-				return -ENOMEM;
-			err = ntfs_index_lookup(fn, fn_len, icx);
-			if (err || icx->is_in_root || !icx->ib ||
-			    !icx->ia_ni) {
-				ntfs_index_ctx_put(icx);
-				return err ? err : -ENOENT;
-			}
-			block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
-			len = le16_to_cpu(icx->entry->length);
-			entry_off = (u16)((const u8 *)icx->entry -
-					  (const u8 *)icx->ib);
-			copy = kmalloc(len, GFP_NOFS);
-			if (!copy) {
-				ntfs_index_ctx_put(icx);
-				return -ENOMEM;
-			}
-			memcpy(copy, icx->entry, len);
-			err = ntfs_index_separator_successor(icx, &leaf_vcn,
-							     &leaf_off,
-							     &leaf_entry,
-							     &promoted,
-							     &leaf_freed);
 			if (err) {
 				ntfs_index_ctx_put(icx);
 				kfree(copy);

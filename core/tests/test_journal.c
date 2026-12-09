@@ -6440,6 +6440,110 @@ static int g66_find_both_candidate(char *sep_out, size_t sep_n,
 	return -ENOENT;
 }
 
+/* Find a second-split separator (round 140): a separator E that is
+ * the median of its block P (so the round-135 split moves E up to
+ * P's parent A) AND whose re-derived promotion still overflows A
+ * after that one split — the promotion cascade needs a second split.
+ * Mirrors the probe's second_split_census formulas: E is P's median
+ * at index n_real/2 (n_real excludes the END marker — the driver's
+ * ntfs_ie_get_median counts i real entries, sets median = i/2 - 1,
+ * then walks median+1 steps from the first entry, so it returns
+ * index i/2, not i/2 - 1); the split's median insert fits iff
+ * A_len + E_len + 8 <= A_alloc (the +8 is ntfs_ib_insert's
+ * conservative check); the re-derived promotion overflows iff
+ * A_len + promoted2 > A_alloc, where promoted2 is the successor in
+ * A (first entry of the leftmost leaf under P) plus 8. Outputs the
+ * separator and successor names. Returns 0 on success. */
+static int g140_find_second_split_candidate(char *sep_out, size_t sep_n,
+					    char *succ_out, size_t succ_n)
+{
+	int i, j;
+
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (blk->is_leaf)
+			continue;
+		for (j = 0; j + 1 < blk->n_entries; j++) {
+			struct g66_idx_entry *e = &blk->entries[j];
+			struct g66_idx_entry *next = &blk->entries[j + 1];
+			struct g66_idx_entry *succ, *succ2;
+			struct g66_idx_block *leaf, *par, *c;
+			uint32_t promoted, delta, promoted2, a_new, a_ins;
+			int n_real, k;
+
+			if (!(e->flags & 0x01) || (e->flags & 0x02))
+				continue;
+			if (!(next->flags & 0x01))
+				continue;
+			if (g66_successor(blk, j, &succ, &leaf) != 0)
+				continue;
+			if (leaf->n_entries < 3)
+				continue;
+			promoted = (uint32_t)succ->len + 8;
+			if (promoted <= e->len)
+				continue;
+			delta = promoted - e->len;
+			if (blk->index_length + delta <=
+			    blk->allocated_size)
+				continue;
+			/* Median of P: the driver returns the entry
+			 * at index n_real/2. */
+			n_real = blk->n_entries - 1;
+			if (j != n_real / 2)
+				continue;
+			/* Parent A: the IA block with an entry
+			 * pointing at P. None means P is a child of
+			 * the root (shape-B territory, not this
+			 * finder). */
+			par = NULL;
+			for (k = 0; k < g66_n_blocks; k++) {
+				struct g66_idx_block *b = &g66_blocks[k];
+				int m;
+
+				for (m = 0; m < b->n_entries; m++) {
+					struct g66_idx_entry *pe = &b->entries[m];
+
+					if ((pe->flags & 0x01) &&
+					    !(pe->flags & 0x02) &&
+					    pe->subvcn == blk->vcn) {
+						par = b;
+						break;
+					}
+				}
+				if (par)
+					break;
+			}
+			if (!par)
+				continue;
+			/* succ2: first entry of the leftmost leaf
+			 * under P (the entry after E in A points
+			 * back at P). */
+			c = blk;
+			while (!c->is_leaf) {
+				if (c->n_entries == 0)
+					break;
+				c = g66_find_block(c->entries[0].subvcn);
+				if (!c)
+					break;
+			}
+			if (!c || !c->is_leaf || c->n_entries == 0)
+				continue;
+			succ2 = &c->entries[0];
+			promoted2 = (uint32_t)succ2->len + 8;
+			a_new = par->index_length + promoted2;
+			a_ins = par->index_length + e->len + 8;
+			if (a_new <= par->allocated_size ||
+			    a_ins > par->allocated_size)
+				continue;
+			snprintf(sep_out, sep_n, "%s", e->name);
+			snprintf(succ_out, succ_n, "%s", succ->name);
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
 /* Run ntfsck -n on @path; return 0 if clean, or if the only errors
  * are the pre-existing $Bitmap lag ("Cluster bitmap ... different")
  * that crash snapshots carry (also seen pre-fix, probe runs 20/21/24
@@ -7018,6 +7122,186 @@ out:
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", sep), -ENOENT);
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", succ), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g66bafter"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 140 (second split / 3+-level cascade): unlinking a
+ * separator whose promoted successor is longer than the separator
+ * AND whose parent is still too full after the first median split
+ * aborted staging (the re-derived successor reported -ENOSPC again)
+ * and proceeded unjournaled — the probe measured "no Commit in
+ * tail" for 'd03936' on the round-139 head. The fix loops split +
+ * re-lookup + re-derive until the promotion derives cleanly (bounded
+ * by R135_MAX_ANC), staging all splits once at the end from the
+ * pre-split snapshot. Fixture: 6000 files in "big" with every other
+ * name long (200 x's) and shuffle step 104729 — the standard
+ * round-135 fixture (every 5th long, step 7919) holds no second-split
+ * candidate. The finder pins the first separator satisfying the
+ * probe's window (median of its block, parent insert fits, re-derived
+ * promotion overflows the parent). Phase A pins the staged split
+ * (two new blocks) plus the full promotion — two
+ * DeleteIndexEntryAllocation (separator, successor) and one
+ * AddIndexEntryAllocation (promoted separator). Pre-fix the staging
+ * aborts, so the tail holds del=0 add=0. */
+static void test_g140_separator_unlink_second_split_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char sep[256], succ[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g140_separator_unlink_second_split_journaled\n");
+	scratch_path(orig, sizeof(orig), "g140orig");
+	scratch_path(snap, sizeof(snap), "g140snap");
+	scratch_path(snap1, sizeof(snap1), "g140snap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g140_separator_unlink_second_split_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 6000; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		uint64_t dir_mft_no = ntfs_inode_number(d);
+
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g140_find_second_split_candidate(sep, sizeof(sep),
+						       succ, sizeof(succ));
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	err = ntfs_unlink(d, sep);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * splits (whole-block UpdateNonresidentValue records for
+	 * both splits) plus the full promotion — two
+	 * DeleteIndexEntryAllocation (separator, successor) and one
+	 * AddIndexEntryAllocation (promoted separator). Pre-fix the
+	 * staging aborts, so the tail holds del=0 add=0. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+		}
+	}
+	CHECK_EQ(del, 2);
+	CHECK_EQ(add, 1);
+	CHECK(upd >= 1);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the separator is gone, the successor survived the promotion,
+	 * and ntfsck is clean. Create a file first (as the split
+	 * test does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports.
+	 * The file goes in the ROOT, not "big": creating it in the
+	 * huge directory can itself split a leaf. */
+	err = ntfs_create(root, "g140after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", succ), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g140after"), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
 	/* Second replay is a no-op. */
 	CHECK_EQ(copy_file(snap1, snap), 0);
@@ -24233,6 +24517,7 @@ int main(void)
 	test_g66_separator_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
+	test_g140_separator_unlink_second_split_journaled();
 	test_g66_create_split_first_segment_journaled();
 	test_g138_spill_extent_root_journaled();
 	test_g77_evict_dirty_record_journaled();
