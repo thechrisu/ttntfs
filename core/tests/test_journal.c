@@ -6900,6 +6900,494 @@ static int g136_predict_splitter(uint32_t used, uint32_t alloc)
 	return -1;
 }
 
+/* G66 spill-path follow-up (round 138): a directory whose
+ * $INDEX_ROOT lives in an extent record (no $IA) went unjournaled
+ * on a spilling create — the snapshot's $IA check and the spill
+ * staging both assumed a base-record root. The driver cannot
+ * build that shape itself (its own operations never move the root
+ * out of the base), but a foreign/Windows volume can carry it, so
+ * the test builds it by offline surgery: move the $INDEX_ROOT
+ * from the base record to the directory's FN/SD extent, update
+ * the list entry's mft_reference, and renumber the root's
+ * instance (the driver assigns instances per-record, so the
+ * root's instance 2 collides with ADS a0's instance 2 in the
+ * extent and the list walk would declare the record corrupt).
+ * Returns 0, or a negative errno. */
+static int g138_move_root_to_extent(const char *path, uint64_t dir_mft_no,
+				    uint64_t *ext_out)
+{
+	struct ntfs_image img;
+	uint8_t *base = NULL, *ext = NULL, *lclus = NULL;
+	uint64_t ext_no = (uint64_t)-1, n_mft = 0, m;
+	uint32_t rec_size, cs;
+	int err = -EIO, rwfd = -1;
+	uint64_t base_off, ext_off;
+
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open(&img, path, false, 0, 0);
+	if (err)
+		return -EIO;
+	/* ntfs_image_open's fd is read-only; writes go through our
+	 * own O_RDWR descriptor. */
+	rwfd = open(path, O_RDWR);
+	if (rwfd < 0) {
+		ntfs_image_close(&img);
+		return -EIO;
+	}
+	rec_size = img.mft_record_size;
+	cs = img.cluster_size;
+	base = malloc(rec_size);
+	ext = malloc(rec_size);
+	lclus = malloc(cs);
+	if (!base || !ext || !lclus) {
+		err = -ENOMEM;
+		goto out;
+	}
+	/* $MFT record count from record 0's $DATA data_size. */
+	{
+		uint8_t r0[1024];
+		int off;
+
+		base_off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+					   cs, 0);
+		if (base_off == UINT64_MAX ||
+		    pread(img.fd, r0, rec_size, (off_t)base_off) !=
+		    (ssize_t)rec_size) {
+			err = -EIO;
+			goto out;
+		}
+		if (ntfs_log_fixup_post_read(r0, rec_size,
+					     img.sector_size, NULL) != 0) {
+			err = -EIO;
+			goto out;
+		}
+		off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+		if (off < 0) {
+			err = -EIO;
+			goto out;
+		}
+		n_mft = g66_get64(r0 + off + 48) / rec_size;
+	}
+	/* Find the directory's FN/SD extent. */
+	for (m = 0; m < n_mft; m++) {
+		uint8_t rec[1024];
+		uint64_t off, base_mref;
+
+		off = ntfs_image_map(img.mft_runs, img.n_mft_runs, cs,
+				     m * rec_size);
+		if (off == UINT64_MAX ||
+		    pread(img.fd, rec, rec_size, (off_t)off) !=
+		    (ssize_t)rec_size)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0)
+			continue;
+		/* Deprotect: the USA replaces each sector's last two
+		 * bytes with the sequence number, which corrupts the
+		 * attribute walk (the probe's scan deprotects; the
+		 * first version of this helper did not, and read a
+		 * phantom $INDEX_ROOT in record 0). */
+		if (ntfs_log_fixup_post_read(rec, rec_size,
+					     img.sector_size, NULL) != 0)
+			continue;
+		base_mref = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (base_mref != dir_mft_no)
+			continue;
+		if (g66_find_attr_named(rec, rec_size, 0x30, NULL) >= 0) {
+			ext_no = m;
+			break;
+		}
+	}
+	if (ext_no == (uint64_t)-1) {
+		err = -EIO;
+		goto out;
+	}
+	base_off = ntfs_image_map(img.mft_runs, img.n_mft_runs, cs,
+				  dir_mft_no * rec_size);
+	ext_off = ntfs_image_map(img.mft_runs, img.n_mft_runs, cs,
+				 ext_no * rec_size);
+	if (base_off == UINT64_MAX || ext_off == UINT64_MAX ||
+	    pread(img.fd, base, rec_size, (off_t)base_off) !=
+	    (ssize_t)rec_size ||
+	    pread(img.fd, ext, rec_size, (off_t)ext_off) !=
+	    (ssize_t)rec_size) {
+		err = -EIO;
+		goto out;
+	}
+	if (ntfs_log_fixup_post_read(base, rec_size, img.sector_size,
+				     NULL) != 0 ||
+	    ntfs_log_fixup_post_read(ext, rec_size, img.sector_size,
+				     NULL) != 0) {
+		err = -EIO;
+		goto out;
+	}
+	{
+		int roff = g66_find_attr_named(base, rec_size, 0x90, "$I30");
+		uint32_t rlen, used_base, used_ext;
+		uint16_t ext_seq;
+		int loff;
+		uint8_t rootbuf[512];
+
+		if (roff < 0) {
+			err = -EIO;
+			goto out;
+		}
+		rlen = g66_get32(base + roff + 4);
+		if (rlen == 0 || rlen > sizeof(rootbuf) ||
+		    roff + (int)rlen > (int)rec_size) {
+			err = -EIO;
+			goto out;
+		}
+		memcpy(rootbuf, base + roff, rlen);
+		/* Renumber the root's instance to 10 (free in the
+		 * extent: FN 0, SD 1, a0-a7 2..9); the list entry
+		 * is renumbered to match below. */
+		rootbuf[14] = 10;
+		rootbuf[15] = 0;
+		used_base = g66_get32(base + 24);
+		used_ext = g66_get32(ext + 24);
+		if (used_ext + rlen > rec_size) {
+			err = -EIO;
+			goto out;
+		}
+		/* Append the root to the extent before its END
+		 * marker. bytes_in_use is 8-aligned with 4 bytes
+		 * of slack after END, so END sits at used-8, NOT
+		 * used-4 — scan for it. */
+		{
+			int eoff = g66_get16(ext + 20);
+			int end_off = -1;
+
+			while (eoff + 4 <= (int)used_ext) {
+				uint32_t t = g66_get32(ext + eoff);
+
+				if (t == 0xFFFFFFFFu) {
+					end_off = eoff;
+					break;
+				}
+				{
+					uint32_t alen =
+						g66_get32(ext + eoff + 4);
+
+					if (alen < 8)
+						break;
+					eoff += (int)alen;
+				}
+			}
+			if (end_off < 0) {
+				err = -EIO;
+				goto out;
+			}
+			memcpy(ext + end_off, rootbuf, rlen);
+			ext[end_off + rlen + 0] = 0xFF;
+			ext[end_off + rlen + 1] = 0xFF;
+			ext[end_off + rlen + 2] = 0xFF;
+			ext[end_off + rlen + 3] = 0xFF;
+			{
+				uint32_t nu = (uint32_t)((end_off + (int)rlen +
+							  4 + 7) & ~7);
+
+				memcpy(ext + 24, &nu, 4);
+			}
+		}
+		/* Remove the root from the base (memmove incl. END). */
+		memmove(base + roff, base + roff + rlen,
+			(size_t)(used_base - 4) - (size_t)(roff + rlen) + 4);
+		{
+			uint32_t nu = used_base - rlen;
+
+			memcpy(base + 24, &nu, 4);
+		}
+		/* Update the $ATTRIBUTE_LIST: root entry
+		 * mft_reference -> extent record (keeping its
+		 * sequence). */
+		ext_seq = g66_get16(ext + 16);
+		loff = g66_find_attr_named(base, rec_size, 0x20, NULL);
+		if (loff < 0) {
+			err = -EIO;
+			goto out;
+		}
+		if (base[loff + 8] == 0) {
+			err = -EIO;
+			goto out;
+		}
+		{
+			uint16_t poff = g66_get16(base + loff + 32);
+			struct g66_run runs[8];
+			uint64_t lcn = 0;
+			int nr, i, found = 0;
+			uint64_t list_off;
+
+			nr = g66_parse_runs(base + loff + poff,
+					    (uint32_t)(g66_get32(base + loff + 4) -
+						       poff),
+					    runs, 8);
+			if (nr < 1 ||
+			    g66_runs_to_lcn(runs, nr, 0, &lcn) != 0) {
+				err = -EIO;
+				goto out;
+			}
+			list_off = lcn * cs;
+			if (pread(img.fd, lclus, cs, (off_t)list_off) !=
+			    (ssize_t)cs) {
+				err = -EIO;
+				goto out;
+			}
+			for (i = 0; i + 32 <= (int)cs;) {
+				uint32_t etype = g66_get32(lclus + i);
+				uint16_t elen = g66_get16(lclus + i + 4);
+				uint8_t nlen = lclus[i + 6], noff = lclus[i + 7];
+				int j;
+
+				if (etype == 0 || elen < 26)
+					break;
+				if (etype == 0x90 && nlen == 4) {
+					int match = 1;
+					static const uint16_t want[4] =
+						{ 0x24, 0x49, 0x33, 0x30 };
+
+					for (j = 0; j < 4; j++)
+						if (g66_get16(lclus + i + noff +
+							      2 * j) != want[j])
+							match = 0;
+					if (match) {
+						uint64_t newref =
+							((uint64_t)ext_seq << 48) |
+							ext_no;
+
+						memcpy(lclus + i + 16, &newref, 8);
+						lclus[i + 24] = 10;
+						lclus[i + 25] = 0;
+						found = 1;
+						break;
+					}
+				}
+				i += elen;
+			}
+			if (!found) {
+				err = -EIO;
+				goto out;
+			}
+			if (pwrite(rwfd, lclus, cs, (off_t)list_off) !=
+			    (ssize_t)cs) {
+				err = -EIO;
+				goto out;
+			}
+		}
+	}
+	/* Re-protect USA and write both records back. */
+	if (ntfs_log_fixup_pre_write(base, rec_size, img.sector_size) != 0 ||
+	    ntfs_log_fixup_pre_write(ext, rec_size, img.sector_size) != 0) {
+		err = -EIO;
+		goto out;
+	}
+	if (pwrite(rwfd, base, rec_size, (off_t)base_off) !=
+	    (ssize_t)rec_size ||
+	    pwrite(rwfd, ext, rec_size, (off_t)ext_off) !=
+	    (ssize_t)rec_size) {
+		err = -EIO;
+		goto out;
+	}
+	if (fsync(rwfd) != 0) {
+		err = -EIO;
+		goto out;
+	}
+	*ext_out = ext_no;
+	err = 0;
+out:
+	free(base);
+	free(ext);
+	free(lclus);
+	if (rwfd >= 0)
+		close(rwfd);
+	ntfs_image_close(&img);
+	return err;
+}
+
+/* Find which record holds @dir_mft_no's $INDEX_ROOT $I30 and
+ * whether the base record carries an $ATTRIBUTE_LIST. Scans the
+ * base record and its extents. */
+static int g138_root_record(const char *path, uint64_t dir_mft_no,
+			    uint64_t *root_rec_out, bool *has_list_out)
+{
+	struct ntfs_image img;
+	uint64_t n_mft = 0, m;
+	uint32_t rec_size, cs;
+	int err = -EIO;
+	uint64_t root_rec = (uint64_t)-1;
+	bool has_list = false;
+
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open(&img, path, false, 0, 0);
+	if (err)
+		return -EIO;
+	rec_size = img.mft_record_size;
+	cs = img.cluster_size;
+	{
+		uint8_t r0[1024];
+		uint64_t off0;
+		int off;
+
+		off0 = ntfs_image_map(img.mft_runs, img.n_mft_runs, cs, 0);
+		if (off0 == UINT64_MAX ||
+		    pread(img.fd, r0, rec_size, (off_t)off0) !=
+		    (ssize_t)rec_size)
+			goto out;
+		if (ntfs_log_fixup_post_read(r0, rec_size,
+					     img.sector_size, NULL) != 0)
+			goto out;
+		off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+		if (off < 0)
+			goto out;
+		n_mft = g66_get64(r0 + off + 48) / rec_size;
+	}
+	for (m = 0; m < n_mft; m++) {
+		uint8_t rec[1024];
+		uint64_t off, base_mref;
+
+		off = ntfs_image_map(img.mft_runs, img.n_mft_runs, cs,
+				     m * rec_size);
+		if (off == UINT64_MAX ||
+		    pread(img.fd, rec, rec_size, (off_t)off) !=
+		    (ssize_t)rec_size)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0)
+			continue;
+		/* Deprotect: the USA replaces each sector's last two
+		 * bytes with the sequence number, which corrupts the
+		 * attribute walk (the first version of this helper
+		 * did not deprotect, and read a phantom $INDEX_ROOT
+		 * in record 0). */
+		if (ntfs_log_fixup_post_read(rec, rec_size,
+					     img.sector_size, NULL) != 0)
+			continue;
+		base_mref = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (m == dir_mft_no) {
+			if (g66_find_attr_named(rec, rec_size, 0x20,
+						NULL) >= 0)
+				has_list = true;
+		} else if (base_mref != dir_mft_no) {
+			continue;
+		}
+		if (g66_find_attr_named(rec, rec_size, 0x90, "$I30") >= 0)
+			root_rec = m;
+	}
+	if (root_rec == (uint64_t)-1)
+		goto out;
+	*root_rec_out = root_rec;
+	*has_list_out = has_list;
+	err = 0;
+out:
+	ntfs_image_close(&img);
+	return err;
+}
+
+static void test_g138_spill_extent_root_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	uint64_t dir_mft_no = 0, ext_no = 0, root_rec = 0;
+	bool has_list = false;
+	int err = 0, k;
+	char longname[256];
+	uint8_t xbuf[16];
+
+	printf("test_g138_spill_extent_root_journaled\n");
+	scratch_path(orig, sizeof(orig), "g138orig");
+	scratch_path(snap, sizeof(snap), "g138snap");
+	scratch_path(snap1, sizeof(snap1), "g138snap1");
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_g138_spill_extent_root_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out1; }
+	memset(xbuf, 0x41, sizeof(xbuf));
+	for (k = 0; k < 10; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "user.a%d", k);
+		err = ntfs_setxattr(d, name, xbuf, sizeof(xbuf), 0);
+		CHECK_EQ(err, 0);
+		if (err) { goto out1; }
+	}
+	dir_mft_no = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+out1:
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	/* Offline surgery: move $INDEX_ROOT base -> extent. */
+	err = g138_move_root_to_extent(orig, dir_mft_no, &ext_no);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+	err = g138_root_record(orig, dir_mft_no, &root_rec, &has_list);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+	CHECK_EQ(root_rec, ext_no);
+	CHECK(has_list);
+
+	/* Remount and spill the root with a 255-char create. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(snap); unlink(snap1); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(snap); unlink(snap1); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(snap); return; }
+	err = ntfs_lookup(root, "big", &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out2; }
+	memset(longname, 'f', 255);
+	longname[255] = '\0';
+	err = ntfs_create(d, longname, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out2; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+out2:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", longname), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", longname), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 static void test_g66_create_split_first_segment_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -23480,6 +23968,7 @@ int main(void)
 	test_g66_separator_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_create_split_first_segment_journaled();
+	test_g138_spill_extent_root_journaled();
 	test_g77_evict_dirty_record_journaled();
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();

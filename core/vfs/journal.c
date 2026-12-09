@@ -146,6 +146,38 @@ struct ntfs_journal_txn {
 	u8 *snap_root;
 	u32 snap_root_len;
 	bool snap_root_ok;
+	/* The record holding the $INDEX_ROOT at snapshot time (round
+	 * 138, G66 spill-path follow-up): the root may live in an
+	 * extent record (D14 relocation — on foreign volumes the
+	 * base record fills with security descriptors/EAs/streams
+	 * and the root moves out), and the spill staging must target
+	 * that record. It also pins the mid-transaction case: when
+	 * the root moves during the spilling create (the D14
+	 * residual, filed separately), the staged record cannot
+	 * describe the move and the staging aborts. 0 when no
+	 * snapshot was taken. */
+	u64 snap_root_mft_no;
+	/* The directory's $ATTRIBUTE_LIST value at spill-snapshot
+	 * time (round 138, G66 spill-path follow-up): the spill
+	 * adds the $INDEX_ALLOCATION + $BITMAP to the directory,
+	 * and when the directory has a list those two entries must
+	 * be journaled too — otherwise the replay restores the
+	 * attributes but not the list, and the directory is corrupt
+	 * (the $IA unfindable, ntfsck fails, lookup hangs). Copied
+	 * from the in-memory list, with the list attribute's sizes
+	 * at snapshot (the staging requires the value to still fit
+	 * the snapshot's clusters — no realloc). NULL/0/false when
+	 * the directory had no list. present + !nonresident means
+	 * the list was resident at snapshot: the value update
+	 * cannot be staged as a cluster write, so the spill
+	 * aborts (follow-up). */
+	u8 *snap_spill_dir_list;
+	u32 snap_spill_dir_list_len;
+	u64 snap_spill_list_alloc;
+	u64 snap_spill_list_data;
+	u64 snap_spill_list_init;
+	bool snap_spill_list_present;
+	bool snap_spill_list_nonresident;
 	/* Pre-split $INDEX_ALLOCATION state (round 88, G33): the
 	 * parent's $INDEX_ROOT value, $INDEX_ALLOCATION pairs+sizes
 	 * and target leaf block bytes as they stood before the add,
@@ -645,6 +677,15 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	t->snap_root = NULL;
 	t->snap_root_len = 0;
 	t->snap_root_ok = false;
+	t->snap_root_mft_no = 0;
+	kfree(t->snap_spill_dir_list);
+	t->snap_spill_dir_list = NULL;
+	t->snap_spill_dir_list_len = 0;
+	t->snap_spill_list_alloc = 0;
+	t->snap_spill_list_data = 0;
+	t->snap_spill_list_init = 0;
+	t->snap_spill_list_present = false;
+	t->snap_spill_list_nonresident = false;
 	free_snapshot(&t->snap_split_ia);
 	free_snapshot(&t->snap_split_ia_first);
 	kfree(t->snap_split_root);
@@ -963,6 +1004,14 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_root = NULL;
 	jt->snap_root_len = 0;
 	jt->snap_root_ok = false;
+	jt->snap_root_mft_no = 0;
+	jt->snap_spill_dir_list = NULL;
+	jt->snap_spill_dir_list_len = 0;
+	jt->snap_spill_list_alloc = 0;
+	jt->snap_spill_list_data = 0;
+	jt->snap_spill_list_init = 0;
+	jt->snap_spill_list_present = false;
+	jt->snap_spill_list_nonresident = false;
 	jt->snap_split_ia.pairs = NULL;
 	jt->snap_split_ia_first.pairs = NULL;
 	jt->snap_split_root = NULL;
@@ -1998,6 +2047,23 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 }
 
 /*
+ * resolve_index_root / resolve_index_allocation are defined below
+ * (after ntfs_journal_create_index); snapshot_index_root needs the
+ * root resolver too (round 138), so they are forward-declared here
+ * as well as in the block below the snapshot.
+ */
+static int resolve_index_root(struct ntfs_inode *dir_ni,
+			      const struct mft_record *dir_mrec,
+			      const struct attr_record **attr_out,
+			      u16 *attr_off_out, u64 *mft_no_out,
+			      struct ntfs_attr_search_ctx **ctx_out);
+static int resolve_index_allocation(struct ntfs_inode *dir_ni,
+				    const struct mft_record *dir_mrec,
+				    const struct attr_record **attr_out,
+				    u16 *attr_off_out, u64 *mft_no_out,
+				    struct ntfs_attr_search_ctx **ctx_out);
+
+/*
  * Snapshot the parent directory @dir_ni's $INDEX_ROOT $I30 value
  * before the add (round 63, F23): if the add spills the root into a
  * fresh $INDEX_ALLOCATION block, the spill staging needs the pre-spill
@@ -2045,23 +2111,89 @@ int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 	} else if (find_attr(mrec, AT_INDEX_ALLOCATION, I30, 4, NULL)) {
 		goto out;
 	}
-	a = find_attr(mrec, AT_INDEX_ROOT, I30, 4, &off);
-	if (!a || a->non_resident) {
-		unmap_mft_record(dir_ni);
-		return -ENOENT;
+	/* Resolve the root through the $ATTRIBUTE_LIST (round 138,
+	 * G66 spill-path follow-up): the root may live in an extent
+	 * record (D14 relocation — on foreign volumes the base
+	 * record fills with security descriptors/EAs/streams and
+	 * the root moves out). A base-only lookup fails -ENOENT
+	 * here and the whole create goes unjournaled. The value
+	 * bytes are copied before the search context is put (it
+	 * maps the extent record). */
+	{
+		struct ntfs_attr_search_ctx *rctx = NULL;
+		u64 root_mft_no = 0;
+		int rerr;
+
+		rerr = resolve_index_root(dir_ni, mrec, &a, &off,
+					  &root_mft_no, &rctx);
+		if (rerr) {
+			unmap_mft_record(dir_ni);
+			return -ENOENT;
+		}
+		if (!a || a->non_resident) {
+			if (rctx)
+				ntfs_attr_put_search_ctx(rctx);
+			unmap_mft_record(dir_ni);
+			return -ENOENT;
+		}
+		value = (const u8 *)a +
+			le16_to_cpu(a->data.resident.value_offset);
+		vlen = le32_to_cpu(a->data.resident.value_length);
+		copy = kmalloc(vlen ? vlen : 1, GFP_NOFS);
+		if (!copy) {
+			if (rctx)
+				ntfs_attr_put_search_ctx(rctx);
+			unmap_mft_record(dir_ni);
+			return -ENOMEM;
+		}
+		memcpy(copy, value, vlen);
+		t->snap_root = copy;
+		t->snap_root_len = vlen;
+		t->snap_root_mft_no = root_mft_no;
+		t->snap_root_ok = true;
+		if (rctx)
+			ntfs_attr_put_search_ctx(rctx);
 	}
-	value = (const u8 *)a +
-		le16_to_cpu(a->data.resident.value_offset);
-	vlen = le32_to_cpu(a->data.resident.value_length);
-	copy = kmalloc(vlen ? vlen : 1, GFP_NOFS);
-	if (!copy) {
-		unmap_mft_record(dir_ni);
-		return -ENOMEM;
+	/* The directory's $ATTRIBUTE_LIST value (round 138): the
+	 * spill adds the $INDEX_ALLOCATION + $BITMAP to the
+	 * directory, and when the directory has a list those two
+	 * entries must be journaled too — otherwise the replay
+	 * restores the attributes but not the list, and the
+	 * directory is corrupt (the $IA unfindable). Copied from
+	 * the in-memory list, which is complete whether the
+	 * on-disk list is resident or not, with the list
+	 * attribute's sizes: the staging requires the value to
+	 * still fit the snapshot's clusters (no realloc). The
+	 * $ATTRIBUTE_LIST attribute itself lives in the base
+	 * record by definition. A missing capture (allocation
+	 * failure) leaves the fields unset and the staging
+	 * aborts. */
+	if (NInoAttrList(dir_ni) && dir_ni->attr_list &&
+	    dir_ni->attr_list_size >= 26) {
+		u8 *lcopy = kmalloc(dir_ni->attr_list_size, GFP_NOFS);
+
+		if (lcopy) {
+			const struct attr_record *a_list;
+
+			memcpy(lcopy, dir_ni->attr_list,
+			       dir_ni->attr_list_size);
+			t->snap_spill_dir_list = lcopy;
+			t->snap_spill_dir_list_len =
+				dir_ni->attr_list_size;
+			t->snap_spill_list_present = true;
+			a_list = find_attr(mrec, AT_ATTRIBUTE_LIST,
+					   NULL, 0, NULL);
+			if (a_list && a_list->non_resident) {
+				t->snap_spill_list_nonresident = true;
+				t->snap_spill_list_alloc = le64_to_cpu(
+					a_list->data.non_resident.allocated_size);
+				t->snap_spill_list_data = le64_to_cpu(
+					a_list->data.non_resident.data_size);
+				t->snap_spill_list_init = le64_to_cpu(
+					a_list->data.non_resident.initialized_size);
+			}
+		}
 	}
-	memcpy(copy, value, vlen);
-	t->snap_root = copy;
-	t->snap_root_len = vlen;
-	t->snap_root_ok = true;
 out:
 	unmap_mft_record(dir_ni);
 	return 0;
@@ -7223,21 +7355,129 @@ out:
 }
 
 /*
+ * spill_list_diff_ia_bmp - validate the directory's $ATTRIBUTE_LIST
+ * grew by exactly the spill's two entries (round 138).
+ *
+ * The spill adds $INDEX_ALLOCATION $I30 and $BITMAP $I30 to the
+ * directory, both in the base record; the list is sorted by type,
+ * so the two new entries sit together (in that order) and every
+ * other entry is byte-identical. Any other change — an entry
+ * modified in place (a mid-transaction relocation), an entry
+ * removed, or a different pair added — aborts the staging.
+ * Returns 0, or -ENOENT.
+ */
+static int spill_list_diff_ia_bmp(const u8 *snap, u32 snap_len,
+				  const u8 *live, u32 live_len,
+				  u64 dir_mft_no)
+{
+	u32 sp = 0, lp = 0;
+	int nsnap = 0, nlive = 0, extra = 0;
+	u16 slen, llen;
+	static const u8 i30_name[8] = { 0x24, 0x00, 0x49, 0x00,
+					0x33, 0x00, 0x30, 0x00 };
+
+	/* Validate both lists and count their entries. */
+	while (sp + 26 <= snap_len) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(snap + sp);
+
+		slen = le16_to_cpu(e->length);
+		if (slen < 26 || (slen & 7) || sp + slen > snap_len)
+			return -ENOENT;
+		nsnap++;
+		sp += slen;
+	}
+	if (sp != snap_len)
+		return -ENOENT;
+	while (lp + 26 <= live_len) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(live + lp);
+
+		llen = le16_to_cpu(e->length);
+		if (llen < 26 || (llen & 7) || lp + llen > live_len)
+			return -ENOENT;
+		nlive++;
+		lp += llen;
+	}
+	if (lp != live_len)
+		return -ENOENT;
+	if (nlive != nsnap + 2)
+		return -ENOENT;
+	/* Walk in lockstep; the two extra live entries must be the
+	 * $IA then the $BITMAP, both $I30 in the base record. */
+	sp = 0;
+	lp = 0;
+	while (sp < snap_len || lp < live_len) {
+		const struct attr_list_entry *se = NULL, *le = NULL;
+
+		if (sp < snap_len)
+			se = (const struct attr_list_entry *)(snap + sp);
+		if (lp < live_len)
+			le = (const struct attr_list_entry *)(live + lp);
+		if (se && le) {
+			slen = le16_to_cpu(se->length);
+			llen = le16_to_cpu(le->length);
+			if (slen == llen &&
+			    !memcmp(snap + sp, live + lp, slen)) {
+				sp += slen;
+				lp += llen;
+				continue;
+			}
+		}
+		/* Mismatch: the next live entries must be the two
+		 * new ones, in type order, and then the lists must
+		 * rejoin exactly. */
+		if (extra != 0 || !le)
+			return -ENOENT;
+		llen = le16_to_cpu(le->length);
+		if (le32_to_cpu(le->type) !=
+			    le32_to_cpu(AT_INDEX_ALLOCATION) ||
+		    le->name_length != 4 ||
+		    (u32)le->name_offset + 8 > llen ||
+		    memcmp(live + lp + le->name_offset, i30_name, 8) != 0 ||
+		    le64_to_cpu(le->lowest_vcn) != 0 ||
+		    MREF_LE(le->mft_reference) != dir_mft_no)
+			return -ENOENT;
+		lp += llen;
+		if (lp + 26 > live_len)
+			return -ENOENT;
+		le = (const struct attr_list_entry *)(live + lp);
+		llen = le16_to_cpu(le->length);
+		if (le32_to_cpu(le->type) != le32_to_cpu(AT_BITMAP) ||
+		    le->name_length != 4 ||
+		    (u32)le->name_offset + 8 > llen ||
+		    memcmp(live + lp + le->name_offset, i30_name, 8) != 0 ||
+		    le64_to_cpu(le->lowest_vcn) != 0 ||
+		    MREF_LE(le->mft_reference) != dir_mft_no)
+			return -ENOENT;
+		lp += llen;
+		extra = 2;
+	}
+	if (extra != 2)
+		return -ENOENT;
+	return 0;
+}
+
+/*
  * Stage an index-allocation spill (round 63, F23): the create just
  * moved the parent's $INDEX_ROOT entries into a fresh
  * $INDEX_ALLOCATION block (block vcn 0). Stage, in order (see
  * docs/F23-SPILL-DESIGN.md): UpdateResidentValue on the whole
  * $INDEX_ROOT value (old = pre-spill snapshot, new = current),
  * CreateAttribute($INDEX_ALLOCATION), CreateAttribute($BITMAP $I30),
- * SetBits ($MFT:$BITMAP for the IA $DATA's clusters),
- * UpdateNonresidentValue carrying the block's used portion
- * (IB_INDEX_HEADER + index_length — including the new entry, so the
- * AddIndexEntryAllocation is subsumed and NOT staged). @icx is the
- * live lookup context: its block is the deprotected in-memory block,
- * its ia_ni the $INDEX_ALLOCATION inode. The block's clusters are
- * collected from the IA runs one cluster at a time and SetBits per
- * contiguous run. Returns -ENOENT when the spill cannot be
- * described; the caller then aborts and proceeds unjournaled.
+ * SetNewAttributeSizes + UpdateNonresidentValue on the directory's
+ * $ATTRIBUTE_LIST value when it had one (round 138: the spill adds
+ * the $IA + $BITMAP entries to the list, and without them the replay
+ * restores the attributes but not the list), SetBits ($MFT:$BITMAP
+ * for the IA $DATA's clusters), UpdateNonresidentValue carrying the
+ * block's used portion (IB_INDEX_HEADER + index_length — including
+ * the new entry, so the AddIndexEntryAllocation is subsumed and NOT
+ * staged). @icx is the live lookup context: its block is the
+ * deprotected in-memory block, its ia_ni the $INDEX_ALLOCATION
+ * inode. The block's clusters are collected from the IA runs one
+ * cluster at a time and SetBits per contiguous run. Returns -ENOENT
+ * when the spill cannot be described; the caller then aborts and
+ * proceeds unjournaled.
  */
 static int stage_index_spill(struct ntfs_journal_txn *t,
 			     struct ntfs_inode *dir_ni,
@@ -7245,6 +7485,11 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 			     struct ntfs_index_context *icx)
 {
 	const struct attr_record *a, *ia;
+	const struct mft_record *ia_mrec = NULL, *bmp_mrec = NULL;
+	struct ntfs_attr_search_ctx *ia_ctx = NULL, *root_ctx = NULL,
+				      *bmp_ctx = NULL;
+	u64 ia_mft_no = 0, root_mft_no = 0, bmp_mft_no = 0;
+	u16 ia_off = 0;
 	const u8 *value;
 	u32 vlen, used;
 	u64 vcn, page_lcn, blk_lcns[16];
@@ -7285,14 +7530,31 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	}
 	/* The IA $DATA must be exactly this block: it was created empty
 	 * and grew by the spill write alone. Anything else means the
-	 * bitmap range below would under-describe the allocation. */
-	ia = find_attr(dir_mrec, AT_INDEX_ALLOCATION, I30, 4, NULL);
+	 * bitmap range below would under-describe the allocation.
+	 * Resolve the IA through the $ATTRIBUTE_LIST (round 138):
+	 * a fresh spill's single segment is usually in the base
+	 * record, but the $IA may live in an extent record — and
+	 * the CreateAttribute staging below must target that
+	 * record, so the context is kept until then. */
+	{
+		int ierr = resolve_index_allocation(dir_ni, dir_mrec, &ia,
+						    &ia_off, &ia_mft_no,
+						    &ia_ctx);
+
+		if (ierr) {
+			kfree(blk);
+			return -ENOENT;
+		}
+	}
 	if (!ia || !ia->non_resident ||
 	    le64_to_cpu(ia->data.non_resident.allocated_size) !=
 	    (u64)ncl * t->vol->cluster_size) {
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
 		return -ENOENT;
 	}
+	ia_mrec = ia_ctx ? ia_ctx->mrec : dir_mrec;
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
 	 * staged block record has a target the replay can resolve. */
 	err = ntfs_log_writer_open_attr(t->vol->log_writer,
@@ -7301,6 +7563,8 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 					le16_to_cpu(dir_mrec->sequence_number),
 					I30, 4, &attr_id);
 	if (err) {
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
 		return err;
 	}
@@ -7318,6 +7582,8 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 						  attr_id,
 						  (u32)icx->block_size);
 	if (err) {
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
 		return -ENOENT;
 	}
@@ -7326,8 +7592,40 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	 * resize path handles it — and this record must come first: the
 	 * IA attr's roff in the post-spill record lies inside the old
 	 * larger root. */
-	a = find_attr(dir_mrec, AT_INDEX_ROOT, I30, 4, &attr_off);
+	/* Resolve the root through the $ATTRIBUTE_LIST (round 138):
+	 * it may live in an extent record, in which case the
+	 * UpdateResidentValue below must target that record. If
+	 * the root moved to a different record mid-transaction
+	 * (the D14 residual — the snapshot saw it in the base and
+	 * the spill moved it out), the staged record cannot
+	 * describe the move: abort, and the create proceeds
+	 * unjournaled, as the split path does when its first
+	 * segment moves. */
+	{
+		int rerr = resolve_index_root(dir_ni, dir_mrec, &a,
+					      &attr_off, &root_mft_no,
+					      &root_ctx);
+
+		if (rerr) {
+			if (ia_ctx)
+				ntfs_attr_put_search_ctx(ia_ctx);
+			kfree(blk);
+			return -ENOENT;
+		}
+	}
 	if (!a || a->non_resident) {
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
+		kfree(blk);
+		return -ENOENT;
+	}
+	if (root_mft_no != t->snap_root_mft_no) {
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
 		return -ENOENT;
 	}
@@ -7335,10 +7633,14 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		le16_to_cpu(a->data.resident.value_offset);
 	vlen = le32_to_cpu(a->data.resident.value_length);
 	if (!vlen) {
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
 		return -ENOENT;
 	}
-	err = mft_coords(t->vol, dir_ni->mft_no, &vcn, &cluster_off,
+	err = mft_coords(t->vol, root_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_update_resident(
@@ -7348,22 +7650,189 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 			le16_to_cpu(a->data.resident.value_offset),
 			value, (u16)vlen,
 			t->snap_root, (u16)t->snap_root_len);
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
+	if (err) {
+		if (ia_ctx)
+			ntfs_attr_put_search_ctx(ia_ctx);
+		kfree(blk);
+		return err;
+	}
+	/* The two new attributes, final bytes — each staged against
+	 * the record holding it (round 138): the $IA and its $BITMAP
+	 * may live in different records (the $BITMAP is resolved
+	 * separately; it may sit in a record of its own). */
+	err = stage_create_attr_at(t->t, t->vol, ia_mft_no, ia_mrec,
+				   AT_INDEX_ALLOCATION, I30, 4, false);
+	if (ia_ctx)
+		ntfs_attr_put_search_ctx(ia_ctx);
 	if (err) {
 		kfree(blk);
 		return err;
 	}
-	/* The two new attributes, final bytes. */
-	err = stage_create_attr(t->t, t->vol, dir_ni, dir_mrec,
-				AT_INDEX_ALLOCATION, I30, 4, false);
+	{
+		const struct attr_record *bmp = NULL;
+		u16 bmp_off = 0;
+		int berr = resolve_index_bitmap(dir_ni, dir_mrec, &bmp,
+						&bmp_off, &bmp_mft_no,
+						&bmp_ctx);
+
+		if (berr) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		bmp_mrec = bmp_ctx ? bmp_ctx->mrec : dir_mrec;
+		err = stage_create_attr_at(t->t, t->vol, bmp_mft_no,
+					   bmp_mrec, AT_BITMAP, I30, 4,
+					   false);
+		if (bmp_ctx)
+			ntfs_attr_put_search_ctx(bmp_ctx);
+	}
 	if (err) {
 		kfree(blk);
 		return err;
 	}
-	err = stage_create_attr(t->t, t->vol, dir_ni, dir_mrec,
-				AT_BITMAP, I30, 4, false);
-	if (err) {
-		kfree(blk);
-		return err;
+	/* The directory's $ATTRIBUTE_LIST gained the $IA + $BITMAP
+	 * entries (round 138): stage the value change with a real
+	 * undo (old = snapshot bytes, new = live bytes), plus the
+	 * list attribute's sizes — the CreateAttributes above do
+	 * not touch them, and without the sizes the replayed list
+	 * attr still says the old data_size, truncating the two
+	 * new entries. No list at snapshot: nothing to do (the
+	 * attributes are found by scanning the base record). A
+	 * resident list at snapshot: abort — the value update
+	 * cannot be staged as a cluster write (follow-up). The
+	 * list predates the transaction, so its cluster's $Bitmap
+	 * bit is NOT staged. */
+	if (t->snap_spill_list_present) {
+		const struct attr_record *a_list = NULL;
+		u16 list_off = 0;
+		u16 list_ncl = 0;
+		u64 *list_page_lcns = NULL;
+		u32 list_attr_id = 0;
+		u64 live_alloc, live_data, live_init;
+
+		if (!t->snap_spill_list_nonresident ||
+		    !t->snap_spill_dir_list ||
+		    !t->snap_spill_dir_list_len ||
+		    !NInoAttrList(dir_ni) || !dir_ni->attr_list ||
+		    dir_ni->attr_list_size < 26 ||
+		    dir_ni->attr_list_size > 0xffff ||
+		    t->snap_spill_dir_list_len > 0xffff) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		if (spill_list_diff_ia_bmp(t->snap_spill_dir_list,
+					   t->snap_spill_dir_list_len,
+					   dir_ni->attr_list,
+					   dir_ni->attr_list_size,
+					   dir_ni->mft_no)) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		a_list = find_attr(dir_mrec, AT_ATTRIBUTE_LIST, NULL, 0,
+				   &list_off);
+		if (!a_list || !a_list->non_resident ||
+		    le64_to_cpu(a_list->data.non_resident.data_size) !=
+		    dir_ni->attr_list_size) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		live_alloc = le64_to_cpu(
+			a_list->data.non_resident.allocated_size);
+		live_data = le64_to_cpu(
+			a_list->data.non_resident.data_size);
+		live_init = le64_to_cpu(
+			a_list->data.non_resident.initialized_size);
+		/* The value must still fit the snapshot's clusters
+		 * (no realloc): the live size fits the snapshot
+		 * allocation, and the allocation did not change. */
+		if (live_data > t->snap_spill_list_alloc ||
+		    live_alloc != t->snap_spill_list_alloc) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		list_ncl = (u16)((live_data +
+				  (u64)t->vol->cluster_size - 1) >>
+				 t->vol->cluster_size_bits);
+		if (!list_ncl || list_ncl > 64) {
+			kfree(blk);
+			return -ENOENT;
+		}
+		{
+			struct runlist_element *rl = NULL;
+			size_t count = 0;
+			u16 k;
+
+			rl = ntfs_mapping_pairs_decompress(
+				t->vol, a_list, NULL, &count);
+			if (IS_ERR(rl)) {
+				kfree(blk);
+				return -ENOENT;
+			}
+			list_page_lcns = kmalloc_array(
+				list_ncl, sizeof(*list_page_lcns),
+				GFP_NOFS);
+			if (!list_page_lcns) {
+				kfree(rl);
+				kfree(blk);
+				return -ENOENT;
+			}
+			for (k = 0; k < list_ncl; k++) {
+				s64 lcn = ntfs_rl_vcn_to_lcn(rl, (s64)k);
+
+				if (lcn < 0) {
+					kfree(rl);
+					kfree(list_page_lcns);
+					kfree(blk);
+					return -ENOENT;
+				}
+				list_page_lcns[k] = (u64)lcn;
+			}
+			kfree(rl);
+		}
+		/* The sizes first, so the value record below lands
+		 * under the new data_size on replay; the undo's
+		 * shorter old value is bounded by the restored
+		 * header on rollback. */
+		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_set_attr_sizes(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn, list_off,
+				live_alloc, live_init, live_data, 0,
+				t->snap_spill_list_alloc,
+				t->snap_spill_list_init,
+				t->snap_spill_list_data, 0);
+		if (err) {
+			kfree(list_page_lcns);
+			kfree(blk);
+			return -ENOENT;
+		}
+		err = ntfs_log_writer_open_attr(
+			t->vol->log_writer, AT_ATTRIBUTE_LIST,
+			dir_ni->mft_no,
+			le16_to_cpu(dir_mrec->sequence_number),
+			NULL, 0, &list_attr_id);
+		if (err) {
+			kfree(list_page_lcns);
+			kfree(blk);
+			return -ENOENT;
+		}
+		err = ntfs_log_txn_update_nonresident_undo(
+			t->t, list_attr_id, 0, 0,
+			list_page_lcns, list_ncl,
+			0, 0,
+			dir_ni->attr_list,
+			(u16)dir_ni->attr_list_size,
+			t->snap_spill_dir_list,
+			(u16)t->snap_spill_dir_list_len);
+		kfree(list_page_lcns);
+		if (err) {
+			kfree(blk);
+			return -ENOENT;
+		}
 	}
 	/* The IA $DATA's clusters, newly allocated: the IA attr was
 	 * empty before, so all its runs are new. SetBits each
