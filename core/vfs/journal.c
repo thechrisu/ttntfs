@@ -4876,13 +4876,23 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 	if (!t->snap_split_base_rec || !t->snap_split_base_rec_len)
 		return -ENOENT;
 	/* (2) The root value is unchanged — the split did not touch
-	 * it, so no root record needs staging. */
-	if (root_vlen != t->snap_split_root_len)
+	 * it, so no root record needs staging. Round 151: it may
+	 * also have GROWN by the split's median while it relocated
+	 * (k=779: 264 -> 368, exactly leaf_median_len + 8) — the
+	 * split's cascade reached the root after the D14 move. The
+	 * growth is pinned precisely downstream (root_delta ==
+	 * the median length, in stage_index_split) and staged
+	 * whole-value by step 1, so this check only pins that
+	 * the root did not shrink (a shrink is the reparent-stub
+	 * shape, not A) and that the equal case is still
+	 * byte-identical. */
+	if (root_vlen < t->snap_split_root_len)
 		return -ENOENT;
 	if (root_vlen > le32_to_cpu(a_root->length) -
 			le16_to_cpu(a_root->data.resident.value_offset))
 		return -ENOENT;
-	if (memcmp((const u8 *)a_root +
+	if (root_vlen == t->snap_split_root_len &&
+	    memcmp((const u8 *)a_root +
 			le16_to_cpu(a_root->data.resident.value_offset),
 		   t->snap_split_root, root_vlen))
 		return -ENOENT;
@@ -4959,6 +4969,19 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 						   dest_attrs[j].off);
 			if (moved[i].len != dest_attrs[j].len ||
 			    !r94_attr_bytes_equal(sa, da, moved[i].len)) {
+				/* Round 151: the moved $INDEX_ROOT may
+				 * have grown by the split's median (see
+				 * check (2)) — the dest attribute is
+				 * longer, and the median insertion shifts
+				 * the value bytes, so neither the length
+				 * nor the byte comparison can hold. The
+				 * growth is pinned precisely downstream
+				 * (root_delta == the median length) and
+				 * carried whole-value by step 1. A shrunk
+				 * root is still not shape A. */
+				if (moved[i].type == AT_INDEX_ROOT &&
+				    dest_attrs[j].len > moved[i].len)
+					continue;
 				/* Round 146, S4: the $INDEX_ALLOCATION's
 				 * last segment may have grown its mapping
 				 * pairs mid-transaction (see
@@ -7045,9 +7068,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 					 t->snap_split_ia.lowest_vcn,
 					 ncl, new_vcns, new_lcns, new_extends,
 					 &n_new);
-		if (err) {
+		if (err)
 			goto out;
-		}
 	}
 	for (i = 0; i < (u16)n_new; i++) {
 		if (new_vcns[i] == old_vcn) {

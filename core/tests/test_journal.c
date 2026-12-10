@@ -8651,6 +8651,156 @@ out:
 	unlink(snap1);
 }
 
+/* The split-abort counters (journal.c, as the round-145 probe
+ * reads them). */
+extern unsigned long ntfs_test_split_aborts;
+extern unsigned long ntfs_test_split_aborts_root_moved;
+
+/* Round 151 (shape (i), round-148 follow-up (a)): r94 check (2)
+ * rejected a root relocation where the root also grew by the
+ * split's median — the D14 move emptied the base record while
+ * the cascade's median (leaf median as a NODE entry, 104 bytes)
+ * still had to land in the root, so the root grew 264 -> 368
+ * bytes as it relocated (base 27 -> extent 812). The fix relaxes
+ * checks (2) and (6) to allow root GROWTH only (a shrink is
+ * still the reparent-stub shape, not A); the growth amount is
+ * pinned downstream (root_delta == the median length) and the
+ * grown root is staged whole-value by step 1. Fixture: the
+ * round-148 probe's 12000-file prefix to k=778 (step 7919,
+ * every 5th name long with 200 x's), target 'd00901' (k=779).
+ * Phase A pins the staging decision directly on the abort
+ * counters (no abort across the target create); Phase B proves
+ * the staged records replay (the file survives, ntfsck clean,
+ * second replay a no-op). Pre-fix the staging aborts (counter
+ * +1, root_moved +1) and the target file is gone after replay.
+ * The tail pins the split tests use do not work here: the
+ * target transaction is large (relocation + 3-level cascade,
+ * three whole-block records) and its tail records are still in
+ * the driver's log buffer at walk time — a 512-record tail
+ * window ends mid-transaction, before the split staging and
+ * the Commit (measured 10 Dec). */
+static void test_r151_create_root_relocation_root_growth_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, k;
+	unsigned long ab_before, rm_before;
+	uint8_t wbuf[8192];
+
+	printf("test_r151_create_root_relocation_root_growth_journaled\n");
+	scratch_path(orig, sizeof(orig), "r151orig");
+	scratch_path(snap, sizeof(snap), "r151snap");
+	scratch_path(snap1, sizeof(snap1), "r151snap1");
+	if (make_image_mb(orig, 1024) != 0) {
+		fprintf(stderr, "SKIP test_r151_create_root_relocation_root_growth_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..778 of the 12000-file
+	 * shuffled build (step 7919 mod 12000, every 5th name
+	 * long with 200 x's — the probe's file_name() makes a name
+	 * long when i % 5 == 4, NOT i % 5 == 0). The index tree
+	 * after this prefix is exactly the probe's state before
+	 * its k=779 create. */
+	for (k = 0; k < 779; k++) {
+		int idx = (int)(((long)k * 7919) % 12000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The shape-(i) trigger: the probe's k=779 name, 'd00901'. */
+	snprintf(target, sizeof(target), "d00901");
+	ab_before = ntfs_test_split_aborts;
+	rm_before = ntfs_test_split_aborts_root_moved;
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: the target create must stage without a split
+	 * abort. Pre-fix it aborts exactly once here (root_moved
+	 * +1): the validator rejects the relocated, grown root. */
+	CHECK_EQ(ntfs_test_split_aborts, ab_before);
+	CHECK_EQ(ntfs_test_split_aborts_root_moved, rm_before);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. Create a
+	 * file first (as the split tests do): without a post-create
+	 * file the crash snapshot carries a pre-existing $Bitmap lag
+	 * that ntfsck reports. The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "r151after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r151after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 141 (Shape-B, round-140 follow-up (a)): after a split, the
  * re-lookup for the promoted successor can land in the $INDEX_ROOT,
  * and that aborted staging with -ENOENT — the transaction went
@@ -26853,6 +27003,7 @@ int main(void)
 	test_g146_create_root_relocation_ia_growth_journaled();
 	test_g147_create_ia_first_segment_extent_journaled();
 	test_g147_create_ia_third_segment_journaled();
+	test_r151_create_root_relocation_root_growth_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
