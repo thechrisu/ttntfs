@@ -4681,6 +4681,64 @@ static int r94_find_attr(const struct r94_rec_attr *list, int n,
 	return -1;
 }
 
+/* r146_ia_pairs_grew - round 146, S4: verify a moved $INDEX_ALLOCATION
+ * segment's pairs grew by exactly the split's new blocks.
+ *
+ * The r94 shape-A validator pins moved attributes byte-identical
+ * (except instance), but a deep-cascade create can relocate the
+ * $INDEX_ROOT together with the $INDEX_ALLOCATION's last segment:
+ * the base record runs out of room while the split is growing the
+ * segment's mapping pairs, so the segment moves to the fresh extent
+ * and its pairs grow there by the new blocks the split allocates.
+ * The pairs growth is the split's own change, not a different
+ * relocation shape: it is validated here, decoded by runs
+ * (pairs_grew_by_runs — the same ground truth the split staging
+ * applies to the same pair lists immediately after this validator),
+ * and the whole-record replacement carries the grown pairs in the
+ * dest record's live bytes. The header fields that move with the
+ * growth (length, highest_vcn, sizes) are re-validated by the
+ * staging's pairs/sizes guards, and the pairs record applies
+ * against the live layout step 0 establishes. Returns 0 when the
+ * dest pairs are the snapshot pairs plus new blocks, -ENOENT
+ * otherwise. */
+static int r146_ia_pairs_grew(struct ntfs_journal_txn *t,
+			      const struct attr_record *sa,
+			      const struct attr_record *da,
+			      u32 root_block_size)
+{
+	u16 s_off, d_off;
+	u32 s_len, d_len;
+	u16 ncl;
+	u64 new_vcns[R145_MAX_NEW], new_lcns[R145_MAX_NEW];
+	bool new_extends[R145_MAX_NEW];
+	int n_new = 0;
+
+	if (!sa->non_resident || !da->non_resident)
+		return -ENOENT;
+	s_off = le16_to_cpu(sa->data.non_resident.mapping_pairs_offset);
+	d_off = le16_to_cpu(da->data.non_resident.mapping_pairs_offset);
+	s_len = le32_to_cpu(sa->length);
+	d_len = le32_to_cpu(da->length);
+	if (s_off != d_off || s_off < 0x40 || s_off >= s_len ||
+	    d_off >= d_len || s_len - s_off > 0xffff ||
+	    d_len - d_off > 0xffff)
+		return -ENOENT;
+	if (!root_block_size || root_block_size & (root_block_size - 1) ||
+	    root_block_size < t->vol->cluster_size ||
+	    root_block_size % t->vol->cluster_size)
+		return -ENOENT;
+	ncl = (u16)(root_block_size >> t->vol->cluster_size_bits);
+	if (!ncl)
+		return -ENOENT;
+	return pairs_grew_by_runs((const u8 *)sa + s_off,
+				  (u16)(s_len - s_off),
+				  (const u8 *)da + d_off,
+				  (u16)(d_len - d_off),
+				  le64_to_cpu(sa->data.non_resident.lowest_vcn),
+				  ncl, new_vcns, new_lcns, new_extends,
+				  &n_new);
+}
+
 /* Validate the root relocation is exactly shape A. On success
  * returns 0 and stores the dest record's full mref (with sequence)
  * in @dest_mref_out; on any mismatch returns -ENOENT and the caller
@@ -4702,7 +4760,22 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 	int n_snap, n_live, n_dest, i, j;
 	u64 dest_mref;
 	u32 rec_size;
+	u32 root_block_size = 0;
 	int err;
+
+	/* The index block size, for the $IA pairs-growth check
+	 * below (round 146, S4): bytes_per_index_block in the
+	 * $INDEX_ROOT value header. Zero when unreadable — the
+	 * pairs-growth proof then fails closed. */
+	{
+		u16 voff = le16_to_cpu(a_root->data.resident.value_offset);
+
+		if (root_vlen >= 12 &&
+		    (u32)voff + 12 <= le32_to_cpu(a_root->length))
+			root_block_size =
+				le32_to_cpu(*(const u32 *)((const u8 *)a_root +
+							   voff + 8));
+	}
 
 	/* (1) A move happened, and the snapshot bytes exist. */
 	if (root_mft_no == t->snap_split_root_mft_no)
@@ -4793,14 +4866,32 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 						   dest_attrs[j].off);
 			if (moved[i].len != dest_attrs[j].len ||
 			    !r94_attr_bytes_equal(sa, da, moved[i].len)) {
-				unmap_extent_mft_record(dest_ni);
-				return -ENOENT;
+				/* Round 146, S4: the $INDEX_ALLOCATION's
+				 * last segment may have grown its mapping
+				 * pairs mid-transaction (see
+				 * r146_ia_pairs_grew). Any other moved
+				 * attribute, or any other difference in
+				 * this one, is still not shape A. */
+				if (moved[i].type != AT_INDEX_ALLOCATION ||
+				    moved[i].lowest_vcn !=
+				    t->snap_split_ia.lowest_vcn ||
+				    r146_ia_pairs_grew(t, sa, da,
+						       root_block_size)) {
+					unmap_extent_mft_record(dest_ni);
+					return -ENOENT;
+				}
 			}
 		}
 	}
-	/* (7) The $INDEX_ALLOCATION and $BITMAP stayed in the base
-	 * record, and the base gained an $ATTRIBUTE_LIST. */
-	if (r94_find_attr(live_attrs, n_live, AT_INDEX_ALLOCATION, 0) < 0 ||
+	/* (7) The $BITMAP stayed in the base record, and the base
+	 * gained an $ATTRIBUTE_LIST. The $INDEX_ALLOCATION's first
+	 * segment stayed in the base in shape A, but in the S4
+	 * shape (round 146) it moved to the dest record with the
+	 * root — the pairs growth that forced the move is pinned
+	 * by check (6), and the split staging resolves both
+	 * segments through the $ATTRIBUTE_LIST. */
+	if ((r94_find_attr(live_attrs, n_live, AT_INDEX_ALLOCATION, 0) < 0 &&
+	     r94_find_attr(dest_attrs, n_dest, AT_INDEX_ALLOCATION, 0) < 0) ||
 	    r94_find_attr(live_attrs, n_live, AT_BITMAP, 0) < 0 ||
 	    r94_find_attr(live_attrs, n_live, AT_ATTRIBUTE_LIST, 0) < 0) {
 		unmap_extent_mft_record(dest_ni);
@@ -6575,9 +6666,11 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		/* Round 94, G40a: the root moved mid-transaction
 		 * (the $ATTRIBUTE_LIST was created and the root moved
 		 * with $FILE_NAME + $SECURITY_DESCRIPTOR to a fresh
-		 * extent). Validate it is exactly shape A; if so, stage
-		 * the relocation instead of aborting. Any other shape
-		 * aborts as before. */
+		 * extent; round 146, S4: the $INDEX_ALLOCATION's last
+		 * segment can move with it when the split grows its
+		 * mapping pairs). Validate it is exactly shape A; if
+		 * so, stage the relocation instead of aborting. Any
+		 * other shape aborts as before. */
 		root_val = (const u8 *)a_root +
 			le16_to_cpu(a_root->data.resident.value_offset);
 		root_vlen = le32_to_cpu(a_root->data.resident.value_length);
@@ -6652,25 +6745,39 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		goto out;
 	}
 	if (ia_mft_no != t->snap_split_ia.mft_no) {
-		/* Round 95, G40b: the last segment moved
-		 * mid-transaction (append/shrink). Validate it is
-		 * exactly that shape; if so, stage the segment
-		 * change instead of aborting. Any other shape aborts
-		 * as before. The validator fills the new-block
-		 * arrays, so the pairs comparison below is skipped
-		 * when it succeeds. */
-		seg_chg.shape = 0;
-		seg_chg.seg_mref = 0;
-		seg_chg.seg_mft_no = 0;
-		if (r95_validate_ia_segment_change(t, dir_ni, ncl,
-						   new_vcns, new_lcns,
-						   new_extends, &n_new,
-						   &seg_chg)) {
-			ntfs_test_split_aborts_ia_segment++;
-			err = -ENOENT;
-			goto out;
+		/* Round 146, S4: the last segment moved with the
+		 * root relocation to the dest record — the r94
+		 * validator already proved it is the snapshot's
+		 * last segment and its pairs grew by runs, and the
+		 * pairs comparison below re-validates the same
+		 * growth against the live last segment. It is not
+		 * a G40b append/shrink, so the r95 validator (which
+		 * rejects a pure move) does not run, and no G40b
+		 * staging is needed: step 0's whole-record
+		 * replacement establishes the dest record. */
+		if (root_relocated && ia_mft_no == root_mft_no) {
+			/* S4: last segment moved with the root. */
+		} else {
+			/* Round 95, G40b: the last segment moved
+			 * mid-transaction (append/shrink). Validate it is
+			 * exactly that shape; if so, stage the segment
+			 * change instead of aborting. Any other shape aborts
+			 * as before. The validator fills the new-block
+			 * arrays, so the pairs comparison below is skipped
+			 * when it succeeds. */
+			seg_chg.shape = 0;
+			seg_chg.seg_mref = 0;
+			seg_chg.seg_mft_no = 0;
+			if (r95_validate_ia_segment_change(t, dir_ni, ncl,
+							   new_vcns, new_lcns,
+							   new_extends, &n_new,
+							   &seg_chg)) {
+				ntfs_test_split_aborts_ia_segment++;
+				err = -ENOENT;
+				goto out;
+			}
+			ia_segment_moved = true;
 		}
-		ia_segment_moved = true;
 	}
 	{
 		u16 expect_off = t->snap_split_ia.attr_off;
@@ -6707,13 +6814,19 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * record as the root — hence first_mft_no, not the base
 	 * record number, in the guard below. A first segment
 	 * that moved mid-transaction is unhandled, like the G40b
-	 * last-segment move — abort. */
+	 * last-segment move — abort — except when it moved with
+	 * the root relocation to the dest record (round 146, S4):
+	 * the r94 validator pinned the move, and step 0's
+	 * whole-record replacement establishes the live layout,
+	 * so the sizes record below (which targets first_mft_no)
+	 * applies against it. */
 	err = resolve_index_allocation_first(dir_ni, dir_mrec, &a_first,
 					     &first_ia_off, &first_mft_no,
 					     &first_ctx);
 	if (err)
 		goto out;
-	if (first_mft_no != t->snap_split_ia_first.mft_no) {
+	if (first_mft_no != t->snap_split_ia_first.mft_no &&
+	    !(root_relocated && first_mft_no == root_mft_no)) {
 		err = -ENOENT;
 		goto out;
 	}
