@@ -72,6 +72,11 @@ struct open_attr {
 	uint32_t nseg;
 };
 
+/* Round 150: most Deallocates a single transaction can stage (the
+ * driver frees at most one record per operation, plus the G40a
+ * whole-record replacement's one). */
+#define R150_MAX_PEND_DEALLOC 32
+
 struct replay {
 	ntfs_logfile_t *log;
 	const struct ntfs_log_apply *ap;
@@ -89,6 +94,22 @@ struct replay {
 
 	struct open_attr mftdata;	/* $MFT:$DATA runs from record 0, for aliasing checks */
 	bool mft_loaded;
+
+	/* Round 150: Deallocates deferred to their transaction's
+	 * Commit record (r150_defer_dealloc / r150_resolve_deallocs).
+	 * At most one transaction's worth is ever pending: records
+	 * are walked in LSN order and a transaction's records are
+	 * contiguous, so the Commit record resolves everything
+	 * pending. Overflow applies immediately (the old behavior). */
+	struct r150_pend_dealloc {
+		uint64_t mft_no;
+		uint64_t lsn;		/* the Deallocate record's own LSN */
+		uint32_t target_attr;	/* $MFT:$DATA open-attribute offset */
+		uint64_t target_vcn;
+		bool superseded;	/* an Initialize for this record
+					 * followed in the same transaction */
+	} pend_dealloc[R150_MAX_PEND_DEALLOC];
+	uint32_t npend_dealloc;
 };
 
 static int ovl_clu_grow(struct replay *r);
@@ -275,6 +296,79 @@ static int plan_skip(struct replay *r, uint64_t lsn, uint16_t op, bool undo, con
 	snprintf(e.why, sizeof(e.why), "%s", why);
 	err = lfs_plan_add(r->log, &e);
 	return err ? err : LFS_SKIPPED;
+}
+
+/* ---- Round 150: LSN-based Deallocate skip ----------------------- */
+/*
+ * A Deallocate's effect-based application transiently frees its
+ * record in the replay overlay; a later record in the window that
+ * must load the record via oa_load then fails check_file_record
+ * (round 133). The Deallocate is often STALE: its record was
+ * re-allocated by a later transaction and flushed, so the on-disk
+ * record is already the new incarnation and the free must not
+ * apply at all.
+ *
+ * The discriminator is the transaction's commit LSN, not the
+ * Deallocate record's own LSN: the live commit stamps MR_LSN =
+ * last_lsn(T) (the Commit record's own LSN) into each record the
+ * transaction touched, while the flag clear itself happens at
+ * evict, after the commit — so a record flushed after the commit
+ * carries an MR_LSN that claims this effect while the flag is
+ * still set, and comparing against the Deallocate record's LSN
+ * would wrongly skip a live free (the stale-flush race: on-disk
+ * MR_LSN == last_lsn(T) is the deleted file's own incarnation,
+ * and skipping there leaves the flag set on a record with no
+ * $FILE_NAME, which ntfsck fails).
+ *
+ * The rule, resolved at the transaction's Commit record where
+ * last_lsn(T) is known (it IS the Commit record's LSN):
+ *   - superseded (an Initialize for the same record followed in
+ *     this transaction, the G40a whole-record replacement): skip.
+ *   - overlay MR_LSN > last_lsn(T): the record was re-allocated
+ *     by a later committed transaction and flushed; the
+ *     Deallocate is stale: skip. The overlay MR_LSN is a sound
+ *     proxy for the on-disk MR_LSN here: the overlay starts as
+ *     the on-disk bytes and the high-water stamp only moves it
+ *     forward to applied records' LSNs, all of which are <
+ *     last_lsn(T) at Commit time (this transaction's own records
+ *     and earlier ones) — so overlay MR_LSN > last_lsn(T) iff
+ *     on-disk MR_LSN > last_lsn(T).
+ *   - otherwise: apply (clear IN_USE, bump the sequence, stamp
+ *     MR_LSN to the Deallocate record's LSN, as the old path did).
+ *
+ * This fixes the transient window ONLY when the new incarnation
+ * is already on disk. When it is not (on-disk MR_LSN <=
+ * last_lsn(T)), a load before the Initialize cannot succeed
+ * regardless of the skip — the overlay record lacks the new
+ * attribute — and the staging order (Initialize first) or the
+ * round-133 flush-before-commit workaround remains necessary.
+ * The undo pass never defers: a Deallocate reached as an undo op
+ * applies immediately, as before.
+ */
+static bool r150_defer_dealloc(struct replay *r, uint64_t mft_no,
+			       uint64_t lsn, uint32_t target_attr,
+			       uint64_t target_vcn)
+{
+	struct r150_pend_dealloc *p;
+
+	if (r->npend_dealloc >= R150_MAX_PEND_DEALLOC)
+		return false;
+	p = &r->pend_dealloc[r->npend_dealloc++];
+	p->mft_no = mft_no;
+	p->lsn = lsn;
+	p->target_attr = target_attr;
+	p->target_vcn = target_vcn;
+	p->superseded = false;
+	return true;
+}
+
+static void r150_mark_superseded(struct replay *r, uint64_t mft_no)
+{
+	uint32_t i;
+
+	for (i = 0; i < r->npend_dealloc; i++)
+		if (r->pend_dealloc[i].mft_no == mft_no)
+			r->pend_dealloc[i].superseded = true;
 }
 
 /* ---- NTFS structure helpers ------------------------------------------- */
@@ -1144,6 +1238,91 @@ static bool lsn_already_applied(const uint8_t *hdr, uint64_t rlsn)
 
 #define INCOHERENT(r, ...) (lfs_seterr((r)->log, -EINVAL, __VA_ARGS__))
 
+/* Round 150: resolve the current transaction's deferred Deallocates
+ * at its Commit record (clsn == last_lsn(T)). See the design note
+ * above r150_defer_dealloc. */
+static int r150_resolve_deallocs(struct replay *r, uint64_t clsn)
+{
+	uint32_t i;
+	int err = 0;
+
+	for (i = 0; i < r->npend_dealloc; i++) {
+		struct r150_pend_dealloc *p = &r->pend_dealloc[i];
+		struct ovl_mft *m;
+		struct ntfs_log_plan_entry pe;
+		uint8_t *rec;
+		uint64_t cur_lsn;
+		int sk;
+
+		if (p->superseded) {
+			sk = plan_skip(r, p->lsn,
+				       LOP_DeallocateFileRecordSegment, false,
+				       "deallocate superseded by Initialize in same transaction");
+			if (sk < 0) {
+				err = sk;
+				goto out;
+			}
+			continue;
+		}
+		err = ovl_get_mft(r, p->mft_no, false, &m);
+		if (err)
+			goto out;
+		rec = m->rec;
+		if (m->bad) {
+			err = INCOHERENT(r, "lsn 0x%llx: cannot deallocate BAAD mft record %llu",
+					 (unsigned long long)p->lsn,
+					 (unsigned long long)p->mft_no);
+			goto out;
+		}
+		if (!(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE)) {
+			sk = plan_skip(r, p->lsn,
+				       LOP_DeallocateFileRecordSegment, false,
+				       "mft record already free");
+			if (sk < 0) {
+				err = sk;
+				goto out;
+			}
+			continue;
+		}
+		cur_lsn = lf_get64(rec + MR_LSN);
+		if (cur_lsn > clsn) {
+			sk = plan_skip(r, p->lsn,
+				       LOP_DeallocateFileRecordSegment, false,
+				       "deallocate stale: record re-allocated past commit LSN");
+			if (sk < 0) {
+				err = sk;
+				goto out;
+			}
+			continue;
+		}
+		/* Apply: the old path's effect, at the Commit record. */
+		lf_put16(rec + MR_FLAGS,
+			 lf_get16(rec + MR_FLAGS) & ~MFT_RECORD_IN_USE);
+		lf_put16(rec + MR_SEQUENCE,
+			 lf_get16(rec + MR_SEQUENCE) + 1);
+		if (p->lsn > cur_lsn)
+			lf_put64(rec + MR_LSN, p->lsn);
+		m->dirty = true;
+		m->bad = false;
+		oa_invalidate_mft(r, p->mft_no);
+		memset(&pe, 0, sizeof(pe));
+		pe.lsn = p->lsn;
+		pe.op = LOP_DeallocateFileRecordSegment;
+		pe.undo = false;
+		pe.target_attr = p->target_attr;
+		pe.target_vcn = p->target_vcn;
+		pe.kind = NTFS_PLAN_MFT_RECORD;
+		pe.mft_no = p->mft_no;
+		err = lfs_plan_add(r->log, &pe);
+		if (err)
+			goto out;
+		r->res->records_redone++;
+	}
+out:
+	r->npend_dealloc = 0;
+	return err;
+}
+
 static int do_action(struct replay *r, uint32_t target_attr, const struct action_ctx *a)
 {
 	const uint8_t *lr = a->lr;
@@ -1226,27 +1405,52 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);
 		} else if (op == LOP_DeallocateFileRecordSegment) {
 			/*
-			 * The skip is effect-based, not LSN-based: the
-			 * record's MR_LSN is stamped at commit time with the
-			 * transaction's last LSN, which is PAST this
-			 * record's LSN — but the flag clear the record
-			 * describes happens at evict, after the commit, so
-			 * a record flushed after the commit carries an
-			 * MR_LSN that claims this effect while the flag is
-			 * still set. An LSN skip would leave the flag set
-			 * and ntfsck would fail the record for having no
-			 * $FILE_NAME. Skip only when the flag is already
-			 * clear (the effect is present, e.g. the free
-			 * already landed on disk or a previous replay
-			 * applied it); a second replay is still a no-op,
-			 * because the first one cleared the flag.
+			 * Round 150: the skip is LSN-based, resolved at the
+			 * transaction's Commit record — not here, and not
+			 * against this record's own LSN. The record's MR_LSN
+			 * is stamped at commit time with the transaction's
+			 * last LSN, which is PAST this record's LSN — but the
+			 * flag clear the record describes happens at evict,
+			 * after the commit, so a record flushed after the
+			 * commit carries an MR_LSN that claims this effect
+			 * while the flag is still set. Comparing against
+			 * this record's LSN would leave the flag set and
+			 * ntfsck would fail the record for having no
+			 * $FILE_NAME. The Commit record's LSN IS last_lsn(T),
+			 * so the decision is deferred there (r150_defer_dealloc
+			 * below; resolved by r150_resolve_deallocs): skip only
+			 * when the overlay MR_LSN exceeds the commit LSN (the
+			 * record was re-allocated by a later transaction and
+			 * flushed) or the Initialize in this transaction
+			 * superseded the free. The effect-based skip below
+			 * stays: when the flag is already clear the effect is
+			 * present (the free already landed on disk or a
+			 * previous replay applied it), and a second replay is
+			 * still a no-op.
 			 */
 			if (!m->bad && !(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE))
 				return plan_skip(r, a->lsn, op, a->undo, "mft record already free");
 			if (m->bad)
 				return INCOHERENT(r, "lsn 0x%llx: cannot deallocate BAAD mft record %llu",
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);
+			/* Round 150: on redo, defer the free to the Commit
+			 * record. The undo path applies immediately, as
+			 * before; a full pending list also applies
+			 * immediately (the old behavior). */
+			if (!a->undo &&
+			    r150_defer_dealloc(r, mft_no, a->lsn, target_attr,
+					       lf_get64(lr + NR_TARGET_VCN)))
+				return LFS_SKIPPED;
 		} else {
+			/* Round 150: an Initialize for a record with a deferred
+			 * Deallocate in this transaction supersedes it: the
+			 * transaction's intent is to replace the record, so the
+			 * free never takes effect (the G40a whole-record
+			 * replacement shape). Marked even when this Initialize
+			 * itself is skipped below: its bytes are already present
+			 * then, and the Deallocate is still superseded. */
+			if (!a->undo)
+				r150_mark_superseded(r, mft_no);
 			/* Initialize: skip only if a valid record already
 			 * carries a later lsn (H2) — and is IN USE, or
 			 * the overlay has never been dirtied.
@@ -2250,6 +2454,18 @@ static int redo_pass(struct replay *r, uint64_t rlsn)
 						  "redo: malformed client record at lsn 0x%llx: %s",
 						  (unsigned long long)lsn, why ? why : "?");
 			}
+		}
+		/* Round 150: resolve the current transaction's deferred
+		 * Deallocates at its Commit record. lsn IS last_lsn(T)
+		 * (the Commit record's own LSN), which is exactly the
+		 * discriminator the stale-flush guard needs. Commit
+		 * records carry no target attribute and never reach
+		 * do_action, so they are resolved here instead. */
+		if (lf_get16(lr + NR_REDO_OP) == LOP_CommitTransaction) {
+			err = r150_resolve_deallocs(r, lsn);
+			if (err)
+				goto fail;
+			goto next_rec;
 		}
 		lcns = lf_get16(lr + NR_LCNS_TO_FOLLOW);
 		if (!lcns)

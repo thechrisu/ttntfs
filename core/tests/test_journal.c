@@ -16066,6 +16066,633 @@ out:
 	unlink(live);
 }
 
+/* ---- 15d2. Round 150: LSN-based Deallocate skip in replay ---- */
+
+/*
+ * Round 150: a Deallocate's effect-based application transiently
+ * frees its record in the replay overlay; a later record in the
+ * window that must load it via oa_load then fails check_file_record
+ * (round 133). The fix defers each redo Deallocate to its
+ * transaction's Commit record and skips it there iff the overlay
+ * MR_LSN exceeds the commit LSN (last_lsn(T)): the record was
+ * re-allocated by a later transaction and flushed, so the free is
+ * stale. The guard is the stale-flush race: on-disk MR_LSN ==
+ * last_lsn(T) is the deleted file's own incarnation, and the free
+ * MUST still apply there.
+ *
+ * No current driver path stages a load before its record's
+ * Initialize (all extension paths stage Initialize first; round
+ * 126 covers the same-transaction shape), so the test constructs
+ * the order synthetically with the log writer API on the synced
+ * round-126 EA fixture image (sub/f.txt, 25 ADSs, long-named EA,
+ * first extent holding the non-resident $SD):
+ *
+ *   T3: Deallocate(first extent)
+ *   T4: UpdNonresVal($SD value, one byte flipped in the owner
+ *       SID's RID) + Initialize(first extent)
+ *
+ * with the extent's on-disk MR_LSN set surgically:
+ *   A: MR_LSN = last_lsn(T3) + 1000 (flushed re-allocation: the
+ *      Deallocate is stale and must be skipped)
+ *   B: MR_LSN = last_lsn(T3) (stale-flush race: it must apply)
+ *
+ *   A1: T3 only, stale -> the extent stays IN_USE, ntfsck clean.
+ *   B1: T3 only, guard -> the extent ends FREE (ntfsck is NOT
+ *       asserted here: freeing a listed extent breaks the list
+ *       by construction; only the flag pins the guard).
+ *   A2: T3+T4, stale -> replay succeeds, the $SD value carries
+ *       the flipped byte, the EA and user.a0 survive, ntfsck
+ *       clean. (Without the fix: replay fails -EINVAL, "targets
+ *       unloadable attribute".)
+ *   B2: T3+T4, guard -> replay still fails -EINVAL (the
+ *       unflushed case is unfixable in replay; only the staging
+ *       order can fix it).
+ *
+ * The flush-before-commit workaround (round 133) stays in place
+ * regardless: this fix covers only the flushed-new-incarnation
+ * case.
+ */
+
+static uint16_t r150_rd16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t r150_rd32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t r150_rd64(const uint8_t *p)
+{
+	return (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+	       ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+	       ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+	       ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static void r150_put64(uint8_t *p, uint64_t v)
+{
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		p[i] = (uint8_t)(v & 0xff);
+		v >>= 8;
+	}
+}
+
+/* Find the record holding f.txt's non-resident $SD (the first
+ * extent): the only record in 17..80 with a non-resident $SD
+ * attribute. The base record has no $SD; the dummy records'
+ * $SDs are resident. */
+static int r150_find_sd_extent(const char *path, uint64_t *ext_out)
+{
+	uint64_t found = 0;
+	int nfound = 0;
+	uint64_t m;
+
+	for (m = 17; m <= 80; m++) {
+		uint8_t *buf = NULL;
+		uint32_t rec_size = 0;
+		uint16_t off;
+		uint32_t used;
+
+		if (read_mft_record_raw(path, m, &buf, &rec_size) != 0)
+			continue;
+		off = r150_rd16(buf + 0x14);
+		used = r150_rd32(buf + 0x18);
+		while ((uint32_t)off + 8 <= used) {
+			uint32_t type = r150_rd32(buf + off);
+			uint32_t len = r150_rd32(buf + off + 4);
+
+			if (type == 0xffffffff)
+				break;
+			if (len < 8 || off + len > used)
+				break;
+			if (type == 0x50 && buf[off + 8] == 1) {
+				found = m;
+				nfound++;
+				break;
+			}
+			off += (uint16_t)len;
+		}
+		free(buf);
+	}
+	if (nfound != 1)
+		return -ENOENT;
+	*ext_out = found;
+	return 0;
+}
+
+/* Parse the $SD's mapping pairs in @rec: data_size + per-cluster
+ * LCNs. */
+static int r150_sd_runs(const uint8_t *rec, uint64_t *lcns_out,
+			uint16_t *ncl_out, uint64_t *size_out)
+{
+	uint16_t off = r150_rd16(rec + 0x14);
+	uint32_t used = r150_rd32(rec + 0x18);
+	const uint8_t *sd = NULL;
+	uint64_t data_size, ncl, vcn = 0, lcn = 0;
+	uint16_t mp_off;
+	const uint8_t *p, *end;
+
+	while ((uint32_t)off + 8 <= used) {
+		uint32_t type = r150_rd32(rec + off);
+		uint32_t len = r150_rd32(rec + off + 4);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used)
+			return -EIO;
+		if (type == 0x50) {
+			sd = rec + off;
+			break;
+		}
+		off += (uint16_t)len;
+	}
+	if (!sd || !sd[8])
+		return -ENOENT;
+	data_size = r150_rd64(sd + 48);
+	if (!data_size || data_size > 0xffff)
+		return -EINVAL;
+	ncl = (data_size + 4095) / 4096;
+	if (ncl == 0 || ncl > 16)
+		return -EINVAL;
+	mp_off = r150_rd16(sd + 32);
+	p = sd + mp_off;
+	end = sd + r150_rd32(sd + 4);
+	while (p < end && *p) {
+		uint8_t hdr = *p++;
+		uint8_t ln = hdr & 0x0f, on = hdr >> 4;
+		uint64_t len = 0, delta = 0;
+		uint8_t i;
+
+		if (p + ln + on > end)
+			return -EINVAL;
+		for (i = 0; i < ln; i++)
+			len |= (uint64_t)p[i] << (8 * i);
+		p += ln;
+		for (i = 0; i < on; i++)
+			delta |= (uint64_t)p[i] << (8 * i);
+		p += on;
+		if (on && (p[-1] & 0x80))
+			delta |= ~0ULL << (8 * on);
+		if (on)
+			lcn += (int64_t)delta;
+		for (i = 0; i < len; i++) {
+			if (vcn + i < ncl)
+				lcns_out[vcn + i] =
+					on ? lcn + i : UINT64_MAX;
+		}
+		vcn += len;
+	}
+	if (vcn < ncl)
+		return -EINVAL;
+	for (vcn = 0; vcn < ncl; vcn++) {
+		if (lcns_out[vcn] == UINT64_MAX)
+			return -EINVAL;
+	}
+	*ncl_out = (uint16_t)ncl;
+	*size_out = data_size;
+	return 0;
+}
+
+/* Read the $SD value clusters from @path. */
+static int r150_read_sd_value(const char *path, const uint64_t *lcns,
+			      uint16_t ncl, uint64_t size, uint8_t *buf)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_apply ap;
+	uint16_t i;
+	int err;
+
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	ntfs_image_apply(&img, &ap);
+	for (i = 0; i < ncl && !err; i++)
+		err = ap.read_clusters(ap.ctx, lcns[i], 1,
+				       buf + (size_t)i * img.cluster_size);
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	(void)size;
+	return err;
+}
+
+/* Bump one record's on-disk MR_LSN (raw bytes; offset 8 is not a
+ * sector tail, so the update sequence array stays valid). */
+static int r150_bump_lsn(const char *path, uint64_t mft_no,
+			 uint64_t new_lsn)
+{
+	struct ntfs_image img;
+	struct ntfs_log_apply ap;
+	uint8_t buf[1024];
+	int err;
+
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open(&img, path, true, 0, 0);
+	if (err)
+		return err;
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, mft_no, buf);
+	if (!err) {
+		r150_put64(buf + 8, new_lsn);
+		err = ap.write_mft_record(ap.ctx, mft_no, buf);
+	}
+	ntfs_image_close(&img);
+	return err;
+}
+
+/* Read one record's IN_USE flag from @path. */
+static int r150_in_use(const char *path, uint64_t mft_no, int *out)
+{
+	uint8_t *buf = NULL;
+	uint32_t rec_size = 0;
+	int err = read_mft_record_raw(path, mft_no, &buf, &rec_size);
+
+	if (err)
+		return err;
+	*out = (r150_rd16(buf + 0x16) & 0x0001) ? 1 : 0;
+	free(buf);
+	return 0;
+}
+
+/* Append synthetic T3 (Deallocate @ext_mft) and, when @with_upd, T4
+ * (UpdNonresVal $SD + Initialize @ext_mft) to @path's log.
+ * Returns last_lsn(T3) in @last_l3_out. */
+static int r150_append(const char *path, uint64_t ext_mft,
+		       const uint8_t *rec_ext, const uint64_t *sd_lcns,
+		       uint16_t sd_ncl, const uint8_t *sd_old,
+		       const uint8_t *sd_new, uint64_t sd_size,
+		       bool with_upd, uint64_t *last_l3_out)
+{
+	struct ntfs_image img;
+	struct ntfs_log_io lio;
+	struct ntfs_log_geometry g;
+	struct ntfs_log_apply ap;
+	ntfs_logfile_t *log = NULL;
+	ntfs_log_writer_t *w = NULL;
+	ntfs_log_txn_t *t = NULL;
+	uint8_t rec0[1024];
+	uint32_t mft_attr = 0, sd_attr = 0;
+	uint64_t mft_vcn, mft_lcn, last_l3 = 0;
+	uint16_t mft_coff, seq0, seq_ext;
+	int err = 0;
+
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open(&img, path, true, 0, 0);
+	if (err)
+		return err;
+	ntfs_image_apply(&img, &ap);
+	err = ap.read_mft_record(ap.ctx, 0, rec0);
+	if (err)
+		goto out_img;
+	{
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(rec0, 1024,
+					       LFS_SECTOR_SIZE, &torn);
+		if (err || torn) {
+			err = -EIO;
+			goto out_img;
+		}
+	}
+	seq0 = r150_rd16(rec0 + 0x10);
+	seq_ext = r150_rd16(rec_ext + 0x10);
+	mft_vcn = (ext_mft * 1024) / img.cluster_size;
+	mft_coff = (uint16_t)(((ext_mft * 1024) % img.cluster_size) / 512);
+	{
+		uint64_t off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+					      img.cluster_size,
+					      mft_vcn * img.cluster_size);
+
+		if (off == UINT64_MAX) {
+			err = -ENOENT;
+			goto out_img;
+		}
+		mft_lcn = off / img.cluster_size;
+	}
+	ntfs_image_log_io(&img, &lio);
+	ntfs_image_geometry(&img, &g);
+	err = ntfs_logfile_open(&lio, &g, &log);
+	if (err)
+		goto out_img;
+	err = ntfs_log_writer_open(log, &w);
+	if (err)
+		goto out_log;
+	err = ntfs_log_writer_open_attr(w, 0x80, 0, seq0, NULL, 0,
+					&mft_attr);
+	if (err)
+		goto out_w;
+	err = ntfs_log_txn_begin(w, &t);
+	if (err)
+		goto out_w;
+	err = ntfs_log_txn_deallocate_record(t, mft_attr, mft_vcn,
+					     mft_coff, mft_lcn, rec_ext,
+					     1024);
+	if (err)
+		goto out_w;
+	err = ntfs_log_txn_commit(t, NULL, &last_l3);
+	t = NULL;
+	if (err)
+		goto out_w;
+	if (with_upd) {
+		uint64_t last_l4 = 0;
+
+		err = ntfs_log_writer_open_attr(w, 0x50, ext_mft, seq_ext,
+						NULL, 0, &sd_attr);
+		if (err)
+			goto out_w;
+		err = ntfs_log_txn_begin(w, &t);
+		if (err)
+			goto out_w;
+		err = ntfs_log_txn_update_nonresident_undo(
+			t, sd_attr, 0, 0, sd_lcns, sd_ncl, 0, 0,
+			sd_new, (uint16_t)sd_size,
+			sd_old, (uint16_t)sd_size);
+		if (err)
+			goto out_w;
+		err = ntfs_log_txn_init_record(t, mft_attr, mft_vcn,
+					       mft_coff, mft_lcn, rec_ext,
+					       1024);
+		if (err)
+			goto out_w;
+		err = ntfs_log_txn_commit(t, NULL, &last_l4);
+		t = NULL;
+		if (err)
+			goto out_w;
+	}
+	err = ntfs_log_writer_sync(w);
+out_w:
+	if (t)
+		(void)ntfs_log_txn_abort(t);
+	if (w)
+		ntfs_log_writer_free(w);
+out_log:
+	if (log)
+		ntfs_logfile_close(log);
+out_img:
+	ntfs_image_close(&img);
+	if (!err)
+		*last_l3_out = last_l3;
+	return err;
+}
+
+static void test_r150_deallocate_lsn_skip(void)
+{
+	char live[1024], c1[1024], c2[1024], c3[1024], c4[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct ntfs_logfile_analysis an;
+	char ename[256];
+	char buf[64];
+	size_t len = 0;
+	int err, i, k, in_use;
+	uint64_t ext_mft = 0;
+	uint8_t *rec_ext = NULL;
+	uint32_t rec_size = 0;
+	uint64_t sd_lcns[16];
+	uint16_t sd_ncl = 0;
+	uint64_t sd_size = 0;
+	uint8_t sd_old[8192], sd_new[8192], sd_after[8192];
+	static const char aval[16] = "AAAAAAAAAAAAAAAA";
+
+	printf("test_r150_deallocate_lsn_skip\n");
+	scratch_path(live, sizeof(live), "r150live");
+	scratch_path(c1, sizeof(c1), "r150c1");
+	scratch_path(c2, sizeof(c2), "r150c2");
+	scratch_path(c3, sizeof(c3), "r150c3");
+	scratch_path(c4, sizeof(c4), "r150c4");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_r150_deallocate_lsn_skip: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev) {
+		unlink(live);
+		return;
+	}
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		unlink(live);
+		return;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	if (err)
+		goto out;
+	err = ntfs_create(d, "f.txt", 0100644, &f);
+	if (err)
+		goto out;
+	CHECK_EQ(ntfs_ea_strip_wsl_vfs((struct inode *)f), 0);
+	CHECK_EQ(ntfs_ea_pair_exists_vfs((struct inode *)f), 0);
+	/* Pre-grow $MFT with 20 dummy files held simultaneously,
+	 * then sync, delete them all, sync again (round 126). */
+	{
+		ntfs_inode_t *gs[20];
+
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			err = ntfs_create(d, gname, 0100644, &gs[i]);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+		err = ntfs_volume_sync(vol);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			err = ntfs_unlink(d, gname);
+			CHECK_EQ(err, 0);
+			if (err)
+				goto out;
+		}
+	}
+	err = ntfs_volume_sync(vol);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	for (i = 0; i < 25; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+	}
+	strcpy(ename, "user.");
+	for (k = 5; k < 205; k++)
+		ename[k] = 'e';
+	ename[205] = 0;
+	err = ea_set(f, ename, aval, sizeof(aval));
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	dev = NULL;
+	vol = NULL;
+
+	/* The first extent holds the non-resident $SD. */
+	CHECK_EQ(r150_find_sd_extent(live, &ext_mft), 0);
+	CHECK_EQ(read_mft_record_raw(live, ext_mft, &rec_ext,
+				     &rec_size), 0);
+	CHECK_EQ(rec_size, 1024u);
+	CHECK_EQ(r150_sd_runs(rec_ext, sd_lcns, &sd_ncl, &sd_size), 0);
+	CHECK(sd_size <= sizeof(sd_old));
+	CHECK_EQ(r150_read_sd_value(live, sd_lcns, sd_ncl, sd_size,
+				    sd_old), 0);
+	memcpy(sd_new, sd_old, sd_size);
+	/* Flip the last byte of the owner SID's RID: structurally
+	 * neutral (any byte value is a valid RID byte), so ntfsck
+	 * stays clean while the value change is observable. */
+	{
+		uint16_t off_owner = r150_rd16(sd_old + 4);
+		uint8_t sub_count = sd_old[off_owner + 1];
+		uint16_t sid_len = (uint16_t)(8 + 4 * sub_count);
+
+		CHECK(off_owner + sid_len <= sd_size);
+		sd_new[off_owner + sid_len - 1] ^= 0xff;
+	}
+
+	/* A1: T3 only, stale Deallocate -> the extent stays IN_USE,
+	 * ntfsck clean. */
+	{
+		uint64_t last_l3 = 0;
+
+		CHECK_EQ(copy_file(live, c1), 0);
+		CHECK_EQ(r150_append(c1, ext_mft, rec_ext, sd_lcns,
+				     sd_ncl, sd_old, sd_new, sd_size,
+				     false, &last_l3), 0);
+		CHECK(last_l3 != 0);
+		CHECK_EQ(r150_bump_lsn(c1, ext_mft, last_l3 + 1000), 0);
+		memset(&an, 0, sizeof(an));
+		CHECK_EQ(replay_path(c1, &an), 0);
+		CHECK_EQ(r150_in_use(c1, ext_mft, &in_use), 0);
+		CHECK_EQ(in_use, 1);
+		CHECK_EQ(run_ntfsck_clean(c1), 0);
+	}
+	/* B1: T3 only, guard (MR_LSN == last_lsn(T3)) -> the free
+	 * still applies. */
+	{
+		uint64_t last_l3 = 0;
+
+		CHECK_EQ(copy_file(live, c2), 0);
+		CHECK_EQ(r150_append(c2, ext_mft, rec_ext, sd_lcns,
+				     sd_ncl, sd_old, sd_new, sd_size,
+				     false, &last_l3), 0);
+		CHECK(last_l3 != 0);
+		CHECK_EQ(r150_bump_lsn(c2, ext_mft, last_l3), 0);
+		memset(&an, 0, sizeof(an));
+		CHECK_EQ(replay_path(c2, &an), 0);
+		CHECK_EQ(r150_in_use(c2, ext_mft, &in_use), 0);
+		CHECK_EQ(in_use, 0);
+	}
+	/* A2: T3+T4, stale Deallocate -> replay succeeds, the $SD
+	 * value carries the flipped byte, EA + user.a0 survive,
+	 * ntfsck clean. */
+	{
+		uint64_t last_l3 = 0;
+
+		CHECK_EQ(copy_file(live, c3), 0);
+		CHECK_EQ(r150_append(c3, ext_mft, rec_ext, sd_lcns,
+				     sd_ncl, sd_old, sd_new, sd_size,
+				     true, &last_l3), 0);
+		CHECK(last_l3 != 0);
+		CHECK_EQ(r150_bump_lsn(c3, ext_mft, last_l3 + 1000), 0);
+		memset(&an, 0, sizeof(an));
+		CHECK_EQ(replay_path(c3, &an), 0);
+		CHECK_EQ(r150_in_use(c3, ext_mft, &in_use), 0);
+		CHECK_EQ(in_use, 1);
+		CHECK_EQ(r150_read_sd_value(c3, sd_lcns, sd_ncl, sd_size,
+					    sd_after), 0);
+		CHECK_EQ(memcmp(sd_after, sd_new, sd_size), 0);
+		CHECK_EQ(ea_after_mount(c3, "sub", "f.txt", ename,
+					buf, sizeof(buf), &len), 0);
+		CHECK_EQ(len, 16u);
+		CHECK_EQ(xattr_after_mount(c3, "sub", "f.txt", "user.a0",
+					   buf, sizeof(buf), &len), 0);
+		CHECK_EQ(len, 16u);
+		CHECK_EQ(run_ntfsck_clean(c3), 0);
+	}
+	/* B2: T3+T4, guard (MR_LSN == last_lsn(T3)) -> replay still
+	 * fails: the unflushed case is unfixable in replay. */
+	{
+		uint64_t last_l3 = 0;
+
+		CHECK_EQ(copy_file(live, c4), 0);
+		CHECK_EQ(r150_append(c4, ext_mft, rec_ext, sd_lcns,
+				     sd_ncl, sd_old, sd_new, sd_size,
+				     true, &last_l3), 0);
+		CHECK(last_l3 != 0);
+		CHECK_EQ(r150_bump_lsn(c4, ext_mft, last_l3), 0);
+		memset(&an, 0, sizeof(an));
+		CHECK_EQ(replay_path(c4, &an), -EINVAL);
+	}
+
+	free(rec_ext);
+	unlink(live);
+	unlink(c1);
+	unlink(c2);
+	unlink(c3);
+	unlink(c4);
+	return;
+
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_unmount(vol);
+		vol = NULL;
+	}
+	if (dev) {
+		ntfs_bdev_close(dev);
+		dev = NULL;
+	}
+	free(rec_ext);
+	unlink(live);
+	unlink(c1);
+	unlink(c2);
+	unlink(c3);
+	unlink(c4);
+}
+
 /* ---- 15d. G67: xattr second extension, list pairs growth (round 126) ---- */
 
 /*
@@ -26262,6 +26889,7 @@ int main(void)
 	test_g71_remove_pairless_ea_journaled();
 	test_xattr_mft_second_extension_journaled();
 	test_ea_mft_second_extension_journaled();
+	test_r150_deallocate_lsn_skip();
 	test_xattr_mft_second_extension_list_pairs_journaled();
 	test_xattr_listed_file_journaled();
 	test_xattr_listed_remove_journaled();
