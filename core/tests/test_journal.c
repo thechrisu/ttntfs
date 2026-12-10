@@ -350,22 +350,58 @@ static int make_image(const char *path)
 	return make_image_mb(path, 16);
 }
 
+/* Copy @src to @dst (64 KiB chunks). Used for crash snapshots: the
+ * image is copied while the volume is mounted, so the copy must
+ * capture the image at one instant.
+ *
+ * Round 148 (g144 load flake): a plain copy races the background
+ * writeback thread. The writer flushes dirty $INDEX_ALLOCATION /
+ * $Bitmap pages and retires them in the log (DeleteDirtyClusters)
+ * while the copy runs; the copy reads the $IA blocks (low offsets)
+ * before their flush lands but the $LogFile (high offset) after
+ * its retirement record, producing a snapshot no real crash can
+ * produce (page missing from disk, retirement present in the log)
+ * which replay then trusts, leaving a zero index block and a
+ * missing file (ntfsck: "Corrupt index block: VCN (0) is different
+ * from expected VCN (755) in inode 27", last-file lookup -2).
+ * The driver is correct for any single-instant crash: the flush
+ * (submit_bio_wait) completes before its retirement is appended,
+ * so a real crash never sees page-missing + retirement-present.
+ * Freeze writeback around the copy: dirty pages stay dirty in
+ * memory (lost, like a crash); flushed pages are on disk. The
+ * writer is restarted before returning on every path. */
 static int copy_file(const char *src, const char *dst)
 {
 	char buf[1 << 16];
 	ssize_t n;
 	int in, out;
 
+	pagecache_writeback_stop();
 	in = open(src, O_RDONLY);
-	if (in < 0)
+	if (in < 0) {
+		pagecache_writeback_start();
 		return -errno;
+	}
 	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (out < 0) { close(in); return -errno; }
-	while ((n = read(in, buf, sizeof(buf))) > 0)
-		if (write(out, buf, (size_t)n) != n) { close(in); close(out); return -EIO; }
-	close(in);
-	if (close(out) != 0)
+	if (out < 0) {
+		close(in);
+		pagecache_writeback_start();
 		return -errno;
+	}
+	while ((n = read(in, buf, sizeof(buf))) > 0) {
+		if (write(out, buf, (size_t)n) != n) {
+			close(in);
+			close(out);
+			pagecache_writeback_start();
+			return -EIO;
+		}
+	}
+	close(in);
+	if (close(out) != 0) {
+		pagecache_writeback_start();
+		return -errno;
+	}
+	pagecache_writeback_start();
 	return (n < 0) ? -errno : 0;
 }
 
