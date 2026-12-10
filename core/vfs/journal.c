@@ -207,16 +207,29 @@ struct ntfs_journal_txn {
 	/* Pre-split $INDEX_ALLOCATION sizes from the FIRST segment
 	 * (round 90, G48): the whole-attribute sizes
 	 * (allocated/data/initialized) live in the first segment
-	 * (lowest_vcn 0, always in the base record); extent segments
-	 * carry 0. The split staging's sizes record must target the
-	 * first segment — staging the last segment's sizes is a
-	 * no-op (0 -> 0) that leaves the replayed $IA short of its
-	 * pairs, which ntfsck reports as corruption (highest_vcn
-	 * past data_size, tail index entries orphaned). Only
-	 * alloc/valid/data/total/mft_no/attr_off are read from this
-	 * snapshot; its pairs copy (first segment's, unchanged by
-	 * the split) is unused. */
+	 * (lowest_vcn 0 — in the base record before D14
+	 * relocation, in an extent record after it; round 147,
+	 * S5a); extent segments carry 0. The split staging's
+	 * sizes record must target the first segment — staging the
+	 * last segment's sizes is a no-op (0 -> 0) that leaves
+	 * the replayed $IA short of its pairs, which ntfsck
+	 * reports as corruption (highest_vcn past data_size, tail
+	 * index entries orphaned). Only alloc/valid/data/total/
+	 * mft_no/attr_off are read from this snapshot; its pairs
+	 * copy (first segment's, unchanged by the split) is
+	 * unused. */
 	struct mft_attr_snapshot snap_split_ia_first;
+	/* Every $INDEX_ALLOCATION segment's pairs at snapshot
+	 * time (round 147, S5b): the validator compares the
+	 * whole-attribute map, so a >2-segment $IA needs every
+	 * segment's pairs — first+last alone cannot describe the
+	 * middle segments. Captured best-effort at step 0 (see
+	 * ntfs_journal_snapshot_index_split); nsegs == 0 means
+	 * not captured and the validator keeps its 2-segment cap.
+	 * Each entry's mft_no/lowest_vcn identify the segment;
+	 * pairs is NULL for any entry not captured. */
+	struct mft_attr_snapshot snap_split_ia_segs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int snap_split_ia_nsegs;
 	u8 *snap_split_root;
 	u32 snap_split_root_len;
 	u16 snap_split_root_off;
@@ -715,6 +728,9 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	t->snap_spill_list_nonresident = false;
 	free_snapshot(&t->snap_split_ia);
 	free_snapshot(&t->snap_split_ia_first);
+	for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
+		free_snapshot(&t->snap_split_ia_segs[i]);
+	t->snap_split_ia_nsegs = 0;
 	kfree(t->snap_split_root);
 	t->snap_split_root = NULL;
 	t->snap_split_root_len = 0;
@@ -1044,6 +1060,13 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_spill_list_nonresident = false;
 	jt->snap_split_ia.pairs = NULL;
 	jt->snap_split_ia_first.pairs = NULL;
+	{
+		int i;
+
+		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
+			jt->snap_split_ia_segs[i].pairs = NULL;
+	}
+	jt->snap_split_ia_nsegs = 0;
 	jt->snap_split_root = NULL;
 	jt->snap_split_root_len = 0;
 	jt->snap_split_root_off = 0;
@@ -1826,6 +1849,8 @@ static int resolve_index_allocation_first(struct ntfs_inode *dir_ni,
 					  struct ntfs_attr_search_ctx **ctx_out);
 static int ia_first_segment(struct ntfs_inode *dir_ni, u64 *mref_out,
 			    u64 *lowest_vcn_out);
+static int r95_live_ia_segs(struct ntfs_inode *dir_ni, u64 *mrefs,
+			    u64 *lowest_vcns, int max);
 
 /* Did the directory's $INDEX_ALLOCATION grow by exactly one index
  * block since the split snapshot? (round 88, G33.) A split can
@@ -2645,6 +2670,74 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	}
 	if (err)
 		goto out_unmap;
+	/* Every $IA segment's pairs (round 147, S5b): the
+	 * validator compares the whole-attribute map, so a
+	 * >2-segment $IA needs every segment's pairs at snapshot
+	 * time. Best-effort: on any failure the array is left
+	 * empty (nsegs 0) and the validator keeps its 2-segment
+	 * cap — the create then proceeds unjournaled exactly as
+	 * before, never half-journaled. The base-record segment
+	 * comes from the already-mapped mrec; extent segments
+	 * are mapped one at a time. */
+	{
+		u64 seg_mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+		u64 seg_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+		int nseg, i, cerr = 0;
+
+		nseg = r95_live_ia_segs(dir_ni, seg_mrefs, seg_vcns,
+					NTFS_JOURNAL_MAX_MFT_SEGS);
+		if (nseg > 0) {
+			for (i = 0; i < nseg; i++) {
+				struct ntfs_inode *seg_ni = NULL;
+				struct mft_record *seg_m;
+				bool mapped = false;
+
+				t->snap_split_ia_segs[i].pairs = NULL;
+				if (MREF(seg_mrefs[i]) == dir_ni->mft_no) {
+					seg_m = mrec;
+				} else {
+					/* The extent belongs to the
+					 * DIRECTORY: map it with dir_ni
+					 * as base (as r95_fetch_seg_pairs
+					 * does). Mapping it through
+					 * $MFT's map_mft_seg_record would
+					 * attach the directory's extent
+					 * record to $MFT's extent list
+					 * and corrupt $MFT growth (later
+					 * $MFT extensions fail -EEXIST,
+					 * "already has attribute list"). */
+					seg_m = map_extent_mft_record(dir_ni,
+							seg_mrefs[i],
+							&seg_ni);
+					if (IS_ERR(seg_m)) {
+						cerr = PTR_ERR(seg_m);
+						break;
+					}
+					mapped = true;
+				}
+				cerr = snapshot_mft_attr(seg_m,
+							 AT_INDEX_ALLOCATION,
+							 I30, 4, seg_vcns[i],
+							 &t->snap_split_ia_segs[i]);
+				if (mapped)
+					unmap_extent_mft_record(seg_ni);
+				if (cerr)
+					break;
+				t->snap_split_ia_segs[i].mft_no =
+					MREF(seg_mrefs[i]);
+				t->snap_split_ia_segs[i].lowest_vcn =
+					seg_vcns[i];
+			}
+			if (cerr) {
+				while (i-- > 0)
+					free_snapshot(
+						&t->snap_split_ia_segs[i]);
+				t->snap_split_ia_nsegs = 0;
+			} else {
+				t->snap_split_ia_nsegs = nseg;
+			}
+		}
+	}
 	/* The target leaf block: where the entry would go without a
 	 * split. The lookup must miss (-ENOENT) and position the
 	 * context at a leaf block, not the root. */
@@ -5249,30 +5342,38 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 			bool *new_extends, int *n_new_out,
 			struct r95_ia_seg_change *chg)
 {
-	u64 snap_mrefs[4], snap_vcns[4], live_mrefs[4], live_vcns[4];
-	struct pairs_seg snap_segs[2], live_segs[2];
-	u8 *live_first_pairs = NULL, *live_last_pairs = NULL;
-	u16 live_first_len = 0, live_last_len = 0;
+	u64 snap_mrefs[NTFS_JOURNAL_MAX_MFT_SEGS],
+	    snap_vcns[NTFS_JOURNAL_MAX_MFT_SEGS],
+	    live_mrefs[NTFS_JOURNAL_MAX_MFT_SEGS],
+	    live_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+	struct pairs_seg snap_segs[NTFS_JOURNAL_MAX_MFT_SEGS],
+		live_segs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u8 *live_pairs[NTFS_JOURNAL_MAX_MFT_SEGS] = { NULL };
+	u16 live_lens[NTFS_JOURNAL_MAX_MFT_SEGS];
 	int n_snap, n_live, n_new = 0, i;
 	int err = -ENOENT;
 
 	n_snap = r95_snap_ia_segs(t, dir_ni->mft_no, snap_mrefs,
-				  snap_vcns, 4);
-	n_live = r95_live_ia_segs(dir_ni, live_mrefs, live_vcns, 4);
+				  snap_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
+	n_live = r95_live_ia_segs(dir_ni, live_mrefs, live_vcns,
+				  NTFS_JOURNAL_MAX_MFT_SEGS);
 	if (n_snap < 0 || n_live < 0)
 		return -ENOENT;
-	/* The snapshot stores only the first and last segments'
-	 * pairs — more segments than that cannot be described. */
-	if (n_snap > 2 || n_live > 2)
-		return -ENOENT;
-	/* The first segment is always in the base record, and the
-	 * snapshot's last segment is the one the snapshot captured. */
-	if (MREF(snap_mrefs[0]) != dir_ni->mft_no ||
-	    snap_vcns[0] != 0 ||
-	    MREF(live_mrefs[0]) != dir_ni->mft_no ||
+	/* The first segment is the lowest-vcn one (0) in both the
+	 * snapshot and the live list — it is not always in the
+	 * base record (round 147, S5a: D14 relocation moves the
+	 * whole $IA out of the base). Its identity is pinned by
+	 * the append/shrink loops below, which require every
+	 * pre-existing live segment to match the snapshot's by
+	 * record and lowest_vcn. The snapshot's last segment is
+	 * the one the snapshot captured. A >2-segment $IA needs
+	 * the all-segments snapshot (round 147, S5b) — without
+	 * it the middle segments' pairs cannot be described. */
+	if (snap_vcns[0] != 0 ||
 	    live_vcns[0] != 0 ||
 	    MREF(snap_mrefs[n_snap - 1]) != t->snap_split_ia.mft_no ||
-	    snap_vcns[n_snap - 1] != t->snap_split_ia.lowest_vcn)
+	    snap_vcns[n_snap - 1] != t->snap_split_ia.lowest_vcn ||
+	    (n_snap > 2 && t->snap_split_ia_nsegs != n_snap))
 		return -ENOENT;
 	if (n_live == n_snap + 1) {
 		/* Append: the first n_snap live segments are the
@@ -5330,36 +5431,48 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 		 * other shape is not describable here. */
 		return -ENOENT;
 	}
-	/* The mapping, compared across the segments: the snapshot
-	 * first + last pairs against the live first + last pairs
-	 * (a single segment is both first and last). */
-	snap_segs[0].pairs = t->snap_split_ia_first.pairs;
-	snap_segs[0].len = t->snap_split_ia_first.pairs_len;
-	snap_segs[0].lowest_vcn = 0;
-	if (n_snap == 2) {
-		snap_segs[1].pairs = t->snap_split_ia.pairs;
-		snap_segs[1].len = t->snap_split_ia.pairs_len;
-		snap_segs[1].lowest_vcn = t->snap_split_ia.lowest_vcn;
+	/* The mapping, compared across the segments: every
+	 * snapshot segment's pairs against every live segment's
+	 * pairs (a single segment is both first and last). For
+	 * <= 2 segments the snapshot first + last pairs are the
+	 * whole map; for > 2 the all-segments snapshot (round
+	 * 147, S5b) supplies the middle segments. */
+	if (t->snap_split_ia_nsegs == n_snap) {
+		for (i = 0; i < n_snap; i++) {
+			if (!t->snap_split_ia_segs[i].pairs) {
+				err = -ENOENT;
+				goto out;
+			}
+			snap_segs[i].pairs =
+				t->snap_split_ia_segs[i].pairs;
+			snap_segs[i].len =
+				t->snap_split_ia_segs[i].pairs_len;
+			snap_segs[i].lowest_vcn =
+				t->snap_split_ia_segs[i].lowest_vcn;
+		}
+	} else {
+		snap_segs[0].pairs = t->snap_split_ia_first.pairs;
+		snap_segs[0].len = t->snap_split_ia_first.pairs_len;
+		snap_segs[0].lowest_vcn = 0;
+		if (n_snap == 2) {
+			snap_segs[1].pairs = t->snap_split_ia.pairs;
+			snap_segs[1].len = t->snap_split_ia.pairs_len;
+			snap_segs[1].lowest_vcn =
+				t->snap_split_ia.lowest_vcn;
+		}
 	}
-	err = r95_fetch_seg_pairs(dir_ni, live_mrefs[0], 0,
-				  &live_first_pairs, &live_first_len);
-	if (err) {
-		goto out;
-	}
-	live_segs[0].pairs = live_first_pairs;
-	live_segs[0].len = live_first_len;
-	live_segs[0].lowest_vcn = 0;
-	if (n_live == 2) {
-		err = r95_fetch_seg_pairs(dir_ni,
-					  live_mrefs[n_live - 1],
-					  live_vcns[n_live - 1],
-					  &live_last_pairs, &live_last_len);
+	for (i = 0; i < n_live; i++) {
+		live_pairs[i] = NULL;
+		live_lens[i] = 0;
+		err = r95_fetch_seg_pairs(dir_ni, live_mrefs[i],
+					  live_vcns[i],
+					  &live_pairs[i], &live_lens[i]);
 		if (err) {
 			goto out;
 		}
-		live_segs[1].pairs = live_last_pairs;
-		live_segs[1].len = live_last_len;
-		live_segs[1].lowest_vcn = live_vcns[n_live - 1];
+		live_segs[i].pairs = live_pairs[i];
+		live_segs[i].len = live_lens[i];
+		live_segs[i].lowest_vcn = live_vcns[i];
 	}
 	err = pairs_segments_grew_by_runs(snap_segs, n_snap,
 					  live_segs, n_live, ncl,
@@ -5379,8 +5492,8 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 	*n_new_out = n_new;
 	err = 0;
 out:
-	kfree(live_first_pairs);
-	kfree(live_last_pairs);
+	for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
+		kfree(live_pairs[i]);
 	return err;
 }
 

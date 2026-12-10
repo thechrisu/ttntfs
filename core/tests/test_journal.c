@@ -8253,6 +8253,368 @@ out:
 	unlink(snap1);
 }
 
+/* Round 147 (S5a, round-145/146 follow-up (a)): the round-95
+ * shape-B validator required the $IA first segment to live in
+ * the base record — after a D14 relocation the whole $IA sits
+ * in extent records (first segment in record 1152, base 27
+ * holds no $IA at all), so the validator rejected the
+ * append and the create went unjournaled. The fix drops the
+ * base-record requirement: the first segment is pinned by
+ * lowest_vcn 0 plus the append loop's record+vcn agreement.
+ * Fixture: the probe's 6000-file prefix to k=2156 (step
+ * 104729, every other name long), target 'd00453_' + 200 x's
+ * (k=2157). Pre-fix the staging aborts, so the tail's last
+ * commit belongs to the previous create: no Deallocate, and
+ * the target file is gone after replay (Phase B). */
+static void test_g147_create_ia_first_segment_extent_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0, dealloc = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g147_create_ia_first_segment_extent_journaled\n");
+	scratch_path(orig, sizeof(orig), "g147aorig");
+	scratch_path(snap, sizeof(snap), "g147asnap");
+	scratch_path(snap1, sizeof(snap1), "g147asnap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g147_create_ia_first_segment_extent_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..2156 of the 6000-file
+	 * shuffled build (step 104729 mod 6000, every other name
+	 * long with 200 x's). The index tree after this prefix is
+	 * exactly the probe's state before its k=2157 create. */
+	for (k = 0; k < 2157; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The S5a trigger: the probe's k=2157 name. */
+	{
+		int m;
+
+		snprintf(target, sizeof(target), "d00453_");
+		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+			strcat(target, "x");
+	}
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: the trailing transaction must hold the staged
+	 * append plus the split's block records. The append is
+	 * the Deallocate of the base record (step 0b, list
+	 * growth) plus the Initialize of the new segment record;
+	 * the split stages its block bytes as
+	 * UpdateNonresidentValue records (old leaf, new leaf,
+	 * grown parent: 3 in total, >= 2 pinned). No separate
+	 * Add/DeleteIndexEntryAllocation: the new entry is
+	 * subsumed in its new block's record. Pre-fix the
+	 * staging aborts, so the tail's last commit belongs to
+	 * the previous create: no Deallocate, and the target file
+	 * is gone after replay (Phase B). */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+			else if (t.redo_op[idx] == LOP_DeallocateFileRecordSegment)
+				dealloc++;
+		}
+	}
+	CHECK_EQ(del, 0);
+	CHECK_EQ(add, 0);
+	CHECK(upd >= 2);
+	CHECK(dealloc >= 1);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. Create a
+	 * file first (as the split tests do): without a post-create
+	 * file the crash snapshot carries a pre-existing $Bitmap lag
+	 * that ntfsck reports. The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "g147aafter", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g147aafter"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 147 (S5b, round-145/146 follow-up (a)): the round-95
+ * shape-B validator capped the $IA at 2 segments — the snapshot
+ * stored only the first and last segments' pairs. A third
+ * segment appended mid-transaction (segments 1152/0, 2191/220,
+ * then 4600/550) aborted staging and the create went
+ * unjournaled. The fix snapshots every segment's pairs at
+ * step 0 and compares the whole-attribute map. Fixture: the
+ * probe's 6000-file prefix to k=4564 (step 104729, every
+ * other name long), target 'd01885_' + 200 x's (k=4565).
+ * Pins as in the S5a test. */
+static void test_g147_create_ia_third_segment_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, i, k, start, del = 0, add = 0, upd = 0, dealloc = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g147_create_ia_third_segment_journaled\n");
+	scratch_path(orig, sizeof(orig), "g147borig");
+	scratch_path(snap, sizeof(snap), "g147bsnap");
+	scratch_path(snap1, sizeof(snap1), "g147bsnap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g147_create_ia_third_segment_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..4564 of the 6000-file
+	 * shuffled build (step 104729 mod 6000, every other name
+	 * long with 200 x's). The index tree after this prefix is
+	 * exactly the probe's state before its k=4565 create. */
+	for (k = 0; k < 4565; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The S5b trigger: the probe's k=4565 name. */
+	{
+		int m;
+
+		snprintf(target, sizeof(target), "d01885_");
+		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+			strcat(target, "x");
+	}
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: same pins as the S5a test — the trailing
+	 * transaction holds the staged append (base Deallocate +
+	 * new segment Initialize) plus the split's block
+	 * records (>= 2 UpdateNonresidentValue, no
+	 * Add/DeleteIndexEntryAllocation). */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+			else if (t.redo_op[idx] == LOP_UpdateNonresidentValue)
+				upd++;
+			else if (t.redo_op[idx] == LOP_DeallocateFileRecordSegment)
+				dealloc++;
+		}
+	}
+	CHECK_EQ(del, 0);
+	CHECK_EQ(add, 0);
+	CHECK(upd >= 2);
+	CHECK(dealloc >= 1);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. Create a
+	 * file first (as the split tests do): without a post-create
+	 * file the crash snapshot carries a pre-existing $Bitmap lag
+	 * that ntfsck reports. The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "g147bafter", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "g147bafter"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 141 (Shape-B, round-140 follow-up (a)): after a split, the
  * re-lookup for the promoted successor can land in the $INDEX_ROOT,
  * and that aborted staging with -ENOENT — the transaction went
@@ -25826,6 +26188,8 @@ int main(void)
 	test_g145_create_cascade_three_level_journaled();
 	test_g145_create_cascade_flip_median_journaled();
 	test_g146_create_root_relocation_ia_growth_journaled();
+	test_g147_create_ia_first_segment_extent_journaled();
+	test_g147_create_ia_third_segment_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
