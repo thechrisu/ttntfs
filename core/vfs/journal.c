@@ -5194,11 +5194,13 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 
 #define R95_IA_SEG_APPEND 1
 #define R95_IA_SEG_SHRINK 2
+#define R95_IA_SEG_LAST_SPLIT 3
 
 struct r95_ia_seg_change {
-	int shape;		/* APPEND or SHRINK */
-	u64 seg_mref;		/* full mref of the new (append) or
-				 * removed (shrink) segment record */
+	int shape;		/* APPEND, SHRINK or LAST_SPLIT */
+	u64 seg_mref;		/* full mref of the new (append), removed
+				 * (shrink) or split (last-split) segment
+				 * record */
 	u64 seg_mft_no;		/* its record number */
 };
 
@@ -5353,12 +5355,13 @@ out:
 	return err;
 }
 
-/* Validate the IA segment change is exactly an append or a
- * shrink. On success returns 0, fills @chg and the new-block
- * arrays (from the multi-segment map comparison — n_new may be
- * 0 only for a pure re-pack, which is NOT stageable and returns
- * -ENOENT); on any mismatch returns -ENOENT and the caller
- * aborts the split (counting it in ntfs_test_split_aborts_ia_segment). */
+/* Validate the IA segment change is exactly an append, a
+ * shrink, or a same-record last-segment split. On success
+ * returns 0, fills @chg and the new-block arrays (from the
+ * multi-segment map comparison — n_new may be 0 only for a
+ * pure re-pack, which is NOT stageable and returns -ENOENT);
+ * on any mismatch returns -ENOENT and the caller aborts the
+ * split (counting it in ntfs_test_split_aborts_ia_segment). */
 static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 			struct ntfs_inode *dir_ni, u16 ncl,
 			u64 *new_vcns, u64 *new_lcns,
@@ -5449,6 +5452,41 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 			    (byte >> (chg->seg_mft_no & 7)) & 1)
 				return -ENOENT;
 		}
+	} else if (n_live == n_snap) {
+		/* Round 152: same-record last-segment split — the
+		 * last segment's low VCNs migrated to the first
+		 * segment in the same record (same segment count,
+		 * same records, last segment's lowest_vcn advanced;
+		 * the first segment absorbed the low VCNs). The
+		 * last segment lost its first runs and gained new
+		 * blocks at the end. */
+		for (i = 0; i < n_snap; i++) {
+			if (MREF(live_mrefs[i]) != MREF(snap_mrefs[i]))
+				return -ENOENT;
+			if (i < n_snap - 1 &&
+			    live_vcns[i] != snap_vcns[i])
+				return -ENOENT;
+		}
+		if (live_vcns[n_live - 1] <= snap_vcns[n_snap - 1])
+			return -ENOENT;
+		chg->shape = R95_IA_SEG_LAST_SPLIT;
+		chg->seg_mref = live_mrefs[n_live - 1];
+		chg->seg_mft_no = MREF(live_mrefs[n_live - 1]);
+		/* The last segment record's snapshot bytes are the
+		 * Deallocate undo for the whole-record replacement
+		 * staging. They are only captured when the last
+		 * segment lives in an extent record; a base-record
+		 * last segment is covered by snap_split_base_rec,
+		 * which this shape does not stage — abort there. */
+		if (!t->snap_split_ia_seg_rec ||
+		    !t->snap_split_ia_seg_rec_len)
+			return -ENOENT;
+		/* The first segment must live in the base record:
+		 * the staging replaces the base record wholesale
+		 * to carry its pairs growth. An extent-record
+		 * first segment is not staged by this shape. */
+		if (MREF(snap_mrefs[0]) != dir_ni->mft_no)
+			return -ENOENT;
 	} else {
 		/* A pure move (same count, different record) or any
 		 * other shape is not describable here. */
@@ -5541,8 +5579,10 @@ static int r95_stage_mft_bitmap_clear(struct ntfs_journal_txn *t,
 /* Stage the validated IA segment change (round 95, G40b): $MFT
  * re-staging + whole-record replacement of record 5 (unless
  * @base_replaced — step 0 already did both when the root
- * relocated), then the segment record itself. Returns 0 or
- * -ENOENT (caller aborts the split). */
+ * relocated), then the segment record itself. For a same-record
+ * last-segment split (round 152) the segment record itself is
+ * replaced wholesale (Deallocate + Initialize) with no bitmap
+ * change. Returns 0 or -ENOENT (caller aborts the split). */
 static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 			struct ntfs_inode *dir_ni,
 			const struct mft_record *dir_mrec,
@@ -5612,6 +5652,41 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 		}
 		err = ntfs_journal_create_bitmap(t, t->vol,
 						 chg->seg_mft_no);
+		if (err) {
+			return -ENOENT;
+		}
+	} else if (chg->shape == R95_IA_SEG_LAST_SPLIT) {
+		struct mft_record *seg_rec;
+		struct ntfs_inode *seg_ni = NULL;
+
+		/* Round 152: whole-record replacement of the last
+		 * segment record — Deallocate (undo = snapshot
+		 * bytes) then Initialize (live bytes) — carries the
+		 * lowest_vcn advance and the pairs change. The base
+		 * record replacement above carries the first
+		 * segment's pairs growth and the $ATTRIBUTE_LIST
+		 * lowest_vcn update. The record stays allocated:
+		 * no $MFT:$BITMAP change. */
+		seg_rec = map_extent_mft_record(dir_ni, chg->seg_mref,
+						&seg_ni);
+		if (IS_ERR(seg_rec)) {
+			return -ENOENT;
+		}
+		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_deallocate_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)t->snap_split_ia_seg_rec,
+				t->snap_split_ia_seg_rec_len);
+		if (!err)
+			err = ntfs_log_txn_init_record(
+				t->t, t->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				(const u8 *)seg_rec,
+				le32_to_cpu(seg_rec->bytes_in_use));
+		unmap_extent_mft_record(seg_ni);
 		if (err) {
 			return -ENOENT;
 		}
@@ -6914,6 +6989,36 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			}
 			ia_segment_moved = true;
 		}
+	}
+	if (!ia_segment_moved && !root_relocated &&
+	    le64_to_cpu(a_ia->data.non_resident.lowest_vcn) !=
+	    t->snap_split_ia.lowest_vcn) {
+		/* Round 152: shape (ii) — the last segment split
+		 * in the same record: it is still in its snapshot
+		 * record, but its lowest_vcn advanced (its low
+		 * VCNs migrated to the first segment). The
+		 * single-segment pairs check below would decode the
+		 * live pairs with the snapshot's lowest_vcn and
+		 * misalign, so validate the whole-attribute map
+		 * instead. A lowest_vcn that went backwards is not
+		 * this shape — abort. */
+		if (le64_to_cpu(a_ia->data.non_resident.lowest_vcn) <
+		    t->snap_split_ia.lowest_vcn) {
+			err = -ENOENT;
+			goto out;
+		}
+		seg_chg.shape = 0;
+		seg_chg.seg_mref = 0;
+		seg_chg.seg_mft_no = 0;
+		if (r95_validate_ia_segment_change(t, dir_ni, ncl,
+						   new_vcns, new_lcns,
+						   new_extends, &n_new,
+						   &seg_chg)) {
+			ntfs_test_split_aborts_ia_segment++;
+			err = -ENOENT;
+			goto out;
+		}
+		ia_segment_moved = true;
 	}
 	{
 		u16 expect_off = t->snap_split_ia.attr_off;

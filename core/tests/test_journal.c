@@ -8655,6 +8655,7 @@ out:
  * reads them). */
 extern unsigned long ntfs_test_split_aborts;
 extern unsigned long ntfs_test_split_aborts_root_moved;
+extern unsigned long ntfs_test_split_aborts_ia_segment;
 
 /* Round 151 (shape (i), round-148 follow-up (a)): r94 check (2)
  * rejected a root relocation where the root also grew by the
@@ -8788,6 +8789,144 @@ out:
 	CHECK_EQ(replay_path(snap1, &an), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r151after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 152 (round-148 follow-up (a), shape (ii)): the $IA last
+ * segment split in the same record — its low VCNs migrated to the
+ * first segment (snapshot segs [27 vcn 0], [3065 vcn 195], live
+ * [27 vcn 0], [3065 vcn 198]) — and the single-segment
+ * pairs_grew_by_runs check decoded the live pairs with the
+ * snapshot's lowest_vcn and misaligned, so the create went
+ * unjournaled. The fix validates the whole-attribute map
+ * (pairs_segments_grew_by_runs, each segment decoded from its own
+ * lowest_vcn) and stages the split by whole-record replacement
+ * of the base record (first segment's pairs growth + the
+ * $ATTRIBUTE_LIST lowest_vcn update) and the last-segment record
+ * (lowest_vcn + pairs). Fixture: the round-151 probe's
+ * 12000-file/1024 MB build (step 7919, every 5th name long with
+ * 200 x's), prefix k=0..4059, target k=4060 'd03140'. Pre-fix the
+ * staging aborts, so the target file is gone after replay. */
+static void test_r152_create_ia_last_segment_split_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, k;
+	unsigned long ab_before, ia_before;
+	uint8_t wbuf[8192];
+
+	printf("test_r152_create_ia_last_segment_split_journaled\n");
+	scratch_path(orig, sizeof(orig), "r152orig");
+	scratch_path(snap, sizeof(snap), "r152snap");
+	scratch_path(snap1, sizeof(snap1), "r152snap1");
+	if (make_image_mb(orig, 1024) != 0) {
+		fprintf(stderr, "SKIP test_r152_create_ia_last_segment_split_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	/* The probe fixture prefix: k=0..4059 of the 12000-file
+	 * shuffled build (step 7919 mod 12000, every 5th name
+	 * long with 200 x's — the probe's file_name() makes a name
+	 * long when i % 5 == 4, NOT i % 5 == 0). The index tree
+	 * after this prefix is exactly the probe's state before
+	 * its k=4060 create. */
+	for (k = 0; k < 4060; k++) {
+		int idx = (int)(((long)k * 7919) % 12000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The shape-(ii) trigger: the probe's k=4060 name, 'd03140'. */
+	snprintf(target, sizeof(target), "d03140");
+	ab_before = ntfs_test_split_aborts;
+	ia_before = ntfs_test_split_aborts_ia_segment;
+	err = ntfs_create(d, target, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+
+	/* Phase A: the target create must stage without a split
+	 * abort. Pre-fix it aborts exactly once here (ia_segment
+	 * +1): the single-segment pairs check misaligns on the
+	 * advanced lowest_vcn. */
+	CHECK_EQ(ntfs_test_split_aborts, ab_before);
+	CHECK_EQ(ntfs_test_split_aborts_ia_segment, ia_before);
+
+	/* Phase B: crash snapshot (no sync after the target create),
+	 * replay, the file survived, and ntfsck is clean. Create a
+	 * file first (as the split tests do): without a post-create
+	 * file the crash snapshot carries a pre-existing $Bitmap lag
+	 * that ntfsck reports. The file goes in the ROOT, not "big". */
+	err = ntfs_create(root, "r152after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r152after"), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
 	/* Second replay is a no-op. */
 	CHECK_EQ(copy_file(snap1, snap), 0);
@@ -27004,6 +27143,7 @@ int main(void)
 	test_g147_create_ia_first_segment_extent_journaled();
 	test_g147_create_ia_third_segment_journaled();
 	test_r151_create_root_relocation_root_growth_journaled();
+	test_r152_create_ia_last_segment_split_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
