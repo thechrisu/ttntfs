@@ -5964,6 +5964,13 @@ static void test_quota_o_g39_stale_ia_open(void)
 	 * (rm_node replaces the separator with its successor and deletes
 	 * the successor from the leaf), the successors are the new root
 	 * separators, and the last inserted SID is still found. */
+	/* Release the first mount's $Quota inodes before the unmount:
+	 * vol_down() unmounts, and any inode the test still holds a
+	 * reference to is never evicted, so its folios/inode data leak
+	 * at exit (round 155 follow-up (a): 8462 bytes in 7 allocations).
+	 * The sibling test_quota_o_sid_collation already iputs here. */
+	iput(ir_vi);
+	iput(quota_vi);
 	vol_down(&v);
 	if (vol_up(&v, 022, 022, 501, 20)) {
 		CHECK_MSG(0, "remount after G39 rm failed");
