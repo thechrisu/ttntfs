@@ -1811,7 +1811,7 @@ iput_mirr_err_out:
 	return false;
 }
 
-static void ntfs_volume_free(struct ntfs_volume *vol)
+void ntfs_volume_free(struct ntfs_volume *vol)
 {
 	/* Throw away the table of attribute definitions. */
 	vol->attrdef_size = 0;

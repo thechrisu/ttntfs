@@ -935,6 +935,81 @@ int ntfs_unmount(ntfs_volume_t *h)
 	return err;
 }
 
+/*
+ * Crash-test hook: discard a mounted volume without writing anything
+ * to its device — the test's simulated power cut. The device must
+ * already be closed (and freed) and the volume's precalc work
+ * cancelled when this runs; the crashed image on disk is untouched,
+ * so the test can still replay it afterwards.
+ *
+ * The normal unmount cannot do this: it syncs, commits the system
+ * inodes, closes the log writer cleanly and clears VOLUME_IS_DIRTY,
+ * all of which write through the (freed) device and would corrupt
+ * the crashed image. Instead this mirrors ntfs_put_super()'s
+ * releases, without its commits, log close, or dirty-flag clear.
+ * The shutdown flag is set first, so evicting a dirty inode below
+ * only frees it: __ntfs_write_inode() and both folio writers refuse
+ * once it is set, and the log writer is abandoned, never closed.
+ */
+void ntfs_test_discard_mount(ntfs_volume_t *handle)
+{
+	struct ntfs_volume_handle *h = (struct ntfs_volume_handle *)handle;
+	struct super_block *sb;
+	struct ntfs_volume *vol;
+
+	if (!h || !h->sb)
+		return;
+	sb = h->sb;
+	vol = NTFS_SB(sb);
+
+	NVolSetShutdown(vol);
+	if (vol->log_handle) {
+		ntfs_log_writer_abandon_device(vol->log_handle);
+		vol->log_handle = NULL;
+		vol->log_writer = NULL;
+	}
+	sb->s_flags &= ~SB_ACTIVE;
+	if (sb->s_root && sb->s_root->d_inode) {
+		iput(sb->s_root->d_inode);
+		sb->s_root->d_inode = NULL;
+	}
+	evict_inodes(sb);
+	iput(vol->vol_ino);
+	vol->vol_ino = NULL;
+	if (vol->major_ver >= 3) {
+		if (vol->extend_ino) {
+			iput(vol->extend_ino);
+			vol->extend_ino = NULL;
+		}
+		if (vol->secure_ino) {
+			iput(vol->secure_ino);
+			vol->secure_ino = NULL;
+		}
+	}
+	iput(vol->root_ino);
+	vol->root_ino = NULL;
+	iput(vol->lcnbmp_ino);
+	vol->lcnbmp_ino = NULL;
+	iput(vol->mftbmp_ino);
+	vol->mftbmp_ino = NULL;
+	if (vol->logfile_ino) {
+		iput(vol->logfile_ino);
+		vol->logfile_ino = NULL;
+	}
+	if (vol->mftmirr_ino) {
+		iput(vol->mftmirr_ino);
+		vol->mftmirr_ino = NULL;
+	}
+	iput(vol->mft_ino);
+	vol->mft_ino = NULL;
+	ntfs_volume_free(vol);
+	sb->s_fs_info = NULL;
+	sb_free(sb);
+	if (h->fc.ops && h->fc.ops->free)
+		h->fc.ops->free(&h->fc);
+	kfree(h);
+}
+
 int ntfs_volume_sync(ntfs_volume_t *h)
 {
 	if (!h)

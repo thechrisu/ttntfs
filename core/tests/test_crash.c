@@ -3567,6 +3567,13 @@ int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
  * reason as ntfs_sd_mode above. */
 void ntfs_test_cancel_precalc(struct ntfs_volume *vol);
 
+/* Crash-test hook (super_glue.c): discard a mounted volume without
+ * writing anything to its device — the simulated power cut's
+ * teardown. The device must already be closed (and its precalc work
+ * cancelled); the crashed image on disk is untouched. Takes the
+ * ntfs_volume_t handle ntfs_mount() returned. */
+void ntfs_test_discard_mount(ntfs_volume_t *vol);
+
 /* G69 (pagecache.c): number of registered inode mappings belonging to
  * the super block. The regression test below counts them before and
  * after a crash close: a close must leave none behind. */
@@ -8497,6 +8504,10 @@ static long barrier_run_sd_alloc_hold(const char *path,
 	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
 				 vol);
 	ntfs_bdev_close(dev);
+	/* The crash leaves the volume abandoned by design; discard it
+	 * write-free now, or the mount leaks (round 157). The crashed
+	 * image on disk is untouched. */
+	ntfs_test_discard_mount(vol);
 	return (long)hold_staged;
 }
 
@@ -8549,6 +8560,10 @@ static long barrier_run_cwrite_hold(const char *path,
 	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
 				 vol);
 	ntfs_bdev_close(dev);
+	/* The crash leaves the volume abandoned by design; discard it
+	 * write-free now, or the mount leaks (round 157). The crashed
+	 * image on disk is untouched. */
+	ntfs_test_discard_mount(vol);
 	return (long)hold_staged;
 }
 
@@ -8640,6 +8655,11 @@ static void test_g69_crash_close_writer_race(void)
 	unlink(base);
 	printf("test_g69_crash_close_writer_race (mappings %d -> %d)\n",
 	       before, after);
+	/* The crash leaves the volume abandoned by design; discard it
+	 * write-free now that every assertion on it is done, or the
+	 * mount leaks (round 157). The crashed image on disk is
+	 * untouched. */
+	ntfs_test_discard_mount(vol);
 }
 
 static void test_barrier_sds_flush_before_commit(void)

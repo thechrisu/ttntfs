@@ -275,6 +275,11 @@ bool ntfs_names_are_equal(const __le16 *s1, size_t s1_len,
 		const u32 ic,
 		const __le16 *upcase, const u32 upcase_size);
 int ntfs_force_shutdown(struct super_block *sb, u32 flags);
+/* From fs/ntfs/super.c: free a volume and everything it owns. Only
+ * the unmount path (via ntfs_put_super) and the crash-test discard
+ * hook use it; a failed mount never reaches it (see the comment at
+ * ntfs_fill_super's error path). */
+void ntfs_volume_free(struct ntfs_volume *vol);
 long ntfs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 #ifdef CONFIG_COMPAT
 long ntfs_compat_ioctl(struct file *filp, unsigned int cmd,
