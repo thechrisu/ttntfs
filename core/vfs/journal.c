@@ -7813,8 +7813,18 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * below (staged with the post-change IA offset) apply
 	 * against the changed record. When the parent is an
 	 * intermediate block and the root is unchanged, no record
-	 * is staged for it. */
-	if (root_vlen != t->snap_split_root_len) {
+	 * is staged for it. Round 160: "changed" is by BYTES, not
+	 * by length — a root reparent (stub -> new stub) swaps
+	 * only the evac block's sub-node vcn, so the value keeps
+	 * its length while its content changes; a length-only
+	 * test staged nothing and replay left the root pointing
+	 * at the old evac block, orphaning the entries under the
+	 * new one (g145 flip-median: 57 orphans). The same
+	 * length-but-different shape also covers a flip landing
+	 * on a root entry. Mirrors r135_stage_split, which
+	 * already compares bytes. */
+	if (root_vlen != t->snap_split_root_len ||
+	    memcmp(root_val, t->snap_split_root, root_vlen) != 0) {
 		err = mft_coords(t->vol, root_mft_no, &vcn, &cluster_off,
 				 &page_lcn);
 		if (!err)
