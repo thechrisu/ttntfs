@@ -5388,7 +5388,12 @@ static void test_quota_o_sid_collation(void)
 	u8 s_18[12], s_19[12], s_32_544[16], s_32_545[16];
 	u8 s_1_0[12], s_3_0[12], s_5_21[12], s_d1[24], s_d256[24];
 	u8 s_d500[24], s_d1000[24], s_r2[12], s_short[4], s_badlen[10];
-	u8 s_count2_len12[12], s_count16[72];
+	/* s_count2_len12 holds a count-2 SID (16 bytes) but only 12 are
+	 * passed to the collator, so it sees a truncated key and must
+	 * refuse with -EINVAL. The buffer must be 16 bytes: building a
+	 * count-2 SID into a 12-byte buffer overflowed the stack
+	 * (round 153: Linux ASan abort at the c13_sid_build call). */
+	u8 s_count2_len12[16], s_count16[72];
 	struct c13_sid_key keys[10];
 	struct c13_sid_key sorted[10];
 	int order[10] = { 7, 2, 9, 4, 0, 8, 6, 3, 5, 1 };
