@@ -1245,31 +1245,64 @@ static int walk_last_commit(const struct rec_seen *s)
 	return -1;
 }
 
+/* Round 154: g66_get64 is defined below (§15 area); declared here
+ * so the tail walk can decode DDC ranges. */
+static uint64_t g66_get64(const uint8_t *p);
+
 /* Tail walk (round 109): the last 32 client records in the log, in
  * LSN order, for pinning a transaction that sits at the end of a
  * long window (rec_seen caps at the FIRST 256 records, so it cannot
  * see a trailing unlink transaction after hundreds of creates).
  * The ring holds 32: an unlink transaction is 9 records plus the
  * trailing Forget, so it always fits with room for the preceding
- * records. */
+ * records.
+ *
+ * Round 154 (G54): the DeleteDirtyClusters ranges are captured too.
+ * A DDC record's redo payload is {lcn, len} pairs (16 bytes each);
+ * up to 8 ranges per record are kept, with ddc_total holding the
+ * true count so truncation is visible. A pin that must tell a
+ * defect DDC (the deferred write's own record being flushed) from
+ * background-flush DDCs (other pages) needs the ranges, not just
+ * the op. */
 struct tail_seen {
 	uint64_t lsn[32];
 	uint16_t redo_op[32];
 	uint16_t target_attr[32];
 	uint64_t target_vcn[32];
+	uint64_t ddc_lcn[32][8];
+	uint64_t ddc_len[32][8];
+	uint8_t ddc_n[32];
+	uint8_t ddc_total[32];
 	int n, head;
 };
 
 static int collect_tail_rec(const struct ntfs_log_record *r, void *ctx)
 {
 	struct tail_seen *t = ctx;
+	int slot;
 
 	if (r->record_type != LFS_RECORD_TYPE_CLIENT)
 		return 0;
-	t->lsn[t->head] = r->lsn;
-	t->redo_op[t->head] = r->redo_op;
-	t->target_attr[t->head] = r->target_attr;
-	t->target_vcn[t->head] = r->target_vcn;
+	slot = t->head;
+	t->lsn[slot] = r->lsn;
+	t->redo_op[slot] = r->redo_op;
+	t->target_attr[slot] = r->target_attr;
+	t->target_vcn[slot] = r->target_vcn;
+	t->ddc_n[slot] = 0;
+	t->ddc_total[slot] = 0;
+	if (r->redo_op == LOP_DeleteDirtyClusters && r->redo &&
+	    r->redo_len % LR_RANGE_SIZE == 0) {
+		const uint8_t *p = r->redo;
+		uint32_t nranges = r->redo_len / LR_RANGE_SIZE;
+		uint32_t i;
+
+		t->ddc_total[slot] = nranges > 255 ? 255 : (uint8_t)nranges;
+		for (i = 0; i < nranges && i < 8; i++) {
+			t->ddc_lcn[slot][i] = g66_get64(p + (size_t)i * LR_RANGE_SIZE);
+			t->ddc_len[slot][i] = g66_get64(p + (size_t)i * LR_RANGE_SIZE + 8);
+		}
+		t->ddc_n[slot] = nranges > 8 ? 8 : (uint8_t)nranges;
+	}
 	t->head = (t->head + 1) & 31;
 	if (t->n < 32)
 		t->n++;
@@ -18085,6 +18118,46 @@ int ntfs_truncate_begin_stage_vfs(struct inode *vi, int64_t new_size,
 				  void **jt_out);
 void ntfs_truncate_abort_vfs(void *jt);
 
+/* Round 154 (G54): the LCN of the cluster holding MFT record
+ * @mft_no in the image at @path, via the $MFT $DATA runs. The
+ * G54 pin must tell a DDC that retires the deferred write's own
+ * record from background-flush DDCs for other pages, and the
+ * record's cluster is the discriminator. */
+static int mft_record_lcn(const char *path, uint64_t mft_no,
+			  uint64_t *lcn_out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	uint64_t off;
+	int err;
+
+	*lcn_out = 0;
+	if (!dev)
+		return -EIO;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
+	if (err)
+		goto out_dev;
+	off = ntfs_image_map(img.mft_runs, img.n_mft_runs,
+			     img.cluster_size,
+			     mft_no * img.mft_record_size);
+	if (off == UINT64_MAX) {
+		err = -EIO;
+		goto out_img;
+	}
+	*lcn_out = off / img.cluster_size;
+out_img:
+	ntfs_image_close(&img);
+out_dev:
+	ntfs_bdev_close(dev);
+	return err;
+}
+
 static void *g54_jt;
 static int g54_fired;
 static ntfs_inode_t *g54_f;
@@ -18149,7 +18222,7 @@ static void test_g54_direct_write_vs_open_txn_journaled(void)
 	ntfs_inode_t *root = NULL, *f = NULL, *fill = NULL;
 	struct ntfs_logfile_analysis an, an2;
 	struct tail_seen t0, t1;
-	uint64_t ino = 0, size = 0, lsn0 = 0, lsn1 = 0;
+	uint64_t ino = 0, size = 0, lsn0 = 0, lsn1 = 0, rec_lcn = 0;
 	uint8_t *wbuf = NULL, *rbuf = NULL;
 	char name[32];
 	int err, i, nfill = 0;
@@ -18270,14 +18343,54 @@ static void test_g54_direct_write_vs_open_txn_journaled(void)
 	CHECK_EQ(g54_err, 0);
 	CHECK(g54_jt != NULL);
 
-	/* (i) No DeleteDirtyClusters was appended mid-transaction:
-	 * the tail's newest LSN is unchanged. */
+	/* (i) No DeleteDirtyClusters covering this file's record
+	 * cluster was appended mid-transaction (round 154: the
+	 * round-117 pin was absolute — lsn1 == lsn0 — and flaked
+	 * under load, because a background flush appends a DDC in
+	 * the window on a correct tree. The pin now asserts the
+	 * mechanism, not the log position: the fsync's deferred
+	 * write must not retire the DPT entry for the file's own
+	 * record cluster while the spill transaction is open.
+	 * A background DDC for another cluster is harmless and
+	 * passes; a DDC covering rec_lcn is the defect (round 117:
+	 * it retires the staged entry, and the abort then leaves
+	 * the on-disk record with no log cover — (ii)/(iii) fail).
+	 * The record cluster cannot be retired by a background
+	 * flush in this window on a correct tree: the cluster is
+	 * clean at T0 (Phase 2 ends in a full sync) and is only
+	 * re-dirtied by the staging, which the background writer
+	 * cannot flush for NTFS_WRITEBACK_INTERVAL_MS (1000 ms)
+	 * while the window lasts milliseconds. A DDC covering
+	 * rec_lcn is a single-cluster $MFT-record retirement, so
+	 * it is always within the first 8 captured ranges. */
 	CHECK_EQ(copy_file(live, snap1), 0);
 	CHECK_EQ(walk_log_tail(snap1, &t1), 0);
 	CHECK(t1.n > 0);
 	lsn1 = t1.lsn[(t1.head - 1) & 31];
-	CHECK_EQ(lsn1, lsn0);
+	CHECK_EQ(mft_record_lcn(snap1, ino, &rec_lcn), 0);
+	{
+		uint64_t min_lsn = UINT64_MAX;
+		int i, j;
 
+		for (i = 0; i < t1.n; i++) {
+			int slot = (t1.head - t1.n + i) & 31;
+
+			if (t1.lsn[slot] < min_lsn)
+				min_lsn = t1.lsn[slot];
+			if (t1.lsn[slot] <= lsn0)
+				continue;
+			if (t1.redo_op[slot] != LOP_DeleteDirtyClusters)
+				continue;
+			for (j = 0; j < t1.ddc_n[slot]; j++) {
+				CHECK(!(t1.ddc_lcn[slot][j] <= rec_lcn &&
+					rec_lcn < t1.ddc_lcn[slot][j] +
+						  t1.ddc_len[slot][j]));
+			}
+		}
+		/* Ring completeness: the tail must still contain the
+		 * window start, else the pin cannot be evaluated. */
+		CHECK(min_lsn <= lsn0);
+	}
 	/* Abort the transaction: the staged spill never reached
 	 * the log, so the crash image must be the pre-fsync state. */
 	ntfs_truncate_abort_vfs(g54_jt);
