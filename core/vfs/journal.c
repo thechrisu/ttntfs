@@ -4654,7 +4654,11 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 			bmp_off, bmp_voff,
 			new_bmp, (u16)bmp_len,
 			old_bmp, (u16)old_len);
-	if (err)
+	/* Round 153: no `if (err)` before the label — a bare if makes
+	 * only the labelled statement conditional, so on the success
+	 * path new_bmp was never freed (one leak per staged split,
+	 * 1607 objects in journal part 1 alone under Linux ASan).
+	 * Both buffers are NULL-or-valid on every path here. */
 out_bmp:
 	kfree(new_bmp);
 	kfree(old_bmp);
@@ -16075,6 +16079,11 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			if (err)
 				goto out_free;
 		}
+		/* Round 153: the first decompress above (same call, same
+		 * attribute) is only a validity probe — its runlist is
+		 * never used — so free it before re-decompressing, or
+		 * the first 4 KiB runlist leaks on every call. */
+		kvfree(new_rl);
 		new_rl = ntfs_mapping_pairs_decompress(vol, a, NULL,
 						       &new_count);
 		if (IS_ERR(new_rl)) {

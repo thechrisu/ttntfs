@@ -241,9 +241,19 @@ if(NTFS_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     ${CMAKE_CURRENT_SOURCE_DIR}/core/logfile
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
-  add_test(NAME journal COMMAND test_journal)
-  set_tests_properties(journal PROPERTIES
-    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_SDMODE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_sdmode.py")
+  # Round 153: one journal entry outgrew the 300 s ASan timeout (CI run
+  # 48666710677: journal hit the timeout; locally 123343 checks in 291 s
+  # plain, ~467 s under ASan), so the binary takes a part argument and
+  # runs as three ctest entries, each comfortably under 300 s (measured
+  # 2026-12-11 on this VM: a 124 s plain / 181 s ASan, b 101 s / 179 s,
+  # c 66 s / ~107 s). No-arg `test_journal` still runs all three parts.
+  # Safe: every sub-test is self-contained and scratch paths embed
+  # getpid(), so the parts can run in parallel under ctest -j2.
+  foreach(_journal_part 1 2 3)
+    add_test(NAME journal-${_journal_part} COMMAND test_journal ${_journal_part})
+    set_tests_properties(journal-${_journal_part} PROPERTIES
+      ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_SDMODE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_sdmode.py")
+  endforeach()
 
   # Large directories: the index B-tree. Nothing exercised a directory past a
   # handful of entries, so ntfs_ib_split(), ntfs_ir_reparent(),

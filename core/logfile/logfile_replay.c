@@ -2722,6 +2722,10 @@ static int flush_overlay(struct replay *r)
 	uint8_t *mirr_rec = NULL;
 	struct open_attr mirr;
 
+	/* Round 153: mirr is a stack local, not in r->oa[], so
+	 * replay_free never frees mirr.runs — every return below
+	 * must free it first (heal_mirror frees its own at the
+	 * end; this function returns early, so it frees inline). */
 	memset(&mirr, 0, sizeof(mirr));
 	for (i = 0; i < r->nmft; i++) {
 		struct ovl_mft *m = &r->mft[i];
@@ -2730,17 +2734,21 @@ static int flush_overlay(struct replay *r)
 		if (!m->dirty)
 			continue;
 		copy = malloc(r->rs);
-		if (!copy)
+		if (!copy) {
+			free(mirr.runs);
 			return -ENOMEM;
+		}
 		memcpy(copy, m->rec, r->rs);
 		if (lf_get32(copy) == LFS_MAGIC_FILE && lfs_fixup_pre_write(copy, r->rs, LFS_SECTOR_SIZE)) {
 			free(copy);
+			free(mirr.runs);
 			return lfs_seterr(r->log, -EINVAL, "mft record %llu: cannot protect",
 					  (unsigned long long)m->mft_no);
 		}
 		err = r->ap->write_mft_record(r->ap->ctx, m->mft_no, copy);
 		if (err) {
 			free(copy);
+			free(mirr.runs);
 			return lfs_seterr(r->log, err < 0 ? err : -EIO, "write mft record %llu failed",
 					  (unsigned long long)m->mft_no);
 		}
@@ -2791,6 +2799,9 @@ static int flush_overlay(struct replay *r)
 		else
 			mirr_rec = NULL, free(copy);
 	}
+	/* Round 153: mirr is dead after this loop — free its runs here
+	 * so the cluster/sync returns below stay leak-free. */
+	free(mirr.runs);
 	/* Clusters: coalesce runs of consecutive dirty lcns. */
 	for (i = 0; i < r->clu_cap; i++) {
 		struct ovl_clu *c = &r->clu[i];

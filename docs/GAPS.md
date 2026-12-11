@@ -4321,6 +4321,36 @@ each fixed in its own commit with a regression test and a negative control:
   in four test functions -- 2,097,152 B in 8 allocations.
 Full ASan ctest suite now 15/15.
 
+Round 153 (2026-12-11): the journal entry outgrew the 300 s timeout
+and the stage went red again — CI run 48666710677's asan job failed
+with journal hitting the timeout (300.15 s; the only failure in the
+job; the round-151 push run 48633802136 had already failed the same
+way), locally 123343 checks in 291 s plain and ~467 s under ASan.
+`test_journal` now takes a part argument and runs as three ctest
+entries, journal-1/2/3 (per-sub-test timing, clean serial ASan:
+part 1 181 s, part 2 179 s, part 3 ~101 s; counts 4863 / 106155 /
+12325, summing to the unsplit 123343; a two-way split was measured
+and rejected — best-balanced halves ~235 s ASan each, 1.27x headroom).
+The 300 s bound is unchanged; the split, not a raise, is the fix.
+The same round's Linux ASan runs exposed three pre-existing leaks
+the macOS job never sees (macOS ASan has no leak checking), all
+fixed here because the local ASan check cannot pass with them:
+stage_ia_bitmap_bits leaked new_bmp on success (a bare `if (err)`
+before the out_bmp label made only the first kfree conditional,
+since round 124), flush_overlay never freed its stack-local
+mirr.runs, and stage_xattr_ads decompressed the ADS runlist twice
+without freeing the first copy. The local -j2 ASan run still times
+journal-1/2 out on this VM — that is this cell's 1.5 shared CPUs
+throttling two CPU-hungry ASan tests side by side (serial clean
+181 s, serial loaded 300+ s), not the code; the macos-26 runner is
+dedicated 4-vCPU. Still open, found by the same local ASan run and
+NOT fixed here (separate items): test_links
+test_quota_o_sid_collation builds a malformed SID by overflowing
+its own 12-byte stack buffer (count 2 in 12 bytes — build into a
+16-byte buffer and pass length 12 instead), and test_crash leaks
+~888 KiB in 261 allocations (mostly indirect: unmounted volumes /
+unfreed pagecache folios at test exit).
+
 ## 6. What each CI check covers, and the fast local equivalent
 
 CI (`tools/ci.sh`, run on macos-26) has six stages: toolchain

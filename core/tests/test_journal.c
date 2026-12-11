@@ -27109,10 +27109,32 @@ out_umount:
 	unlink(cur);
 }
 
-int main(void)
+/* Round 153: the single journal ctest entry outgrew the 300 s ASan
+ * timeout (CI run 48666710677, asan job 149581782872: journal hit the
+ * timeout; locally 123343 checks in 291 s plain, ~467 s under ASan).
+ * The entry is split into three parts, each run as its own ctest entry
+ * (journal-1/2/3 in CMakeLists.txt), so each stays comfortably under
+ * 300 s with headroom for the ~10-25 s ASan each new round adds.
+ * Measured 2026-12-11 on this VM (per-sub-test timing, plain / ASan):
+ *   part 1 (tests 1-9, through g32):   124 s plain / 181 s ASan
+ *   part 2 (tests 10-35, through g144): 101 s plain / 179 s ASan
+ *   part 3 (tests 36-107, through mknod): 66 s plain / ~107 s ASan
+ * The split is by time, not theme: the three biggest tests (g32,
+ * mft_segment_mid_replay, g56: 42.8/42.8/17.1 s plain) sit in part 1.
+ * Safe to split: every sub-test is self-contained (own image, own
+ * mount, scratch paths embed getpid(), so two parts can even run in
+ * parallel under ctest -j2), and the only file-scope mutable state a
+ * test reads (g141_root_rec_free) is reset by g66_collect_ia() inside
+ * each test that reads it, so no test depends on an earlier test
+ * having run. A two-way split was measured and rejected: the
+ * best-balanced halves are ~235 s ASan each, 1.27x headroom over the
+ * 300 s timeout and ~1-2 rounds of growth from failing again.
+ * Rule for future rounds: a new test goes in the part holding its
+ * family; if that part passes ~240 s under ASan, split it again
+ * instead of raising the timeout. No-arg run still runs everything.
+ */
+static void run_journal_part1(void)
 {
-	tool_paths();
-	ntfs_set_logger(quiet_logger, NULL);
 	test_create_journaled();
 	test_create_journaled_spill();
 	test_create_journaled_past_mft_extent();
@@ -27122,6 +27144,10 @@ int main(void)
 	test_mft_segment_mid_replay();
 	test_g56_s7_abort_regression_journaled();
 	test_g32_index_root_extent_journaled();
+}
+
+static void run_journal_part2(void)
+{
 	test_flush_notify_retires_dirty_pages();
 	test_flush_notify_no_sync_no_retire();
 	test_reaper_drops_dead_index_allocation();
@@ -27148,6 +27174,10 @@ int main(void)
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
 	test_g144_log_space_burst_journaled();
+}
+
+static void run_journal_part3(void)
+{
 	test_g138_spill_extent_root_journaled();
 	test_g77_evict_dirty_record_journaled();
 	test_unlink_f27_no_resurrect();
@@ -27220,6 +27250,48 @@ int main(void)
 	test_symlink_in_root_journaled();
 	test_unlink_reparse_journaled();
 	test_mknod_journaled();
-	printf("test_journal: %d checks, %d failures\n", checks, failures);
+}
+
+int main(int argc, char **argv)
+{
+	int part = 0; /* 0 = all */
+	tool_paths();
+	ntfs_set_logger(quiet_logger, NULL);
+	if (argc > 1) {
+		if (!strcmp(argv[1], "1"))
+			part = 1;
+		else if (!strcmp(argv[1], "2"))
+			part = 2;
+		else if (!strcmp(argv[1], "3"))
+			part = 3;
+		else if (!strcmp(argv[1], "all"))
+			part = 0;
+		else {
+			fprintf(stderr, "usage: %s [1|2|3|all]\n", argv[0]);
+			return 2;
+		}
+	}
+	switch (part) {
+	case 0:
+		run_journal_part1();
+		run_journal_part2();
+		run_journal_part3();
+		break;
+	case 1:
+		run_journal_part1();
+		break;
+	case 2:
+		run_journal_part2();
+		break;
+	case 3:
+		run_journal_part3();
+		break;
+	}
+	if (part)
+		printf("test_journal part %d: %d checks, %d failures\n",
+		       part, checks, failures);
+	else
+		printf("test_journal: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
+

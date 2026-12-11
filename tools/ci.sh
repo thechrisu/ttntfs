@@ -137,7 +137,29 @@ stage_ubsan() {
 # the box got loaded (2026-11-26: six consecutive ASan failures, all
 # links timeouts, no assertion or ASan error; two live dumps showed the
 # process running or in normal I/O wait, progressing through the suite
-# -- no deadlock). The stage asserts the suite actually executed: ctest must
+# -- no deadlock). Round 153: the journal entry itself outgrew the
+# timeout (CI run 48666710677, asan job 149581782872: journal hit the
+# 300 s timeout, the only failure in the job; locally 123343 checks in
+# 291 s plain, ~467 s under ASan), so test_journal takes a part
+# argument and runs as journal-1/2/3, each comfortably under 300 s
+# (per-sub-test timing, clean serial ASan on this VM: part 1 181 s,
+# part 2 179 s, part 3 ~101 s; plain 124/101/66 s; counts 4863 /
+# 106155 / 12325, summing to the unsplit 123343). A two-way split was
+# measured and rejected: the best-balanced halves are ~235 s ASan
+# each, 1.27x headroom and ~1-2 rounds of growth from failing again.
+# The 300 s bound stays: the split, not a raise, is the fix. Note the
+# local -j2 ASan run still times journal-1/2 out on this VM — that is
+# this cell's 1.5 shared CPUs throttling two CPU-hungry ASan tests
+# side by side (serial clean 181 s, serial loaded 300+ s), not the
+# code; the macos-26 runner is dedicated 4-vCPU. The same round's
+# Linux ASan runs also exposed three pre-existing leaks the macOS job
+# never sees (macOS ASan has no leak checking): stage_ia_bitmap_bits
+# leaked new_bmp on success (a bare `if (err)` before the out_bmp
+# label made only the first kfree conditional, since round 124),
+# flush_overlay never freed its stack-local mirr.runs, and
+# stage_xattr_ads decompressed the ADS runlist twice without freeing
+# the first copy — all fixed here, because the local ASan check cannot
+# pass with them. The stage asserts the suite actually executed: ctest must
 # report 100% passed over at least one test, and at least one test must
 # have a Passed line. That is the 2026-09-14 failure mode -- a run that
 # executes nothing must fail loudly, never read green. The summary line
