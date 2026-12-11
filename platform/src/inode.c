@@ -582,15 +582,40 @@ static void evict(struct inode *inode)
 /* Write back (if @write) and evict an inode that has been claimed
  * (I_WILL_FREE set, i_count == 0, off the LRU). Called with the sb lock
  * held; returns with it dropped. */
-static void evict_unreferenced_locked(struct inode *inode, bool write)
+/* Evict an inode nothing holds (I_WILL_FREE set, i_count == 0, off the
+ * LRU). Called with the sb lock held; returns with it dropped. Returns
+ * false if the eviction was deferred: the writeback above left dirty
+ * folios behind (the WAL gate in ntfs_write_folio re-dirties an
+ * $INDEX_ALLOCATION / $Bitmap folio and returns 0 while a transaction
+ * is open), so evicting now would truncate the deferred dirty folio
+ * away and lose committed bytes on a live volume (round 159: the
+ * g77 victim's root-index entry, in the root $IA folio, vanished when
+ * the root $IA inode was evicted under the held gate). On false the
+ * inode is revived — I_WILL_FREE cleared, back on the LRU — so a later
+ * writeback after the gate drops can flush it and a later shrink can
+ * evict it; the caller must try the next victim, not assume the
+ * eviction happened. A real I/O error (write_inode_now != 0) still
+ * evicts: the bytes are already lost, and keeping the inode would pin
+ * a dead device's cache forever. */
+static bool evict_unreferenced_locked(struct inode *inode, bool write)
 {
 	struct super_block *sb = inode->i_sb;
 	unsigned long state;
 
 	if (write) {
+		int werr;
+
 		sb_unlock(sb);
-		write_inode_now(inode, 1);
+		werr = write_inode_now(inode, 1);
 		sb_lock(sb);
+		if (!werr && inode->i_mapping && inode->i_mapping->nrdirty) {
+			spin_lock(&inode->i_lock);
+			inode->i_state &= ~I_WILL_FREE;
+			spin_unlock(&inode->i_lock);
+			sb_unlock(sb);
+			lru_add(inode);
+			return false;
+		}
 	}
 	spin_lock(&inode->i_lock);
 	state = inode->i_state & ~I_WILL_FREE;
@@ -598,6 +623,7 @@ static void evict_unreferenced_locked(struct inode *inode, bool write)
 	spin_unlock(&inode->i_lock);
 	sb_unlock(sb);
 	evict(inode);
+	return true;
 }
 
 static void shrink_lru(struct super_block *sb)
@@ -617,7 +643,12 @@ static void shrink_lru(struct super_block *sb)
 			sb_unlock(sb);
 			continue;
 		}
-		evict_unreferenced_locked(victim, victim->i_nlink != 0);
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0))
+			/* Writeback deferred the victim's dirty folios (WAL
+			 * gate, round 159); it is revived on the LRU tail.
+			 * End this pass — the next iput retries — rather
+			 * than cycling the still-dirty entries. */
+			return;
 	}
 }
 
@@ -635,6 +666,13 @@ static void shrink_lru(struct super_block *sb)
  * tried, exactly as the shrink does. */
 int ntfs_test_evict_oldest(struct super_block *sb)
 {
+	unsigned long skips = 0, budget;
+
+	sb_lock(sb);
+	pthread_mutex_lock(&lru_lock);
+	budget = sb->s_nr_inode_lru;
+	pthread_mutex_unlock(&lru_lock);
+	sb_unlock(sb);
 	for (;;) {
 		struct inode *victim;
 
@@ -652,7 +690,14 @@ int ntfs_test_evict_oldest(struct super_block *sb)
 			sb_unlock(sb);
 			continue;
 		}
-		evict_unreferenced_locked(victim, victim->i_nlink != 0);
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0)) {
+			/* Deferred (round 159): revived on the LRU tail.
+			 * Bound the retries to one pass over the LRU, then
+			 * report nothing evictable. */
+			if (++skips > budget)
+				return -ENOENT;
+			continue;
+		}
 		return 0;
 	}
 }
@@ -683,10 +728,13 @@ void iput(struct inode *inode)
 		shrink_lru(sb);
 		return;
 	}
-	/* Evicting: from here on igrab() fails (it checks under i_lock). */
+	/* Evicting: from here on igrab() fails (it checks under i_lock),
+	 * unless the eviction is deferred (round 159: writeback left
+	 * dirty folios behind, so the inode is revived on the LRU and a
+	 * later shrink retries it). */
 	inode->i_state |= I_WILL_FREE;
 	spin_unlock(&inode->i_lock);
-	evict_unreferenced_locked(inode, !drop);
+	(void)evict_unreferenced_locked(inode, !drop);
 }
 
 /* ------------------------------------------------------------------ */
@@ -929,7 +977,13 @@ void evict_inodes(struct super_block *sb)
 			break;
 		}
 		lru_remove(victim);
-		evict_unreferenced_locked(victim, victim->i_nlink != 0);
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0))
+			/* Deferred (round 159): the inode is revived and
+			 * stays for sb_free() to report. End the pass
+			 * rather than re-claiming it in a loop; a deferral
+			 * here means a transaction is still open at unmount,
+			 * which is a bug elsewhere. */
+			break;
 	}
 }
 
