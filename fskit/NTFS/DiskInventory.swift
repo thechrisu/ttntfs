@@ -693,8 +693,8 @@ final class DiskInventory: ObservableObject {
                                  content: property("Content", as: String.self) ?? "",
                                  size: property("Size", as: UInt64.self) ?? 0,
                                  mediaWritable: property("Writable", as: Bool.self) ?? false,
-                                 readOnlySetting: readOnlySetting,
-                                 attachmentID: entryID))
+                                 attachmentID: entryID,
+                                 readOnlySetting: readOnlySetting))
         }
         return out
     }
