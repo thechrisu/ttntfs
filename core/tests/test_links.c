@@ -887,6 +887,80 @@ static void test_windows_dir_links(void)
 }
 
 /*
+ * Round 168: the -EPERM check for hard-linking a directory record must
+ * hold in the session that created the link, not only after a remount.
+ * NInoDirRecord was set only on the inode-read path, so a directory
+ * symlink made in this session presented as S_IFLNK with the flag clear
+ * and ntfs_vfs_link() let the link through (probe_r168: link returned 0,
+ * the second name resolved, nlink 2). After a remount the read path set
+ * the flag and the same link was refused — the two paths disagreed.
+ * Both entry points are pinned: the inode ntfs_symlink() returns, and a
+ * fresh in-session lookup (same cached inode). A file-record symlink must
+ * still link: the refusal keys on the record, not on being a link.
+ */
+static void test_hard_link_dir_symlink_in_session(void)
+{
+	struct vol v;
+	ntfs_inode_t *d = NULL, *f = NULL, *l = NULL, *hl = NULL;
+	struct ntfs_attr at;
+
+	printf("test_hard_link_dir_symlink_in_session\n");
+	if (copy_fixture("dirlink-in-session") != 0) {
+		fprintf(stderr, "SKIP test_hard_link_dir_symlink_in_session: no fixture\n");
+		return;
+	}
+	if (vol_up(&v, 022, 022, 501, 20)) {
+		fprintf(stderr, "SKIP test_hard_link_dir_symlink_in_session: mount failed\n");
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_mkdir(v.root, "realdir", 0755, &d) == 0);
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	CHECK(ntfs_create(v.root, "afile.txt", 0100644, &f) == 0);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+
+	/* Directory-record symlink, via the inode symlink() returns. */
+	CHECK(ntfs_symlink(v.root, "to-dir", "realdir", &l) == 0);
+	if (l) {
+		CHECK_MSG(ntfs_link(l, v.root, "to-dir-hl") == -EPERM,
+			  "in-session hard link to a directory-record symlink was not refused");
+		CHECK(ntfs_lookup(v.root, "to-dir-hl", &hl) == -ENOENT);
+		CHECK(ntfs_getattr(l, &at) == 0);
+		CHECK_MSG(at.nlink == 1, "a refused link still bumped nlink to %u", at.nlink);
+		ntfs_inode_put(l);
+		l = NULL;
+	}
+	/* Same, via a fresh in-session lookup (the cached inode). */
+	CHECK(ntfs_lookup(v.root, "to-dir", &l) == 0);
+	if (l) {
+		CHECK_MSG(ntfs_link(l, v.root, "to-dir-hl2") == -EPERM,
+			  "in-session hard link via lookup to a directory-record symlink was not refused");
+		CHECK(ntfs_lookup(v.root, "to-dir-hl2", &hl) == -ENOENT);
+		ntfs_inode_put(l);
+		l = NULL;
+	}
+	/* File-record symlink: still linkable, or the fix over-refuses. */
+	CHECK(ntfs_symlink(v.root, "to-file", "afile.txt", &l) == 0);
+	if (l) {
+		CHECK_MSG(ntfs_link(l, v.root, "to-file-hl") == 0,
+			  "hard link to a file-record symlink was refused");
+		CHECK(ntfs_lookup(v.root, "to-file-hl", &hl) == 0);
+		if (hl) {
+			CHECK(ntfs_getattr(hl, &at) == 0);
+			CHECK_MSG(at.nlink == 2, "file-record link nlink %u, want 2", at.nlink);
+			ntfs_inode_put(hl);
+			hl = NULL;
+		}
+		CHECK(ntfs_unlink(v.root, "to-file-hl") == 0);
+		ntfs_inode_put(l);
+		l = NULL;
+	}
+	vol_down(&v);
+	fsck_clean("in-session directory-symlink link refusal");
+	unlink(scratch);
+}
+
+/*
  * Upstream 115446b06fb7: native_symlink mount option (raw|rel).
  *
  * The port always translated absolute Windows targets volume-relative
@@ -7352,6 +7426,7 @@ int main(void)
 	test_symlink_tag_choice();
 	test_reparse_index_failure_propagates();
 	test_windows_dir_links();
+	test_hard_link_dir_symlink_in_session();
 	test_native_symlink_option();
 	test_sdmode_wiring();
 	test_sd_alloc();

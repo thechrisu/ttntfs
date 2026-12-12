@@ -343,6 +343,19 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 		 * create -- it is stored in $LXMOD below and takes
 		 * precedence over the mount masks on load.
 		 */
+		/*
+		 * Round 168: mirror the record flag in memory. The
+		 * read path (core/vfs/inode.c) sets NInoDirRecord
+		 * whenever the record carries MFT_RECORD_IS_DIRECTORY,
+		 * but nothing on the create path did — so a directory
+		 * symlink made in this session presented as S_IFLNK
+		 * with the flag clear, and ntfs_vfs_link()'s -EPERM
+		 * check (S_ISDIR || NInoDirRecord) let a hard link
+		 * to a directory record through. The flag is the
+		 * in-memory mirror of the record flag, so it is set
+		 * wherever the record is shaped as a directory.
+		 */
+		NInoSetDirRecord(ni);
 		NInoSetMstProtected(ni);
 		ni->itype.index.block_size = 4096;
 		ni->itype.index.block_size_bits = ntfs_ffs(4096) - 1;
