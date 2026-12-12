@@ -10222,6 +10222,10 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 	u8 *copy = NULL, *next_copy = NULL;
 	u32 next_len = 0;
 	u16 next_off = 0;
+	u64 reparent_child_vcn = 0;
+	u32 end_off_in_val = 0;
+	u16 end_len = 0;
+	bool reparent_end_root = false;
 	int err;
 
 	/* The root (extent-aware) and the separator's coords in it. */
@@ -10272,6 +10276,59 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 			}
 		}
 	}
+	/* Round 166 (follow-up (a)): when the separator is the
+	 * root's last entry (no next entry) and the successor's leaf
+	 * was freed, the live removal takes the reparent_end path
+	 * (ntfs_ih_reparent_end + ntfs_ih_takeout): the entry after
+	 * the separator is the root's END entry, and it points at
+	 * the freed leaf. Verify that shape from the root value
+	 * before staging anything: the END entry must sit right
+	 * after the separator, carry INDEX_ENTRY_END, and hold the
+	 * freed leaf's VCN; the separator's own VCN slot is the
+	 * child C the END entry is repointed at. Anything else is
+	 * not the reparent_end shape — abort unjournaled rather
+	 * than stage a wrong repoint. */
+	if (leaf_freed && !next_copy) {
+		const u8 *val = (const u8 *)a_root +
+			le16_to_cpu(a_root->data.resident.value_offset);
+		u32 vlen = le32_to_cpu(a_root->data.resident.value_length);
+		u32 val_off = le16_to_cpu(a_root->data.resident.value_offset);
+		u32 e_off_in_val = (u32)entry_off - val_off;
+		const struct index_entry *end;
+		u64 end_vcn;
+
+		end_off_in_val = e_off_in_val + len;
+		if (end_off_in_val + 16 > vlen) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		end = (const struct index_entry *)(val + end_off_in_val);
+		end_len = le16_to_cpu(end->length);
+		if (!(end->flags & INDEX_ENTRY_END) || end_len < 16 + 8 ||
+		    end_off_in_val + end_len > vlen) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		end_vcn = le64_to_cpu(
+			*(const __le64 *)((const u8 *)end + end_len - 8));
+		if (end_vcn != (u64)leaf_vcn) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		if (len < 16 + 8 ||
+		    !(((const struct index_entry *)copy)->flags &
+		      INDEX_ENTRY_NODE)) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		reparent_child_vcn = le64_to_cpu(
+			*(const __le64 *)(copy + len - 8));
+		if (reparent_child_vcn == (u64)leaf_vcn) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		reparent_end_root = true;
+	}
 	/* The leaf block's disk location (same runs as the IA path). */
 	err = attr_coords(u->vol, icx->ia_ni,
 			  (u64)leaf_vcn * (u64)block_size,
@@ -10289,6 +10346,56 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 	if (root_ctx && root_ctx->al_entry)
 		u->root_stamp_mref =
 			le64_to_cpu(root_ctx->al_entry->mft_reference);
+	/* Round 166 (follow-up (a)): reparent_end on the root —
+	 * stage the demotion Add into C, the END repoint (an
+	 * UpdateResidentValue on the root's $INDEX_ROOT value) and
+	 * the $IA $BITMAP clear BEFORE deleting the separator.
+	 * The demotion and the repoint must precede the delete
+	 * because the END entry sits right after the separator and
+	 * its VCN slot's offset shifts once the delete applies;
+	 * the bitmap clear must precede it too, for the same
+	 * reason in the other direction: the $BITMAP attribute
+	 * sits after the $INDEX_ROOT in the same record, so the
+	 * delete (which shrinks the root value by the separator's
+	 * length, with no promotion Add to restore it) moves the
+	 * bitmap down — a bitmap record staged after the delete
+	 * with the pre-delete offset is refused by the replay
+	 * ("UpdateResidentValue: bad offset"). Staged first, the
+	 * bitmap update applies while the layout is still the
+	 * pre-delete one, and the delete then relocates the
+	 * updated bytes with the rest of the record. The
+	 * promotion Add is skipped below: live takes the promoted
+	 * entry back out of the root. */
+	if (reparent_end_root) {
+		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
+						 (u64)leaf_vcn);
+		if (err)
+			goto out_ctx;
+		err = stage_reparent_end_demotion(u, dir_ni, icx, attr_id,
+						  reparent_child_vcn,
+						  leaf_entry,
+						  le16_to_cpu(leaf_entry->length),
+						  block_size);
+		if (err)
+			goto out_ctx;
+		{
+			u8 newb[8], oldb[8];
+			__le64 new_le = cpu_to_le64(reparent_child_vcn);
+			__le64 old_le = cpu_to_le64((u64)leaf_vcn);
+			u16 vcn_val_off = (u16)(le16_to_cpu(a_root->data.resident.value_offset) +
+						end_off_in_val + (end_len - 8));
+
+			memcpy(newb, &new_le, 8);
+			memcpy(oldb, &old_le, 8);
+			err = ntfs_log_txn_update_resident(
+				u->t, u->vol->log_mft_data_attr,
+				root_vcn, root_cluster_off, root_page_lcn,
+				attr_off, vcn_val_off,
+				newb, 8, oldb, 8);
+			if (err)
+				goto out_ctx;
+		}
+	}
 	/* Delete the next entry first (higher offset), then the
 	 * separator — the offsets below stay valid. */
 	if (leaf_freed && next_copy) {
@@ -10311,19 +10418,27 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 		le16_to_cpu(leaf_entry->length));
 	if (err)
 		goto out_ctx;
-	err = ntfs_log_txn_add_index_root(
-		u->t, u->vol->log_mft_data_attr,
-		root_vcn, root_cluster_off, root_page_lcn,
-		attr_off, entry_off, promoted,
-		le16_to_cpu(promoted->length));
-	if (err)
-		goto out_ctx;
+	/* No promotion Add for the reparent_end shape: live takes
+	 * the promoted entry back out of the root (round 166). */
+	if (!reparent_end_root) {
+		err = ntfs_log_txn_add_index_root(
+			u->t, u->vol->log_mft_data_attr,
+			root_vcn, root_cluster_off, root_page_lcn,
+			attr_off, entry_off, promoted,
+			le16_to_cpu(promoted->length));
+		if (err)
+			goto out_ctx;
+	}
 	/* The leaf's IB stamp (same as the IA path); the root is in
 	 * the dir's record (base) or its extent (stamped at commit
 	 * via root_stamp_mref), so no parent-block stamp is needed
 	 * here. */
 	record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn, block_size);
-	if (leaf_freed) {
+	/* The bitmap clear was already staged first for the
+	 * reparent_end shape (round 166: its record must precede
+	 * the root delete, or the delete's shrink makes its
+	 * offset stale). */
+	if (leaf_freed && !reparent_end_root) {
 		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
 						 (u64)leaf_vcn);
 		if (err)

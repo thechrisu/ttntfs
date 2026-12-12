@@ -7637,6 +7637,475 @@ out:
 	unlink(snap1);
 }
 
+/* Round 166 (follow-up (a)): parse the $INDEX_ROOT of the
+ * directory at @dir_mft_no on @path into @out (extent-aware, like
+ * g142_find_root_sep_candidate's scan). Returns 0 on success. */
+static int g166_parse_root(const char *path, uint64_t dir_mft_no,
+			   struct g66_idx_block *out)
+{
+	uint8_t boot[512];
+	uint64_t n_mft = 0, m;
+	int fd;
+
+	memset(out, 0, sizeof(*out));
+	out->vcn = (uint64_t)-1;
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -EIO;
+	if (pread(fd, boot, sizeof(boot), 0) != (ssize_t)sizeof(boot)) {
+		close(fd);
+		return -EIO;
+	}
+	{
+		uint8_t *r0 = NULL;
+		uint32_t rec_size = 0;
+		int off;
+
+		if (read_mft_record_raw(path, 0, &r0, &rec_size) != 0) {
+			close(fd);
+			return -EIO;
+		}
+		off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+		if (off < 0 || r0[off + 8] == 0) {
+			free(r0);
+			close(fd);
+			return -EIO;
+		}
+		n_mft = g66_get64(r0 + off + 48) / rec_size;
+		free(r0);
+	}
+	for (m = 0; m < n_mft; m++) {
+		uint8_t *rec = NULL;
+		uint32_t rec_size = 0;
+		uint64_t base;
+		int off90;
+
+		if (read_mft_record_raw(path, m, &rec, &rec_size) != 0)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0) {
+			free(rec);
+			continue;
+		}
+		base = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (m != dir_mft_no && base != dir_mft_no) {
+			free(rec);
+			continue;
+		}
+		off90 = g66_find_attr_named(rec, rec_size, 0x90, "$I30");
+		if (off90 < 0 || rec[off90 + 8] != 0) {
+			free(rec);
+			continue;
+		}
+		/* Resident root value: header at +16, entries at
+		 * +16+entries_offset, used = 16+index_length. */
+		{
+			uint16_t voff = g66_get16(rec + off90 + 20);
+			uint8_t *val = rec + off90 + voff;
+			uint32_t eoff = g66_get32(val + 16);
+			uint32_t used = 16 + g66_get32(val + 20);
+			uint32_t o = 16 + eoff;
+
+			out->is_leaf = !(g66_get32(val + 28) & 0x01);
+			out->index_length = g66_get32(val + 20);
+			out->allocated_size = g66_get32(val + 24);
+			while (o + 16 <= used &&
+			       out->n_entries < G66_MAX_ENTRIES) {
+				struct g66_idx_entry *e =
+					&out->entries[out->n_entries];
+				uint16_t elen = g66_get16(val + o + 8);
+				uint16_t klen = g66_get16(val + o + 10);
+				uint16_t flags = g66_get16(val + o + 12);
+				int t;
+
+				if (elen < 16 || o + elen > used)
+					break;
+				memset(e, 0, sizeof(*e));
+				e->len = elen;
+				e->flags = flags;
+				e->mref = g66_get64(val + o) &
+					0xffffffffffffULL;
+				if (flags & 0x01 && elen >= 8)
+					e->subvcn = g66_get64(val + o +
+							      elen - 8);
+				if (klen >= 66) {
+					int nl = val[o + 16 + 64];
+
+					if (nl < 0)
+						nl = 0;
+					if (nl > 255)
+						nl = 255;
+					for (t = 0; t < nl; t++)
+						e->name[t] = (char)
+							val[o + 16 + 66 +
+							    2 * t];
+					e->name[nl] = '\0';
+				}
+				out->n_entries++;
+				if (flags & 0x02)
+					break;
+				o += elen;
+			}
+		}
+		free(rec);
+		break;
+	}
+	close(fd);
+	return (out->n_entries == 0) ? -ENOENT : 0;
+}
+
+/* Round 166 (follow-up (a)): find a root reparent_end candidate —
+ * a separator S that is the $INDEX_ROOT's last real entry (the
+ * entry after it is END), whose successor's leaf L (END's child)
+ * has >= 3 real entries so it can be drained to one, and whose own
+ * child C (S's subvcn) is a leaf with room for the demoted
+ * successor at its tail. The promoted entry must also fit the root
+ * record's free space (the r141_check_root_room gate), or staging
+ * aborts and the unlink goes unjournaled. Outputs the separator,
+ * the successor, the drain list (L's entries other than the
+ * successor, in leaf order — unlinked in reverse), and C's and L's
+ * vcns for the tree-shape checks. Requires g66_collect_ia to have
+ * run first (it fills g66_blocks and g141_root_rec_free). Returns 0
+ * on success. */
+static int g166_find_root_reparent_candidate(const char *path,
+					     uint64_t dir_mft_no,
+					     char *sep_out, size_t sep_n,
+					     char *succ_out, size_t succ_n,
+					     char (*drain)[256], int *drain_n,
+					     uint64_t *c_vcn_out,
+					     uint64_t *l_vcn_out)
+{
+	struct g66_idx_block rootblk;
+	int j;
+
+	*drain_n = 0;
+	if (g166_parse_root(path, dir_mft_no, &rootblk) != 0)
+		return -ENOENT;
+	for (j = 0; j + 1 < rootblk.n_entries; j++) {
+		struct g66_idx_entry *e = &rootblk.entries[j];
+		struct g66_idx_entry *end = &rootblk.entries[j + 1];
+		struct g66_idx_block *leaf, *child;
+		int real = 0, k;
+		uint32_t promoted, delta;
+
+		if (!(e->flags & 0x01) || (e->flags & 0x02))
+			continue;
+		/* The entry after the separator must be END:
+		 * the separator is the root's last entry, so
+		 * the entry pointing at the freed leaf is END
+		 * itself. */
+		if (!(end->flags & 0x02))
+			continue;
+		leaf = g66_find_block(end->subvcn);
+		if (!leaf || !leaf->is_leaf)
+			continue;
+		for (k = 0; k < leaf->n_entries; k++)
+			if (!(leaf->entries[k].flags & 0x02))
+				real++;
+		if (real < 3)
+			continue;
+		/* The separator's child must be a leaf with room
+		 * for the demoted successor at its tail. */
+		child = g66_find_block(e->subvcn);
+		if (!child || !child->is_leaf)
+			continue;
+		if (child->index_length +
+		    (uint32_t)leaf->entries[0].len >
+		    child->allocated_size)
+			continue;
+		promoted = (uint32_t)leaf->entries[0].len + 8;
+		delta = (promoted > e->len) ? promoted - e->len : 0;
+		if (delta > 0 &&
+		    (g141_root_rec_free < 0 ||
+		     (int)delta > g141_root_rec_free))
+			continue;
+		snprintf(sep_out, sep_n, "%s", e->name);
+		snprintf(succ_out, succ_n, "%s",
+			 leaf->entries[0].name);
+		/* Drain entries[1..n-2] (skip the successor
+		 * and the END marker). */
+		for (k = 1; k + 1 < leaf->n_entries; k++) {
+			if (*drain_n >= G66_MAX_ENTRIES)
+				break;
+			snprintf(drain[*drain_n], 256, "%s",
+				 leaf->entries[k].name);
+			(*drain_n)++;
+		}
+		if (*drain_n == 0)
+			continue;
+		*c_vcn_out = e->subvcn;
+		*l_vcn_out = end->subvcn;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+/* Round 166 (follow-up (a)): unlinking a separator that is the
+ * $INDEX_ROOT's last entry frees the successor's leaf, whose parent
+ * entry is the root's END entry — the live removal repoints END at
+ * the separator's child and demotes the promoted successor into
+ * that child's tail (ntfs_ih_reparent_end + ntfs_ih_takeout). The
+ * round-141 staging staged the promotion Add but no END repoint
+ * and no demotion, so the whole journal was refused on replay
+ * (err -22, redone 0) and ntfsck reported the replayed image. The
+ * fix stages the demotion Add (stage_reparent_end_demotion) and
+ * the END repoint (an UpdateResidentValue on the root, L->C)
+ * before the separator delete, skips the promotion Add, and stages
+ * the $IA $BITMAP clear first — the bitmap attribute sits after
+ * the root in the same record, so the delete's shrink would make a
+ * later bitmap record's offset stale ("UpdateResidentValue: bad
+ * offset"). Fixture: 30 files in "sub", creation order step 7919,
+ * every other name long (60 'x' padding, 216-byte entries) — the
+ * 2-level window where the root holds a separator pointing at a
+ * leaf (at 40+ files the root spills and the tree goes 3-level).
+ * The probe found the candidate (separator 'd00017_...',
+ * successor 'd00018', leaf vcn 1, child vcn 0). Phase A pins the
+ * trailing transaction (1 DeleteIndexEntryRoot + 1
+ * DeleteIndexEntryAllocation + 1 AddIndexEntryAllocation for the
+ * demotion + 2 UpdateResidentValue — the END repoint and the $IA
+ * $BITMAP clear — and 0 AddIndexEntryRoot). Pre-fix the tail
+ * holds del_root 1, del_ia 1, add_ia 0, upd_res 1 (bitmap only),
+ * add_root 1 (the spurious promotion). Phase B crash/replay,
+ * lookups sep -ENOENT / succ 0 / g66after 0, ntfsck clean
+ * (cluster-bitmap lag allowed), tree-shape checks (successor in
+ * exactly one $IA leaf block, at its tail; the root's END entry
+ * points at that block; no promoted duplicate in the root),
+ * second replay no-op. */
+static void test_g66_separator_unlink_root_reparent_end_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char sep[256], succ[256];
+	char drain[G66_MAX_ENTRIES][256];
+	int drain_n = 0;
+	int err, i, k, start, del_root = 0, del_ia = 0, add_ia = 0;
+	int upd_res = 0, add_root = 0;
+	uint64_t dir_mft_no = 0, c_vcn = 0, l_vcn = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_g66_separator_unlink_root_reparent_end_journaled\n");
+	scratch_path(orig, sizeof(orig), "g166rorig");
+	scratch_path(snap, sizeof(snap), "g166rsnap");
+	scratch_path(snap1, sizeof(snap1), "g166rsnap1");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_g66_separator_unlink_root_reparent_end_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 30; k++) {
+		int idx = (int)(((long)k * 7919) % 30);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 60 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		err = g66_collect_ia(orig, ntfs_inode_number(d));
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g166_find_root_reparent_candidate(orig,
+							ntfs_inode_number(d),
+							sep, sizeof(sep),
+							succ, sizeof(succ),
+							drain, &drain_n,
+							&c_vcn, &l_vcn);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		dir_mft_no = ntfs_inode_number(d);
+	}
+	/* Drain the successor's leaf to exactly one entry (the
+	 * successor), in reverse order. No sync between the drain
+	 * and the separator unlink: one dirty window, like the
+	 * round-165 test. */
+	for (i = drain_n - 1; i >= 0; i--) {
+		err = ntfs_unlink(d, drain[i]);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	/* Now the successor is its leaf's only entry, and the
+	 * separator is the root's last entry: unlinking it frees
+	 * the leaf live and takes the reparent_end path. */
+	err = ntfs_unlink(d, sep);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the full staged
+	 * transformation — one DeleteIndexEntryRoot (separator), one
+	 * DeleteIndexEntryAllocation (leaf successor), one
+	 * AddIndexEntryAllocation (the demoted successor re-added at
+	 * the child's tail), two UpdateResidentValue (the root END
+	 * entry repointed L->C, and the $IA $BITMAP clear), and no
+	 * AddIndexEntryRoot (the promotion Add is skipped: live
+	 * takes the promoted entry back out of the root). Pre-fix
+	 * the tail holds del_root 1, del_ia 1, add_ia 0, upd_res 1,
+	 * add_root 1. Find the last Commit, then scan back for the
+	 * previous transaction's boundary. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryRoot)
+				del_root++;
+			else if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del_ia++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add_ia++;
+			else if (t.redo_op[idx] == LOP_UpdateResidentValue)
+				upd_res++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryRoot)
+				add_root++;
+		}
+	}
+	CHECK_EQ(del_root, 1);
+	CHECK_EQ(del_ia, 1);
+	CHECK_EQ(add_ia, 1);
+	CHECK_EQ(upd_res, 2);
+	CHECK_EQ(add_root, 0);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the separator is gone, the successor survived the demotion,
+	 * and ntfsck is clean. Create a file first (as the round-165
+	 * test does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports — and
+	 * here the create is also the dependent write: pre-fix its Add
+	 * into the child fails validation on replay and refuses the
+	 * whole journal. */
+	err = ntfs_create(d, "g66after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", succ), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", "g66after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Tree shape: the successor sits in exactly one $IA block, a
+	 * leaf; the root's END entry points at that block (C); the
+	 * root holds no promoted duplicate of the successor; and the
+	 * freed leaf's vcn is no longer the root END's child. */
+	CHECK_EQ(g66_collect_ia(snap1, dir_mft_no), 0);
+	{
+		int succ_blocks = 0;
+		uint64_t succ_vcn = 0;
+
+		for (i = 0; i < g66_n_blocks; i++) {
+			struct g66_idx_block *blk = &g66_blocks[i];
+			int j;
+
+			for (j = 0; j < blk->n_entries; j++) {
+				if (strcmp(blk->entries[j].name, succ) == 0) {
+					succ_blocks++;
+					succ_vcn = blk->vcn;
+					CHECK(blk->is_leaf);
+				}
+			}
+		}
+		CHECK_EQ(succ_blocks, 1);
+		CHECK_EQ(succ_vcn, c_vcn);
+		{
+			struct g66_idx_block rootblk;
+			int j, root_has_succ = 0;
+			uint64_t root_end_vcn = 0;
+
+			CHECK_EQ(g166_parse_root(snap1, dir_mft_no,
+						 &rootblk), 0);
+			for (j = 0; j < rootblk.n_entries; j++) {
+				if (strcmp(rootblk.entries[j].name,
+					   succ) == 0)
+					root_has_succ = 1;
+				if (rootblk.entries[j].flags & 0x02)
+					root_end_vcn =
+						rootblk.entries[j].subvcn;
+			}
+			CHECK(!root_has_succ);
+			CHECK_EQ(root_end_vcn, c_vcn);
+			CHECK(root_end_vcn != l_vcn);
+		}
+	}
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", sep), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 /* Round 135 (G66 SPLIT): unlinking a separator whose promotion
  * would split the parent now stages the split (whole-block
  * records) plus the promotion, instead of aborting unjournaled.
@@ -27816,6 +28285,7 @@ static void run_journal_part2(void)
 	test_g66_separator_unlink_leaf_only_journaled();
 	test_g66_plain_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_reparent_end_journaled();
+	test_g66_separator_unlink_root_reparent_end_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
 	test_g140_separator_unlink_second_split_journaled();
