@@ -164,6 +164,15 @@ hibernation and proceeds as a clean volume.
   inverted; the probe instance's read-only handle never mounts). A
   write-protected hibernated disk is no longer offered the action.
   Pinned by two new cases in `DiscardRequestTests` (media not writable
-  alone, and with an unclean journal). Residual: the Settings read-only
-  toggle (`want_rw` false) also makes the core refuse the discard, and
-  the gate does not check it — separate finding, not G46.
+  alone, and with an unclean journal).
+* Round 173 closed the Settings-toggle residual above: `discardCanSucceed`
+  now also requires the toggle off. `Partition.readOnlySetting` carries
+  the toggle from `SharedSettings.store` (read once per enumeration in
+  `leafPartitions()`), and the gate refuses when it is on — the extension
+  reads the same key on every mount, so a toggle-on volume remounts
+  read-only and the core refuses the discard for want_rw false, after the
+  serving instance has already spent the one-shot request. Pinned by two
+  new cases in `DiscardRequestTests` (toggle on alone, and with an unclean
+  journal). --rdonly is not a hole in the same way: it is a per-mount task
+  option the discard remount (DADiskMount, nil options) never carries,
+  while the toggle is a stored preference read on every mount.

@@ -48,6 +48,15 @@ struct Partition: Identifiable, Equatable {
     /// look at this separately before offering an action that only the
     /// hibernation is keeping from succeeding.
     var dirty: Bool = false
+    /// The Settings "Mount volumes read-only" toggle, as it stood when this
+    /// partition list was enumerated. The extension reads the same key on
+    /// every mount (NTFSMountOptions.fromDefaults), so a toggle-on volume
+    /// remounts read-only and the core refuses its discard (want_rw false,
+    /// super_glue.c) — the toggle is sticky across remounts, unlike --rdonly,
+    /// which is a per-mount task option the discard remount never carries.
+    /// Read once per enumeration, like mediaWritable; the next refresh picks
+    /// up a flipped toggle.
+    var readOnlySetting: Bool = false
     /// Windows has a suspended session saved on this volume (Fast Startup).
     /// Writing to it would corrupt the filesystem when Windows resumes, so the
     /// driver refuses until the saved session is discarded.
@@ -114,8 +123,14 @@ struct Partition: Identifiable, Equatable {
     /// NTFSFileSystem.loadResource). Offering the action on such a disk
     /// puts the user through a destructive confirmation for something
     /// the driver will refuse, and the only answer is "Still read-only".
+    /// The same holds for the Settings read-only toggle: the extension
+    /// reads it on every mount, so a toggle-on volume remounts read-only
+    /// and the core refuses the discard for want_rw false — and the
+    /// serving instance has already spent the one-shot request by then,
+    /// so the consent is gone too. `readOnlySetting` carries the toggle
+    /// into the gate.
     var discardCanSucceed: Bool {
-        hibernated && mountedReadOnly && logfileClean && !dirty && mediaWritable
+        hibernated && mountedReadOnly && logfileClean && !dirty && mediaWritable && !readOnlySetting
     }
 
     /// Read-only for the dirty mark alone, which Mount R/W Anyway can
@@ -660,6 +675,10 @@ final class DiskInventory: ObservableObject {
         defer { IOObjectRelease(iterator) }
 
         var out: [Partition] = []
+        // The Settings read-only toggle, read once per enumeration: the
+        // extension reads the same key on every mount, so it decides whether
+        // the discard remount can be read-write at all.
+        let readOnlySetting = SharedSettings.store.bool(forKey: SharedSettings.readOnly)
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
             func property<T>(_ key: String, as: T.Type) -> T? {
@@ -674,6 +693,7 @@ final class DiskInventory: ObservableObject {
                                  content: property("Content", as: String.self) ?? "",
                                  size: property("Size", as: UInt64.self) ?? 0,
                                  mediaWritable: property("Writable", as: Bool.self) ?? false,
+                                 readOnlySetting: readOnlySetting,
                                  attachmentID: entryID))
         }
         return out

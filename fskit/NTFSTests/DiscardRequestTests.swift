@@ -16,13 +16,15 @@ final class DiscardRequestTests: XCTestCase {
     /// A hibernated volume that is read-only for the session alone.
     private func partition(hibernated: Bool, mountedReadOnly: Bool = true,
                            logfileClean: Bool = true, dirty: Bool = false,
-                           mediaWritable: Bool = true) -> Partition {
+                           mediaWritable: Bool = true,
+                           readOnlySetting: Bool = false) -> Partition {
         var p = Partition(bsdName: "disk6s1", content: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
                           size: 512 << 20, mediaWritable: mediaWritable)
         p.hibernated = hibernated
         p.mountedReadOnly = mountedReadOnly
         p.logfileClean = logfileClean
         p.dirty = dirty
+        p.readOnlySetting = readOnlySetting
         return p
     }
 
@@ -73,6 +75,25 @@ final class DiscardRequestTests: XCTestCase {
     func testDiscardNotOfferedWhenMediaNotWritableAndJournalUnclean() {
         XCTAssertFalse(partition(hibernated: true, logfileClean: false,
                                  mediaWritable: false).discardCanSucceed)
+    }
+
+    /// The Settings "Mount volumes read-only" toggle is the other
+    /// core-gate conjunct the app could not see: the extension reads it
+    /// on every mount (NTFSMountOptions.fromDefaults), so a toggle-on
+    /// volume remounts read-only and the core refuses the discard for
+    /// want_rw false (super_glue.c) — and the serving instance has
+    /// already spent the one-shot request by then. The toggle is sticky
+    /// across remounts, unlike --rdonly, which is a per-mount task
+    /// option the discard remount never carries. (Round-172 follow-up.)
+    func testDiscardNotOfferedWhenReadOnlyToggleIsOn() {
+        XCTAssertFalse(partition(hibernated: true, readOnlySetting: true).discardCanSucceed)
+    }
+
+    /// The new conjunct does not disturb the old pins: a toggle-on disk
+    /// with an unclean journal is refused for both reasons.
+    func testDiscardNotOfferedWhenReadOnlyToggleIsOnAndJournalUnclean() {
+        XCTAssertFalse(partition(hibernated: true, logfileClean: false,
+                                 readOnlySetting: true).discardCanSucceed)
     }
 
     /// A partition built with no status file behind it carries no
