@@ -6889,7 +6889,15 @@ static int g142_find_root_sep_candidate(const char *path,
  * that crash snapshots carry (also seen pre-fix, probe runs 20/21/24
  * — the $MFT:$BITMAP / volume $Bitmap on disk lags the log when
  * several $MFT records are freed in one dirty window). Any other
- * ntfsck error (orphan, index, INDX) returns the exit code. */
+ * ntfsck error (orphan, index, INDX) returns the exit code.
+ *
+ * Round 158: a "Fix it?" prompt used to skip the whole line, but
+ * the diagnostic and the prompt share one physical line — the
+ * problem printer emits no newline before " Fix it? ", and the
+ * answer ("No" under -n) follows on the same line — so the skip
+ * swallowed every repair-prompted finding, including orphaned
+ * files ("Found an orphaned file... Fix it? No"). A prompt line
+ * is now a real error unless it is the $Bitmap lag shape. */
 static int run_ntfsck_allow_bitmap_lag(const char *path)
 {
 	char cmd[2600], out[1024];
@@ -6913,14 +6921,24 @@ static int run_ntfsck_allow_bitmap_lag(const char *path)
 
 		while (fgets(line, sizeof(line), p)) {
 			if (strstr(line, "Errors remains:") ||
-			    strstr(line, "errors left") ||
-			    strstr(line, "Fix it?"))
-				continue;
-			if (strstr(line, "Cluster bitmap"))
+			    strstr(line, "errors left"))
 				continue;
 			if (strstr(line, "Parse #") ||
 			    strstr(line, "percent completed") ||
 			    strstr(line, "100.00"))
+				continue;
+			/* A "Fix it?" prompt means ntfsck found
+			 * something to repair: the diagnostic and
+			 * the prompt share one line (no newline
+			 * between them), so the prompt suffix must
+			 * not swallow the finding. The only
+			 * excused repair is the $Bitmap lag. */
+			if (strstr(line, "Fix it?")) {
+				if (!strstr(line, "Cluster bitmap"))
+					saw_other = 1;
+				continue;
+			}
+			if (strstr(line, "Cluster bitmap"))
 				continue;
 			/* Any other diagnostic line is a real error. */
 			if (strstr(line, "Inode") || strstr(line, "orphan") ||
