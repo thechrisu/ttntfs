@@ -15,9 +15,10 @@ final class DiscardRequestTests: XCTestCase {
 
     /// A hibernated volume that is read-only for the session alone.
     private func partition(hibernated: Bool, mountedReadOnly: Bool = true,
-                           logfileClean: Bool = true, dirty: Bool = false) -> Partition {
+                           logfileClean: Bool = true, dirty: Bool = false,
+                           mediaWritable: Bool = true) -> Partition {
         var p = Partition(bsdName: "disk6s1", content: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
-                          size: 512 << 20, mediaWritable: true)
+                          size: 512 << 20, mediaWritable: mediaWritable)
         p.hibernated = hibernated
         p.mountedReadOnly = mountedReadOnly
         p.logfileClean = logfileClean
@@ -54,6 +55,24 @@ final class DiscardRequestTests: XCTestCase {
 
     func testDiscardNotOfferedWhenNotReadOnly() {
         XCTAssertFalse(partition(hibernated: true, mountedReadOnly: false).discardCanSucceed)
+    }
+
+    /// Write-protect is the one core-gate conjunct the app could not see:
+    /// the core refuses the discard when `dev->read_only` (super_glue.c),
+    /// and hibernation masks it in the reason ranking the same way it
+    /// masks the journal and the dirty mark. `mediaWritable` is IOMedia's
+    /// "Writable" — the media's writability, which is the serving
+    /// instance's `dev->read_only` inverted — so a write-protected
+    /// hibernated disk must not be offered the action. (G46.)
+    func testDiscardNotOfferedWhenMediaIsNotWritable() {
+        XCTAssertFalse(partition(hibernated: true, mediaWritable: false).discardCanSucceed)
+    }
+
+    /// The new conjunct does not disturb the old pins: a write-protected
+    /// disk with an unclean journal is refused for both reasons.
+    func testDiscardNotOfferedWhenMediaNotWritableAndJournalUnclean() {
+        XCTAssertFalse(partition(hibernated: true, logfileClean: false,
+                                 mediaWritable: false).discardCanSucceed)
     }
 
     /// A partition built with no status file behind it carries no

@@ -157,7 +157,13 @@ hibernation and proceeds as a clean volume.
   discard gate in `super_glue.c`. The dirty mark is plumbed from the
   status file into `Partition.dirty` by `refresh()`; the journal state
   was already there as `logfileClean`. A hibernated disk that fails the
-  gate now offers only Eject. Residual: the gate does not check the
-  device's write-protect state (`dev->read_only` in the core gate) — a
-  write-protected hibernated disk would still be offered the action;
-  filed for triage.
+  gate now offers only Eject.
+* Round 172 closed the G46 residual above: `discardCanSucceed` now also
+  requires `mediaWritable` (IOMedia's "Writable" — the media's
+  writability, which is the serving instance's `dev->read_only`
+  inverted; the probe instance's read-only handle never mounts). A
+  write-protected hibernated disk is no longer offered the action.
+  Pinned by two new cases in `DiscardRequestTests` (media not writable
+  alone, and with an unclean journal). Residual: the Settings read-only
+  toggle (`want_rw` false) also makes the core refuse the discard, and
+  the gate does not check it — separate finding, not G46.

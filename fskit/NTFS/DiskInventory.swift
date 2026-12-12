@@ -98,15 +98,24 @@ struct Partition: Identifiable, Equatable {
     var journalBlocked: Bool { !journalSummary.isEmpty && mountedReadOnly && !hibernated }
 
     /// Discarding the saved Windows session would hand this volume back
-    /// read-write. The core only discards when the journal is clean and
-    /// the dirty mark is clear (super_glue.c) — otherwise it declines
-    /// silently and the volume stays read-only for hibernation — and
-    /// hibernation masks both in the reason ranking, so they have to be
-    /// checked separately. Offering the action on such a disk puts the
-    /// user through a destructive confirmation for something the driver
-    /// will refuse, and the only answer is "Still read-only".
+    /// read-write. The core only discards when the journal is clean, the
+    /// dirty mark is clear, and the device is writable (super_glue.c) —
+    /// otherwise it declines silently and the volume stays read-only for
+    /// hibernation — and hibernation masks the journal and dirty mark in
+    /// the reason ranking, so they have to be checked separately.
+    /// Write-protect is invisible in roReason too: the device branch
+    /// ranks below the read-only request, so a volume mounted
+    /// read-only-requested on a write-protected disk reports REQUESTED.
+    /// `mediaWritable` is IOMedia's own "Writable" — the media's
+    /// writability, not the open mode of any handle — and it is the
+    /// serving instance's `dev->read_only` inverted: Disk Arbitration
+    /// opens the serving handle writable whenever the media permits it
+    /// (the probe instance's read-only handle never mounts; see
+    /// NTFSFileSystem.loadResource). Offering the action on such a disk
+    /// puts the user through a destructive confirmation for something
+    /// the driver will refuse, and the only answer is "Still read-only".
     var discardCanSucceed: Bool {
-        hibernated && mountedReadOnly && logfileClean && !dirty
+        hibernated && mountedReadOnly && logfileClean && !dirty && mediaWritable
     }
 
     /// Read-only for the dirty mark alone, which Mount R/W Anyway can
