@@ -6389,6 +6389,58 @@ static int g66_find_leaf_only_candidate(char *sep_out, size_t sep_n,
 	return -ENOENT;
 }
 
+/* Round 164 (follow-up (c)): find a plain-entry leaf-free candidate —
+ * a leaf with at least two real entries whose parent pointer is an
+ * $INDEX_ALLOCATION node-block entry (not the root). Outputs the
+ * leaf's first entry X (unlinked last), the parent pointer N (the
+ * demoted entry), and the drain list (the leaf's other entries,
+ * drained first in reverse order). Requires g66_collect_ia to have
+ * run first. Returns 0 on success. */
+static int g66_find_plain_leaf_candidate(char *x_out, size_t x_n,
+					 char *n_out, size_t n_n,
+					 char (*drain)[256], int *drain_n)
+{
+	int i, j;
+
+	*drain_n = 0;
+	for (i = 0; i < g66_n_blocks; i++) {
+		struct g66_idx_block *blk = &g66_blocks[i];
+
+		if (blk->is_leaf)
+			continue;
+		for (j = 0; j < blk->n_entries; j++) {
+			struct g66_idx_entry *e = &blk->entries[j];
+			struct g66_idx_block *leaf;
+
+			if (!(e->flags & 0x01) || (e->flags & 0x02))
+				continue;
+			leaf = g66_find_block(e->subvcn);
+			if (!leaf || !leaf->is_leaf)
+				continue;
+			/* Real entries exclude the END marker; need
+			 * at least two, so the drain leaves exactly
+			 * one (X) behind. */
+			if (leaf->n_entries < 3)
+				continue;
+			snprintf(x_out, x_n, "%s", leaf->entries[0].name);
+			snprintf(n_out, n_n, "%s", e->name);
+			/* Drain entries[1..n-2] (skip X and the END
+			 * marker), in reverse order below. */
+			for (int k = 1; k + 1 < leaf->n_entries; k++) {
+				if (*drain_n >= G66_MAX_ENTRIES)
+					break;
+				snprintf(drain[*drain_n], 256, "%s",
+					 leaf->entries[k].name);
+				(*drain_n)++;
+			}
+			if (*drain_n == 0)
+				continue;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
 /* The successor of the separator at @blk->entries[idx]: the first
  * entry of the leftmost leaf under the NEXT entry (the B-tree
  * descent). Outputs the successor entry and its leaf. Returns 0
@@ -7110,6 +7162,181 @@ out:
 	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(lookup_nested_after_mount(snap, "sub", sep), -ENOENT);
 	CHECK_EQ(lookup_nested_after_mount(snap, "sub", succ), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
+/* Round 164 (follow-up (c)): unlinking a plain entry that is its
+ * leaf's only entry frees the leaf live (ntfs_index_rm_leaf) and
+ * demotes the parent entry pointing at it into the next leaf —
+ * the re-add must be staged, as in round 161 for the separator
+ * case, or the replayed image keeps a stale empty leaf allocated
+ * and ntfsck reports an index-bitmap mismatch. Fixture mirrors
+ * the round-125 probe exactly: 100 files in "sub", 64 MiB image.
+ * Phase A pins the trailing transaction (2 DeleteIndexEntryAllocation
+ * — the plain entry and its parent pointer — and 1
+ * AddIndexEntryAllocation — the demoted parent entry re-added at
+ * the next leaf's head — plus the $IA $BITMAP clear). Phase B crash
+ * snapshots without sync, replays, and asserts the entry is gone
+ * with the demoted entry present and ntfsck clean. */
+static void test_g66_plain_unlink_leaf_only_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct tail_seen t;
+	struct ntfs_logfile_analysis an;
+	char xname[256], nname[256];
+	char drain[G66_MAX_ENTRIES][256];
+	int drain_n = 0;
+	int err, i, start, del = 0, add = 0;
+
+	printf("test_g66_plain_unlink_leaf_only_journaled\n");
+	scratch_path(orig, sizeof(orig), "g66porig");
+	scratch_path(snap, sizeof(snap), "g66psnap");
+	scratch_path(snap1, sizeof(snap1), "g66psnap1");
+	/* 64 MiB: the 16 MiB image is too tight once the $MFT grows
+	 * for 100 files and the drain frees records — the crash
+	 * snapshot then carries a $Bitmap lag ntfsck reports. */
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_g66_plain_unlink_leaf_only_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "sub", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (i = 0; i < 100; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "f%05d", i);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	{
+		uint64_t dir_mft_no = ntfs_inode_number(d);
+
+		err = g66_collect_ia(orig, dir_mft_no);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = g66_find_plain_leaf_candidate(xname, sizeof(xname),
+						    nname, sizeof(nname),
+						    drain, &drain_n);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	/* Drain the leaf to exactly one entry (X), in reverse order.
+	 * These are plain leaf deletes. No sync between the drain
+	 * and the final unlink: the sync flushed the $MFT:$BITMAP
+	 * in a state the crash snapshot then could not reconcile
+	 * (ntfsck $Bitmap lag), so the drain and the final unlink
+	 * stay in one dirty window. */
+	for (i = drain_n - 1; i >= 0; i--) {
+		err = ntfs_unlink(d, drain[i]);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	/* Now X is its leaf's only entry: unlinking it would free
+	 * that leaf live and demote the parent pointer N. */
+	err = ntfs_unlink(d, xname);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+
+	/* Phase A: the trailing transaction must hold the full staged
+	 * transformation — two DeleteIndexEntryAllocation (the plain
+	 * entry and its parent pointer) and one
+	 * AddIndexEntryAllocation (the demoted parent entry re-added
+	 * at the next leaf's head — round 164) — plus the $IA
+	 * $BITMAP clear. Pre-fix the staging holds only the plain
+	 * delete (del=1 add=0). Find the last Commit, then scan back
+	 * for the previous transaction's boundary. */
+	CHECK_EQ(walk_log_tail(orig, &t), 0);
+	{
+		int commit = -1, j;
+
+		for (i = 0; i < t.n; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction)
+				commit = i;
+		}
+		CHECK(commit >= 0);
+		start = 0;
+		for (j = commit - 1; j >= 0; j--) {
+			int idx = (t.head - t.n + j) & 31;
+
+			if (t.redo_op[idx] == LOP_CommitTransaction ||
+			    t.redo_op[idx] == LOP_ForgetTransaction) {
+				start = j + 1;
+				break;
+			}
+			if (t.redo_op[idx] == LOP_PrepareTransaction) {
+				start = j;
+				break;
+			}
+		}
+		for (i = start; i <= commit; i++) {
+			int idx = (t.head - t.n + i) & 31;
+
+			if (t.redo_op[idx] == LOP_DeleteIndexEntryAllocation)
+				del++;
+			else if (t.redo_op[idx] == LOP_AddIndexEntryAllocation)
+				add++;
+		}
+	}
+	CHECK_EQ(del, 2);
+	CHECK_EQ(add, 1);
+
+	/* Phase B: crash snapshot (no sync after the unlink), replay,
+	 * the entry is gone, the demoted entry survived, and ntfsck
+	 * is clean. Create a file first (as the round-110 test
+	 * does): without a post-unlink create the crash snapshot
+	 * carries a pre-existing $Bitmap lag that ntfsck reports. */
+	err = ntfs_create(d, "g66after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", xname), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", nname), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "sub", "g66after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", xname), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap, "sub", nname), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
 
 	unlink(orig);
@@ -27294,6 +27521,7 @@ static void run_journal_part2(void)
 	test_unlink_in_root_journaled();
 	test_unlink_in_alloc_journaled();
 	test_g66_separator_unlink_leaf_only_journaled();
+	test_g66_plain_unlink_leaf_only_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
 	test_g140_separator_unlink_second_split_journaled();

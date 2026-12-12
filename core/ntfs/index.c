@@ -2196,6 +2196,128 @@ out:
 	return ret;
 }
 
+/*
+ * ntfs_index_leaf_parent_entry - find the parent entry pointing at the
+ * leaf holding @icx->entry (round 164)
+ * @icx:		context positioned at a PLAIN entry in an
+ *			$INDEX_ALLOCATION block (from ntfs_index_lookup)
+ * @parent_vcn:		(out) VCN of the parent block, or
+ *			VCN_INDEX_ROOT_PARENT when the parent is the
+ *			$INDEX_ROOT
+ * @parent_off:		(out) byte offset of the parent entry in the
+ *			parent block (only valid when the parent is an
+ *			$INDEX_ALLOCATION block)
+ * @parent_entry:	(out) the parent entry as it sits in the
+ *			parent (caller frees)
+ * @target_vcn:		(out) VCN of the child the entry after the
+ *			parent entry points at — the leaf the demoted
+ *			entry lands in live (the entry after the parent
+ *			entry, or the END entry when the parent entry
+ *			is last)
+ * @parent_is_root:	(out) true when the parent is the $INDEX_ROOT
+ *
+ * Mirrors ntfs_index_rm_leaf's parent-entry lookup, read-only: when
+ * the entry's leaf holds exactly one entry, the live removal frees
+ * the leaf via ntfs_index_rm_leaf, which takes the parent entry
+ * pointing at the leaf out of the parent (ntfs_ih_takeout) and
+ * re-adds it demoted as a plain entry in key order. The caller
+ * (the unlink journal staging) turns the result into log records —
+ * a delete of the parent entry, an add of the demoted entry at the
+ * target leaf's head, and a clear of the leaf's $IA $BITMAP bit —
+ * so the replay matches the live tree; without them the replayed
+ * image keeps a stale empty leaf allocated and ntfsck reports an
+ * index-bitmap mismatch.
+ *
+ * Returns -ENOENT when the entry is in the $INDEX_ROOT or its leaf
+ * holds more than one entry (no leaf-free — the caller stages the
+ * plain delete only). Returns -EOPNOTSUPP when the leaf will be
+ * freed but the parent entry is the END entry (the reparent_end
+ * shape — the live removal repoints END and demotes the previous
+ * entry instead; unstageable here, the caller aborts unjournaled).
+ * Returns -EIO when the parent entry is not a NODE entry or the
+ * parent stack is unusable. The caller owns @parent_entry on
+ * success and must kfree it.
+ */
+int ntfs_index_leaf_parent_entry(struct ntfs_index_context *icx,
+				 s64 *parent_vcn, u16 *parent_off,
+				 struct index_entry **parent_entry,
+				 u64 *target_vcn, bool *parent_is_root)
+{
+	struct index_block *ib = NULL;
+	struct index_header *parent_ih;
+	struct index_entry *ie, *ie_next;
+	s64 pvcn;
+	int ppos;
+	int ret;
+
+	if (!icx || !icx->entry || !icx->ib ||
+	    (icx->entry->flags & INDEX_ENTRY_NODE) || icx->is_in_root)
+		return -ENOENT;
+	if (!ntfs_ih_one_entry(&icx->ib->index))
+		return -ENOENT;
+	if (icx->pindex < 1)
+		return -EIO;
+	if (!icx->ia_ni) {
+		icx->ia_ni = ntfs_ia_open(icx, ntfs_icx_base_ni(icx));
+		if (!icx->ia_ni)
+			return -EINVAL;
+	}
+	/* The parent level of the lookup path (mirrors
+	 * ntfs_index_rm_leaf's parent_dec + parent_pos/vcn reads,
+	 * without mutating the context). */
+	pvcn = icx->parent_vcn[icx->pindex - 1];
+	ppos = icx->parent_pos[icx->pindex - 1];
+	if (pvcn == VCN_INDEX_ROOT_PARENT) {
+		parent_ih = &icx->ir->index;
+	} else {
+		ib = kvzalloc(icx->block_size, GFP_NOFS);
+		if (!ib)
+			return -ENOMEM;
+		ret = ntfs_ib_read(icx, pvcn, ib);
+		if (ret)
+			goto out;
+		parent_ih = &ib->index;
+	}
+	ie = ntfs_ie_get_by_pos(parent_ih, ppos);
+	if (!ie || le16_to_cpu(ie->length) < 16 || ntfs_ie_end(ie)) {
+		/* The parent entry is the END entry: the live
+		 * removal takes the reparent_end path (repoint END
+		 * at the previous entry and demote it) — the
+		 * round-161 follow-up (d) shape, unstageable here. */
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (!(ie->flags & INDEX_ENTRY_NODE)) {
+		ret = -EIO;
+		goto out;
+	}
+	/* The demoted entry lands in the child of the entry after
+	 * the parent entry (its key sorts before every key there),
+	 * or of the END entry when the parent entry is last. */
+	ie_next = ntfs_ie_get_next(ie);
+	if (!ie_next || le16_to_cpu(ie_next->length) < 16 ||
+	    !(ie_next->flags & INDEX_ENTRY_NODE)) {
+		ret = -EIO;
+		goto out;
+	}
+	*parent_entry = ntfs_ie_dup(ie);
+	if (!*parent_entry) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	*parent_vcn = pvcn;
+	*parent_is_root = (pvcn == VCN_INDEX_ROOT_PARENT);
+	if (*parent_is_root)
+		*parent_off = 0; /* unused: the caller aborts the root case */
+	else
+		*parent_off = (u16)((u8 *)ie - (u8 *)ib);
+	*target_vcn = (u64)ntfs_ie_get_vcn(ie_next);
+	ret = 0;
+out:
+	kvfree(ib);
+	return ret;
+}
+
 static int ntfs_index_rm_node(struct ntfs_index_context *icx)
 {
 	int entry_pos, pindex;

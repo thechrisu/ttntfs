@@ -10397,6 +10397,20 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	bool leaf_freed = false;
 	struct index_entry *next_entry_copy = NULL;
 	u16 next_entry_off = 0, next_entry_len = 0;
+	/* Round 164 (follow-up (c)): the plain-entry leaf-free
+	 * shape — the entry being unlinked is its leaf's only entry,
+	 * so the live removal frees the leaf, demotes the parent
+	 * entry pointing at it into the next leaf, and clears the
+	 * leaf's $IA $BITMAP bit. Without staging that, replay
+	 * leaves a stale empty leaf allocated and ntfsck reports
+	 * an index-bitmap mismatch. */
+	bool plain_leaf_freed = false;
+	struct index_entry *pf_entry = NULL;
+	u16 pf_off = 0, pf_len = 0;
+	s64 pf_parent_vcn = 0;
+	u64 pf_target_vcn = 0, pf_vcn = 0, pf_page_lcn = 0;
+	u16 pf_cluster_off = 0;
+	bool pf_parent_is_root = false;
 	/* Round 135 (G66 SPLIT): the split branch opens the writer
 	 * attr early (the split staging needs its id); the open below
 	 * is then skipped. */
@@ -10752,6 +10766,45 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			kfree(promoted);
 			return err;
 		}
+	} else {
+		/* Round 164: the entry is a plain entry in an
+		 * $INDEX_ALLOCATION block. If it is its leaf's only
+		 * entry, the live removal frees the leaf and demotes
+		 * the parent entry pointing at it into the next leaf
+		 * — stage that transformation too (see
+		 * ntfs_index_leaf_parent_entry), or the replayed
+		 * image keeps a stale empty leaf allocated. */
+		err = ntfs_index_leaf_parent_entry(icx, &pf_parent_vcn,
+						   &pf_off, &pf_entry,
+						   &pf_target_vcn,
+						   &pf_parent_is_root);
+		if (err == -ENOENT) {
+			/* Not a leaf-free case: stage the plain
+			 * delete only, as before. */
+			err = 0;
+		} else if (err) {
+			/* Leaf-free but unstageable (the parent entry
+			 * is END — the reparent_end shape): abort the
+			 * transaction and let the unlink proceed
+			 * unjournaled, as before. */
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			return err;
+		} else if (pf_parent_is_root) {
+			/* The parent is the $INDEX_ROOT: deleting the
+			 * parent entry there needs the root writer
+			 * path (resolve_index_root + root_stamp_mref),
+			 * a distinct shape for its own round — abort
+			 * unjournaled for now. */
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(pf_entry);
+			pf_entry = NULL;
+			return -EOPNOTSUPP;
+		} else {
+			plain_leaf_freed = true;
+			pf_len = le16_to_cpu(pf_entry->length);
+		}
 	}
 	/* The block's disk location, via the $INDEX_ALLOCATION runs. */
 	err = attr_coords(u->vol, icx->ia_ni,
@@ -10760,6 +10813,7 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	if (err) {
 		ntfs_index_ctx_put(icx);
 		kfree(copy);
+		kfree(pf_entry);
 		kfree(next_entry_copy);
 		kfree(leaf_entry);
 		kfree(promoted);
@@ -10778,6 +10832,7 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		if (err) {
 			ntfs_index_ctx_put(icx);
 			kfree(copy);
+			kfree(pf_entry);
 			kfree(next_entry_copy);
 			kfree(leaf_entry);
 			kfree(promoted);
@@ -10788,6 +10843,7 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		if (err) {
 			ntfs_index_ctx_put(icx);
 			kfree(copy);
+			kfree(pf_entry);
 			kfree(next_entry_copy);
 			kfree(leaf_entry);
 			kfree(promoted);
@@ -10844,6 +10900,39 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			return err;
 		}
 	}
+	if (plain_leaf_freed && pf_entry) {
+		/* Round 164: the live removal demotes the parent
+		 * entry (pf_entry) into the next leaf — stage that
+		 * re-add too, or the replayed image keeps a stale
+		 * empty leaf allocated. The target leaf is the child
+		 * of the entry after the parent entry in the parent,
+		 * or of the END entry. The parent block's disk
+		 * location is resolved here, before the context is
+		 * released. The demotion Add goes on the log BEFORE
+		 * the delete of the parent entry below; the replay
+		 * order (Add first, then Delete) is safe because
+		 * the demotion Add is idempotent (see
+		 * stage_leaf_free_demotion). */
+		err = attr_coords(u->vol, icx->ia_ni,
+				  (u64)pf_parent_vcn * (u64)block_size,
+				  &pf_vcn, &pf_cluster_off, &pf_page_lcn);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(pf_entry);
+			return err;
+		}
+		err = stage_leaf_free_demotion(u, dir_ni, icx, attr_id,
+					       pf_target_vcn,
+					       (u64)block_vcn,
+					       pf_entry, pf_len, block_size);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(pf_entry);
+			return err;
+		}
+	}
 	ntfs_index_ctx_put(icx);
 	if (leaf_freed && next_entry_copy) {
 		/* Delete the next entry (the one that pointed at the
@@ -10858,6 +10947,21 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 							   next_entry_len);
 		kfree(next_entry_copy);
 		next_entry_copy = NULL;
+		if (err)
+			goto out_promotion;
+	}
+	if (plain_leaf_freed && pf_entry) {
+		/* Round 164: delete the parent entry (it pointed at
+		 * the freed leaf) from its $IA block — the demotion
+		 * Add above already staged the re-add. */
+		err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
+							   pf_vcn,
+							   pf_cluster_off,
+							   pf_page_lcn,
+							   0, pf_off,
+							   pf_entry, pf_len);
+		kfree(pf_entry);
+		pf_entry = NULL;
 		if (err)
 			goto out_promotion;
 	}
@@ -10892,19 +10996,27 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn,
 				       block_size);
 	}
-	if (leaf_freed) {
+	if (leaf_freed || plain_leaf_freed) {
 		/* The leaf is now empty in the replayed state — free
 		 * it, matching the live removal, by clearing its bit
-		 * in the directory's $IA $BITMAP. */
+		 * in the directory's $IA $BITMAP. The separator case
+		 * frees the successor's leaf; the plain case (round
+		 * 164) frees the entry's own leaf. */
 		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
-						 (u64)leaf_vcn);
+						 leaf_freed ? (u64)leaf_vcn :
+						 (u64)block_vcn);
 		if (err)
 			goto out_promotion;
 	}
-	if (!err)
+	if (!err) {
 		record_unlink_stamp_ib(u, dir_ni->mft_no, block_vcn,
 				       block_size);
+		if (plain_leaf_freed)
+			record_unlink_stamp_ib(u, dir_ni->mft_no,
+					       (u64)pf_parent_vcn, block_size);
+	}
 out_promotion:
+	kfree(pf_entry);
 	kfree(next_entry_copy);
 	kfree(leaf_entry);
 	kfree(promoted);

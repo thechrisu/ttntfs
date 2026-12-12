@@ -109,6 +109,10 @@ int ntfs_index_separator_successor(struct ntfs_index_context *icx,
 				   struct index_entry **leaf_entry,
 				   struct index_entry **promoted,
 				   bool *leaf_freed);
+int ntfs_index_leaf_parent_entry(struct ntfs_index_context *icx,
+				 s64 *parent_vcn, u16 *parent_off,
+				 struct index_entry **parent_entry,
+				 u64 *target_vcn, bool *parent_is_root);
 int ntfs_index_split_block(struct ntfs_index_context *icx);
 void ntfs_index_ctx_reinit(struct ntfs_index_context *icx);
 int ntfs_ie_add(struct ntfs_index_context *icx, struct index_entry *ie);
