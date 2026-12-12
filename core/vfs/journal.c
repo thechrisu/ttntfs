@@ -10103,6 +10103,82 @@ out:
 	return err;
 }
 
+/* Round 165 (follow-up (d)): stage the demotion half of the
+ * reparent_end shape — the live removal of a separator that is its
+ * parent's last entry repoints the parent's END entry at the
+ * separator's child (staged separately, as a SetVcn record) and
+ * demotes the promoted successor into that child's tail
+ * (ntfs_ih_reparent_end + ntfs_ih_takeout). @child_vcn is the
+ * separator's subvcn (C); @succ is the successor entry as it sits
+ * in the freed leaf (plain, no VCN slot — the takeout re-adds it
+ * verbatim). The demoted entry lands at the tail of C, right before
+ * its 16-byte END marker (offsetof(index_block, index) +
+ * index_length - 16: index_length counts from the index header),
+ * since its key exceeds every key in C. C must be a leaf with room,
+ * or the unlink aborts unjournaled. Returns 0 or the staging
+ * error. */
+static int stage_reparent_end_demotion(struct ntfs_journal_unlink *u,
+				       struct ntfs_inode *dir_ni,
+				       struct ntfs_index_context *icx,
+				       u32 attr_id, u64 child_vcn,
+				       const struct index_entry *succ,
+				       u16 succ_len, u32 block_size)
+{
+	u8 *tgt = NULL;
+	u16 tail_off;
+	u64 tgt_vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (!succ || succ_len < 16 ||
+	    (succ->flags & INDEX_ENTRY_NODE))
+		return -ENOENT;
+	/* The successor is a plain leaf entry: the demoted re-add is
+	 * its bytes verbatim (no VCN slot to strip). */
+	err = snapshot_index_block(icx, child_vcn, &tgt);
+	if (err)
+		return err;
+	{
+		const struct index_block *blk =
+			(const struct index_block *)tgt;
+		u32 used = le32_to_cpu(blk->index.index_length);
+		u32 total = le32_to_cpu(blk->index.allocated_size);
+
+		/* C must be a leaf: in a deeper tree the takeout
+		 * descends into C's own child, a shape this staging
+		 * cannot describe — abort unjournaled instead. */
+		if ((blk->index.flags & NODE_MASK) != LEAF_NODE) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		/* The live add splits a full target leaf — the split
+		 * is not stageable here, so abort unjournaled instead
+		 * of staging an add the replay would refuse. */
+		if (used > total || (u32)succ_len > total - used) {
+			err = -ENOSPC;
+			goto out;
+		}
+		/* Tail of C: right before its 16-byte END marker. */
+		tail_off = (u16)(offsetof(struct index_block, index) +
+			used - 16);
+	}
+	err = attr_coords(u->vol, icx->ia_ni,
+			  child_vcn * (u64)block_size,
+			  &tgt_vcn, &cluster_off, &page_lcn);
+	if (err)
+		goto out;
+	err = ntfs_log_txn_add_index_allocation(u->t, attr_id,
+						tgt_vcn, cluster_off,
+						page_lcn, 0, tail_off,
+						succ, succ_len);
+	if (err)
+		goto out;
+	record_unlink_stamp_ib(u, dir_ni->mft_no, child_vcn, block_size);
+out:
+	kfree(tgt);
+	return err;
+}
+
 /* Round 141 (Shape-B): stage the promotion of a separator that the
  * split moved into the $INDEX_ROOT. The split's records (staged by
  * r135_stage_split just before this runs) already carry the root
@@ -10397,6 +10473,14 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	bool leaf_freed = false;
 	struct index_entry *next_entry_copy = NULL;
 	u16 next_entry_off = 0, next_entry_len = 0;
+	/* Round 165 (follow-up (d)): the reparent_end shape — the
+	 * separator is its parent's last entry, so the parent entry
+	 * pointing at the freed leaf is END itself. The live removal
+	 * repoints END at the separator's child (@reparent_child_vcn)
+	 * and demotes the promoted successor into that child's tail,
+	 * instead of promoting it into the separator's slot. */
+	bool reparent_end = false;
+	u64 reparent_child_vcn = 0;
 	/* Round 164 (follow-up (c)): the plain-entry leaf-free
 	 * shape — the entry being unlinked is its leaf's only entry,
 	 * so the live removal frees the leaf, demotes the parent
@@ -10753,6 +10837,19 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 				memcpy(next_entry_copy, next,
 				       next_entry_len);
 			}
+			if (next_entry_len == 0) {
+				/* Round 165: the separator was the
+				 * parent's last entry — the entry after
+				 * it is END, so the parent entry pointing
+				 * at the freed leaf is END itself (the
+				 * reparent_end shape). The child the
+				 * demoted successor lands in is the
+				 * separator's own subvcn. */
+				reparent_end = true;
+				reparent_child_vcn = le64_to_cpu(
+					*(const __le64 *)
+					((const u8 *)copy + len - 8));
+			}
 		}
 		/* The leaf block's disk location, via the same runs. */
 		err = attr_coords(u->vol, icx->ia_ni,
@@ -10900,6 +10997,29 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 			return err;
 		}
 	}
+	if (reparent_end) {
+		/* Round 165: the live removal demotes the promoted
+		 * successor into the separator's child tail (see
+		 * stage_reparent_end_demotion) — stage that re-add
+		 * too, or a later create into the child fails
+		 * validation on replay and refuses the whole journal.
+		 * This runs before the context is released: the
+		 * helper reads the child block and resolves its disk
+		 * location through it. */
+		err = stage_reparent_end_demotion(u, dir_ni, icx, attr_id,
+						  reparent_child_vcn,
+						  leaf_entry,
+						  le16_to_cpu(leaf_entry->length),
+						  block_size);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(next_entry_copy);
+			kfree(leaf_entry);
+			kfree(promoted);
+			return err;
+		}
+	}
 	if (plain_leaf_freed && pf_entry) {
 		/* Round 164: the live removal demotes the parent
 		 * entry (pf_entry) into the next leaf — stage that
@@ -10965,6 +11085,24 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		if (err)
 			goto out_promotion;
 	}
+	if (reparent_end) {
+		/* Round 165: repoint the parent's END entry at the
+		 * separator's child (its VCN was the freed leaf).
+		 * Staged BEFORE the separator delete below: END
+		 * sits at entry_off + len while the separator is
+		 * still present, and the delete shifts it down —
+		 * staging the repoint after the delete would aim at
+		 * the wrong offset. */
+		err = ntfs_log_txn_set_index_entry_vcn_allocation(
+			u->t, attr_id, vcn, cluster_off, page_lcn, 0,
+			(u16)(entry_off + len),
+			reparent_child_vcn, (u64)leaf_vcn);
+		if (err) {
+			kfree(copy);
+			copy = NULL;
+			goto out_promotion;
+		}
+	}
 	err = ntfs_log_txn_delete_index_allocation(u->t, attr_id,
 						   vcn, cluster_off, page_lcn,
 						   0, entry_off,
@@ -10986,13 +11124,23 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 							   le16_to_cpu(leaf_entry->length));
 		if (err)
 			goto out_promotion;
-		err = ntfs_log_txn_add_index_allocation(u->t, attr_id,
-							vcn, cluster_off, page_lcn,
-							0, entry_off,
-							promoted,
-							le16_to_cpu(promoted->length));
-		if (err)
-			goto out_promotion;
+		if (!reparent_end) {
+			err = ntfs_log_txn_add_index_allocation(u->t, attr_id,
+								vcn, cluster_off, page_lcn,
+								0, entry_off,
+								promoted,
+								le16_to_cpu(promoted->length));
+			if (err)
+				goto out_promotion;
+		}
+		/* Round 165: in the reparent_end shape the live
+		 * removal takes the promoted successor back out of
+		 * the parent (ntfs_ih_reparent_end + takeout) and
+		 * demotes it into the child's tail — the demotion
+		 * Add above already staged that re-add, so the
+		 * promotion Add is skipped here: staging it would
+		 * leave the successor duplicated (a separator in
+		 * the parent and a plain entry in the child). */
 		record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn,
 				       block_size);
 	}

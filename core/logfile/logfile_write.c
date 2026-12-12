@@ -1984,6 +1984,40 @@ int ntfs_log_txn_delete_index_allocation(ntfs_log_txn_t *t,
 		       (uint16_t)entry_len);
 }
 
+/*
+ * SetIndexEntryVcnAllocation (round 165, follow-up (d)): repoint one
+ * NODE/END entry's sub-VCN in an $INDEX_ALLOCATION block. The redo
+ * writes @new_vcn (8 bytes LE) at the end of the entry at @attr_off
+ * in the block at @target_vcn; the undo writes @old_vcn at the same
+ * place (same op both ways, as for UpdateResidentValue — the replay
+ * handler at logfile_replay.c applies the payload symmetrically).
+ * The entry must carry a VCN slot (length >= IE_MIN_SIZE + 8: a NODE
+ * entry, or the 24-byte END entry of a node block); a 16-byte leaf
+ * END entry has no slot and the replay refuses the record.
+ * Used for the reparent_end shape, where the live removal repoints
+ * the parent's END entry at the separator's child instead of
+ * deleting a next entry.
+ */
+int ntfs_log_txn_set_index_entry_vcn_allocation(ntfs_log_txn_t *t,
+						uint32_t mft_attr,
+						uint64_t target_vcn,
+						uint16_t cluster_off,
+						uint64_t page_lcn,
+						uint16_t record_off,
+						uint16_t attr_off,
+						uint64_t new_vcn,
+						uint64_t old_vcn)
+{
+	uint8_t newb[8], oldb[8];
+
+	lf_put64(newb, new_vcn);
+	lf_put64(oldb, old_vcn);
+	return txn_add(t, LOP_SetIndexEntryVcnAllocation,
+		       LOP_SetIndexEntryVcnAllocation,
+		       mft_attr, 1, record_off, attr_off, cluster_off,
+		       target_vcn, &page_lcn, newb, 8, oldb, 8);
+}
+
 int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				 uint64_t target_vcn, uint16_t cluster_off,
 				 uint64_t page_lcn, uint16_t record_off,

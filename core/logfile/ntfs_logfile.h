@@ -521,6 +521,27 @@ int ntfs_log_txn_update_resident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				 uint16_t attr_off, const void *new_val,
 				 uint16_t new_len, const void *old_val,
 				 uint16_t old_len);
+/*
+ * SetIndexEntryVcnAllocation (round 165, follow-up (d)): repoint one
+ * NODE/END entry's sub-VCN in an $INDEX_ALLOCATION block at
+ * @target_vcn in the $INDEX_ALLOCATION attribute @mft_attr. The redo
+ * writes @new_vcn (8 bytes LE) at the end of the entry at @attr_off;
+ * the undo writes @old_vcn at the same place. @record_off is the
+ * block's offset in the read buffer (0: the block starts the buffer).
+ * The caller must stamp the block's IB_LSN at commit, as for the
+ * offset-based delete: the repoint is positional, so a post-commit
+ * flush + crash could otherwise re-apply it onto a block whose
+ * entries have shifted.
+ */
+int ntfs_log_txn_set_index_entry_vcn_allocation(ntfs_log_txn_t *t,
+						uint32_t mft_attr,
+						uint64_t target_vcn,
+						uint16_t cluster_off,
+						uint64_t page_lcn,
+						uint16_t record_off,
+						uint16_t attr_off,
+						uint64_t new_vcn,
+						uint64_t old_vcn);
 int ntfs_log_txn_update_nonresident(ntfs_log_txn_t *t, uint32_t mft_attr,
 				    uint64_t target_vcn, uint16_t cluster_off,
 				    const uint64_t *page_lcns, uint16_t lcns,
