@@ -10396,6 +10396,28 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 				goto out_ctx;
 		}
 	}
+	/* Round 169 (general root-promotion bitmap staleness): the
+	 * $IA $BITMAP sits after the $INDEX_ROOT in the same record,
+	 * so a root delete that changes the root value's length
+	 * (net delta != 0) moves the bitmap — a bitmap record staged
+	 * after the delete with the pre-delete offset is refused by
+	 * the replay ("UpdateResidentValue: bad offset") and the
+	 * whole journal is rejected. Stage the clear BEFORE the
+	 * deletes, while the layout is still the pre-delete one;
+	 * the deletes then relocate the updated bytes with the
+	 * rest of the record. (Round 166 did this only for the
+	 * reparent_end shape, staged in its block above; this
+	 * covers the general shape — separator with a real next
+	 * entry — which staged the clear after the deletes and
+	 * had its journal refused.) The reparent_end shape
+	 * already staged its clear above, so this is skipped
+	 * for it. */
+	if (leaf_freed && !reparent_end_root) {
+		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
+						 (u64)leaf_vcn);
+		if (err)
+			goto out_ctx;
+	}
 	/* Delete the next entry first (higher offset), then the
 	 * separator — the offsets below stay valid. */
 	if (leaf_freed && next_copy) {
@@ -10432,18 +10454,11 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 	/* The leaf's IB stamp (same as the IA path); the root is in
 	 * the dir's record (base) or its extent (stamped at commit
 	 * via root_stamp_mref), so no parent-block stamp is needed
-	 * here. */
+	 * here. The bitmap clear is staged BEFORE the root deletes
+	 * (round 169, above; round 166 for the reparent_end shape):
+	 * staging it after the deletes carried a stale offset and
+	 * the replay refused the whole journal. */
 	record_unlink_stamp_ib(u, dir_ni->mft_no, (u64)leaf_vcn, block_size);
-	/* The bitmap clear was already staged first for the
-	 * reparent_end shape (round 166: its record must precede
-	 * the root delete, or the delete's shrink makes its
-	 * offset stale). */
-	if (leaf_freed && !reparent_end_root) {
-		err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec,
-						 (u64)leaf_vcn);
-		if (err)
-			goto out_ctx;
-	}
 	if (leaf_freed && next_copy) {
 		/* Round 161: the live removal demotes the next
 		 * entry into the next leaf (see
