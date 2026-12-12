@@ -1400,6 +1400,53 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);
 			if (lsn_already_applied(rec, a->lsn))
 				return plan_skip(r, a->lsn, op, a->undo, "mft record already at or past lsn");
+			/*
+			 * G45 (round 171): an attribute op targeting a
+			 * record that is already free on disk is a
+			 * no-op -- the record is gone, so the attribute
+			 * is gone with it. The shape is a committed
+			 * delete whose flag-clear reached the disk at
+			 * evict while its other effects did not: the
+			 * live driver frees the record (Deallocate
+			 * record in the log, flag cleared in the
+			 * record's bytes at evict, after the commit)
+			 * and the writeback flushes that one record
+			 * before the unmount drops the rest, so the
+			 * on-disk record is free, still carries its
+			 * attributes, and has MR_LSN 0 -- the evict
+			 * write does not stamp an LSN, so the
+			 * LSN skip above cannot tell the delete
+			 * landed. The redo then hits the record's
+			 * DeleteAttribute (the $FILE_NAME removal)
+			 * before its Deallocate, and check_file_record
+			 * refuses it because the record is not in
+			 * use -- refusing the whole journal and
+			 * leaving the volume stuck (the $MFT:$BITMAP
+			 * ClearBits that follows it never runs, so
+			 * ntfsck still reports the record's bit set).
+			 * Skipping here lets the replay reach the
+			 * Deallocate ("already free") and the
+			 * ClearBits, which are the effects that
+			 * matter. A free on-disk record only ever
+			 * reflects a committed delete's evict write:
+			 * the flag is cleared in memory at evict,
+			 * after the commit, so writeback can only
+			 * flush it once the delete is committed --
+			 * an active transaction's record is still
+			 * in use. And the skip is symmetric for
+			 * undo: do_action is shared, and an active
+			 * transaction's undo restores the record
+			 * (the Deallocate's Initialize undo) before
+			 * any attribute undo reaches it, so the
+			 * record is in use again by then. A record
+			 * whose bytes are not a FILE record at all,
+			 * or a BAAD/torn one, still refuses below
+			 * and above; only a structurally intact free
+			 * record is skipped.
+			 */
+			if (lf_get32(rec) == LFS_MAGIC_FILE &&
+			    !(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE))
+				return plan_skip(r, a->lsn, op, a->undo, "mft record already free");
 			if (!check_file_record(r, rec))
 				return INCOHERENT(r, "lsn 0x%llx: mft record %llu fails validation",
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);

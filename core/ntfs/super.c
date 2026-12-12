@@ -350,6 +350,26 @@ void ntfs_handle_error(struct super_block *sb)
 
 	if (vol->on_errors == ON_ERRORS_REMOUNT_RO) {
 		sb->s_flags |= SB_RDONLY;
+		/*
+		 * G45 (round 171): flag the error as well as remounting
+		 * read-only. The unmount sync is skipped on a read-only
+		 * volume and the teardown drops its dirty folios (finding
+		 * 33), so a committed transaction's data may never reach
+		 * the disk; put_super retires the log only on the
+		 * no-errors path, and retiring it here would discard the
+		 * log records that could still replay those changes (a
+		 * delete's index/$Bitmap changes are lost, and the next
+		 * mount finds a clean log with nothing to replay).
+		 * Flagging the error makes put_super abandon the writer
+		 * instead, so the log stays dirty for the next mount's
+		 * replay. It also persists VOLUME_IS_DIRTY in sync_fs
+		 * and refuses a later read-write mount/remount until
+		 * chkdsk -- the volume already went read-only for an
+		 * error, so that is the honest state. An error that
+		 * does not take the volume out of service (plain
+		 * CONTINUE) does not set the flag.
+		 */
+		NVolSetErrors(vol);
 		pr_crit("(device %s): Filesystem has been set read-only\n",
 			sb->s_id);
 	} else if (vol->on_errors == ON_ERRORS_PANIC) {
@@ -358,6 +378,11 @@ void ntfs_handle_error(struct super_block *sb)
 	} else if (vol->on_errors == ON_ERRORS_CONTINUE) {
 		if (errseq_check(&sb->s_wb_err, vol->wb_err) == -ENODEV) {
 			NVolSetShutdown(vol);
+			/* Same G45 reason: the shutdown refuses all
+			 * further writes, so the unmount cannot flush
+			 * the pending data either; leave the log dirty
+			 * for replay instead of retiring it. */
+			NVolSetErrors(vol);
 			vol->wb_err = sb->s_wb_err;
 		}
 	}
@@ -1919,7 +1944,11 @@ static void ntfs_put_super(struct super_block *sb)
 	 * writes $LogFile's restart pages. The abandon below then frees the
 	 * writer with no device write, so the log stays open and the next
 	 * mount replays it, instead of trusting a clean close over a volume
-	 * that is being left dirty.
+	 * that is being left dirty. G45 (round 171): the errors flag is
+	 * what carries "an error took this volume out of service" here --
+	 * ntfs_handle_error() sets it on the remount-ro and shutdown
+	 * paths, because a bare -ENOSPC sets no flag anywhere else and
+	 * the close used to run over the delete's unflushed changes.
 	 */
 	if (vol->log_handle && !NVolErrors(vol)) {
 		struct ntfs_log_handle *h = vol->log_handle;

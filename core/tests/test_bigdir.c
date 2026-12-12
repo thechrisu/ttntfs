@@ -72,6 +72,7 @@
 #include "ntfscore.h"
 #include "ntfsport/bdev.h"
 #include "ntfs_image.h"
+#include "ntfs_logfile.h"
 
 /* Scratch images go under $TMPDIR when set: /tmp is a 512 MiB tmpfs on
  * some machines and the 16 TiB geometry image needs ~600 MiB while
@@ -1764,6 +1765,436 @@ out:
 	printf("test_index_root_grow_before_reparent\n");
 }
 
+/* ---- G45: same-mount delete + failed-create abort (round 171) ---- */
+
+/*
+ * G45 (round 171): the E17 construction, but the pad delete and the
+ * trigger run in ONE mount instead of two sessions. The trigger's
+ * -ENOSPC abort takes the volume read-only, the unmount sync is
+ * skipped, and the teardown drops the delete's not-yet-flushed
+ * index/$Bitmap changes -- the delete's committed state is left
+ * behind on disk. Two defects, both fixed here:
+ *
+ * (1) ntfs_put_super retired the log (clean close) even though an
+ * error had taken the volume read-only: ntfs_handle_error() set
+ * SB_RDONLY but never NVolErrors, so the close gate's !NVolErrors
+ * held and the log was marked clean over unflushed data. The next
+ * mount found a clean log, nothing to replay, and ntfsck reported
+ * the stale "pad" entry, the record-32 $MFT:$BITMAP mismatch and
+ * the cluster-bitmap difference. ntfs_handle_error() now sets
+ * NVolErrors on the remount-ro / shutdown paths, so put_super
+ * abandons the writer and the log stays dirty for replay.
+ *
+ * (2) With the log left dirty, replay refused the whole journal
+ * (-22): the delete's flag-clear had reached the disk at evict
+ * (record 32 free, MR_LSN 0, attributes still present) while its
+ * $FILE_NAME removal and $MFT:$BITMAP clear had not, and the
+ * redo's DeleteAttribute for the $FILE_NAME hit a record that
+ * check_file_record refuses because it is not in use. The redo
+ * now skips an attribute op targeting an already-free record
+ * (the record is gone, so the attribute is gone with it), which
+ * lets it reach the Deallocate ("already free") and the
+ * ClearBits. See the comment at that skip in logfile_replay.c.
+ *
+ * The discriminating assertions: the log is DIRTY after the
+ * unmount (without fix 1 it is clean), the replay SUCCEEDS with
+ * redone > 0 and undone == 0 (without fix 2 it refuses -22), and
+ * ntfsck is clean apart from the known $Bitmap lag. "pad" must
+ * be gone after the replay (the delete's committed state
+ * recovered) and the 255-char name must be absent (the aborted
+ * create left nothing).
+ */
+
+/* Analyse the journal of the image at @path without writing. */
+static int g45_analyse_path(const char *path, struct ntfs_logfile_analysis *out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+	int err;
+
+	if (!dev)
+		return -EIO;
+	err = ntfs_logfile_analyse(dev, out);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Replay the journal of the image at @path. Fills @out. */
+static int g45_replay_path(const char *path, struct ntfs_logfile_analysis *out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+	int err;
+
+	if (!dev)
+		return -EIO;
+	err = ntfs_logfile_replay_device(dev, out);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/*
+ * ntfsck -n, excusing only the known $Bitmap lag (the same rule as
+ * test_journal.c run_ntfsck_allow_bitmap_lag): a "Fix it?" line is a
+ * real error unless it names the cluster bitmap, and any other
+ * diagnostic line is a real error. Returns 0 when clean-or-lag-only.
+ */
+static int g45_ntfsck_allow_bitmap_lag(const char *path)
+{
+	static const char *ck;
+	char cmd[2600], out[1024];
+	FILE *p;
+	int rc, saw_other = 0;
+
+	if (!ck)
+		ck = tool_path("NTFS_NTFSCK", "tools/.local-plus/sbin/ntfsck");
+	if (!have_tool(ck))
+		return 0;
+	snprintf(out, sizeof(out), "%s/ttntfs-bigdir-%d-ntfsck.txt",
+		 scratch_dir(), (int)getpid());
+	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >'%s' 2>&1",
+		 ck, path, out);
+	rc = system(cmd);
+	if (rc == -1)
+		return -1;
+	if (WIFEXITED(rc) && WEXITSTATUS(rc) == 0) {
+		unlink(out);
+		return 0;
+	}
+	p = fopen(out, "r");
+	if (!p)
+		return -1;
+	{
+		char line[512];
+
+		while (fgets(line, sizeof(line), p)) {
+			if (strstr(line, "Errors remains:") ||
+			    strstr(line, "errors left"))
+				continue;
+			if (strstr(line, "Parse #") ||
+			    strstr(line, "percent completed") ||
+			    strstr(line, "100.00"))
+				continue;
+			if (strstr(line, "Fix it?")) {
+				if (!strstr(line, "Cluster bitmap"))
+					saw_other = 1;
+				continue;
+			}
+			if (strstr(line, "Cluster bitmap"))
+				continue;
+			if (strstr(line, "Inode") || strstr(line, "orphan") ||
+			    strstr(line, "Found") || strstr(line, "error") ||
+			    strstr(line, "Error") || strstr(line, "INDX") ||
+			    strstr(line, "index"))
+				saw_other = 1;
+		}
+	}
+	fclose(p);
+	unlink(out);
+	return saw_other ? (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1) : 0;
+}
+
+/*
+ * Session 1 of the E17 construction: a 2 MB image with "grow" at the
+ * D14 window, a 1-cluster "pad" and an empty "burn" in the root, and
+ * the root filled with 8-char names to -ENOSPC. Returns 0 with
+ * @fill_free_mft set to the free-MFT count at the fill failure.
+ * The session is closed on return.
+ */
+static int g45_setup_full(uint64_t *fill_free_mft_out)
+{
+	struct session s;
+	struct ntfs_volume_info info;
+	ntfs_inode_t *dir = NULL, *f = NULL, *burn = NULL;
+	uint64_t dir_no = 0;
+	uint32_t used = 0;
+	int filler, err;
+	int created = 0;
+
+	err = session_open(&s, scratch);
+	if (err)
+		return err;
+	err = ntfs_mkdir(s.root, "grow", 0040755, &dir);
+	if (err)
+		goto close1;
+	dir_no = ntfs_inode_number(dir);
+
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	if (err)
+		goto close1;
+	filler = (784 - (int)used - 32) & ~7;
+	if (filler <= 0) {
+		err = -EIO;
+		goto close1;
+	}
+	{
+		char *fill = malloc((size_t)filler);
+
+		if (!fill) {
+			err = -ENOMEM;
+			goto close1;
+		}
+		memset(fill, 'x', (size_t)filler);
+		err = ntfs_setxattr(dir, "fill", fill, (size_t)filler, 0);
+		free(fill);
+		if (err)
+			goto close1;
+	}
+	CHECK(ntfs_volume_sync(s.vol) == 0);
+	err = read_record_bytes_used(scratch, dir_no, &used);
+	if (err)
+		goto close1;
+	if (used <= 776 || used > 784) {
+		err = -EIO;
+		goto close1;
+	}
+
+	err = ntfs_create(s.root, "pad", 0100644, &f);
+	if (err)
+		goto close1;
+	{
+		char data[4096];
+
+		memset(data, 'p', sizeof(data));
+		if (ntfs_write(f, data, sizeof(data), 0) != (ssize_t)sizeof(data)) {
+			err = -EIO;
+			goto close1;
+		}
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_create(s.root, "burn", 0100644, &burn);
+	if (err)
+		goto close1;
+
+	err = ntfs_volume_get_info(s.vol, &info);
+	if (err)
+		goto close1;
+	if (info.free_clusters != 329 || info.free_mft_records != 12) {
+		err = -EIO;
+		goto close1;
+	}
+
+	for (int i = 0; ; i++) {
+		char name[16];
+
+		if (i > 5000) { err = -EIO; break; }
+		snprintf(name, sizeof(name), "e%05dxx", i);
+		err = ntfs_create(s.root, name, 0100644, &f);
+		if (err)
+			break;
+		ntfs_inode_put(f);
+		f = NULL;
+		created++;
+	}
+	if (err != -ENOSPC)
+		goto close1;
+	if (created < 1000 || created > 1200) {
+		err = -EIO;
+		goto close1;
+	}
+	err = ntfs_volume_get_info(s.vol, &info);
+	if (err)
+		goto close1;
+	if (info.free_clusters != 0 || info.free_mft_records < 1 ||
+	    info.free_mft_records > 16) {
+		err = -EIO;
+		goto close1;
+	}
+	*fill_free_mft_out = info.free_mft_records;
+	err = 0;
+close1:
+	if (burn)
+		ntfs_inode_put(burn);
+	if (f)
+		ntfs_inode_put(f);
+	if (dir)
+		ntfs_inode_put(dir);
+	session_close(&s);
+	return err;
+}
+
+static void test_g45_delete_abort_replay(void)
+{
+	struct session s;
+	struct ntfs_volume_info info;
+	ntfs_inode_t *dir = NULL, *f = NULL, *burn = NULL;
+	struct ntfs_logfile_analysis an;
+	char longname[256];
+	uint64_t fill_free_mft = 0;
+	int err;
+
+	memset(longname, 'f', 255);
+	longname[255] = 0;
+
+	scratch_path("g45full");
+	if (make_image(scratch, 2) != 0) {
+		fprintf(stderr, "SKIP test_g45_delete_abort_replay: no 2 MB image\n");
+		return;
+	}
+	err = g45_setup_full(&fill_free_mft);
+	CHECKF(err == 0, "G45 setup failed: %d", err);
+	if (err)
+		goto out;
+
+	/* ---- Session 2: burn + delete + trigger in ONE mount. ---- */
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "remount failed: %d", err);
+	if (err)
+		goto out;
+	err = ntfs_lookup(s.root, "burn", &burn);
+	CHECKF(err == 0, "lookup(burn) failed: %d", err);
+	if (err)
+		goto close2;
+	err = ntfs_lookup(s.root, "grow", &dir);
+	CHECKF(err == 0, "lookup(grow) failed: %d", err);
+	if (err)
+		goto close2;
+
+	/* Burn exactly one MFT slot, as in the E17 test. */
+	{
+		uint64_t start_free;
+
+		err = ntfs_volume_get_info(s.vol, &info);
+		if (err)
+			goto close2;
+		start_free = info.free_mft_records;
+		for (int nads = 0; nads < 2000; nads++) {
+			char aname[32], aval[8];
+
+			snprintf(aname, sizeof(aname), "b%d", nads);
+			memset(aval, 'b', sizeof(aval));
+			err = ntfs_setxattr(burn, aname, aval, sizeof(aval), 0);
+			if (err)
+				break;
+			err = ntfs_volume_get_info(s.vol, &info);
+			if (err)
+				break;
+			if (info.free_mft_records < start_free)
+				break;
+		}
+		CHECKF(err == 0, "burn failed: %d", err);
+		CHECKF(info.free_mft_records == start_free - 1,
+		       "burn moved free_mft %llu -> %llu, want exactly one slot",
+		       (unsigned long long)start_free,
+		       (unsigned long long)info.free_mft_records);
+		if (err || info.free_mft_records != start_free - 1)
+			goto close2;
+	}
+	ntfs_inode_put(burn);
+	burn = NULL;
+
+	/* Delete "pad": exactly 1 usable slot + 1 cluster. */
+	err = ntfs_unlink(s.root, "pad");
+	CHECKF(err == 0, "unlink(pad) failed: %d", err);
+	if (err)
+		goto close2;
+	err = ntfs_volume_get_info(s.vol, &info);
+	if (err)
+		goto close2;
+	CHECKF(info.free_clusters == 1,
+	       "after deleting pad free_clusters=%llu, want 1",
+	       (unsigned long long)info.free_clusters);
+	CHECKF(info.free_mft_records == fill_free_mft,
+	       "after deleting pad free_mft=%llu, want %llu (fill value)",
+	       (unsigned long long)info.free_mft_records,
+	       (unsigned long long)fill_free_mft);
+	if (info.free_clusters != 1 || info.free_mft_records != fill_free_mft)
+		goto close2;
+
+	/* The trigger: a 255-char create in "grow". It fails
+	 * -ENOSPC and takes the volume read-only. No sync: the
+	 * unmount must not flush the delete. */
+	err = ntfs_create(dir, longname, 0100644, &f);
+	CHECKF(err == -ENOSPC, "create(255-char) returned %d, want -ENOSPC", err);
+	if (!err) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	if (err != -ENOSPC)
+		goto close2;
+	err = ntfs_volume_get_info(s.vol, &info);
+	if (err)
+		goto close2;
+	CHECKF(info.read_only, "volume is not read-only after the failed create");
+	CHECKF(info.ro_reason == NTFS_RO_ERRORS,
+	       "ro_reason=%d, want NTFS_RO_ERRORS (%d)",
+	       (int)info.ro_reason, (int)NTFS_RO_ERRORS);
+	err = 0;
+close2:
+	if (burn)
+		ntfs_inode_put(burn);
+	burn = NULL;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	session_close(&s);
+	if (err)
+		goto out;
+
+	/* The log must be DIRTY after the unmount: without fix 1
+	 * put_super retired it and the delete is lost with nothing
+	 * to replay. */
+	memset(&an, 0, sizeof(an));
+	err = g45_analyse_path(scratch, &an);
+	CHECKF(err == 0, "log analyse failed: %d", err);
+	if (err)
+		goto out;
+	CHECKF(an.clean == 0, "log is clean after the unmount; the delete has nothing to replay");
+	if (an.clean)
+		goto out;
+
+	/* Replay must succeed: without fix 2 it refuses -22 on the
+	 * DeleteAttribute for the already-freed record 32. The
+	 * delete is committed and the create aborted, so nothing
+	 * is undone. */
+	memset(&an, 0, sizeof(an));
+	err = g45_replay_path(scratch, &an);
+	CHECKF(err == 0, "replay failed: %d (%s)", err, an.message);
+	if (err)
+		goto out;
+	CHECKF(an.clean != 0, "log is not clean after replay");
+	CHECKF(an.records_redone > 0, "replay redone %u records, want > 0",
+	       an.records_redone);
+	CHECKF(an.records_undone == 0, "replay undone %u records, want 0",
+	       an.records_undone);
+	CHECKF(g45_ntfsck_allow_bitmap_lag(scratch) == 0,
+	       "ntfsck reports more than the excused $Bitmap lag after replay");
+
+	/* After an RO remount: "pad" is gone (the delete's committed
+	 * state recovered by the replay) and the 255-char name was
+	 * never created. */
+	if (session_open_ro(&s, scratch) == 0) {
+		err = ntfs_lookup(s.root, "pad", &f);
+		CHECKF(err == -ENOENT, "lookup(pad) after replay returned %d, want -ENOENT", err);
+		if (err == 0) {
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (ntfs_lookup(s.root, "grow", &dir) == 0) {
+			err = ntfs_lookup(dir, longname, &f);
+			CHECKF(err == -ENOENT, "lookup(255-char) after replay returned %d, want -ENOENT", err);
+			if (err == 0) {
+				ntfs_inode_put(f);
+				f = NULL;
+			}
+			ntfs_inode_put(dir);
+			dir = NULL;
+		} else {
+			CHECKF(false, "the directory itself vanished across the replay");
+		}
+		session_close(&s);
+	} else {
+		CHECKF(false, "RO remount failed after the replay");
+	}
+out:
+	cleanup_image(scratch);
+	printf("test_g45_delete_abort_replay\n");
+}
+
+
 /* ---- 2. several thousand entries: splits, and a root that reparents --- */
 
 /*
@@ -2291,6 +2722,7 @@ int main(void)
 	test_index_root_oversized_reparent();
 	test_index_root_relocation_retry();
 	test_index_root_grow_before_reparent();
+	test_g45_delete_abort_replay();
 	test_multilevel_growth();
 	test_delete_orders();
 	test_delete_middle();
