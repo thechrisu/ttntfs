@@ -2965,12 +2965,31 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni, bool try_parent_lock)
 	__le32 reparse_tag;
 	int err = 0;
 	unsigned long flags;
+	bool dir_record;
 
 	ntfs_debug("Entering for inode %llu\n", ni->mft_no);
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return -ENOMEM;
+
+	/* Round 162 (g138): capture the BASE record's directory
+	 * flag now, while ctx->mrec is still the base record.
+	 * The branch below used to test ctx->mrec->flags, but by
+	 * then ctx->mrec is the record holding the $FILE_NAME
+	 * being visited — and extent records never carry
+	 * MFT_RECORD_IS_DIRECTORY (mft.c alloc sets it only
+	 * from the new record's own mode, and extents are
+	 * allocated with mode 0). So a directory whose
+	 * $FILE_NAME moved to an extent took the file branch
+	 * and got its $INDEX_ROOT sizes (ni->allocated_size /
+	 * data_size, 48 for an empty root) written into both
+	 * $FILE_NAME copies — ntfsck PR_DIR_NONZERO_SIZE.
+	 * The test must be the inode's own record, not the
+	 * $FILE_NAME's record: a directory symlink presents
+	 * as S_IFLNK, so the VFS mode alone is not enough
+	 * either. */
+	dir_record = !!(ctx->mrec->flags & MFT_RECORD_IS_DIRECTORY);
 
 	/* Collect the reparse tag, if any */
 	reparse_tag = cpu_to_le32(0);
@@ -3108,7 +3127,7 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni, bool try_parent_lock)
 		fnx->file_attributes =
 			(fnx->file_attributes & ~FILE_ATTR_VALID_FLAGS) |
 			(ni->flags & FILE_ATTR_VALID_FLAGS);
-		if (ctx->mrec->flags & MFT_RECORD_IS_DIRECTORY)
+		if (dir_record)
 			fnx->data_size = fnx->allocated_size = 0;
 		else {
 			read_lock_irqsave(&ni->size_lock, flags);
