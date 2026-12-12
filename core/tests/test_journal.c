@@ -28132,19 +28132,20 @@ out:
  *
  * What it proves: the replay succeeds (not -EIO) and a directory
  * created in the tail, whose record sits in the newest $MFT
- * segment, is present after replay with its file. The negative
+ * segment, is present after replay with its file — and, since
+ * round 176, that both the replayed and the raw snapshot images
+ * are ntfsck-clean (only the $Bitmap lag excused). The negative
  * control (fix reverted) fails the replay -EIO at the
  * AddIndexEntryRoot for a record in the newest segment.
  *
- * What it does NOT prove (round-67 lesson): ntfsck-clean. The
- * replayed image has a $Bitmap mismatch (2 errors) plus orphaned
- * records for the last ~194 tail pairs, whose log records never
- * reached the snapshot file (still in the driver's log buffer at
- * copy time) while their $MFT records were flushed by writeback —
- * a writer-side WAL/log-flush ordering gap, separate from F28,
- * recorded as a follow-up in REPORT.md. This test therefore does
- * NOT assert ntfsck-clean; asserting it would fail for that
- * separate reason. It also does not isolate Part 2 (an unlisted
+ * ntfsck-clean (round 176): rounds 174/175 closed G47(a)/(b) —
+ * the replay restores the tail $INDEX_ALLOCATION entries (the
+ * round-91 DPT fix) and the mount-path replay finds them — and
+ * measured ntfsck exit 0 with 0 orphans on both images. The
+ * round-68 writer-side WAL gap that used to block this assertion
+ * (orphans for the last ~194 tail pairs, whose log records never
+ * reached the snapshot file) is closed by the round-148 frozen
+ * copy plus the round-91 fix. It also does not isolate Part 2 (an unlisted
  * segment whose pairs update IS in the redo range): no organic
  * run produces one — writeback flushes the list entry too readily
  * — so Part 2 is proven by reasoning (F28 design §3) plus the
@@ -28691,17 +28692,17 @@ out_umount:
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
 	CHECK(an.records_redone > 0);
-	/* Round 87 (G32) note: ntfsck-clean is NOT asserted here.
-	 * The writer gap is closed (the tail mkdirs are journaled)
-	 * but the replayed image still fails ntfsck (430 orphans +
-	 * a $MFT:$BITMAP mismatch) because the replay does not
-	 * restore the tail $INDEX_ALLOCATION entries even though
-	 * the log carries them — a separate replay-side defect
-	 * (G32 design §7). Asserting ntfsck-clean here would fail
-	 * for that reason, not for F28. */
+	/* Round 176 (G47 closed): ntfsck-clean is now asserted on
+	 * both images. Rounds 174/175 measured ntfsck exit 0 with
+	 * 0 orphans on the replayed and the raw snapshot images;
+	 * the helper excuses only the $Bitmap lag. On the round-87
+	 * tree this fails: the replay skips the tail Adds and the
+	 * replayed image carries 430 orphans. */
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
 	/* A directory created in the tail, whose record sits in the
 	 * newest $MFT segment, is present after replay with its file.
-	 * n01750 is mid-tail (before the WAL-gap loss at n01806+). */
+	 * n01750 is mid-tail. */
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "n01750"), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, "n01750", "f.txt"), 0);
 	CHECK_EQ(read_mft_list_len(snap1, &list_len_replayed, &nonres), 0);
