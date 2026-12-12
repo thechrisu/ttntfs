@@ -7013,11 +7013,13 @@ static void test_g66_separator_unlink_leaf_only_journaled(void)
 
 	/* Phase A: the trailing transaction must hold the full staged
 	 * promotion — three DeleteIndexEntryAllocation (next entry,
-	 * separator, successor) and one AddIndexEntryAllocation
-	 * (promoted separator) — plus the $IA $BITMAP clear. Pre-fix
-	 * the staging aborts, so the tail holds only the drain's
-	 * plain delete (del=1 add=0). Find the last Commit, then scan
-	 * back for the previous transaction's boundary. */
+	 * separator, successor) and two AddIndexEntryAllocation
+	 * (promoted separator, plus the demoted next entry re-added
+	 * at the next leaf's head — round 161) — plus the $IA
+	 * $BITMAP clear. Pre-fix the staging aborts, so the tail
+	 * holds only the drain's plain delete (del=1 add=0). Find
+	 * the last Commit, then scan back for the previous
+	 * transaction's boundary. */
 	CHECK_EQ(walk_log_tail(orig, &t), 0);
 	{
 		int commit = -1, j;
@@ -7053,7 +7055,7 @@ static void test_g66_separator_unlink_leaf_only_journaled(void)
 		}
 	}
 	CHECK_EQ(del, 3);
-	CHECK_EQ(add, 1);
+	CHECK_EQ(add, 2);
 
 	/* Phase B: crash snapshot (no sync after the unlink), replay,
 	 * the separator is gone, the successor survived the promotion,
@@ -7386,12 +7388,13 @@ static void test_g66_separator_unlink_both_journaled(void)
 	/* Phase A: the trailing transaction must hold the staged
 	 * split (whole-block UpdateNonresidentValue records) plus
 	 * the full promotion — three DeleteIndexEntryAllocation
-	 * (next entry, separator, successor) and one
-	 * AddIndexEntryAllocation (promoted separator) — plus the
-	 * $IA $BITMAP clear. Pre-fix the staging aborts, so the
-	 * tail holds only the drain's plain deletes. Find the last
-	 * Commit, then scan back for the previous transaction's
-	 * boundary. */
+	 * (next entry, separator, successor) and two
+	 * AddIndexEntryAllocation (promoted separator, plus the
+	 * demoted next entry re-added at the next leaf's head —
+	 * round 161) — plus the $IA $BITMAP clear. Pre-fix the
+	 * staging aborts, so the tail holds only the drain's
+	 * plain deletes. Find the last Commit, then scan back
+	 * for the previous transaction's boundary. */
 	CHECK_EQ(walk_log_tail(orig, &t), 0);
 	{
 		int commit = -1, j;
@@ -7429,7 +7432,7 @@ static void test_g66_separator_unlink_both_journaled(void)
 		}
 	}
 	CHECK_EQ(del, 3);
-	CHECK_EQ(add, 1);
+	CHECK_EQ(add, 2);
 	CHECK(upd >= 1);
 
 	/* Phase B: crash snapshot (no sync after the unlink), replay,

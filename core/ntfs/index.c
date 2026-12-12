@@ -2075,9 +2075,10 @@ out:
  * When the successor is its leaf's only entry the live removal
  * frees the leaf via ntfs_index_rm_leaf; that IS stageable, so it
  * is reported via @leaf_freed (the caller also deletes the next
- * entry from the parent and clears the leaf's $IA $BITMAP bit)
- * instead of aborting. The caller owns @leaf_entry and @promoted
- * on success and must kfree them; they are NULL on error.
+ * entry from the parent, demotes it into the next leaf — round
+ * 161 — and clears the leaf's $IA $BITMAP bit) instead of
+ * aborting. The caller owns @leaf_entry and @promoted on success
+ * and must kfree them; they are NULL on error.
  */
 int ntfs_index_separator_successor(struct ntfs_index_context *icx,
 				   s64 *leaf_vcn, u16 *leaf_off,
@@ -2132,9 +2133,13 @@ descend:
 		 * entry — the live removal frees this leaf via
 		 * ntfs_index_rm_leaf, but that is stageable: the
 		 * caller also deletes the next entry from the parent
-		 * (it pointed at this leaf) and clears the leaf's bit
-		 * in the $IA $BITMAP. Report it and continue, instead
-		 * of aborting the whole unlink as unjournaled. */
+		 * (it pointed at this leaf), demotes it into the
+		 * next leaf (round 161: the live ntfs_ih_takeout
+		 * re-adds it there as a plain entry — the caller
+		 * stages that re-add too, or the file is orphaned
+		 * on replay), and clears the leaf's bit in the $IA
+		 * $BITMAP. Report it and continue, instead of
+		 * aborting the whole unlink as unjournaled. */
 		if (leaf_freed)
 			*leaf_freed = true;
 	}

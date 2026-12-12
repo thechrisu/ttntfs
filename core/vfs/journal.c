@@ -10011,6 +10011,98 @@ static int r141_check_root_room(struct ntfs_inode *dir_ni,
 	return delta <= free ? 0 : -ENOENT;
 }
 
+/*
+ * Round 161 (G66 leaf-only follow-up): stage the demotion of the
+ * next entry when a separator unlink frees its successor's leaf.
+ *
+ * Live, freeing the leaf is not just a delete of the parent entry
+ * that pointed at it: ntfs_index_rm_leaf takes that entry out of
+ * the parent (ntfs_ih_takeout), strips its NODE flag + VCN slot,
+ * and re-adds it as a plain entry in key order — it lands at the
+ * head of the next leaf, the child of the entry after it in the
+ * parent (or of the END entry). The round-125 staging deleted the
+ * entry from the parent and cleared the leaf's $IA $BITMAP bit but
+ * never staged the re-add, so after replay the file had no index
+ * entry at all: orphaned (inode 73 / f00041 in the leaf-only test;
+ * the live tree moves it to the next leaf's head instead).
+ *
+ * @target_vcn is that next leaf's $INDEX_ALLOCATION VCN (the child
+ * of the entry after the next entry, or of the END entry — the
+ * caller derives it from the parent). The demoted entry is the
+ * next entry without its VCN slot (as ntfs_ie_dup_novcn builds
+ * it), added at the target leaf's first-entry offset: every key
+ * in the target leaf sorts after it, so it always lands at the
+ * head. Returns 0 or the staging error; -ENOSPC when the target
+ * leaf has no room for the demoted entry (the live add would
+ * split it — unstageable here, so the unlink aborts unjournaled
+ * as before) or the target is the freed leaf itself.
+ */
+static int stage_leaf_free_demotion(struct ntfs_journal_unlink *u,
+				    struct ntfs_inode *dir_ni,
+				    struct ntfs_index_context *icx,
+				    u32 attr_id, u64 target_vcn,
+				    u64 freed_vcn,
+				    const struct index_entry *next_entry,
+				    u16 next_entry_len, u32 block_size)
+{
+	u8 *demoted = NULL, *tgt = NULL;
+	u16 demoted_len, first_off;
+	u64 tgt_vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (!next_entry || next_entry_len <= sizeof(u64) + 16 ||
+	    !(next_entry->flags & INDEX_ENTRY_NODE) ||
+	    target_vcn == freed_vcn)
+		return -ENOENT;
+	/* The demoted entry: the next entry without its VCN slot
+	 * (ntfs_ie_dup_novcn). */
+	demoted_len = next_entry_len - sizeof(u64);
+	demoted = kmalloc(demoted_len, GFP_NOFS);
+	if (!demoted)
+		return -ENOMEM;
+	memcpy(demoted, next_entry, demoted_len);
+	((struct index_entry *)demoted)->flags &= ~INDEX_ENTRY_NODE;
+	((struct index_entry *)demoted)->length =
+		cpu_to_le16(demoted_len);
+	err = snapshot_index_block(icx, target_vcn, &tgt);
+	if (err)
+		goto out;
+	{
+		const struct index_block *blk =
+			(const struct index_block *)tgt;
+		u32 used = le32_to_cpu(blk->index.index_length);
+		u32 total = le32_to_cpu(blk->index.allocated_size);
+
+		/* The live add splits a full target leaf — the
+		 * split is not stageable here, so abort
+		 * unjournaled instead of staging an add the
+		 * replay would refuse. */
+		if (used > total || (u32)demoted_len > total - used) {
+			err = -ENOSPC;
+			goto out;
+		}
+		first_off = (u16)(offsetof(struct index_block, index) +
+			le32_to_cpu(blk->index.entries_offset));
+	}
+	err = attr_coords(u->vol, icx->ia_ni,
+			  target_vcn * (u64)block_size,
+			  &tgt_vcn, &cluster_off, &page_lcn);
+	if (err)
+		goto out;
+	err = ntfs_log_txn_add_index_allocation(u->t, attr_id,
+						tgt_vcn, cluster_off,
+						page_lcn, 0, first_off,
+						demoted, demoted_len);
+	if (err)
+		goto out;
+	record_unlink_stamp_ib(u, dir_ni->mft_no, target_vcn, block_size);
+out:
+	kfree(demoted);
+	kfree(tgt);
+	return err;
+}
+
 /* Round 141 (Shape-B): stage the promotion of a separator that the
  * split moved into the $INDEX_ROOT. The split's records (staged by
  * r135_stage_split just before this runs) already carry the root
@@ -10020,6 +10112,10 @@ static int r141_check_root_room(struct ntfs_inode *dir_ni,
  * separator's offset. When the successor was its leaf's only entry
  * (@leaf_freed), also delete the next entry from the root (it
  * pointed at the freed leaf) and clear the leaf's $IA $BITMAP bit.
+ * Round 161: the live removal also demotes that entry into the
+ * next leaf (ntfs_ih_takeout) — the re-add is staged alongside
+ * the delete by stage_leaf_free_demotion, or the file is
+ * orphaned on replay.
  * The root may live in an extent record: resolve it (not the
  * base-only find) and record its full mref for the commit-time LSN
  * stamp, so a post-commit flush + crash does not replay the
@@ -10157,6 +10253,48 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 		if (err)
 			goto out_ctx;
 	}
+	if (leaf_freed && next_copy) {
+		/* Round 161: the live removal demotes the next
+		 * entry into the next leaf (see
+		 * stage_leaf_free_demotion) — stage that re-add
+		 * too, or the file is orphaned on replay. The
+		 * target leaf is the child of the entry after the
+		 * next entry in the root, or of the END entry. */
+		const u8 *val = (const u8 *)a_root +
+			le16_to_cpu(a_root->data.resident.value_offset);
+		u32 vlen = le32_to_cpu(
+			a_root->data.resident.value_length);
+		u32 val_off = le16_to_cpu(
+			a_root->data.resident.value_offset);
+		u32 m_off_in_val = (u32)next_off - val_off + next_len;
+		const struct index_entry *m;
+		u16 m_len;
+		u64 target_vcn;
+
+		if (m_off_in_val + 16 > vlen) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		m = (const struct index_entry *)(val + m_off_in_val);
+		if (!(m->flags & INDEX_ENTRY_NODE)) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		m_len = le16_to_cpu(m->length);
+		if (m_len < 16 + 8 ||
+		    m_off_in_val + m_len > vlen) {
+			err = -ENOENT;
+			goto out_ctx;
+		}
+		target_vcn = le64_to_cpu(
+			*(const __le64 *)((const u8 *)m + m_len - 8));
+		err = stage_leaf_free_demotion(u, dir_ni, icx, attr_id,
+					       target_vcn, (u64)leaf_vcn,
+					       (const struct index_entry *)next_copy,
+					       (u16)next_len, block_size);
+		if (err)
+			goto out_ctx;
+	}
 	err = 0;
 out_ctx:
 	if (root_ctx)
@@ -10251,7 +10389,11 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 	 * its leaf's only entry, the live removal frees the leaf — the
 	 * next entry in the parent pointed at it, so staging also
 	 * deletes that entry (a copy, for the delete's undo payload)
-	 * and clears the leaf's $IA $BITMAP bit. */
+	 * and clears the leaf's $IA $BITMAP bit. Round 161: the live
+	 * removal also demotes that entry into the next leaf
+	 * (ntfs_ih_takeout) — the re-add is staged alongside the
+	 * delete by stage_leaf_free_demotion, or the file is
+	 * orphaned on replay. */
 	bool leaf_freed = false;
 	struct index_entry *next_entry_copy = NULL;
 	u16 next_entry_off = 0, next_entry_len = 0;
@@ -10643,6 +10785,56 @@ static int stage_unlink_index_allocation(struct ntfs_journal_unlink *u,
 		}
 		err = ntfs_log_writer_set_bytes_per_index(u->vol->log_writer,
 							  attr_id, block_size);
+		if (err) {
+			ntfs_index_ctx_put(icx);
+			kfree(copy);
+			kfree(next_entry_copy);
+			kfree(leaf_entry);
+			kfree(promoted);
+			return err;
+		}
+	}
+	if (leaf_freed && next_entry_copy) {
+		/* Round 161: the live removal demotes the next entry
+		 * into the next leaf (see stage_leaf_free_demotion)
+		 * — stage that re-add too, or the file is orphaned
+		 * on replay. The target leaf is the child of the
+		 * entry after the next entry in the parent, or of
+		 * the END entry. This runs before the context is
+		 * released: the helper reads the target leaf and
+		 * resolves its disk location through it. */
+		u32 m_off = (u32)next_entry_off + next_entry_len;
+		const struct index_entry *m;
+		u16 m_len;
+		u64 target_vcn;
+
+		err = 0;
+		if (m_off + 16 >
+		    le32_to_cpu(icx->ib->index.index_length))
+			err = -ENOENT;
+		else {
+			m = (const struct index_entry *)
+				((const u8 *)icx->ib + m_off);
+			if (!(m->flags & INDEX_ENTRY_NODE))
+				err = -ENOENT;
+			else {
+				m_len = le16_to_cpu(m->length);
+				if (m_len < 16 + 8 ||
+				    m_off + m_len >
+				    le32_to_cpu(icx->ib->index.index_length))
+					err = -ENOENT;
+				else {
+					target_vcn = le64_to_cpu(
+						*(const __le64 *)((const u8 *)m +
+								  m_len - 8));
+					err = stage_leaf_free_demotion(
+						u, dir_ni, icx, attr_id,
+						target_vcn, (u64)leaf_vcn,
+						next_entry_copy, next_entry_len,
+						block_size);
+				}
+			}
+		}
 		if (err) {
 			ntfs_index_ctx_put(icx);
 			kfree(copy);
