@@ -1053,7 +1053,14 @@ still abort (unchanged from round 95); no dedicated crash
 test exercises a bitmap-conversion split + crash, a
 segment-change split + crash, or a root-relocation split +
 crash; the ntfs_may_write_mft_record folio-path predicate
-asymmetry is unreconciled; the 3+-level cascade abort
-remains; a list that grew a new data cluster
+asymmetry is unreconciled; the create-side 3+-level cascade abort
+is closed (rounds 145–147: the fixed-shape parent/grandparent
+machine became a level loop over the whole snapshot ancestor
+chain, snap_split_anc[], R145_MAX_ANC 32; re-measured 0 aborts
+in round 181, max depth 4, journal part 2 108731/0) — residual:
+a cascade deeper than 32 ancestors would still abort,
+untested at its edge, and the unlink-side cascade is a
+separate machine (rounds 140–142, bounded by R135_MAX_ANC 8),
+not covered by this close; a list that grew a new data cluster
 mid-transaction is not staged. With G40c, the G40 sequence
 is done and G49 is fully landed.
