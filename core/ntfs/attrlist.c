@@ -130,6 +130,28 @@ int ntfs_attrlist_run_count_vfs(struct inode *vi)
 }
 
 /*
+ * Test hook for the reserve test: return the attribute-list inode's
+ * allocated size for @vi, or -errno on error. The allocation never
+ * exceeds NTFS_MAX_ATTR_LIST_SIZE (256 KiB), so int is wide enough.
+ * Read directly, as the reserve step does; the caller is
+ * single-threaded at that point.
+ */
+int ntfs_attrlist_alloc_size_vfs(struct inode *vi)
+{
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	s64 alloc;
+
+	attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	alloc = attr_ni->allocated_size;
+	iput(attr_vi);
+	return (int)alloc;
+}
+
+/*
  * Test hook for the repack test: call ntfs_attrlist_repack() on the
  * attribute-list inode of @vi with the given minimum allocation
  * size, and return its result. The test drives the repack directly
@@ -317,7 +339,7 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 {
 	struct inode *attr_vi;
 	struct ntfs_inode *attr_ni;
-	s64 written, mid_alloc;
+	s64 written, mid_alloc, target_alloc;
 	int err, retry_err;
 
 	/*
@@ -389,37 +411,51 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 	i_size_write(attr_vi, base_ni->attr_list_size);
 
 	/*
-	 * Reserve the maximum legal list size while the MFT metadata area is
-	 * still easy to allocate contiguously. This prevents a later list entry
-	 * from needing another mapping-pairs byte in the full base MFT record.
-	 * Failure to obtain the optional reserve must not reject the current
-	 * metadata update; the repack retry above remains available if needed.
+	 * Reserve list space while the MFT metadata area is still easy to
+	 * allocate contiguously. This prevents a later list entry from
+	 * needing another mapping-pairs byte in the full base MFT record.
+	 * The reserve grows geometrically (round 193): each update doubles
+	 * the current allocation, capped at the maximum legal list size,
+	 * instead of jumping straight to the maximum. A 160-byte list got
+	 * 32 clusters from a single midpoint jump under the old sizing
+	 * (round 192); doubling bounds the transient overallocation to 2x
+	 * the current allocation while still converging to the same
+	 * ceiling over the update calls that already happen on every $MFT
+	 * list change. Failure to obtain the optional reserve must not
+	 * reject the current metadata update; the repack retry below
+	 * remains available if needed.
 	 */
 	if (base_ni->mft_no == FILE_MFT && NInoNonResident(attr_ni) &&
 			attr_ni->allocated_size < NTFS_MAX_ATTR_LIST_SIZE) {
+		/*
+		 * G30 (round 85, round 193): geometric reserve target.
+		 * Double the current allocation, capped at the maximum
+		 * legal list size. The full reserve can fail on
+		 * mapping-pairs space even when a smaller preallocation
+		 * fits (on the 2-cluster-hole fixture 32 runs need
+		 * ~112 bytes of pairs, record 0 has 80 free), so on
+		 * -ENOSPC try one midpoint per call, against the
+		 * doubling target rather than the maximum: the reserve
+		 * ratchets up across the update calls that already
+		 * happen on every $MFT list change, and stops at the
+		 * pairs ceiling. One retry bounds the per-call cost
+		 * (a binary search would re-run ~6 failing attempts
+		 * on every update forever once at the ceiling). Skip
+		 * a zero-progress midpoint (gap under two clusters).
+		 * On a midpoint -ENOSPC, fall through to the repack
+		 * retry below.
+		 * See docs/G30-RESERVE-INCREMENTAL-DESIGN.md.
+		 */
+		target_alloc = attr_ni->allocated_size * 2;
+		if (target_alloc < (s64)attr_ni->vol->cluster_size)
+			target_alloc = attr_ni->vol->cluster_size;
+		if (target_alloc > NTFS_MAX_ATTR_LIST_SIZE)
+			target_alloc = NTFS_MAX_ATTR_LIST_SIZE;
 		retry_err = ntfs_attr_expand(attr_ni, base_ni->attr_list_size,
-				NTFS_MAX_ATTR_LIST_SIZE);
+				target_alloc);
 		if (retry_err == -ENOSPC) {
-			/*
-			 * G30 (round 85): incremental fallback. The full
-			 * reserve can fail on mapping-pairs space even
-			 * when a smaller preallocation fits (on the
-			 * 2-cluster-hole fixture 32 runs need ~112 bytes
-			 * of pairs, record 0 has 80 free). Try one
-			 * midpoint per call: the reserve ratchets up
-			 * across the update calls that already happen on
-			 * every $MFT list change, and stops at the pairs
-			 * ceiling. One retry bounds the per-call cost
-			 * (a binary search would re-run ~6 failing
-			 * attempts on every update forever once at the
-			 * ceiling). Skip a zero-progress midpoint (gap
-			 * under two clusters). On a midpoint -ENOSPC,
-			 * fall through to the repack retry below.
-			 * See docs/G30-RESERVE-INCREMENTAL-DESIGN.md.
-			 */
 			mid_alloc = attr_ni->allocated_size +
-				(NTFS_MAX_ATTR_LIST_SIZE -
-				 attr_ni->allocated_size) / 2;
+				(target_alloc - attr_ni->allocated_size) / 2;
 			mid_alloc &= ~(s64)(attr_ni->vol->cluster_size - 1);
 			if (mid_alloc > attr_ni->allocated_size)
 				retry_err = ntfs_attr_expand(attr_ni,

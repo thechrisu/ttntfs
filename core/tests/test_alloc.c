@@ -1477,6 +1477,7 @@ int ntfs_attrlist_update_vfs(struct inode *vi);
 int ntfs_attrlist_need_vfs(struct inode *vi);
 int ntfs_attrlist_update_locked_self_vfs(struct inode *vi);
 int ntfs_attrlist_run_count_vfs(struct inode *vi);
+int ntfs_attrlist_alloc_size_vfs(struct inode *vi);
 int ntfs_attrlist_repack_vfs(struct inode *vi, s64 min_alloc_size);
 
 /*
@@ -2585,7 +2586,8 @@ static int build_organic_reserve_fixture(void)
 }
 
 /*
- * G30 (round 85): the 256 KiB reserve has no incremental fallback.
+ * G30 (round 85, round 193): the 256 KiB reserve has no incremental
+ * fallback.
  *
  * On the 2-cluster-hole fixture the full reserve is unreachable even
  * with a perfect allocator (32 runs need ~112 bytes of mapping pairs,
@@ -2593,23 +2595,26 @@ static int build_organic_reserve_fixture(void)
  * 4 KiB: the expand to 256 KiB fails -ENOSPC on pairs space and the
  * repack fails -ENOSPC on contiguity. With the fallback (one midpoint
  * retry per reserve call, docs/G30-RESERVE-INCREMENTAL-DESIGN.md),
- * the reserve ratchets up across update calls: 128 KiB (16 runs),
- * 192 KiB (24 runs), 224 KiB (28 runs) — the pairs ceiling on this
- * fixture — and stops there (256 KiB still unreachable).
+ * the reserve ratchets up across update calls. Round 193 changed the
+ * target from the maximum to a doubling of the current allocation
+ * (midpoint against the target on -ENOSPC): the ladder is 8, 16, 32,
+ * 64, 128 KiB by doubling, then 192 KiB (midpoint of 128 -> 256)
+ * and 224 KiB (midpoint of 192 -> 256) — the pairs ceiling on this
+ * fixture — and stops there (256 KiB still unreachable). A 160-byte
+ * list no longer jumps to 128 KiB in one call (round 192); it
+ * reserves 8 KiB first and converges over the update calls that
+ * already happen on every $MFT list change.
  *
  * The test drives the ratchet directly through ntfs_attrlist_update_
  * vfs() (the hook the live create path calls) because the fixture
  * build itself may already have ratcheted partway: how far depends on
- * where in the final batch the list went non-resident, so intermediate
- * steps are not asserted — only the outcome. The on-disk allocation
- * after unmount must be one of the three reachable midpoint steps:
- * the fallback fired (not 4 KiB) and the ceiling binds (not 256 KiB).
- * The allocation can only take the values 4 KiB, 128/192/224 KiB or
- * 256 KiB on this fixture, because each reserve call either succeeds
- * at a midpoint or fails; the set assertion is the pin. A 200-file
- * create batch after the ratchet proves the ceiling does not brick
- * $MFT growth (its $DATA pairs spill to extents once record 0 is
- * full; list-data growth inside the preallocation needs no new pairs).
+ * where in the final batch the list went non-resident, so
+ * intermediate steps are not asserted exactly — only that each
+ * allocation is a doubling-ladder step, non-decreasing, and that 6
+ * calls reach the 224 KiB ceiling (28 runs). A 200-file create batch
+ * after the ratchet proves the ceiling does not brick $MFT growth
+ * (its $DATA pairs spill to extents once record 0 is full; list-data
+ * growth inside the preallocation needs no new pairs).
  * Negative control: with the midpoint retry reverted, the fixture
  * stays at 4 KiB and the set assertion fails.
  */
@@ -2620,6 +2625,7 @@ static void test_attrlist_reserve_incremental(void)
 	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
 	int64_t alloc;
 	int err, runs, prev_runs = -1, call;
+	int64_t prev_alloc = -1;
 	char name[32];
 	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
 	 * abort counter. Shape C (the $INDEX_ALLOCATION $BITMAP
@@ -2643,24 +2649,42 @@ static void test_attrlist_reserve_incremental(void)
 		CHECK_MSG(false, "iget $MFT failed");
 		goto out_umount;
 	}
-	/* Drive the ratchet: up to 6 update calls (3 suffice from 4 KiB).
-	 * The build may already have ratcheted partway, so each observed
-	 * run count must be one of the reachable steps and non-decreasing.
+	/* Drive the ratchet: 6 update calls (6 suffice from the 8 KiB
+	 * the build ends at at the earliest: 16, 32, 64, 128, 192,
+	 * 224 KiB). The build may already have ratcheted partway, so
+	 * each observed allocation must be one of the doubling-ladder
+	 * steps and non-decreasing; the run count is non-decreasing
+	 * and bounded by the 28-run ceiling.
 	 */
 	for (call = 0; call < 6; call++) {
 		err = ntfs_attrlist_update_vfs((struct inode *)mft);
 		CHECK_MSG(err == 0, "update call %d: %d", call, err);
 		if (err != 0)
 			goto out_umount;
+		alloc = ntfs_attrlist_alloc_size_vfs((struct inode *)mft);
 		runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
-		printf("reserve-incremental: call %d runs=%d\n", call, runs);
-		CHECK_MSG(runs == 1 || runs == 16 || runs == 24 || runs == 28,
-			  "call %d runs %d, want 1/16/24/28", call, runs);
+		printf("reserve-incremental: call %d alloc=%lld runs=%d\n",
+		       call, (long long)alloc, runs);
+		CHECK_MSG(alloc == 8 * 1024 || alloc == 16 * 1024 ||
+			  alloc == 32 * 1024 || alloc == 64 * 1024 ||
+			  alloc == 128 * 1024 || alloc == 192 * 1024 ||
+			  alloc == 224 * 1024,
+			  "call %d alloc %lld, want doubling-ladder step",
+			  call, (long long)alloc);
+		CHECK_MSG(prev_alloc < 0 || alloc >= prev_alloc,
+			  "call %d alloc %lld < previous %lld", call,
+			  (long long)alloc, (long long)prev_alloc);
+		prev_alloc = alloc;
+		CHECK_MSG(runs >= 1 && runs <= 28,
+			  "call %d runs %d, want 1..28", call, runs);
 		CHECK_MSG(prev_runs < 0 || runs >= prev_runs,
 			  "call %d runs %d < previous %d", call, runs, prev_runs);
 		prev_runs = runs;
 	}
-	CHECK_MSG(runs > 1, "list runs %d, want > 1 (non-contiguous reserve)",
+	CHECK_MSG(alloc == 224 * 1024,
+		  "list allocated %lld after ratchet, want 229376",
+		  (long long)alloc);
+	CHECK_MSG(runs == 28, "list runs %d, want 28 (pairs ceiling)",
 		  runs);
 	/* The list data must be intact: files stay lookup-able. */
 	if (ntfs_volume_root(vol, &root) != 0) {
@@ -2725,6 +2749,168 @@ out:
 		  ntfs_test_split_aborts_list_form - list_form_before);
 	drop_image();
 	printf("test_attrlist_reserve_incremental\n");
+}
+
+/*
+ * Round 193: G30 reserve sizing — small lists reserve proportionally
+ * less. The incremental test above starts from the build's already
+ * ratcheted state, so it cannot pin the first-call jump: collapse
+ * the fixture list back to 1 run (4 KiB, the 160-byte list from the
+ * round-85 fixture) and drive the reserve from there. One update
+ * call must allocate 2 clusters (8192), not 32 (131072, the round-192
+ * figure); 7 further calls must converge to the same 224 KiB ceiling
+ * (28 runs). The first-call pin is the discriminator: on the pre-fix
+ * tree the call jumps straight to the 128 KiB midpoint. Growth
+ * behaviour is pinned the same way as the incremental test: 200
+ * post-ratchet creates must succeed and the image must be ntfsck
+ * clean.
+ */
+static void test_attrlist_reserve_small_list(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	int64_t alloc;
+	int err, runs, prev_runs = -1, call;
+	int64_t prev_alloc = -1;
+	char name[32];
+	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
+	 * abort counter. Shape C (the $INDEX_ALLOCATION $BITMAP
+	 * going non-resident mid-transaction) must stage, not
+	 * abort — the delta over this test is 0. */
+	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
+	/* Round 184, F27: per-test delta of the $MFT-list-form-change
+	 * abort counter. The list going resident -> non-resident
+	 * mid-transaction must stage, not abort — delta 0. */
+	unsigned long list_form_before = ntfs_test_split_aborts_list_form;
+
+	if (build_fragmented_fixture_params("reserve-small-list", 3000, 8) != 0) {
+		CHECK_MSG(false, "reserve-small-list fixture build failed");
+		goto out;
+	}
+	if (collapse_attrlist_runs() != 0) {
+		CHECK_MSG(false, "collapse_attrlist_runs failed");
+		goto out;
+	}
+	if ((err = mount_rw(&dev, &vol)) != 0) {
+		CHECK_MSG(false, "mount: %d", err);
+		goto out;
+	}
+	if (ntfs_inode_get(vol, FILE_MFT, &mft) != 0) {
+		CHECK_MSG(false, "iget $MFT failed");
+		goto out_umount;
+	}
+	/* The collapsed state: 1 run, 4 KiB, 160 bytes of list data. */
+	alloc = ntfs_attrlist_alloc_size_vfs((struct inode *)mft);
+	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+	CHECK_MSG(alloc == 4 * 1024, "collapsed list alloc %lld, want 4096",
+		  (long long)alloc);
+	CHECK_MSG(runs == 1, "collapsed list runs %d, want 1", runs);
+	if (alloc != 4 * 1024 || runs != 1)
+		goto out_umount;
+	prev_alloc = alloc;
+	prev_runs = runs;
+	/* Drive the ratchet from 4 KiB: 8 calls reach the ceiling
+	 * (8, 16, 32, 64, 128, 192, 224 KiB). The first call is the
+	 * discriminator: doubling gives 8192, the old midpoint
+	 * sizing gave 131072.
+	 */
+	for (call = 0; call < 8; call++) {
+		err = ntfs_attrlist_update_vfs((struct inode *)mft);
+		CHECK_MSG(err == 0, "update call %d: %d", call, err);
+		if (err != 0)
+			goto out_umount;
+		alloc = ntfs_attrlist_alloc_size_vfs((struct inode *)mft);
+		runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
+		printf("reserve-small-list: call %d alloc=%lld runs=%d\n",
+		       call, (long long)alloc, runs);
+		if (call == 0)
+			CHECK_MSG(alloc == 8 * 1024,
+				  "first update alloc %lld, want 8192 (2 clusters, not 131072)",
+				  (long long)alloc);
+		CHECK_MSG(alloc == 8 * 1024 || alloc == 16 * 1024 ||
+			  alloc == 32 * 1024 || alloc == 64 * 1024 ||
+			  alloc == 128 * 1024 || alloc == 192 * 1024 ||
+			  alloc == 224 * 1024,
+			  "call %d alloc %lld, want doubling-ladder step",
+			  call, (long long)alloc);
+		CHECK_MSG(prev_alloc < 0 || alloc >= prev_alloc,
+			  "call %d alloc %lld < previous %lld", call,
+			  (long long)alloc, (long long)prev_alloc);
+		prev_alloc = alloc;
+		CHECK_MSG(runs >= 1 && runs <= 28,
+			  "call %d runs %d, want 1..28", call, runs);
+		CHECK_MSG(prev_runs < 0 || runs >= prev_runs,
+			  "call %d runs %d < previous %d", call, runs, prev_runs);
+		prev_runs = runs;
+	}
+	CHECK_MSG(alloc == 224 * 1024,
+		  "list allocated %lld after ratchet, want 229376",
+		  (long long)alloc);
+	CHECK_MSG(runs == 28, "list runs %d, want 28 (pairs ceiling)",
+		  runs);
+	/* The list data must be intact: files stay lookup-able. */
+	if (ntfs_volume_root(vol, &root) != 0) {
+		CHECK_MSG(false, "root?");
+		goto out_umount;
+	}
+	CHECK(ntfs_lookup(root, "d00001", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "e03000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Post-ratchet creates must succeed: the ceiling must not brick
+	 * $MFT growth (the free-record pool is exhausted by the fixture
+	 * build, so these grow $MFT past its end). */
+	for (call = 0; call < 200; call++) {
+		snprintf(name, sizeof(name), "g%05d", call);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_MSG(err == 0, "post-ratchet create %d: %d", call, err);
+		if (err != 0)
+			goto out_umount;
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "g00000", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK(ntfs_lookup(root, "g00199", &f) == 0);
+	if (f) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (mft)
+		ntfs_inode_put(mft);
+	umount_vol(dev, vol);
+	alloc = mft_list_alloc_size();
+	printf("reserve-small-list: list allocated %lld\n", (long long)alloc);
+	CHECK_MSG(alloc == 224 * 1024,
+		  "list allocated %lld after small-list reserve, want 229376",
+		  (long long)alloc);
+	check_image("reserve-small-list");
+out:
+	/* Round 96, G40c: shape C must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
+		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
+		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
+	/* Round 184, F27: the list form change must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_list_form == list_form_before,
+		  "list-form split aborts %lu, want 0 (form change must stage)",
+		  ntfs_test_split_aborts_list_form - list_form_before);
+	drop_image();
+	printf("test_attrlist_reserve_small_list\n");
 }
 
 /*
@@ -2868,7 +3054,8 @@ static void test_attrlist_reserve_organic(void)
 	ntfs_volume_t *vol;
 	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
 	int64_t alloc;
-	int err, runs;
+	int64_t prev_alloc;
+	int err, runs, call;
 	/* Round 94, G40a: per-test delta of the root-moved abort
 	 * counter. Shape A (the $INDEX_ROOT relocating
 	 * mid-transaction) must stage, not abort — the delta over
@@ -2896,11 +3083,22 @@ static void test_attrlist_reserve_organic(void)
 		CHECK_MSG(false, "reserve-organic fixture build failed");
 		goto out;
 	}
+	/* Round 193: the build makes exactly one reserve call after
+	 * the list goes non-resident (the converting call), so the
+	 * build ends at the first doubling step, 8 KiB — the old
+	 * sizing jumped straight to the 256 KiB maximum in that one
+	 * call. Drive the ratchet below to prove the organic fixture
+	 * still converges to the full reserve.
+	 */
 	alloc = mft_list_alloc_size();
-	CHECK_MSG(alloc == 256 * 1024,
-		  "list allocated %lld after organic growth, want 262144",
+	CHECK_MSG(alloc == 8 * 1024 || alloc == 16 * 1024 ||
+		  alloc == 32 * 1024 || alloc == 64 * 1024 ||
+		  alloc == 128 * 1024 || alloc == 256 * 1024,
+		  "list allocated %lld after organic growth, want doubling-ladder step",
 		  (long long)alloc);
-	if (alloc != 256 * 1024)
+	if (alloc != 8 * 1024 && alloc != 16 * 1024 &&
+	    alloc != 32 * 1024 && alloc != 64 * 1024 &&
+	    alloc != 128 * 1024 && alloc != 256 * 1024)
 		goto out;
 	if ((err = mount_rw(&dev, &vol)) != 0) {
 		CHECK_MSG(false, "mount: %d", err);
@@ -2910,6 +3108,31 @@ static void test_attrlist_reserve_organic(void)
 		CHECK_MSG(false, "iget $MFT failed");
 		goto out_umount;
 	}
+	/* Drive the ratchet to the full reserve: 6 calls suffice
+	 * from 8 KiB (16, 32, 64, 128, 256 KiB). On this
+	 * unfragmented volume the 256 KiB expand succeeds, unlike
+	 * the 2-cluster-hole fixture's 224 KiB pairs ceiling. */
+	for (call = 0; call < 6; call++) {
+		prev_alloc = ntfs_attrlist_alloc_size_vfs((struct inode *)mft);
+		err = ntfs_attrlist_update_vfs((struct inode *)mft);
+		CHECK_MSG(err == 0, "update call %d: %d", call, err);
+		if (err != 0)
+			goto out_umount;
+		alloc = ntfs_attrlist_alloc_size_vfs((struct inode *)mft);
+		printf("reserve-organic: call %d alloc=%lld\n",
+		       call, (long long)alloc);
+		CHECK_MSG(alloc == 8 * 1024 || alloc == 16 * 1024 ||
+			  alloc == 32 * 1024 || alloc == 64 * 1024 ||
+			  alloc == 128 * 1024 || alloc == 256 * 1024,
+			  "call %d alloc %lld, want doubling-ladder step",
+			  call, (long long)alloc);
+		CHECK_MSG(alloc >= prev_alloc,
+			  "call %d alloc %lld < previous %lld", call,
+			  (long long)alloc, (long long)prev_alloc);
+	}
+	CHECK_MSG(alloc == 256 * 1024,
+		  "list allocated %lld after organic ratchet, want 262144",
+		  (long long)alloc);
 	runs = ntfs_attrlist_run_count_vfs((struct inode *)mft);
 	CHECK_MSG(runs > 1, "list runs %d, want > 1 (non-contiguous reserve)",
 		  runs);
@@ -3751,6 +3974,7 @@ int main(void)
 	test_attrlist_repack_write_fail();
 	test_attrlist_reserve_organic();
 	test_attrlist_reserve_incremental();
+	test_attrlist_reserve_small_list();
 	test_map_resident_attr();
 	test_mft_tail_reserve();
 	test_mft_reserve_consume();
