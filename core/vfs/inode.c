@@ -3310,9 +3310,25 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 	 * it directly and must complete. G77 (round 137): @force
 	 * skips this gate (see the function header) — eviction is
 	 * terminal, there is no next writeback.
+	 *
+	 * Round 183: write_inode_now() clears the VFS dirty flags
+	 * before calling us and restores them only on error; a 0
+	 * return here means "deferred, not written", so re-mark
+	 * the inode dirty before returning — otherwise the sync
+	 * silently drops the write and sync_inodes_sb drops the
+	 * inode from the dirty list, and no later sync revisits
+	 * it (the snapshot filter) while the $MFT folio path
+	 * refuses it (NInoDirty still set): the record sits
+	 * unwritten until eviction or the next re-dirty
+	 * (probe_r183a phases 1-2). Returning an error instead
+	 * would break the G54 contract (ntfs_fsync returns 0 on
+	 * a deferred write); the re-mark keeps 0-on-defer and
+	 * restores the retry.
 	 */
-	if (!force && atomic_read(&ni->vol->log_txn_open) > 0)
+	if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
+		mark_inode_dirty(vi);
 		return 0;
+	}
 
 	/* G54 test hook (round 117): the regression test rendezvous
 	 * here, after the entry WAL-gate check and before the record
@@ -3381,9 +3397,16 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 		 * write, leave NInoDirty set, and the next writeback
 		 * after the commit picks it up — as the entry gate
 		 * above already does. G77 (round 137): @force skips
-		 * this re-check too (see the function header). */
-		if (!force && atomic_read(&ni->vol->log_txn_open) > 0)
+		 * this re-check too (see the function header). Round
+		 * 183: re-mark dirty as at the entry gate — the $SI
+		 * sync above may have modified the record and set
+		 * NInoDirty, and the base write is deferred, so
+		 * restore the VFS dirty state the caller cleared.
+		 */
+		if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
+			mark_inode_dirty(vi);
 			goto defer_wal;
+		}
 		err = write_mft_record(ni, m, sync);
 		if (err)
 			ntfs_error(vi->i_sb, "write_mft_record failed, err : %d\n", err);

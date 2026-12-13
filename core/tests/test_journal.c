@@ -21277,6 +21277,141 @@ out:
 	unlink(snap3);
 }
 
+/* ---- 15a0. R183: deferred write_inode re-dirties (round 183) ---- */
+
+/* Round 183: write_inode_now() clears the VFS dirty flags before
+ * calling ->write_inode and restores them only on a non-zero
+ * return — but __ntfs_write_inode returns 0 on a WAL-gate defer
+ * (entry gate and G54 re-check), without writing. So a sync issued
+ * while a transaction is open silently dropped the inode's write,
+ * and sync_inodes_sb dropped it from the dirty list; no later sync
+ * revisited it (the snapshot filter) while the $MFT folio path
+ * refused it (NInoDirty still set), so the record sat unwritten
+ * until eviction or the next re-dirty (probe_r183a phases 1-3).
+ * The fix re-marks the inode dirty at both defer points, keeping
+ * 0-on-defer (the G54 contract: ntfs_fsync returns 0 on a deferred
+ * write). This test pins both gates: with the fix, the VFS flags
+ * are still set after the deferred call and a later sync writes
+ * the record; without it, the flags are clear and the sync leaves
+ * the old bytes on disk. */
+static struct ntfs_volume *r183_hook_vol;
+static int r183_hook_fired;
+
+static void r183_hook(const char *site)
+{
+	if (strcmp(site, "write_inode:pre_write") != 0 || r183_hook_fired)
+		return;
+	r183_hook_fired = 1;
+	ntfs_test_hold_wal_gate(r183_hook_vol);
+}
+
+static bool rec_has_bytes(const uint8_t *rec, uint32_t size,
+			  const char *s, size_t n)
+{
+	uint32_t i;
+
+	if (n == 0 || n > size)
+		return false;
+	for (i = 0; i + n <= size; i++)
+		if (!memcmp(rec + i, s, n))
+			return true;
+	return false;
+}
+
+static void test_r183_write_inode_defer_redirties(void)
+{
+	char live[1024], snap[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_volume_handle_test *h;
+	uint64_t f_no = 0;
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	char wbuf[8];
+	int err;
+
+	printf("test_r183_write_inode_defer_redirties\n");
+	scratch_path(live, sizeof(live), "r183live");
+	scratch_path(snap, sizeof(snap), "r183snap");
+	if (make_image(live) != 0) {
+		fprintf(stderr, "SKIP test_r183_write_inode_defer_redirties: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(live, false);
+	if (!dev)
+		return;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) { ntfs_bdev_close(dev); unlink(live); return; }
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out;
+	err = ntfs_create(root, "f", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	f_no = ntfs_inode_number(f);
+	h = (struct ntfs_volume_handle_test *)vol;
+	r183_hook_vol = h->vol;
+
+	/* Clean baseline: "AAAA" on disk. */
+	memcpy(wbuf, "AAAA", 4);
+	CHECK(ntfs_write(f, wbuf, 4, 0) == 4);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+
+	/* Case A: entry-gate defer. Dirty the record, hold the gate,
+	 * write_inode_now must return 0 (defer, not error) and leave
+	 * the VFS dirty flags set. */
+	memcpy(wbuf, "BBBB", 4);
+	CHECK(ntfs_write(f, wbuf, 4, 0) == 4);
+	ntfs_test_hold_wal_gate(h->vol);
+	err = write_inode_now((struct inode *)f, 1);
+	CHECK_EQ(err, 0);
+	CHECK((inode_state_read_once((struct inode *)f) & I_DIRTY_ALL) != 0);
+	ntfs_test_release_wal_gate(h->vol);
+	/* A sync after the gate drops must write the record. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(read_mft_record_raw(snap, f_no, &rec, &rec_size), 0);
+	CHECK(rec_has_bytes(rec, rec_size, "BBBB", 4));
+	free(rec);
+	rec = NULL;
+
+	/* Case B: G54 re-check defer. The hook holds the gate at
+	 * pre_write, after the entry gate has passed, so the
+	 * re-check defers; the same re-mark must restore the flags. */
+	memcpy(wbuf, "CCCC", 4);
+	CHECK(ntfs_write(f, wbuf, 4, 0) == 4);
+	r183_hook_fired = 0;
+	ntfs_test_lock_hook = r183_hook;
+	err = write_inode_now((struct inode *)f, 1);
+	ntfs_test_lock_hook = NULL;
+	CHECK_EQ(err, 0);
+	CHECK_EQ(r183_hook_fired, 1);
+	if (r183_hook_fired)
+		ntfs_test_release_wal_gate(h->vol);
+	CHECK((inode_state_read_once((struct inode *)f) & I_DIRTY_ALL) != 0);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(live, snap), 0);
+	CHECK_EQ(read_mft_record_raw(snap, f_no, &rec, &rec_size), 0);
+	CHECK(rec_has_bytes(rec, rec_size, "CCCC", 4));
+	free(rec);
+	rec = NULL;
+
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	free(rec);
+	unlink(live);
+	unlink(snap);
+}
+
 /* ---- 15a. CWRITE SPILL (round 116, G62) ---- */
 
 /*
@@ -30192,6 +30327,7 @@ static void run_journal_part3(void)
 	test_setattr_listed_file_journaled();
 	test_truncate_spill_journaled();
 	test_g54_direct_write_vs_open_txn_journaled();
+	test_r183_write_inode_defer_redirties();
 	test_cwrite_spill_journaled();
 	test_chmod_filename_times_journaled();
 	test_ea_filename_times_journaled();
