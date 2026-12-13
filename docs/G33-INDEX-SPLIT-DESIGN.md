@@ -456,20 +456,26 @@ test_alloc passes.
   Negative control (rollback removed): exactly the ntfsck
   check fails (exit 4).
 * G32 (`test_g32_index_root_extent_journaled`): counts now
-  pass with the new bound diff ≤ splits + 2 (alloc 114, root
-  120, splits 4, diff 6). Splits are counted in the log walk
-  by the split's new-block record — UpdateNonresidentValue
-  on the $INDEX_ALLOCATION (ta 0x90) with a LOP_Noop undo.
-  The root-median signal (UpdateResidentValue on 0x18 with
-  an AT_INDEX_ROOT redo) was measured and rejected: it reads
-  0 here, because most splits send their median to an
-  intermediate block, not the root (the design note's
-  "AT_INDEX_ROOT (0x90)" first word was also wrong — the
-  value starts with the indexed type 0x30; neither 0x30/1
-  nor 0x90/1 matched). The slack is 2: one for the
-  log-window start boundary, one for the residual split-guard
-  aborts (G49). Negative control (bound back to ≤ 1): exactly
-  the counts check fails.
+  pass with the bound diff ≤ splits + 1 (alloc 114, root
+  119, splits 7, diff 5), tightened from splits + 2 in round
+  178 after G40 landed (rounds 94–96) and the guard redesign
+  was re-measured on the live head (3 runs, identical
+  numbers, zero split-guard aborts in phase N). Splits are
+  counted in the log walk by the split's new-block record —
+  UpdateNonresidentValue on the $INDEX_ALLOCATION (ta 0x90)
+  with a LOP_Noop undo. The root-median signal
+  (UpdateResidentValue on 0x18 with an AT_INDEX_ROOT redo)
+  was measured and rejected: it reads 0 here, because most
+  splits send their median to an intermediate block, not the
+  root (the design note's "AT_INDEX_ROOT (0x90)" first word
+  was also wrong — the value starts with the indexed type
+  0x30; neither 0x30/1 nor 0x90/1 matched). The slack is 1:
+  the log-window start boundary only; the second slack the
+  bound used to carry — the residual split-guard aborts
+  (G49) — is gone (round 92's temporary measurement read
+  diff 6 against splits 4, with 1 reparent abort and 10
+  sizes-guard aborts). Negative control (bound back to ≤ 1):
+  exactly the counts check fails.
 
 G48's honest limitation stands: a split reusing a freed vcn
 in a NON-last segment still aborts (only the last segment's
@@ -614,7 +620,9 @@ precise parent/grandparent/evac validation by
 `index_entries_diff`). Measured on the merged test_journal
 run: split-staging guard aborts fell from 66 to 7, and the
 G32 window's splits rose from 4 to 7 (AddIdxAlloc 114,
-AddIdxRoot 120, diff 6). The plain-Add fallback was
+AddIdxRoot 120, diff 6). (Round-92 tree; re-measured in
+round 178 as alloc 114, root 119, splits 7, diff 5,
+aborts 0 — see §8.) The plain-Add fallback was
 considered and REJECTED: a split Add targets a nearly-full
 block (entry in the old block) or a non-existent block
 (entry in a new block), so replay refuses it with
@@ -657,12 +665,14 @@ moved between the base record (mft 5) and an extent record
 the mft_no guard refuses the split. Staging a moved
 attribute is G40's work (a single log record cannot carry
 both the old and the new record/offset), not G49's. The
-G32 bound (§8) tightens from splits + 2 to splits + 1 when
-G40 lands (verified: diff 6 ≤ splits + 1 = 8 on the round-92
-tree). The guard-abort counter `ntfs_test_split_aborts`
-(journal.c, declared in vfs.h) is the hook for that round:
-bracket it around the G32 and F28 tests and assert the
-delta is 0.
+G32 bound (§8) tightened from splits + 2 to splits + 1
+in round 178, after G40 landed (rounds 94–96): measured on
+the live head, 3 runs, identical numbers (alloc 114, root
+119, splits 7, diff 5 ≤ splits + 1 = 8), with zero
+split-guard aborts in the G32 window. The guard-abort
+counter `ntfs_test_split_aborts` (journal.c, declared in
+vfs.h) is now bracketed around phase N of the G32 test,
+which asserts the delta is 0 (round 178).
 
 Round 93 (G40 measurement; BLOCKED, no fix — see REPORT.md
 round 93): the premise does not reproduce in test_journal
