@@ -3871,6 +3871,11 @@ unsigned long ntfs_test_split_aborts_ia_segment = 0;
  * evicted it) and the bitmap bits could not be staged. */
 unsigned long ntfs_test_split_aborts_ia_bitmap = 0;
 
+/* Round 177, G48: count of pure re-pack splits journaled via
+ * r177_repack_new_blocks (test hook — the suite's re-pack test
+ * pins the trigger create by it). */
+unsigned long ntfs_test_split_repack_journaled = 0;
+
 /*
  * pairs_grew_by_runs - verify the live mapping pairs are the snapshot
  * pairs plus new blocks (round 92, G49; cap raised to R145_MAX_NEW
@@ -6702,6 +6707,192 @@ static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
  * worse than aborting the transaction, which loses the entry but
  * leaves a replayable volume.
  */
+
+/*
+ * r177_repack_new_blocks - resolve the new blocks of a split that
+ * reused freed vcns (round 177, G48, pure re-pack shape).
+ *
+ * A freed leaf's clusters stay mapped in the $INDEX_ALLOCATION
+ * pairs — ntfs_index_rm_leaf clears only the $IA $BITMAP bit — so
+ * the next split reuses the freed vcn without changing the pairs
+ * at all, and pairs_grew_by_runs reports no new blocks. The
+ * reused blocks are exactly the $IA $BITMAP bits that flipped
+ * 0 -> 1 between the snapshot and the live bitmap; the pairs are
+ * verified unchanged first (decoded runs identical), so a
+ * malformed-pairs failure is not mistaken for a re-pack. Each
+ * reused block's first-cluster LCN comes from the live runs
+ * (attr_coords), and it is marked extending=false, reused=true.
+ * Returns 0 with @n_new_out filled, or -ENOENT (abort to
+ * unjournaled, as before) when the shape is not a pure re-pack:
+ * no snapshot bitmap, pairs changed or undecodable, a
+ * non-resident live bitmap (round-96 shape-C conversion — a
+ * re-pack on top of it stays unjournaled), a bitmap that grew
+ * or shrank, any bit flipped 1 -> 0 (a block was freed in this
+ * transaction), no flipped bit at all, too many flipped bits,
+ * a flipped bit equal to the old block, an unmapped flipped
+ * vcn, or a flipped vcn NOT mapped in the snapshot pairs.
+ * That last check is the shape-A discriminator: a hole-fill
+ * (the freed leaf's clusters were deallocated, so reuse
+ * re-adds a run to a non-last segment's pairs) also shows no
+ * growth in the last segment's pairs and the same bitmap
+ * diff — but its pairs change lives in a non-last segment,
+ * which steps 2/3 do not stage, so staging it would replay
+ * the bitmap bit without the pairs run and leave the volume
+ * inconsistent. A hole-fill is therefore rejected here (it
+ * stays unjournaled, as before) and only a block already
+ * mapped at snapshot time is staged. The caller still runs
+ * every downstream check (entry in a new block, LCN
+ * agreement, old-block shrink, level medians, the block-count
+ * match), so a misidentified block aborts there. The $Bitmap
+ * SetBits for a reused block's clusters are NOT staged by the
+ * caller (step 5/7): those bits are already set, and the
+ * SetBits undo (ClearBits) would free pre-existing allocations
+ * on rollback. Residual assumption: a split changes the $IA
+ * pairs only by allocation (add/remove runs), which the $IA
+ * $BITMAP tracks — a cluster remap with no bitmap change is
+ * not a shape this path can produce.
+ */
+static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
+				  struct ntfs_inode *dir_ni,
+				  const struct mft_record *dir_mrec,
+				  struct ntfs_index_context *icx,
+				  u64 old_vcn, u16 ncl,
+				  const u8 *live_pairs, u16 live_pairs_len,
+				  u64 *new_vcns, u64 *new_lcns,
+				  bool *new_extends, bool *new_reused,
+				  int *n_new_out)
+{
+	struct pairs_run *s_runs, *l_runs;
+	const struct attr_record *a_bmp = NULL;
+	u16 bmp_off = 0;
+	u64 bmp_mft_no = 0;
+	struct ntfs_attr_search_ctx *bmp_ctx = NULL;
+	const u8 *bmp_val;
+	u32 bmp_len;
+	int ns, nl, i, n_new = 0;
+	int err = -ENOENT;
+
+	if (!t->snap_split_bmp || !t->snap_split_bmp_len)
+		return -ENOENT;
+	s_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*s_runs), GFP_NOFS);
+	l_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*l_runs), GFP_NOFS);
+	if (!s_runs || !l_runs) {
+		err = -ENOMEM;
+		goto out;
+	}
+	ns = pairs_decode_runs(t->snap_split_ia.pairs,
+			       t->snap_split_ia.pairs_len,
+			       t->snap_split_ia.lowest_vcn,
+			       s_runs, PAIRS_MAX_RUNS, NULL);
+	nl = pairs_decode_runs(live_pairs, live_pairs_len,
+			       t->snap_split_ia.lowest_vcn,
+			       l_runs, PAIRS_MAX_RUNS, NULL);
+	if (ns < 0 || nl < 0 || ns != nl)
+		goto out;
+	for (i = 0; i < ns; i++) {
+		if (s_runs[i].vcn != l_runs[i].vcn ||
+		    s_runs[i].len != l_runs[i].len ||
+		    s_runs[i].lcn != l_runs[i].lcn)
+			goto out;
+	}
+	if (resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &bmp_off,
+				 &bmp_mft_no, &bmp_ctx))
+		goto out;
+	bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
+	bmp_val = (const u8 *)a_bmp +
+		  le16_to_cpu(a_bmp->data.resident.value_offset);
+	if (bmp_len != t->snap_split_bmp_len)
+		goto out;
+	for (i = 0; (u32)i < bmp_len; i++) {
+		u8 snap_b = t->snap_split_bmp[i];
+		u8 live_b = bmp_val[i];
+		u8 set = (u8)(live_b & ~snap_b);
+		u8 cleared = (u8)(snap_b & ~live_b);
+		int b;
+
+		if (cleared)
+			goto out;
+		for (b = 0; b < 8; b++) {
+			if (!(set & (1u << b)))
+				continue;
+			if (n_new >= R145_MAX_NEW)
+				goto out;
+			new_vcns[n_new] = (u64)i * 8 + (u64)b;
+			n_new++;
+		}
+	}
+	if (!n_new)
+		goto out;
+	/* Shape-A discriminator: every reused vcn must already
+	 * be mapped in the SNAPSHOT pairs of its segment. A
+	 * hole-fill re-adds a run to a non-last segment's pairs,
+	 * so the flipped vcn is unmapped at snapshot time — reject
+	 * it (stays unjournaled). Without a segment snapshot
+	 * (nsegs 0) the shape cannot be told apart, so reject
+	 * too. Reuses s_runs, decoded per segment. */
+	if (t->snap_split_ia_nsegs <= 0)
+		goto out;
+	for (i = 0; i < n_new; i++) {
+		u64 first_clu = new_vcns[i] * (u64)ncl;
+		u64 last_clu = first_clu + (u64)ncl;
+		int seg, r, nseg_runs;
+		bool covered = false;
+
+		for (seg = 0; seg < t->snap_split_ia_nsegs; seg++) {
+			const struct mft_attr_snapshot *ss =
+				&t->snap_split_ia_segs[seg];
+
+			if (!ss->pairs)
+				goto out;
+			nseg_runs = pairs_decode_runs(ss->pairs,
+						       ss->pairs_len,
+						       ss->lowest_vcn,
+						       s_runs,
+						       PAIRS_MAX_RUNS,
+						       NULL);
+			if (nseg_runs < 0)
+				goto out;
+			for (r = 0; r < nseg_runs; r++) {
+				if (s_runs[r].vcn <= first_clu &&
+				    s_runs[r].vcn + s_runs[r].len >=
+				    last_clu) {
+					covered = true;
+					break;
+				}
+			}
+			if (covered)
+				break;
+		}
+		if (!covered)
+			goto out;
+	}
+	for (i = 0; i < n_new; i++) {
+		u64 blk_vcn, page_lcn;
+		u16 cluster_off;
+		int aerr;
+
+		if (new_vcns[i] == old_vcn)
+			goto out;
+		aerr = attr_coords(t->vol, icx->ia_ni,
+				   new_vcns[i] * (u64)icx->block_size,
+				   &blk_vcn, &cluster_off, &page_lcn);
+		if (aerr || blk_vcn != new_vcns[i] * (u64)ncl)
+			goto out;
+		new_lcns[i] = page_lcn;
+		new_extends[i] = false;
+		new_reused[i] = true;
+	}
+	*n_new_out = n_new;
+	err = 0;
+	ntfs_test_split_repack_journaled++;
+out:
+	if (bmp_ctx)
+		ntfs_attr_put_search_ctx(bmp_ctx);
+	kfree(s_runs);
+	kfree(l_runs);
+	return err;
+}
+
 static int stage_index_split(struct ntfs_journal_txn *t,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
@@ -6779,6 +6970,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	u64 evac_vcn = 0;
 	u64 new_vcns[R145_MAX_NEW], new_lcns[R145_MAX_NEW];
 	bool new_extends[R145_MAX_NEW];
+	/* Round 177, G48: a new block that reuses a freed vcn
+	 * (pure re-pack — see r177_repack_new_blocks). Its
+	 * $Bitmap bits are already set, so step 5/7 skips the
+	 * SetBits for it. Zero-initialised: the normal
+	 * pairs-grew path never sets it. */
+	bool new_reused[R145_MAX_NEW] = { false };
 	int n_new = 0, n_extending = 0;
 	int new_leaf_idx = -1, evac_idx = -1;
 
@@ -7169,7 +7366,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * without changing the logical runs. Skipped when the
 	 * last segment moved (round 95, G40b): the validator
 	 * already compared the mappings across the segments and
-	 * filled the new-block arrays. */
+	 * filled the new-block arrays. Round 177, G48: when the
+	 * pairs did not grow at all, the split may have reused a
+	 * freed vcn in a non-last segment (pure re-pack) — the
+	 * freed leaf's clusters stay mapped, only its $IA $BITMAP
+	 * bit was clear. Resolve the reused blocks from the
+	 * bitmap diff instead of aborting. */
 	if (!ia_segment_moved) {
 		err = pairs_grew_by_runs(t->snap_split_ia.pairs,
 					 t->snap_split_ia.pairs_len,
@@ -7177,6 +7379,23 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 					 t->snap_split_ia.lowest_vcn,
 					 ncl, new_vcns, new_lcns, new_extends,
 					 &n_new);
+		/* Round 177, G48: pairs_grew_by_runs returns 0
+		 * with n_new == 0 when the pairs did not grow at
+		 * all (its !n_new goto-out runs after err was
+		 * assigned 0 by the comparator — the caller decides
+		 * whether a pure re-pack is stageable, as the r95
+		 * validator does for pairs_segments_grew_by_runs).
+		 * A genuine pairs failure returns -ENOENT. Either
+		 * way, resolve the reused blocks from the bitmap
+		 * diff instead of aborting; the helper rejects any
+		 * shape that is not a pure re-pack. */
+		if (err == -ENOENT || (!err && !n_new)) {
+			err = r177_repack_new_blocks(
+				t, dir_ni, dir_mrec, icx, old_vcn, ncl,
+				live_pairs, live_pairs_len,
+				new_vcns, new_lcns, new_extends, new_reused,
+				&n_new);
+		}
 		if (err)
 			goto out;
 	}
@@ -7891,7 +8110,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* 5/7. Each new block: its used portion with a Noop undo
 	 * (its cluster is freed by the paired SetBits undo on
 	 * rollback, as in the spill) and the $Bitmap SetBits for
-	 * its clusters. */
+	 * its clusters. Round 177, G48: a REUSED block (pure
+	 * re-pack) has no SetBits — its clusters were never freed,
+	 * so their $Bitmap bits are already set, and the SetBits
+	 * undo (ClearBits) would free pre-existing allocations on
+	 * rollback. Its content (Noop undo) and its $IA $BITMAP
+	 * bit (step 8, whole-value undo) are still staged. */
 	for (i = 0; i < (u16)n_new; i++) {
 		u16 k = 0;
 
@@ -7902,6 +8126,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		if (err) {
 			goto out;
 		}
+		if (new_reused[i])
+			continue;
 		while (k < ncl && !err) {
 			u16 j = k;
 

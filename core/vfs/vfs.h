@@ -208,6 +208,12 @@ extern unsigned long ntfs_test_split_aborts_ia_segment;
  */
 extern unsigned long ntfs_test_split_aborts_ia_bitmap;
 
+/* Round 177, G48 test hook: incremented when a pure re-pack
+ * split is journaled via r177_repack_new_blocks (the suite's
+ * re-pack test pins the trigger create by it). Defined in
+ * journal.c. */
+extern unsigned long ntfs_test_split_repack_journaled;
+
 /*
  * §7 (G56) test hooks (round 119). The F28 §7 fix has two halves:
  * a record force-write at the end of an unjournaled create

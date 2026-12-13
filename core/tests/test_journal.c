@@ -9041,6 +9041,906 @@ static void test_g66_general_root_promotion_bitmap_journaled(void)
 	test_g66_general_root_promotion_bitmap_journaled_n(65, 118u);
 }
 
+/* ---- Round 177 (G48): pure re-pack split helpers ----
+ * Ported from the round-177 probe (probe_r177.c, itself built on
+ * the round-175 probe's helpers). They read the raw image: the
+ * root $IA's segments from record 5's $ATTRIBUTE_LIST (resident
+ * or non-resident), one IA block's entries, and the root $IA
+ * $BITMAP bit for a vcn. */
+
+/* The split-abort counter (journal.c) and the round-177 re-pack
+ * counter: count of pure re-pack splits journaled via
+ * r177_repack_new_blocks. */
+extern unsigned long ntfs_test_split_aborts;
+extern unsigned long ntfs_test_split_repack_journaled;
+
+static uint16_t g177_rd16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t g177_rd32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t g177_rd64(const uint8_t *p)
+{
+	uint64_t v = 0;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		v |= (uint64_t)p[i] << (8 * i);
+	return v;
+}
+
+/* Read record 5's $ATTRIBUTE_LIST value, resident or non-resident.
+ * Non-resident: decode the mapping pairs and read the value bytes
+ * from the image (cluster size from the image geometry). The F28
+ * fixture's list is non-resident (list_len 192). */
+static int g177_read_attrlist_value(const char *path, uint8_t **val_out,
+				    uint32_t *vlen_out)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	int err = -ENOENT, fd = -1;
+	uint32_t off;
+	uint32_t used;
+
+	*val_out = NULL;
+	*vlen_out = 0;
+	err = read_mft_record_raw(path, 5, &rec, &rec_size);
+	if (err)
+		return err;
+	off = g177_rd16(rec + 0x14);
+	used = g177_rd32(rec + 0x18);
+	while (off + 8 <= used) {
+		uint32_t type = g177_rd32(rec + off);
+		uint32_t len = g177_rd32(rec + off + 4);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			goto out;
+		}
+		if (type == 0x20) {
+			if (!(rec[off + 8])) {
+				/* Resident. */
+				uint16_t voff = g177_rd16(rec + off + 0x14);
+				uint32_t vlen = g177_rd32(rec + off + 0x10);
+				uint8_t *v = malloc(vlen ? vlen : 1);
+
+				if (!v) {
+					err = -ENOMEM;
+					goto out;
+				}
+				memcpy(v, rec + off + voff, vlen);
+				*val_out = v;
+				*vlen_out = vlen;
+				err = 0;
+				goto out;
+			}
+			/* Non-resident: runlist at +0x20, data_size
+			 * at +0x30. */
+			{
+				uint16_t roff = g177_rd16(rec + off + 0x20);
+				uint64_t dsize = g177_rd64(rec + off + 0x30);
+				uint32_t cs = 4096;
+				uint8_t *v = malloc(dsize ? dsize : 1);
+				uint64_t lcn = 0, vcn = 0;
+				size_t p = roff, pend = off + len;
+
+				if (!v) {
+					err = -ENOMEM;
+					goto out;
+				}
+				memset(v, 0, dsize);
+				/* Cluster size from geometry. */
+				{
+					struct ntfs_bdev *dev =
+						ntfs_bdev_open_path(path, true);
+					struct ntfs_image img;
+					struct ntfs_image_io io;
+					struct ntfs_log_geometry geom;
+
+					if (dev) {
+						io.ctx = dev;
+						io.pread = img_pread;
+						io.pwrite = NULL;
+						io.sync = NULL;
+						memset(&img, 0, sizeof(img));
+						if (ntfs_image_open_io(&img, &io,
+								       dev->size_bytes,
+								       false) == 0) {
+							ntfs_image_geometry(&img,
+									    &geom);
+							cs = geom.cluster_size;
+							ntfs_image_close(&img);
+						}
+						ntfs_bdev_close(dev);
+					}
+				}
+				fd = open(path, O_RDONLY);
+				if (fd < 0) {
+					free(v);
+					err = -errno;
+					goto out;
+				}
+				while (p < pend) {
+					uint8_t h = rec[off + p++];
+					int llen, olen, i;
+					uint64_t rlen = 0;
+					int64_t doff = 0;
+
+					if (h == 0)
+						break;
+					llen = h & 0xf;
+					olen = h >> 4;
+					if (p + llen + olen > pend) {
+						free(v);
+						err = -EIO;
+						goto out;
+					}
+					for (i = 0; i < llen; i++)
+						rlen |= (uint64_t)rec[off + p++]
+							<< (8 * i);
+					for (i = 0; i < olen; i++)
+						doff |= (int64_t)rec[off + p++]
+							<< (8 * i);
+					if (olen && (rec[off + p - 1] & 0x80))
+						doff -= (int64_t)1
+							<< (8 * olen);
+					if (olen)
+						lcn += (uint64_t)doff;
+					if (olen && rlen) {
+						uint64_t byte_off = vcn * cs;
+						uint64_t byte_len = rlen * cs;
+
+						if (byte_off >= dsize) {
+							/* Past the value. */
+						} else {
+							if (byte_off + byte_len > dsize)
+								byte_len = dsize - byte_off;
+							if (pread(fd, v + byte_off,
+								  byte_len,
+								  (off_t)(lcn * cs)) != (ssize_t)byte_len) {
+								free(v);
+								err = -EIO;
+								goto out;
+							}
+						}
+					}
+					vcn += rlen;
+				}
+				*val_out = v;
+				*vlen_out = (uint32_t)dsize;
+				err = 0;
+				goto out;
+			}
+		}
+		off += len;
+	}
+	err = -ENOENT;
+out:
+	if (fd >= 0)
+		close(fd);
+	free(rec);
+	return err;
+}
+
+struct g177_ia_seg {
+	uint64_t mft_no;
+	uint64_t lowest_vcn;
+	uint64_t highest_vcn;
+};
+
+static int g177_ia_segments(const char *path, struct g177_ia_seg *segs,
+			    int maxsegs)
+{
+	uint8_t *v = NULL;
+	uint32_t vlen = 0;
+	int err, n = 0;
+	uint32_t eo = 0;
+
+	err = g177_read_attrlist_value(path, &v, &vlen);
+	if (err)
+		return err;
+	while (eo + 26 <= vlen) {
+		uint32_t etype = g177_rd32(v + eo);
+		uint16_t elen = g177_rd16(v + eo + 4);
+
+		if (etype == 0)
+			break;
+		if (elen < 26 || eo + elen > vlen) {
+			err = -EIO;
+			goto out;
+		}
+		if (etype == 0xA0 && n < maxsegs) {
+			segs[n].lowest_vcn = g177_rd64(v + eo + 8);
+			segs[n].mft_no = g177_rd64(v + eo + 16) & 0xffffffffffffULL;
+			/* highest vcn is not in the list entry; filled
+			 * by the caller from the segment record itself. */
+			segs[n].highest_vcn = UINT64_MAX;
+			n++;
+		}
+		eo += elen;
+	}
+	err = 0;
+out:
+	free(v);
+	return err ? err : n;
+}
+
+/* Fill segs[i].highest_vcn from the segment record's own $IA header
+ * (non-resident attr: lowest_vcn +0x10, highest_vcn +0x18). */
+static int g177_ia_seg_highest(const char *path, struct g177_ia_seg *seg)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	int err;
+	uint32_t off;
+	uint32_t used;
+
+	err = read_mft_record_raw(path, seg->mft_no, &rec, &rec_size);
+	if (err)
+		return err;
+	off = g177_rd16(rec + 0x14);
+	used = g177_rd32(rec + 0x18);
+	while (off + 8 <= used) {
+		uint32_t type = g177_rd32(rec + off);
+		uint32_t len = g177_rd32(rec + off + 4);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			goto out;
+		}
+		if (type == 0xA0 && rec[off + 8]) {
+			if (g177_rd64(rec + off + 0x10) != seg->lowest_vcn) {
+				err = -ENOENT;
+				goto out;
+			}
+			seg->highest_vcn = g177_rd64(rec + off + 0x18);
+			err = 0;
+			goto out;
+		}
+		off += len;
+	}
+	err = -ENOENT;
+out:
+	free(rec);
+	return err;
+}
+
+/* Parse one IA segment record's mapping pairs; map @vcn (clusters)
+ * to an LCN. Returns 0 + *lcn_out, or -ENOENT. */
+static int g177_ia_vcn_to_lcn(const char *path, uint64_t seg_mft,
+			      uint64_t vcn, uint64_t *lcn_out,
+			      uint32_t *block_size_out)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	int err;
+	uint32_t off;
+	uint32_t used;
+
+	err = read_mft_record_raw(path, seg_mft, &rec, &rec_size);
+	if (err)
+		return err;
+	off = g177_rd16(rec + 0x14);
+	used = g177_rd32(rec + 0x18);
+	while (off + 8 <= used) {
+		uint32_t type = g177_rd32(rec + off);
+		uint32_t len = g177_rd32(rec + off + 4);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			goto out;
+		}
+		if (type == 0xA0 && rec[off + 9] == 4) {
+			/* Named $I30, non-resident. */
+			uint16_t poff = g177_rd16(rec + off + 0x20);
+			const uint8_t *p = rec + off + poff;
+			const uint8_t *end = rec + off + len;
+			uint64_t cur_vcn = g177_rd64(rec + off + 0x10);
+			int64_t cur_lcn = 0;
+
+			if (block_size_out)
+				*block_size_out = 4096;
+			while (p < end && *p) {
+				uint8_t h = *p++;
+				int ln = h & 0x0f, on = h >> 4;
+				uint64_t run_len = 0;
+				int64_t run_off = 0;
+				int i;
+
+				if (p + ln + on > end) {
+					err = -EIO;
+					goto out;
+				}
+				for (i = 0; i < ln; i++)
+					run_len |= (uint64_t)p[i] << (8 * i);
+				p += ln;
+				if (on) {
+					uint64_t uv = 0;
+
+					for (i = 0; i < on; i++)
+						uv |= (uint64_t)p[i] << (8 * i);
+					if (on && (p[on - 1] & 0x80))
+						uv |= ~0ULL << (8 * on);
+					run_off = (int64_t)uv;
+					p += on;
+				}
+				cur_lcn += run_off;
+				if (on && vcn >= cur_vcn && vcn < cur_vcn + run_len) {
+					*lcn_out = (uint64_t)cur_lcn + (vcn - cur_vcn);
+					err = 0;
+					goto out;
+				}
+				cur_vcn += run_len;
+			}
+			err = -ENOENT;
+			goto out;
+		}
+		off += len;
+	}
+	err = -ENOENT;
+out:
+	free(rec);
+	return err;
+}
+
+/* Read one IA block (target_vcn in clusters) from the raw image.
+ * Returns 0 + malloc'd deprotected block + IB_LSN. */
+static int g177_read_ia_block(const char *path, uint64_t target_vcn,
+			      uint32_t cluster_size, uint8_t **blk_out,
+			      uint64_t *ib_lsn_out)
+{
+	struct g177_ia_seg segs[8];
+	int nseg, i, fd;
+	uint64_t lcn = 0;
+	uint8_t *blk;
+	ssize_t n;
+	int err = -ENOENT;
+
+	nseg = g177_ia_segments(path, segs, 8);
+	if (nseg < 0)
+		return nseg;
+	for (i = 0; i < nseg; i++) {
+		if (target_vcn >= segs[i].lowest_vcn) {
+			err = g177_ia_vcn_to_lcn(path, segs[i].mft_no,
+						 target_vcn, &lcn, NULL);
+			if (!err)
+				break;
+		}
+	}
+	if (err)
+		return err;
+	blk = malloc(4096);
+	if (!blk)
+		return -ENOMEM;
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		free(blk);
+		return -errno;
+	}
+	n = pread(fd, blk, 4096, (off_t)(lcn * cluster_size));
+	close(fd);
+	if (n != 4096) {
+		free(blk);
+		return -EIO;
+	}
+	if (g177_rd32(blk) != 0x58444e49u /* "INDX" */) {
+		free(blk);
+		return -EIO;
+	}
+	{
+		bool torn = false;
+
+		err = ntfs_log_fixup_post_read(blk, 4096, LFS_SECTOR_SIZE, &torn);
+		if (err || torn) {
+			free(blk);
+			return -EIO;
+		}
+	}
+	*ib_lsn_out = g177_rd64(blk + IB_LSN);
+	*blk_out = blk;
+	return 0;
+}
+
+/* Cluster size of an image (via the image geometry). */
+static uint32_t g177_cluster_size_of(const char *path)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, true);
+	struct ntfs_image img;
+	struct ntfs_image_io io;
+	struct ntfs_log_geometry geom;
+	uint32_t cs = 4096;
+
+	if (!dev)
+		return cs;
+	io.ctx = dev;
+	io.pread = img_pread;
+	io.pwrite = NULL;
+	io.sync = NULL;
+	memset(&img, 0, sizeof(img));
+	if (ntfs_image_open_io(&img, &io, dev->size_bytes, false) == 0) {
+		ntfs_image_geometry(&img, &geom);
+		cs = geom.cluster_size;
+		ntfs_image_close(&img);
+	}
+	ntfs_bdev_close(dev);
+	return cs;
+}
+
+/* List the entries of one IA block (raw image). Returns the entry
+ * count; names are ASCII (short names only in this fixture), mrefs
+ * are the $FILE_NAME indexed_file values. *is_leaf_out is 0 if any
+ * entry carries NODE. END entries stop the walk. */
+struct g177_blk_entry {
+	char name[64];
+	uint64_t mref;
+	uint16_t flags;
+};
+
+static int g177_list_block_entries(const char *path, uint64_t vcn,
+				   uint32_t cs, struct g177_blk_entry *out,
+				   int max, int *is_leaf_out)
+{
+	uint8_t *blk = NULL;
+	uint64_t ib_lsn = 0;
+	uint32_t eoff, ilen, pos;
+	int n = 0, leaf = 1;
+
+	(void)cs;
+	if (g177_read_ia_block(path, vcn, cs, &blk, &ib_lsn) != 0)
+		return -1;
+	eoff = g177_rd32(blk + 0x18);
+	ilen = g177_rd32(blk + 0x1c);
+	pos = 0x18 + eoff;
+	while (pos + 0x52 <= 0x18 + eoff + ilen && pos + 16 <= 4096) {
+		uint16_t len = g177_rd16(blk + pos + 8);
+		uint16_t flags = g177_rd16(blk + pos + 0xc);
+		uint8_t nlen;
+
+		if (len < 16 || pos + len > 4096)
+			break;
+		if (flags & 2) /* END */
+			break;
+		if (flags & 1)
+			leaf = 0;
+		nlen = blk[pos + 0x50];
+		if (n < max && nlen > 0 && nlen < 60) {
+			int i;
+
+			for (i = 0; i < nlen; i++)
+				out[n].name[i] = (char)blk[pos + 0x52 + 2 * i];
+			out[n].name[nlen] = '\0';
+			out[n].mref = g177_rd64(blk + pos) & 0xffffffffffffULL;
+			out[n].flags = flags;
+			n++;
+		} else if (n >= max) {
+			break;
+		}
+		pos += len;
+	}
+	free(blk);
+	if (is_leaf_out)
+		*is_leaf_out = leaf;
+	return n;
+}
+
+/* Read the root $IA $BITMAP bit for @vcn from the raw image.
+ * Record 5, $BITMAP $I30, resident at this fixture size. */
+static int g177_ia_bitmap_bit(const char *path, uint64_t vcn, int *bit_out)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0;
+	int err;
+	uint32_t off;
+	uint32_t used;
+
+	err = read_mft_record_raw(path, 5, &rec, &rec_size);
+	if (err)
+		return err;
+	off = g177_rd16(rec + 0x14);
+	used = g177_rd32(rec + 0x18);
+	while (off + 8 <= used) {
+		uint32_t type = g177_rd32(rec + off);
+		uint32_t len = g177_rd32(rec + off + 4);
+
+		if (type == 0xffffffff)
+			break;
+		if (len < 8 || off + len > used) {
+			err = -EIO;
+			goto out;
+		}
+		if (type == 0xb0 && !rec[off + 8]) {
+			/* Resident $BITMAP. Name must be $I30. */
+			uint8_t nlen = rec[off + 9];
+			uint16_t noff = g177_rd16(rec + off + 0xa);
+			uint32_t vlen = g177_rd32(rec + off + 0x10);
+			uint16_t voff = g177_rd16(rec + off + 0x14);
+			const uint8_t *nm = rec + off + noff;
+
+			if (nlen != 4 || nm[0] != '$' || nm[2] != 'I' ||
+			    nm[4] != '3' || nm[6] != '0') {
+				off += len;
+				continue;
+			}
+			if (vcn / 8 >= vlen) {
+				err = -ENOENT;
+				goto out;
+			}
+			*bit_out = (rec[off + voff + vcn / 8] >>
+				    (vcn % 8)) & 1;
+			err = 0;
+			goto out;
+		}
+		off += len;
+	}
+	err = -ENOENT;
+out:
+	free(rec);
+	return err;
+}
+
+/* Round 177 (G48): a split reusing a freed vcn in a NON-last
+ * segment is journaled (pure re-pack shape).
+ *
+ * Fixture mirrors test_mft_segment_mid_replay (32 MiB, 3000
+ * d-files with 8 KiB writes, unlink every other, r/q batches
+ * until $ATTRIBUTE_LIST is non-resident, remount, 2000
+ * mkdir+create pairs n00000..n01999): the root $IA is
+ * 2-segment (base record 5 vcn 0..335, extent record 9050 vcn
+ * 336..379). The test then frees a first-segment leaf (unlink
+ * all its entries, sync, clean unmount): its $IA $BITMAP bit
+ * clears but its clusters stay mapped (shape B — the demoted
+ * parent separator survives as one stale entry in the freed
+ * block). Creating n02000+ then splits the tree by reusing
+ * that freed vcn; pre-fix the split aborted to unjournaled
+ * (the last segment's pairs did not grow) and the crash
+ * snapshot's whole journal was refused on replay (-22: the
+ * first post-split Add into the reused block failed validation
+ * against the stale 152-byte block, and the trigger plus all
+ * 10 post-split creates were lost). The fix resolves the
+ * reused blocks from the $IA $BITMAP diff and stages the
+ * block content with Noop undo, skipping the $Bitmap SetBits
+ * for the already-set clusters. Phase A pins the trigger
+ * (repack_journaled counter moves, zero split aborts in the
+ * window); phase B crash-snapshots, replays, and asserts the
+ * trigger, the control and n01999 are present and ntfsck is
+ * clean on the replayed and the raw snapshot images. */
+static void test_g48_repack_split_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], cur[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ext_seen es;
+	struct ntfs_logfile_analysis an;
+	struct g177_ia_seg segs[8];
+	struct g177_blk_entry ents[128];
+	char names[128][64];
+	char sub[32], trigger[32], control[32];
+	uint8_t *wbuf = NULL;
+	uint32_t cs;
+	int err = 0, i, batch, list_state = -1;
+	int haveR = 0, nonres = 0, nseg = 0, victim = -1, nvictim = 0;
+	int rightmost = -1, bit = -1, repack_k = -1, k;
+	unsigned long ab0, rpok0;
+	uint64_t list_len_setup = 0, lcn = 0;
+
+	printf("test_g48_repack_split_journaled\n");
+	scratch_path(orig, sizeof(orig), "g177orig");
+	scratch_path(snap, sizeof(snap), "g177snap");
+	scratch_path(snap1, sizeof(snap1), "g177snap1");
+	scratch_path(cur, sizeof(cur), "g177cur");
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_g48_repack_split_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	for (batch = 0; batch < 1200 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(copy_file(orig, cur), 0);
+		memset(&es, 0, sizeof(es));
+		CHECK_EQ(walk_log_ext(cur, &es), 0);
+		list_state = mft_attrlist_nonresident(cur);
+		if (list_state == 0 || list_state == 1) {
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			haveR = 1;
+			break;
+		}
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 1200 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 1200; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT) {
+			CHECK_MSG(false, "list state read failed: %d", list_state);
+			break;
+		}
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(read_mft_list_len(orig, &list_len_setup, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_setup > 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Re-mount the synced setup image for phase N. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	for (i = 0; i < 2000; i++) {
+		if (i > 0 && i % 100 == 0 && i < 1000)
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+		snprintf(sub, sizeof(sub), "n%05d", i);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(i == 2000, "phase N stopped early at pair %d (err %d)", i, err);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Pick the victim leaf: first-segment leaf, >= 8 entries,
+	 * not vcn 0, not the rightmost leaf, bitmap bit set, mapped. */
+	cs = g177_cluster_size_of(orig);
+	nseg = g177_ia_segments(orig, segs, 8);
+	CHECK(nseg >= 2);
+	if (nseg < 2)
+		goto out_cleanup;
+	for (i = 0; i < nseg; i++) {
+		if (g177_ia_seg_highest(orig, &segs[i]) != 0)
+			segs[i].highest_vcn = UINT64_MAX;
+	}
+	for (i = (int)segs[1].highest_vcn; i >= 0; i--) {
+		int leaf = 0, n;
+
+		n = g177_list_block_entries(orig, (uint64_t)i, cs, ents, 128, &leaf);
+		if (n > 0) {
+			rightmost = i;
+			break;
+		}
+	}
+	CHECK(rightmost >= 0);
+	for (i = 1; i < (int)segs[0].highest_vcn && i != rightmost; i++) {
+		int leaf = 0, n, b = -1;
+		uint64_t lc = 0;
+
+		n = g177_list_block_entries(orig, (uint64_t)i, cs, ents, 128, &leaf);
+		if (n < 8 || !leaf)
+			continue;
+		if (g177_ia_bitmap_bit(orig, (uint64_t)i, &b) != 0 || b != 1)
+			continue;
+		if (g177_ia_vcn_to_lcn(orig, segs[0].mft_no, (uint64_t)i, &lc, NULL) != 0)
+			continue;
+		victim = i;
+		nvictim = n;
+		break;
+	}
+	CHECK_MSG(victim >= 0, "no victim leaf found (rightmost %d)", rightmost);
+	if (victim < 0)
+		goto out_cleanup;
+	for (i = 0; i < nvictim; i++)
+		snprintf(names[i], sizeof(names[i]), "%s", ents[i].name);
+	/* Free the victim leaf: unlink all its entries, sync, clean
+	 * unmount. Shape B: the $IA $BITMAP bit clears but the pairs
+	 * still map the freed vcn. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev)
+		goto out_cleanup;
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); goto out_cleanup; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); goto out_cleanup; }
+	for (i = 0; i < nvictim; i++) {
+		err = ntfs_unlink(root, names[i]);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out_umount;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	CHECK_EQ(g177_ia_bitmap_bit(orig, (uint64_t)victim, &bit), 0);
+	CHECK_MSG(bit == 0, "victim bitmap bit is %d after unlink, want 0", bit);
+	CHECK_EQ(g177_ia_vcn_to_lcn(orig, segs[0].mft_no, (uint64_t)victim, &lcn, NULL), 0);
+	/* The re-pack split: create n02000+ until the journaled
+	 * re-pack counter moves, then 10 more creates for the
+	 * control. The abort counter is the regression signal: no
+	 * split in the window may abort. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev)
+		goto out_cleanup;
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); goto out_cleanup; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); goto out_cleanup; }
+	ab0 = ntfs_test_split_aborts;
+	rpok0 = ntfs_test_split_repack_journaled;
+	for (k = 2000; k < 2300; k++) {
+		snprintf(sub, sizeof(sub), "n%05d", k);
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		CHECK_EQ(err, 0);
+		if (err != 0)
+			break;
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+		if (repack_k < 0 && ntfs_test_split_repack_journaled != rpok0)
+			repack_k = k;
+		if (repack_k >= 0 && k >= repack_k + 10)
+			break;
+	}
+	CHECK_MSG(repack_k >= 0, "no re-pack split in 300 creates");
+	CHECK_EQ(ntfs_test_split_aborts, ab0);
+	snprintf(trigger, sizeof(trigger), "n%05d", repack_k);
+	snprintf(control, sizeof(control), "n%05d", repack_k + 1);
+	/* Crash snapshot: copy the live image with no sync. */
+	CHECK_EQ(copy_file(orig, snap), 0);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	if (repack_k < 0)
+		goto out_cleanup;
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(an.records_redone > 0);
+	/* The trigger rode in the staged block bytes: it is present
+	 * after replay, as are the control and n01999. Pre-fix the
+	 * replay refused the whole journal (-22) and all three
+	 * lookups failed. */
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, trigger), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, control), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "n01999"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+out_cleanup:
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(cur);
+}
+
 /* Round 135 (G66 SPLIT): unlinking a separator whose promotion
  * would split the parent now stages the split (whole-block
  * records) plus the promotion, instead of aborting unjournaled.
@@ -29224,6 +30124,7 @@ static void run_journal_part2(void)
 	test_g66_separator_unlink_root_reparent_end_journaled();
 	test_g66_plain_unlink_root_parent_journaled();
 	test_g66_general_root_promotion_bitmap_journaled();
+	test_g48_repack_split_journaled();
 	test_g66_separator_unlink_split_journaled();
 	test_g66_separator_unlink_both_journaled();
 	test_g140_separator_unlink_second_split_journaled();
