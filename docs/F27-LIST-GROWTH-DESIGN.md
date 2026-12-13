@@ -209,10 +209,25 @@ and dispatches on the snapshot/live forms:
   no off relaxation is needed for this form.
 - **Form change mid-transaction** (resident → non-resident, i.e. the
   list went non-resident during this create — the round-55/F26
-  layout shift): the resident value snapshot no longer describes a
-  resident attribute. Abort `-ENOENT` and take the fallback (D7).
-  The F26 `MR_LSN` stamp already covers the post-commit-flush
-  window for this shift; the pre-flush window is the fallback's.
+  layout shift): staged since round 184 as `DeleteAttribute` of
+  the resident list (undo = the pre-conversion resident bytes) +
+  `CreateAttribute` of the live non-resident list + the value
+  update (the D4 tail, shared). The Delete's undo must restore
+  the bytes as of just before the conversion: the grown bytes
+  when a resident growth was staged earlier in this transaction
+  (kept in `snap_list.grown_attr` — a growth record's sizes undo
+  needs the grown layout, so the snapshot bytes alone would make
+  it refuse), else the snapshot bytes (the full resident
+  attribute, kept in `snap_list.attr`). The `list_len_delta`
+  (live minus snapshot attribute length, negative) lets the D5
+  check allow the `$DATA`/`$BITMAP` roff shift. Unstageable
+  residues still abort `-EAGAIN` to D7: an indexed resident list
+  (its Delete would drop the index link count), missing
+  pre-conversion bytes, no list growth, or the reverse form
+  change (non-resident → resident, which never happens — lists
+  only grow). The F26 `MR_LSN` stamp already covers the
+  post-commit-flush window for this shift; the pre-flush window
+  is the fallback's.
 
 ### §3.3 New writer variant: `UpdateNonresidentValue` with a real undo (D4)
 
@@ -255,7 +270,9 @@ staging code already uses the live `off` from `find_attr`).
 ### §3.5 Fallback: sync on abort (D7)
 
 If `stage_mft_attr_list` cannot describe the change (`-ENOENT` —
-snapshot inconsistent, form change, segments over the cap), the
+snapshot inconsistent, segments over the cap, or a form change
+that cannot be staged — indexed list, missing pre-conversion
+bytes, non-resident → resident), the
 transaction aborts to unjournaled (existing discipline) AND, before
 the create proceeds, record 0 — plus the list data clusters, when
 non-resident — is force-written to disk, so later transactions'

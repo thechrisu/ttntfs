@@ -85,6 +85,21 @@ struct mft_list_snapshot {
 	u32 attr_len;	/* the attribute's total length at begin */
 	u8 *val;		/* resident value bytes, or non-resident data bytes */
 	u32 val_len;
+	u8 *attr;	/* full resident attribute bytes at begin
+			 * (the conversion's DeleteAttribute undo
+			 * payload when no resident growth was
+			 * staged in this transaction) */
+	u8 *grown_attr;	/* full resident attribute bytes as of the
+			 * last resident growth staged in this
+			 * transaction (the conversion's
+			 * DeleteAttribute undo payload then — the
+			 * undo must restore the pre-conversion
+			 * bytes, and an earlier growth record's
+			 * undo needs the grown layout, so the
+			 * snapshot bytes alone would make the
+			 * sizes undo refuse; NULL when no growth
+			 * was staged) */
+	u32 grown_attr_len;
 	struct mft_attr_snapshot segs[NTFS_JOURNAL_MAX_MFT_SEGS];
 	int n_segs;
 };
@@ -712,6 +727,11 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	kfree(t->snap_list.val);
 	t->snap_list.val = NULL;
 	t->snap_list.val_len = 0;
+	kfree(t->snap_list.attr);
+	t->snap_list.attr = NULL;
+	kfree(t->snap_list.grown_attr);
+	t->snap_list.grown_attr = NULL;
+	t->snap_list.grown_attr_len = 0;
 	t->snap_list.present = false;
 	kfree(t->snap_root);
 	t->snap_root = NULL;
@@ -960,6 +980,16 @@ static int snapshot_mft_list(struct ntfs_volume *vol,
 		}
 		memcpy(snap->val, (const u8 *)a + voff, vlen);
 		snap->val_len = vlen;
+		/* Round 184: the full resident attribute bytes, for
+		 * the conversion's DeleteAttribute undo payload
+		 * (the value bytes alone cannot rebuild the
+		 * attribute). */
+		snap->attr = kmalloc(snap->attr_len, GFP_NOFS);
+		if (!snap->attr) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(snap->attr, a, snap->attr_len);
 	} else {
 		snap->non_resident = true;
 		if (!mft_ni->attr_list || mft_ni->attr_list_size < 26) {
@@ -994,6 +1024,8 @@ out:
 		kfree(snap->val);
 		snap->val = NULL;
 		snap->val_len = 0;
+		kfree(snap->attr);
+		snap->attr = NULL;
 		snap->present = false;
 		return err;
 	}
@@ -1042,6 +1074,9 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_ok = false;
 	jt->snap_list.val = NULL;
 	jt->snap_list.val_len = 0;
+	jt->snap_list.attr = NULL;
+	jt->snap_list.grown_attr = NULL;
+	jt->snap_list.grown_attr_len = 0;
 	jt->snap_list.n_segs = 0;
 	jt->snap_list.present = false;
 	jt->list_len_delta = 0;
@@ -3870,6 +3905,15 @@ unsigned long ntfs_test_split_aborts_ia_segment = 0;
  * mid-transaction (record 5 filled and the resident-resize path
  * evicted it) and the bitmap bits could not be staged. */
 unsigned long ntfs_test_split_aborts_ia_bitmap = 0;
+
+/* $MFT-list-form-change split-abort counter (round 184, F27):
+ * how many $MFT $ATTRIBUTE_LIST stagings aborted because the
+ * list went resident -> non-resident mid-transaction (the add
+ * pushing $MFT past an extent boundary) and the form change
+ * could not be described. Incremented in stage_mft_attr_list's
+ * form-change branch; the reserve/repack tests bracket it and
+ * assert the delta is 0 (the conversion stages, not aborts). */
+unsigned long ntfs_test_split_aborts_list_form = 0;
 
 /* Round 177, G48: count of pure re-pack splits journaled via
  * r177_repack_new_blocks (test hook — the suite's re-pack test
@@ -8819,21 +8863,134 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 }
 
 /*
+ * Stage the $MFT $ATTRIBUTE_LIST's non-resident value update
+ * (design D4 tail, round 184): first-diff tail, backed off and
+ * sector-aligned down, with a real undo (the old bytes from the
+ * snapshot). Shared by the non-resident growth branch (D4) and
+ * the resident -> non-resident conversion branch (round 184):
+ * both have the live list in mft_ni->attr_list and the old bytes
+ * in snap_list.val, and both need the new entry bytes written to
+ * the clusters the live pairs cover. Record 0 must be unmapped
+ * on entry (the helper maps it itself to read the live pairs).
+ * Returns 0, or -EAGAIN when the update cannot be staged.
+ */
+static int stage_mft_list_value(struct ntfs_journal_txn *t)
+{
+	struct ntfs_volume *vol = t->vol;
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	struct mft_record *m = NULL;
+	struct ntfs_inode *ni = NULL;
+	const struct attr_record *a;
+	u16 off = 0;
+	u32 live_len, snap_len, first_diff, start;
+	u32 new_len, old_len;
+	u64 first_vcn, last_vcn, ncl, i;
+	u16 cluster_off;
+	u32 attr_id;
+	u64 *page_lcns = NULL;
+	struct runlist_element *rl = NULL;
+	size_t count = 0;
+	int err;
+
+	if (!mft_ni->attr_list || mft_ni->attr_list_size < 26 ||
+	    !t->snap_list.val || !t->snap_list.val_len)
+		return -EAGAIN;
+	live_len = mft_ni->attr_list_size;
+	snap_len = t->snap_list.val_len;
+	first_diff = 0;
+	while (first_diff < live_len && first_diff < snap_len &&
+	       mft_ni->attr_list[first_diff] ==
+		       t->snap_list.val[first_diff])
+		first_diff++;
+	if (first_diff == live_len && first_diff == snap_len)
+		return 0;
+	/* Back off, then sector-align down: the payloads
+	 * include the identical prefix bytes, both stay
+	 * non-empty, and the replay's read ends exactly at
+	 * the new data end. */
+	if (first_diff >= live_len || first_diff >= snap_len)
+		first_diff--;
+	start = first_diff & ~511u;
+	new_len = live_len - start;
+	old_len = snap_len - start;
+	if (new_len > 0xffff || old_len > 0xffff)
+		return -EAGAIN;
+	first_vcn = start >> vol->cluster_size_bits;
+	last_vcn = (live_len - 1) >> vol->cluster_size_bits;
+	ncl = last_vcn - first_vcn + 1;
+	if (ncl > 64)
+		return -EAGAIN;
+	cluster_off = (u16)((start & vol->cluster_size_mask) >> 9);
+	/* The clusters covering the tail, from the live
+	 * pairs (authoritative — the record's own bytes,
+	 * not a possibly stale attribute-inode runlist). */
+	m = map_mft_seg_record(vol, 0, &ni);
+	if (IS_ERR(m))
+		return -EAGAIN;
+	a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
+	if (!a || !a->non_resident) {
+		unmap_mft_seg_record(vol, 0, ni);
+		return -EAGAIN;
+	}
+	rl = ntfs_mapping_pairs_decompress(vol, a, NULL, &count);
+	unmap_mft_seg_record(vol, 0, ni);
+	if (IS_ERR(rl))
+		return -EAGAIN;
+	page_lcns = kmalloc_array(ncl, sizeof(*page_lcns),
+				  GFP_NOFS);
+	if (!page_lcns) {
+		kfree(rl);
+		return -EAGAIN;
+	}
+	for (i = 0; i < ncl; i++) {
+		s64 lcn = ntfs_rl_vcn_to_lcn(rl,
+					(s64)(first_vcn + i));
+
+		/* Any negative lcn (hole, delalloc, not
+		 * mapped) means the tail is not on disk
+		 * where the pairs say it is. */
+		if (lcn < 0) {
+			kfree(page_lcns);
+			kfree(rl);
+			return -EAGAIN;
+		}
+		page_lcns[i] = (u64)lcn;
+	}
+	kfree(rl);
+	/* Open the list in the writer, so the staged value
+	 * record has a target the replay can resolve. */
+	err = ntfs_log_writer_open_attr(vol->log_writer,
+					AT_ATTRIBUTE_LIST,
+					0, t->snap_list.seq,
+					NULL, 0, &attr_id);
+	if (!err)
+		err = ntfs_log_txn_update_nonresident_undo(
+			t->t, attr_id, first_vcn, cluster_off,
+			page_lcns, (u16)ncl, 0, 0,
+			mft_ni->attr_list + start, (u16)new_len,
+			t->snap_list.val + start, (u16)old_len);
+	kfree(page_lcns);
+	return err ? -EAGAIN : 0;
+}
+
+/*
  * Stage $MFT's $ATTRIBUTE_LIST growth (round 67, F27): the create
  * just grew the list (a new $MFT extent), and the growth must be in
  * the log before the $DATA/$BITMAP records that depend on the new
  * layout. Returns 0 (staged, or nothing changed — list_len_delta
  * set either way) or -EAGAIN (the list changed but cannot be
- * described: form change, inconsistent snapshot, segments over the
- * cap — the caller aborts to unjournaled AND syncs the new layout
- * to disk, D7). The three forms (docs/F27-LIST-GROWTH-DESIGN.md):
- * creation -> CreateAttribute; resident growth ->
- * UpdateResidentValue (first-diff tail); non-resident growth ->
- * pairs + sizes via stage_mft_attr, then UpdateNonresidentValue
- * with a real undo. The value update's tail is sector-aligned
- * down, so the replay's read ends exactly at the new data end and
- * never over-reads past the allocated clusters (the handler reads
- * dlen + roff bytes from a sector-aligned vbo).
+ * described: an unstageable form change, inconsistent snapshot,
+ * segments over the cap — the caller aborts to unjournaled AND
+ * syncs the new layout to disk, D7). The three forms
+ * (docs/F27-LIST-GROWTH-DESIGN.md): creation -> CreateAttribute;
+ * resident growth -> UpdateResidentValue (first-diff tail);
+ * non-resident growth -> pairs + sizes via stage_mft_attr, then
+ * UpdateNonresidentValue with a real undo; resident ->
+ * non-resident conversion (round 184) -> DeleteAttribute +
+ * CreateAttribute + the value update. The value update's tail is
+ * sector-aligned down, so the replay's read ends exactly at the
+ * new data end and never over-reads past the allocated clusters
+ * (the handler reads dlen + roff bytes from a sector-aligned vbo).
  */
 static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 {
@@ -8926,10 +9083,33 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 				(u16)new_len,
 				t->snap_list.val + first_diff,
 				(u16)old_len);
-		if (!err)
+		if (!err) {
 			t->list_len_delta =
 				(int)le32_to_cpu(a->length) -
 				(int)t->snap_list.attr_len;
+			/* Round 184: keep the grown resident bytes —
+			 * a conversion later in this transaction needs
+			 * them as its DeleteAttribute undo payload
+			 * (the snapshot bytes alone would leave an
+			 * earlier growth record's undo without a
+			 * layout to apply to). A kmalloc failure here
+			 * aborts the transaction (the staged growth
+			 * is discarded with it) rather than staging
+			 * a conversion against the wrong bytes. */
+			kfree(t->snap_list.grown_attr);
+			t->snap_list.grown_attr = NULL;
+			t->snap_list.grown_attr_len = 0;
+			t->snap_list.grown_attr = kmalloc(
+				le32_to_cpu(a->length), GFP_NOFS);
+			if (!t->snap_list.grown_attr) {
+				err = -ENOMEM;
+			} else {
+				memcpy(t->snap_list.grown_attr, a,
+				       le32_to_cpu(a->length));
+				t->snap_list.grown_attr_len =
+					le32_to_cpu(a->length);
+			}
+		}
 		unmap_mft_seg_record(vol, 0, ni);
 		return err ? -EAGAIN : 0;
 	}
@@ -8946,22 +9126,12 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 		 * not list itself, so stage_mft_attr (which re-resolves
 		 * segments through the list) finds no segment for it. */
 		u32 live_attr_len = le32_to_cpu(a->length);
-		u32 live_len, snap_len, first_diff, start;
-		u32 new_len, old_len;
-		u64 first_vcn, last_vcn, ncl, i;
-		u16 cluster_off;
-		u32 attr_id;
-		u64 *page_lcns = NULL;
-		struct runlist_element *rl = NULL;
-		size_t count = 0;
 
 		if (!mft_ni->attr_list || mft_ni->attr_list_size < 26 ||
 		    !t->snap_list.val || !t->snap_list.val_len) {
 			unmap_mft_seg_record(vol, 0, ni);
 			return -EAGAIN;
 		}
-		live_len = mft_ni->attr_list_size;
-		snap_len = t->snap_list.val_len;
 		unmap_mft_seg_record(vol, 0, ni);
 		m = NULL;
 		err = stage_mft_attr_seg(t, AT_ATTRIBUTE_LIST,
@@ -8971,85 +9141,81 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
 		}
 		t->list_len_delta = (int)live_attr_len -
 				    (int)t->snap_list.attr_len;
-		first_diff = 0;
-		while (first_diff < live_len && first_diff < snap_len &&
-		       mft_ni->attr_list[first_diff] ==
-			       t->snap_list.val[first_diff])
-			first_diff++;
-		if (first_diff == live_len && first_diff == snap_len)
-			return 0;
-		/* Back off, then sector-align down: the payloads
-		 * include the identical prefix bytes, both stay
-		 * non-empty, and the replay's read ends exactly at
-		 * the new data end. */
-		if (first_diff >= live_len || first_diff >= snap_len)
-			first_diff--;
-		start = first_diff & ~511u;
-		new_len = live_len - start;
-		old_len = snap_len - start;
-		if (new_len > 0xffff || old_len > 0xffff) {
-			return -EAGAIN;
-		}
-		first_vcn = start >> vol->cluster_size_bits;
-		last_vcn = (live_len - 1) >> vol->cluster_size_bits;
-		ncl = last_vcn - first_vcn + 1;
-		if (ncl > 64) {
-			return -EAGAIN;
-		}
-		cluster_off = (u16)((start & vol->cluster_size_mask) >> 9);
-		/* The clusters covering the tail, from the live
-		 * pairs (authoritative — the record's own bytes,
-		 * not a possibly stale attribute-inode runlist). */
-		m = map_mft_seg_record(vol, 0, &ni);
-		if (IS_ERR(m))
-			return -EAGAIN;
-		a = find_attr(m, AT_ATTRIBUTE_LIST, NULL, 0, &off);
-		if (!a || !a->non_resident) {
+		return stage_mft_list_value(t);
+	}
+	if (!t->snap_list.non_resident && a->non_resident) {
+		/* Resident -> non-resident conversion (round 184):
+		 * DeleteAttribute of the resident list (undo = the
+		 * pre-conversion resident bytes) + CreateAttribute
+		 * of the live non-resident list + the value update.
+		 * The Delete's undo must restore the bytes as of
+		 * just before the conversion: the grown bytes when
+		 * a resident growth was staged earlier in this
+		 * transaction, else the snapshot bytes. A growth
+		 * record's sizes undo needs the grown layout, so
+		 * the snapshot bytes alone would make it refuse
+		 * (the sizes handler requires the attribute at
+		 * its roff). */
+		const u8 *undo_attr;
+		u32 undo_attr_len;
+		u32 live_attr_len = le32_to_cpu(a->length);
+		u64 vcn, page_lcn;
+		u16 cluster_off;
+
+		if (!mft_ni->attr_list || mft_ni->attr_list_size < 26 ||
+		    !t->snap_list.val || !t->snap_list.val_len ||
+		    mft_ni->attr_list_size <= t->snap_list.val_len) {
 			unmap_mft_seg_record(vol, 0, ni);
 			return -EAGAIN;
 		}
-		rl = ntfs_mapping_pairs_decompress(vol, a, NULL, &count);
-		unmap_mft_seg_record(vol, 0, ni);
-		if (IS_ERR(rl))
-			return -EAGAIN;
-		page_lcns = kmalloc_array(ncl, sizeof(*page_lcns),
-					  GFP_NOFS);
-		if (!page_lcns) {
-			kfree(rl);
+		if (t->snap_list.grown_attr) {
+			undo_attr = t->snap_list.grown_attr;
+			undo_attr_len = t->snap_list.grown_attr_len;
+		} else {
+			undo_attr = t->snap_list.attr;
+			undo_attr_len = t->snap_list.attr_len;
+		}
+		if (!undo_attr || !undo_attr_len ||
+		    ((const struct attr_record *)undo_attr)->type !=
+			    AT_ATTRIBUTE_LIST ||
+		    ((const struct attr_record *)undo_attr)->non_resident ||
+		    ((const struct attr_record *)undo_attr)->data.resident.flags &
+			    RESIDENT_ATTR_IS_INDEXED) {
+			/* No pre-conversion bytes, or the resident
+			 * list is indexed (its Delete would drop the
+			 * index link count): fall back to abort +
+			 * sync (D7). */
+			ntfs_test_split_aborts_list_form++;
+			unmap_mft_seg_record(vol, 0, ni);
 			return -EAGAIN;
 		}
-		for (i = 0; i < ncl; i++) {
-			s64 lcn = ntfs_rl_vcn_to_lcn(rl,
-						(s64)(first_vcn + i));
-
-			/* Any negative lcn (hole, delalloc, not
-			 * mapped) means the tail is not on disk
-			 * where the pairs say it is. */
-			if (lcn < 0) {
-				kfree(page_lcns);
-				kfree(rl);
-				return -EAGAIN;
-			}
-			page_lcns[i] = (u64)lcn;
-		}
-		kfree(rl);
-		/* Open the list in the writer, so the staged value
-		 * record has a target the replay can resolve. */
-		err = ntfs_log_writer_open_attr(vol->log_writer,
-						AT_ATTRIBUTE_LIST,
-						0, t->snap_list.seq,
-						NULL, 0, &attr_id);
+		err = mft_coords(vol, 0, &vcn, &cluster_off, &page_lcn);
 		if (!err)
-			err = ntfs_log_txn_update_nonresident_undo(
-				t->t, attr_id, first_vcn, cluster_off,
-				page_lcns, (u16)ncl, 0, 0,
-				mft_ni->attr_list + start, (u16)new_len,
-				t->snap_list.val + start, (u16)old_len);
-		kfree(page_lcns);
-		return err ? -EAGAIN : 0;
+			err = ntfs_log_txn_delete_attr(
+				t->t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				t->snap_list.attr_off,
+				undo_attr, undo_attr_len);
+		if (!err)
+			err = stage_create_attr_at(t->t, vol, 0, m,
+						   AT_ATTRIBUTE_LIST, NULL,
+						   0, false);
+		if (err) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -EAGAIN;
+		}
+		t->list_len_delta = (int)live_attr_len -
+				    (int)t->snap_list.attr_len;
+		unmap_mft_seg_record(vol, 0, ni);
+		m = NULL;
+		return stage_mft_list_value(t);
 	}
-	/* Form change (resident -> non-resident, or the reverse):
-	 * not describable as one record pair; abort + sync (D7). */
+	/* Form change (non-resident -> resident, which never
+	 * happens — lists only grow): abort + sync (D7). Round
+	 * 184 counts it (test hook): the reserve/repack tests
+	 * bracket the counter and assert the delta is 0 once
+	 * the conversion stages. */
+	ntfs_test_split_aborts_list_form++;
 	unmap_mft_seg_record(vol, 0, ni);
 	return -EAGAIN;
 }

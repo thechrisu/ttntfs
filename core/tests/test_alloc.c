@@ -99,6 +99,13 @@ extern unsigned long ntfs_test_split_aborts_ia_segment;
  * bits could not be staged. */
 extern unsigned long ntfs_test_split_aborts_ia_bitmap;
 
+/* $MFT-list-form-change split-abort counter (round 184, F27;
+ * defined in journal.c, declared in vfs.h): incremented in
+ * stage_mft_attr_list when $MFT's $ATTRIBUTE_LIST went resident
+ * -> non-resident mid-transaction and the form change could not
+ * be staged. */
+extern unsigned long ntfs_test_split_aborts_list_form;
+
 static int failures, checks;
 #define CHECK(cond) do {						\
 	checks++;							\
@@ -2619,6 +2626,10 @@ static void test_attrlist_reserve_incremental(void)
 	 * going non-resident mid-transaction) must stage, not
 	 * abort — the delta over this test is 0. */
 	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
+	/* Round 184, F27: per-test delta of the $MFT-list-form-change
+	 * abort counter. The list going resident -> non-resident
+	 * mid-transaction must stage, not abort — delta 0. */
+	unsigned long list_form_before = ntfs_test_split_aborts_list_form;
 
 	if (build_fragmented_fixture_params("reserve-incremental", 3000, 8) != 0) {
 		CHECK_MSG(false, "reserve-incremental fixture build failed");
@@ -2708,6 +2719,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
 		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
 		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
+	/* Round 184, F27: the list form change must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_list_form == list_form_before,
+		  "list-form split aborts %lu, want 0 (form change must stage)",
+		  ntfs_test_split_aborts_list_form - list_form_before);
 	drop_image();
 	printf("test_attrlist_reserve_incremental\n");
 }
@@ -2756,6 +2771,10 @@ static void test_attrlist_repack(void)
 	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
 	 * abort counter (shape C must stage, not abort — delta 0). */
 	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
+	/* Round 184, F27: per-test delta of the $MFT-list-form-change
+	 * abort counter. The list going resident -> non-resident
+	 * mid-transaction must stage, not abort — delta 0. */
+	unsigned long list_form_before = ntfs_test_split_aborts_list_form;
 
 	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
 		CHECK_MSG(false, "repack fixture build failed");
@@ -2811,6 +2830,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
 		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
 		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
+	/* Round 184, F27: the list form change must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_list_form == list_form_before,
+		  "list-form split aborts %lu, want 0 (form change must stage)",
+		  ntfs_test_split_aborts_list_form - list_form_before);
 	drop_image();
 	printf("test_attrlist_repack\n");
 }
@@ -2864,6 +2887,10 @@ static void test_attrlist_reserve_organic(void)
 	 * going non-resident mid-transaction) must stage, not
 	 * abort — the delta over this test is 0. */
 	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
+	/* Round 184, F27: per-test delta of the $MFT-list-form-change
+	 * abort counter. The list going resident -> non-resident
+	 * mid-transaction must stage, not abort — delta 0. */
+	unsigned long list_form_before = ntfs_test_split_aborts_list_form;
 
 	if (build_organic_reserve_fixture() != 0) {
 		CHECK_MSG(false, "reserve-organic fixture build failed");
@@ -2925,6 +2952,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
 		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
 		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
+	/* Round 184, F27: the list form change must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_list_form == list_form_before,
+		  "list-form split aborts %lu, want 0 (form change must stage)",
+		  ntfs_test_split_aborts_list_form - list_form_before);
 	drop_image();
 	printf("test_attrlist_reserve_organic\n");
 }
@@ -2995,6 +3026,10 @@ static void test_attrlist_repack_write_fail(void)
 	/* Round 96, G40c: per-test delta of the IA-bitmap-nonresident
 	 * abort counter (shape C must stage, not abort — delta 0). */
 	unsigned long ia_bitmap_before = ntfs_test_split_aborts_ia_bitmap;
+	/* Round 184, F27: per-test delta of the $MFT-list-form-change
+	 * abort counter. The list going resident -> non-resident
+	 * mid-transaction must stage, not abort — delta 0. */
+	unsigned long list_form_before = ntfs_test_split_aborts_list_form;
 
 	if (build_repack_fixture(&list_lcn, &list_size) != 0) {
 		CHECK_MSG(false, "repack fixture build failed");
@@ -3071,6 +3106,10 @@ out:
 	CHECK_MSG(ntfs_test_split_aborts_ia_bitmap == ia_bitmap_before,
 		  "ia-bitmap split aborts %lu, want 0 (shape C must stage)",
 		  ntfs_test_split_aborts_ia_bitmap - ia_bitmap_before);
+	/* Round 184, F27: the list form change must stage (delta 0). */
+	CHECK_MSG(ntfs_test_split_aborts_list_form == list_form_before,
+		  "list-form split aborts %lu, want 0 (form change must stage)",
+		  ntfs_test_split_aborts_list_form - list_form_before);
 	drop_image();
 	printf("test_attrlist_repack_write_fail\n");
 }

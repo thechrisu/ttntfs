@@ -208,6 +208,15 @@ extern unsigned long ntfs_test_split_aborts_ia_segment;
  */
 extern unsigned long ntfs_test_split_aborts_ia_bitmap;
 
+/* $MFT-list-form-change split-abort counter (round 184, F27):
+ * incremented in stage_mft_attr_list when $MFT's $ATTRIBUTE_LIST
+ * went resident -> non-resident mid-transaction and the form
+ * change could not be staged. The reserve/repack tests bracket
+ * it and assert the delta is 0 (the conversion stages, not
+ * aborts). Test-only, no behaviour change. Defined in
+ * journal.c. */
+extern unsigned long ntfs_test_split_aborts_list_form;
+
 /* Round 177, G48 test hook: incremented when a pure re-pack
  * split is journaled via r177_repack_new_blocks (the suite's
  * re-pack test pins the trigger create by it). Defined in
