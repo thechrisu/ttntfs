@@ -1020,11 +1020,29 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 				uint32_t eo;
 				oa->in_extent = true;
 				err = ovl_get_mft(r, ref_no, false, &em);
-				if (err || em->bad || !check_file_record(r, em->rec)) {
+				if (err) {
 					free(al);
 					oa->failed = true;
 					return lfs_seterr(r->log, -EINVAL, "open attribute 0x%x: extent record %llu unusable",
 							  off, (unsigned long long)ref_no);
+				}
+				if (em->bad || !check_file_record(r, em->rec)) {
+					/* Round 188: the list may name an
+					 * extent whose record has not landed
+					 * on disk yet — the log carries the
+					 * Initialize that creates it (the
+					 * conversion's new $MFT segment,
+					 * record 16, at cuts where the list
+					 * already landed but the extent
+					 * record has not). Skip the segment
+					 * here; it is picked up by a later
+					 * oa_load once the Initialize has
+					 * applied. A genuinely corrupt
+					 * extent with no Initialize in the
+					 * log stays unrecorded, so any op
+					 * needing its runs still fails. */
+					p += elen;
+					continue;
 				}
 				for (eo = lf_get16(em->rec + MR_ATTRS_OFFSET);
 				     lf_get32(em->rec + eo + AT_TYPE) != ATTR_TYPE_END;
@@ -1053,9 +1071,11 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 	 * reads with a segment-0-only list and fails on the first
 	 * record in an extent segment. Both runs: the dry run reads
 	 * through the same list (see the pairs handler). update_mft_runs
-	 * only replaces the in-memory list; it writes nothing to disk.
-	 * Not on the `loaded` fast path: the union did not change, and
-	 * the refresh already ran when it was built. */
+	 * merges into the image's list (round 188 union: it never
+	 * shrinks it, so a segment gained mid-transaction survives the
+	 * undo pass's roll-back); it writes nothing to disk. Not on
+	 * the `loaded` fast path: the union did not change, and the
+	 * refresh already ran when it was built. */
 	if (oa_is_mft_data(oa) && oa->nruns && r->ap->update_mft_runs) {
 		int urc = r->ap->update_mft_runs(r->ap->ctx,
 			(const struct ntfs_log_run *)oa->runs, oa->nruns);
@@ -1739,8 +1759,9 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				 * through the same list, and a dry run that
 				 * cannot read an extent-segment record fails
 				 * the replay before the real run starts.
-				 * update_mft_runs only replaces the in-memory
-				 * list; it writes nothing to disk. */
+				 * update_mft_runs merges into the image's
+				 * list (round 188 union: it never shrinks
+				 * it); it writes nothing to disk. */
 				if (r->ap->update_mft_runs) {
 					int urc = r->ap->update_mft_runs(
 						r->ap->ctx,

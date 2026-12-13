@@ -349,6 +349,12 @@ struct ntfs_journal_txn {
 	 * discarding it, so the extension stays described in the log.
 	 * Initialized at begin: kmalloc does not zero (round 25). */
 	uint32_t mft_ext_nstaged;
+	/* The new $MFT $DATA segment's whole-record Initialize has
+	 * been staged in this transaction (round 188, phase 1):
+	 * create_mft_sizes stages it once, before the list
+	 * conversion, and re-stage calls must not stage it again.
+	 * Initialized at begin. */
+	bool mft_new_seg_staged;
 };
 
 /* ---- coordinates ------------------------------------------------------- */
@@ -1134,6 +1140,7 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_split_ok = false;
 	jt->n_stamp_ib = 0;
 	jt->mft_ext_nstaged = 0;
+	jt->mft_new_seg_staged = false;
 	mutex_lock(&vol->log_txn_lock);
 	/* Round 76: a previous create aborted after staging an $MFT
 	 * extension, so the extension is in memory only — neither
@@ -3760,12 +3767,122 @@ out:
 }
 
 /*
+ * Stage a new trailing $MFT-attribute segment (round 188, phase 1):
+ * the attribute gained exactly one segment since begin — a pure
+ * append whose lowest VCN is the old end VCN and whose record is a
+ * fresh extent of record 0. The segment's record is initialised
+ * wholesale with its live bytes (InitializeFileRecordSegment): a
+ * CreateAttribute cannot apply here, because the replay's
+ * CreateAttribute needs an attribute boundary at the target offset
+ * and the extent record is still zeros (or stale) on disk at every
+ * pre-write cut — and would duplicate the attribute at cuts where
+ * it already landed. Whole-record replacement is the round-94
+ * lesson, and the split path already initialises fresh extent
+ * records this way (r94_stage_root_relocation). The sizes update
+ * on segment 0 is staged separately by stage_mft_attr_seg (which
+ * already keys sizes to lowest_vcn == 0). Returns 0 or -ENOENT
+ * (caller aborts to unjournaled).
+ */
+static int stage_mft_new_segment(struct ntfs_journal_txn *t, __le32 type,
+				 u64 mref, u64 lowest_vcn,
+				 const struct mft_attr_snapshot *snaps,
+				 int n_snaps)
+{
+	struct ntfs_volume *vol = t->vol;
+	struct ntfs_inode *ni = NULL;
+	struct mft_record *m;
+	const struct attr_record *a;
+	u64 old_end_vcn;
+	u16 off = 0;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	u8 *copy;
+	u32 len;
+	int err, i;
+
+	if (n_snaps < 1 || MREF(mref) == 0)
+		return -ENOENT;
+	/* The old end VCN is the snapshot's total allocated size in
+	 * clusters (sizes live in the first segment's header only,
+	 * round 55 — the same arithmetic
+	 * stage_mft_extension_bitmap uses for old_clusters). */
+	old_end_vcn = snaps[0].alloc >> vol->cluster_size_bits;
+	if (lowest_vcn != old_end_vcn)
+		return -ENOENT;
+	/* The new segment must live in a record no snapshot segment
+	 * uses: a segment appearing in an already-referenced record
+	 * is a move, not a fresh extent. */
+	for (i = 0; i < n_snaps; i++)
+		if (MREF(mref) == snaps[i].mft_no)
+			return -ENOENT;
+	m = map_mft_seg_record(vol, mref, &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = -ENOENT;
+	if (le16_to_cpu(m->sequence_number) != MSEQNO(mref))
+		goto out;
+	if (MREF_LE(m->base_mft_record) != 0)
+		goto out;
+	if (!(m->flags & MFT_RECORD_IN_USE))
+		goto out;
+	if (!ntfs_is_mft_record(m->magic))
+		goto out;
+	a = find_attr(m, type, NULL, 0, &off);
+	if (!a || !a->non_resident)
+		goto out;
+	if (le64_to_cpu(a->data.non_resident.lowest_vcn) != lowest_vcn)
+		goto out;
+	len = le32_to_cpu(m->bytes_in_use);
+	if (!len || len > vol->mft_record_size)
+		goto out;
+	copy = kmalloc(len, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(copy, m, len);
+	err = mft_coords(vol, MREF(mref), &vcn, &cluster_off, &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_init_record(t->t,
+					       vol->log_mft_data_attr,
+					       vcn, cluster_off, page_lcn,
+					       copy, len);
+	kfree(copy);
+	if (err)
+		goto out;
+	/* Round 188: the new extent record's $MFT:$BITMAP bit. The
+	 * create path stages the bit only for the file's own record
+	 * (namei.c); the extent record is allocated by the $MFT
+	 * growth inside this transaction, and nothing journals its
+	 * bit — after a crash and replay the record is in use but
+	 * its bit stays clear and ntfsck reports Inode(0:b0)
+	 * (measured on the conversion sweep's cut 50). Stage it
+	 * here, with the Initialize it belongs to. */
+	err = ntfs_journal_create_bitmap(t, vol, MREF(mref));
+out:
+	unmap_mft_seg_record(vol, mref, ni);
+	return err;
+}
+
+/*
  * Stage one $MFT attribute's extension, all segments: re-resolve
  * the live segments and stage each against its snapshot. The
  * segment set must be unchanged since begin (same count, same
  * record and lowest VCN per segment) — a segment appearing,
  * vanishing or moving mid-transaction aborts to unjournaled
- * rather than staging from a stale snapshot.
+ * rather than staging from a stale snapshot. The one exception
+ * (round 188, phase 1) is a single trailing segment appended
+ * since begin: it is tolerated here (the snapshot segments are
+ * staged as before) but NOT staged by this function — the
+ * caller stages it first (stage_mft_new_data_segment, before
+ * the list conversion), because replay's redo loads the
+ * attribute through its $ATTRIBUTE_LIST and the list conversion
+ * is what first names the new segment in the fresh extent
+ * record: any MFT op staged after that conversion needs the
+ * extent usable, and its Initialize is what makes it usable.
+ * The pairs/sizes records staged here carry the live
+ * (post-conversion) record offsets, so they must stay after
+ * the list conversion — only the Initialize moves before it.
  */
 static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
 			  const struct mft_attr_snapshot *snaps, int n_snaps,
@@ -3779,10 +3896,13 @@ static int stage_mft_attr(struct ntfs_journal_txn *t, __le32 type,
 				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
 	if (n_live <= 0)
 		return n_live ? n_live : -ENOENT;
-	if (n_live != n_snaps) {
+	if (n_live != n_snaps && n_live != n_snaps + 1) {
 		return -ENOENT;
 	}
-	for (i = 0; i < n_live; i++) {
+	/* A trailing segment appended since begin is tolerated but
+	 * not staged here: the caller stages its Initialize before
+	 * the list conversion (see the header comment). */
+	for (i = 0; i < n_snaps; i++) {
 		if (lowest_vcns[i] != snaps[i].lowest_vcn)
 			return -ENOENT;
 		err = stage_mft_attr_seg(t, type, &snaps[i], mrefs[i],
@@ -5164,7 +5284,13 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 	saved_nstaged = t->mft_ext_nstaged;
 	err = ntfs_journal_create_mft_sizes(t);
 	if (err) {
-		t->mft_ext_nstaged = saved_nstaged;
+		/* Round 188: keep the larger count — the failed
+		 * re-call may itself have staged extension records
+		 * before failing (create_mft_sizes records them
+		 * on non-EAGAIN errors), and overwriting with the
+		 * saved count would lose them. */
+		if (t->mft_ext_nstaged < saved_nstaged)
+			t->mft_ext_nstaged = saved_nstaged;
 		return -ENOENT;
 	}
 	if (t->mft_ext_nstaged < saved_nstaged)
@@ -5654,7 +5780,14 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 		 * during the add. Preserve the pre-add staged count. */
 		err = ntfs_journal_create_mft_sizes(t);
 		if (err) {
-			t->mft_ext_nstaged = saved_nstaged;
+			/* Round 188: keep the larger count — the
+			 * failed re-call may itself have staged
+			 * extension records before failing
+			 * (create_mft_sizes records them on
+			 * non-EAGAIN errors), and overwriting with
+			 * the saved count would lose them. */
+			if (t->mft_ext_nstaged < saved_nstaged)
+				t->mft_ext_nstaged = saved_nstaged;
 			return -ENOENT;
 		}
 		if (t->mft_ext_nstaged < saved_nstaged)
@@ -8817,7 +8950,13 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
 	if (n_live <= 0)
 		return n_live ? n_live : -ENOENT;
-	if (n_live != t->n_data)
+	/* One trailing segment appended since begin is allowed
+	 * (round 188, phase 1): create_mft_sizes staged it as a
+	 * whole-record Initialize before the list conversion
+	 * (stage_mft_new_data_segment), so the shape is already
+	 * pinned — the extra segment has no snapshot, and all of
+	 * its runs are new (its lowest VCN is the old end VCN). */
+	if (n_live != t->n_data && n_live != t->n_data + 1)
 		return -ENOENT;
 	old_clusters = t->snap_data[0].alloc >> t->vol->cluster_size_bits;
 	for (i = 0; i < n_live && !err; i++) {
@@ -8828,8 +8967,9 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 		size_t count = 0, j;
 		u16 off = 0;
 
-		if (MREF(mrefs[i]) != t->snap_data[i].mft_no ||
-		    lowest_vcns[i] != t->snap_data[i].lowest_vcn)
+		if (i < t->n_data &&
+		    (MREF(mrefs[i]) != t->snap_data[i].mft_no ||
+		     lowest_vcns[i] != t->snap_data[i].lowest_vcn))
 			return -ENOENT;
 		m = map_mft_seg_record(t->vol, mrefs[i], &ni);
 		if (IS_ERR(m))
@@ -8955,6 +9095,57 @@ static int stage_mft_list_value(struct ntfs_journal_txn *t)
 			return -EAGAIN;
 		}
 		page_lcns[i] = (u64)lcn;
+	}
+	/* Round 188: the volume-$Bitmap bits for the list's data
+	 * clusters. The list went non-resident (or grew) in this
+	 * transaction, and its clusters were allocated live — but
+	 * nothing journals their volume bits, so after a crash and
+	 * replay ntfsck reports Inode(6:80) (measured on the
+	 * conversion sweep's cuts 47-50: the list's 32 clusters at
+	 * lcn 1134..1197). Stage SetBits for the clusters beyond
+	 * the snapshot's end, the same VCN rule
+	 * stage_mft_extension_bitmap uses for $DATA: the snapshot
+	 * list was resident (old end 0) in the conversion case, so
+	 * every live cluster is new; in the growth case only the
+	 * appended tail is. The list only grows by appending, so
+	 * the VCN rule holds; a repack would need the same
+	 * exclusion the extension bitmap applies. */
+	{
+		u64 list_old_clusters = 0;
+		size_t j;
+		int berr = 0;
+
+		if (t->snap_list.non_resident) {
+			if (t->snap_list.n_segs != 1) {
+				kfree(page_lcns);
+				kfree(rl);
+				return -EAGAIN;
+			}
+			list_old_clusters =
+				t->snap_list.segs[0].alloc >>
+				vol->cluster_size_bits;
+		}
+		for (j = 0; j < count && !berr; j++) {
+			s64 vcn = rl[j].vcn, lcn = rl[j].lcn;
+			s64 len = rl[j].length, new_start, new_len;
+
+			if (lcn < 0 || len <= 0)
+				continue;	/* hole or terminator */
+			if (vcn + len <= (s64)list_old_clusters)
+				continue;	/* entirely pre-growth */
+			new_start = vcn < (s64)list_old_clusters ?
+				(s64)list_old_clusters : vcn;
+			new_len = vcn + len - new_start;
+			berr = stage_bitmap_range_txn(
+				vol, t->t,
+				(u64)(lcn + (new_start - vcn)),
+				(u64)new_len, true);
+		}
+		if (berr) {
+			kfree(page_lcns);
+			kfree(rl);
+			return -EAGAIN;
+		}
 	}
 	kfree(rl);
 	/* Open the list in the writer, so the staged value
@@ -9250,6 +9441,58 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 	sync_blockdev(vol->sb->s_bdev);
 }
 
+/*
+ * Stage a new trailing $MFT $DATA segment (round 188, phase 1):
+ * $DATA gained exactly one segment since begin — a pure append
+ * whose lowest VCN is the old end VCN and whose record is a fresh
+ * extent of record 0. It is staged as a whole-record Initialize
+ * of that extent record (stage_mft_new_segment).
+ *
+ * This runs FIRST in ntfs_journal_create_mft_sizes, before the
+ * list conversion, and only once per transaction
+ * (mft_new_seg_staged — re-stage calls must not duplicate it).
+ * The placement is load-bearing: replay's redo loads $MFT:$DATA
+ * through its $ATTRIBUTE_LIST (oa_load) before applying ANY MFT
+ * op, and the list conversion is what first names the new
+ * segment in the fresh extent record. An Initialize staged
+ * after the conversion can never apply at a cut where the
+ * extent record is still zeros/stale on disk — its own apply
+ * needs the attribute loadable, which is exactly what the
+ * Initialize would provide ("extent record unusable", measured
+ * on cut 40 of the conversion sweep). Staged first, the overlay
+ * still holds the old resident list, which names no extent, so
+ * the load succeeds and the extent is usable before the
+ * conversion installs it. The pairs/sizes records stay after
+ * the conversion: they carry live (post-conversion) record
+ * offsets. The Initialize's undo (Deallocate) runs last in the
+ * reverse undo order, so the undo pass sees the extent usable
+ * too. No-op when $DATA gained no segment. Returns 0 or
+ * -ENOENT (caller aborts to unjournaled).
+ */
+static int stage_mft_new_data_segment(struct ntfs_journal_txn *t)
+{
+	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_live;
+
+	if (t->mft_new_seg_staged)
+		return 0;
+	n_live = resolve_mft_attr_segs(t->vol, AT_DATA, NULL, 0, mrefs,
+				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
+	if (n_live <= 0)
+		return n_live ? n_live : -ENOENT;
+	if (n_live == t->n_data)
+		return 0;
+	if (n_live != t->n_data + 1)
+		return -ENOENT;
+	if (stage_mft_new_segment(t, AT_DATA, mrefs[t->n_data],
+				  lowest_vcns[t->n_data],
+				  t->snap_data, t->n_data))
+		return -ENOENT;
+	t->mft_new_seg_staged = true;
+	return 0;
+}
+
 int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 {
 	int err;
@@ -9278,6 +9521,13 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 * records too (round 55): the replay stamps each one's MR_LSN
 	 * as it applies, exactly as it stamps record 0's.
 	 */
+	/* The new $DATA segment's Initialize goes first (round
+	 * 188): before the list conversion, so replay's attribute
+	 * load still sees the old resident list (see
+	 * stage_mft_new_data_segment). */
+	err = stage_mft_new_data_segment(t);
+	if (err)
+		goto out;
 	/* The $ATTRIBUTE_LIST growth goes first (round 67, F27): the
 	 * $DATA/$BITMAP records below are staged against the new
 	 * layout, so the list record must precede them in the log.
@@ -9288,7 +9538,7 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 */
 	err = stage_mft_attr_list(t);
 	if (err)
-		return err;
+		goto out;
 	err = stage_mft_attr(t, AT_DATA, t->snap_data, t->n_data,
 			     t->list_len_delta);
 	if (!err)
@@ -9296,11 +9546,21 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 				     t->list_len_delta);
 	if (!err)
 		err = stage_mft_extension_bitmap(t);
-	if (!err)
-		/* Round 76: remember how many records the $MFT extension
-		 * staged (the prefix of this transaction's staged
-		 * records), so a later abort can commit them instead of
-		 * discarding the extension with the transaction. */
+out:
+	/* Round 76: remember how many records the $MFT extension
+	 * staged (the prefix of this transaction's staged
+	 * records), so a later abort can commit them instead of
+	 * discarding the extension with the transaction.
+	 * Round 188: record the count on failure too — an abort
+	 * inside this function used to leave it 0 (it was only
+	 * assigned on the success path), so mft_ext_unjournaled
+	 * stayed unset and the next journaled create's begin-sync
+	 * never fired. The one exception is -EAGAIN: the caller
+	 * force-writes the new layout to disk itself (D7), so the
+	 * flag must stay clear there (a -EAGAIN abort also must
+	 * not masquerade as the round-76 conjunction, whose
+	 * on-disk-layout check assumes no D7 sync ran). */
+	if (err != -EAGAIN)
 		t->mft_ext_nstaged = ntfs_log_txn_nstaged(t->t) -
 				     nstaged_before;
 	return err;

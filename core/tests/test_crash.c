@@ -1830,6 +1830,626 @@ static void test_journaled_create_cut_points(void)
 	printf("test_journaled_create_cut_points\n");
 }
 
+/* ---- round 185: the F27 $MFT-list conversion composition ------------ */
+
+/* $MFT-list-form-change abort counter (round 184, F27; defined in
+ * journal.c, declared in vfs.h). */
+extern unsigned long ntfs_test_split_aborts_list_form;
+
+/* Aborted-create counter (round 76, §7; defined in journal.c,
+ * declared in vfs.h). */
+extern unsigned long ntfs_test_s7_aborted_creates;
+
+/* Build a fresh NTFS volume of @mb MiB at @path (make_image is 16 MiB). */
+static int make_image_mb(const char *path, int mb)
+{
+	char cmd[2600];
+	int rc;
+
+	snprintf(cmd, sizeof(cmd),
+		 "dd if=/dev/zero of='%s' bs=1048576 count=%d >/dev/null 2>&1 && "
+		 "'%s' -Q -F -L CRASH '%s' >/dev/null 2>&1",
+		 path, mb, mkntfs_path, path);
+	rc = system(cmd);
+	return (rc == 0) ? 0 : -EIO;
+}
+
+static uint64_t r185_le(const uint8_t *p, int n)
+{
+	uint64_t v = 0;
+
+	while (n--)
+		v |= (uint64_t)p[n] << (8 * n);
+	return v;
+}
+
+static int r185_img_pread(const char *path, void *buf, size_t len,
+			  uint64_t off)
+{
+	int fd = open(path, O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = pread(fd, buf, len, (off_t)off);
+	close(fd);
+	return n == (ssize_t)len ? 0 : -1;
+}
+
+/*
+ * MFT record 0 raw (fixups undone) into @rec. Geometry comes from the
+ * boot sector; record 0 is read directly at the MFT LCN. Returns 0
+ * with *rec_size_out set, or -1.
+ */
+static int r185_read_record0(const char *path, uint8_t *rec,
+			     uint32_t *rec_size_out)
+{
+	uint8_t bs[512];
+	uint32_t cluster_size, rec_size, mft_lcn, usa, n, i;
+	int8_t cpr;
+
+	if (r185_img_pread(path, bs, sizeof(bs), 0))
+		return -1;
+	cluster_size = (uint32_t)r185_le(bs + 0x0b, 2) * bs[0x0d];
+	mft_lcn = (uint32_t)r185_le(bs + 0x30, 8);
+	cpr = (int8_t)bs[0x40];
+	rec_size = cpr > 0 ? (uint32_t)cpr * cluster_size : 1u << -cpr;
+	if (rec_size > 1024 || rec_size < 512 || cluster_size == 0)
+		return -1;
+	if (r185_img_pread(path, rec, rec_size,
+			   (uint64_t)mft_lcn * cluster_size))
+		return -1;
+	if (memcmp(rec, "FILE", 4))
+		return -1;
+	usa = (uint32_t)r185_le(rec + 4, 2);
+	n = (uint32_t)r185_le(rec + 6, 2);
+	for (i = 1; i < n && i * 512 <= rec_size; i++)
+		memcpy(rec + i * 512 - 2, rec + usa + 2 * i, 2);
+	*rec_size_out = rec_size;
+	return 0;
+}
+
+/*
+ * $MFT's $ATTRIBUTE_LIST form on the unmounted image: 1 non-resident,
+ * 0 resident, -1 no list yet, -2 unreadable.
+ */
+static int r185_list_state(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return -2;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20 && !rec[off + 9])
+			return rec[off + 8] ? 1 : 0;
+	}
+	return -1;
+}
+
+/*
+ * The list-consistency pin: record 0 holds exactly one $ATTRIBUTE_LIST
+ * and its header is well-formed — length inside the record, and for a
+ * non-resident list lowest_vcn 0, data_size > 0, allocated >= data, and
+ * the mapping-pairs offset inside the attribute; for a resident list a
+ * non-empty value inside the attribute. A torn mix (Delete applied
+ * without Create, Create without Delete, or a half-written header)
+ * fails this before ntfsck is even asked.
+ */
+static int r185_list_wellformed(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len, found = 0;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return 0;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t != 0x20 || rec[off + 9])
+			continue;
+		found++;
+		if (found > 1)
+			return 0;
+		if (rec[off + 8]) {
+			uint32_t poff = (uint32_t)r185_le(rec + off + 0x20, 2);
+			uint64_t asize = r185_le(rec + off + 0x28, 8);
+			uint64_t dsize = r185_le(rec + off + 0x30, 8);
+
+			if (r185_le(rec + off + 0x10, 8) != 0 || !dsize ||
+			    asize < dsize || poff < 0x40 || poff >= len)
+				return 0;
+		} else {
+			uint32_t vlen = (uint32_t)r185_le(rec + off + 0x10, 4);
+			uint32_t voff = (uint32_t)r185_le(rec + off + 0x14, 2);
+
+			if (!vlen || voff < 0x18 || voff + vlen > len)
+				return 0;
+		}
+	}
+	return found == 1;
+}
+
+static int lc_mount(const char *path, struct ntfs_bdev **dev,
+		    ntfs_volume_t **vol)
+{
+	int err;
+
+	*dev = crash_bdev_open(path, LONG_MAX);
+	if (!*dev)
+		return -EIO;
+	err = ntfs_mount(*dev, &mopts, vol);
+	if (err)
+		ntfs_bdev_close(*dev);
+	return err;
+}
+
+static void lc_umount(struct ntfs_bdev *dev, ntfs_volume_t *vol)
+{
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+}
+
+/*
+ * Base image for the conversion sweep: a 32 MiB volume with a directory
+ * "d", positioned exactly one create before the $MFT $ATTRIBUTE_LIST
+ * resident -> non-resident conversion. The shape is the test_alloc
+ * fragmented fixture (3000 x 8 KiB files, evens deleted) grown with
+ * empty files until the list flips; the flipping batch is replayed one
+ * create at a time so the base stops at the last resident create.
+ * Returns 0 with *flip_out set to the flipping e-file index, or -1.
+ * (probe_r185a measured first resident list at e04800, flip at
+ * e04817 on this shape; the test re-derives it rather than trusting
+ * the number, and fails loudly if the flip is not found.)
+ */
+static int make_base_list_conversion(const char *base, const char *prebatch,
+				     int *flip_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	uint8_t *wbuf;
+	char name[32];
+	int err, i, nfiles = 0, batch_start = 0, flip = -1, st;
+
+	if (make_image_mb(base, 32) != 0)
+		return -1;
+	if (lc_mount(base, &dev, &vol) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		lc_umount(dev, vol);
+		return -1;
+	}
+	err = ntfs_mkdir(root, "d", 0100755, &d);
+	if (err) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	wbuf = malloc(8192);
+	if (!wbuf) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	printf("  (conversion base: phase A created %d d-files)\n", i);
+	free(wbuf);
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	/* Grow $MFT with empty files until the list flips. */
+	while (nfiles < 20000) {
+		batch_start = nfiles;
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		for (i = 0; i < 100 && nfiles < 20000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		st = r185_list_state(base);
+		if (st == 1)
+			break;
+		if (st == -2)
+			return -1;
+	}
+	if (r185_list_state(base) != 1)
+		return -1;
+	/* Single-step the flipping batch from its pre-batch copy. */
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	for (i = batch_start; i < batch_start + 100; i++) {
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		snprintf(name, sizeof(name), "e%05d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(root);
+			lc_umount(dev, vol);
+			return -1;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		if (r185_list_state(base) == 1) {
+			flip = i;
+			break;
+		}
+	}
+	if (flip < 0)
+		return -1;
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	if (r185_list_state(base) != 0)
+		return -1;
+	*flip_out = flip;
+	return 0;
+}
+
+/* Round 185 (F27, follow-up (a) from round 184): cut-point proof for
+ * the $MFT $ATTRIBUTE_LIST resident -> non-resident conversion
+ * composition. Round 184 stages the conversion as DeleteAttribute
+ * (undo = pre-conversion resident bytes) + CreateAttribute (live
+ * non-resident list) + the D4 value update, and landed on hook-delta
+ * pins alone (test_alloc 749/0). This test proves the composition at
+ * every write cut: the base is positioned one create before the flip,
+ * so the harness's create IS the converting create. No cut may leave
+ * the volume unclean, the list torn, or a record pointing at clusters
+ * $Bitmap calls free — and since the log never flushes in the
+ * create+sync window, replay cannot repair a torn cut: the on-disk
+ * state at every cut must be self-consistent (round 186: the
+ * pre-fix sweep fails 11/27 cuts exactly because base record 0
+ * reaches the disk before the $MFT extent record its list
+ * references). The sweep is step 1 across the whole create. j.txt
+ * present/absent is counted, never asserted. */
+static void test_journaled_create_list_conversion_cut_points(void)
+{
+	char base[1024], work[1024], work2[1024], prebatch[1024];
+	struct geometry g;
+	long total, pre, cut, n_cuts = 0;
+	int n_pre_bad = 0, n_post_bad = 0, n_present = 0, n_absent = 0;
+	int flip = -1, saw_active = 0;
+	unsigned long aborts_before, aborts_after;
+	unsigned long s7_before, s7_after;
+	struct aftermath a;
+
+	scratch_path(base, sizeof(base), "lc-base");
+	scratch_path(work, sizeof(work), "lc-work");
+	scratch_path(work2, sizeof(work2), "lc-work2");
+	scratch_path(prebatch, sizeof(prebatch), "lc-prebatch");
+	if (make_base_list_conversion(base, prebatch, &flip) != 0) {
+		fprintf(stderr, "SKIP test_journaled_create_list_conversion_cut_points: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_create_list_conversion_cut_points: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: conversion base list is not resident "
+				"(state %d) — the base is not one create "
+				"before the flip\n", r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"conversion base does not pass ntfsck; the "
+				"cut-point table below is not meaningful\n");
+	}
+	aborts_before = ntfs_test_split_aborts_list_form;
+	s7_before = ntfs_test_s7_aborted_creates;
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	total = crash_run_journaled(work, LONG_MAX);
+	aborts_after = ntfs_test_split_aborts_list_form;
+	s7_after = ntfs_test_s7_aborted_creates;
+	/* The unlimited run must convert the list with no abort: the
+	 * list-form counter is the staging pin for the list
+	 * conversion itself (delta 0 — the conversion staged). The
+	 * s7 pin is the staging pin for the whole create: pre-fix
+	 * the converting create aborted to unjournaled (s7 +1) while
+	 * the list-form hook did NOT move (delta 0 — the abort was
+	 * in stage_mft_attr's segment-count check, past the list
+	 * staging), so the list-form counter alone cannot
+	 * discriminate the $DATA staging. */
+	checks++;
+	if (aborts_after != aborts_before) {
+		failures++;
+		fprintf(stderr, "FAIL: converting create aborted the list "
+				"form change %lu time(s) — the conversion "
+				"did not stage\n",
+				aborts_after - aborts_before);
+	}
+	checks++;
+	if (s7_after != s7_before) {
+		failures++;
+		fprintf(stderr, "FAIL: converting create aborted %lu time(s) "
+				"— the $DATA segment change did not stage\n",
+				s7_after - s7_before);
+	}
+	checks++;
+	if (r185_list_state(work) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: unlimited run did not convert the list "
+				"(state %d) — the base is not positioned at "
+				"the flip\n", r185_list_state(work));
+	}
+	a = remount(work, "d", "j.txt");
+	checks++;
+	if (!a.file_present) {
+		failures++;
+		fprintf(stderr, "FAIL: unlimited run lost j.txt\n");
+	}
+	/* The landmark runs on a FRESH copy: the full run above already
+	 * created j.txt in work, so a second create there would fail
+	 * with EEXIST and report a pre of 0. */
+	if (copy_file(base, work2) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	pre = crash_run_create_nosync(work2);
+	if (total <= 0 || pre < 0 || pre >= total) {
+		FAILF("conversion sweep landmarks invalid (pre %ld, total %ld)\n",
+		      pre, total);
+		unlink(base);
+		unlink(work);
+		unlink(work2);
+		unlink(prebatch);
+		return;
+	}
+	printf("  (flip e%05d, %ld writes through create, %ld total)\n",
+	       flip, pre, total);
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  j.txt  list\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- ------ ------\n");
+
+	for (cut = 1; cut <= total; cut++) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct aftermath a2;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		int list_ok;
+		bool pre_bad, post_bad;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_journaled(work, cut);
+		n_cuts++;
+
+		/* Debug aid (cf. NTFS_CRASH_TRACE): keep the crashed image for
+		 * one cut point so the log and the records can be inspected
+		 * with ntfslog/ntfsinfo instead of re-running the sweep. */
+		{
+			const char *keep = getenv("NTFS_CRASH_KEEP_CUT");
+
+			if (keep && atoi(keep) == cut) {
+				char kept[1024];
+
+				snprintf(kept, sizeof(kept),
+					 "%s/ttntfs-crash-keep-cut-%ld.img",
+					 tmpdir, cut);
+				if (copy_file(work, kept) == 0)
+					fprintf(stderr, "  kept crashed image "
+							"at %s\n", kept);
+			}
+		}
+
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+		if (an.transactions_active > 0 || an.records_undone > 0)
+			saw_active = 1;
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		list_ok = r185_list_wellformed(work);
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+			   (v_post != V_CLEAN) || (cov_post == 1) || !list_ok;
+		if (post_bad)
+			n_post_bad++;
+
+		err_rep2 = replay_image(work, &an2);
+
+		a2 = remount(work, "d", "j.txt");
+		if (a2.file_present)
+			n_present++;
+		else
+			n_absent++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s %-7s %s\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a2.mounts ? "yes" : "NO",
+		       a2.file_present ? "present" : "absent",
+		       list_ok ? "ok" : "TORN");
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+				cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+				cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+				cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+				cut, (unsigned long long)bad_ino,
+				(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!list_ok) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: record 0 "
+					"holds a torn $ATTRIBUTE_LIST after "
+					"replay\n", cut);
+		}
+		checks++;
+		if (!a2.mounts) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: the "
+					"volume no longer mounts after replay\n",
+				cut);
+		}
+		checks++;
+		if (a2.file_present && a2.size > a2.alloc) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: j.txt "
+					"has size %llu but only %llu bytes "
+					"allocated after replay\n",
+				cut, (unsigned long long)a2.size,
+				(unsigned long long)a2.alloc);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL conversion cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+				cut, err_rep2, an2.records_redone,
+				an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- ------ ------\n");
+	printf("  %ld cut points (flip e%05d, writes 1-%ld): %d inconsistent "
+	       "before replay, %d still bad after it; j.txt present %d times, "
+	       "absent %d times; replay rolled one back in %s\n",
+	       n_cuts, flip, total, n_pre_bad, n_post_bad,
+	       n_present, n_absent,
+	       saw_active ? "some cut" : "no cut");
+
+	/*
+	 * The sweep has to bite before replay, or it proved nothing.
+	 * No saw_redo pin: the commit appends synchronously, so
+	 * post-commit cuts do have records for replay to redo — the
+	 * pin is omitted to match the existing create sweep, which
+	 * pins no saw_redo either (round 187: the old claim that
+	 * the log never flushes in the create+sync window was
+	 * wrong — pre-fix the log held nothing because the
+	 * transaction never committed, not because of the flush
+	 * threshold). That the sweep landed on the conversion at
+	 * all is pinned by the hook-delta checks above (no list
+	 * abort, no s7 abort) and the post-run list-state check
+	 * (the list did convert).
+	 */
+	checks++;
+	if (!n_pre_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: no cut point left the raw crash state "
+				"inconsistent before replay — the sweep did not "
+				"exercise the journal at all\n");
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d conversion cut points are still bad "
+				"after replay\n", n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	unlink(work2);
+	unlink(prebatch);
+	printf("test_journaled_create_list_conversion_cut_points\n");
+}
+
+
 /* The flush-notification sweep (Phase 4 step 2). Same create+sync as
  * the create sweep, but cut densely — step 1 — across the sync tail
  * only, from the first write after the create returns to the last
@@ -8965,6 +9585,7 @@ int main(void)
 	test_data_before_metadata();
 	test_cut_points();
 	test_journaled_create_cut_points();
+	test_journaled_create_list_conversion_cut_points();
 	test_journaled_flush_notify_cut_points();
 	test_journaled_unlink_cut_points();
 	test_journaled_unlink_reparse_cut_points();

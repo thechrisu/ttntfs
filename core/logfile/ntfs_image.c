@@ -782,25 +782,105 @@ static int ap_sync(void *ctx)
 	return fsync(img->fd) ? -errno : 0;
 }
 
+/* Round 188: merge the incoming $MFT runs with the image's
+ * current list instead of replacing it. The replay re-installs
+ * the run list on every MFT op (oa_load re-reads the overlay's
+ * $ATTRIBUTE_LIST after each invalidation), and during the undo
+ * pass the list rolls back to its pre-transaction form — but the
+ * overlay still holds dirty records in a segment the transaction
+ * gained, and the write-back maps through this list. Replacing
+ * it with the rolled-back list unmaps those records and the
+ * flush fails -ENOENT (measured on the conversion sweep's cut
+ * 40: record 6348, VCN 1587). The union keeps every segment ever
+ * seen: the incoming runs win where they overlap the old ones
+ * (they are the current overlay truth), the old runs fill the
+ * gaps. $MFT:$DATA only grows in this driver, so a VCN kept by
+ * the union still belongs to $MFT. Both lists are sorted by VCN
+ * and internally non-overlapping; the result is sorted the same
+ * way. */
 static int ap_update_mft_runs(void *ctx, const struct ntfs_log_run *runs,
 			      uint32_t nruns)
 {
 	struct ntfs_image *img = ctx;
-	struct ntfs_img_run *nr;
-	uint32_t i;
+	struct ntfs_img_run *out;
+	uint32_t i, j, n_out = 0, cap;
+	int err = 0;
 
-	nr = malloc(nruns * sizeof(*nr));
-	if (!nr)
+	/* Capacity: the new runs plus, per old run, at most one
+	 * surviving piece per new run it overlaps plus one. */
+	cap = nruns + img->n_mft_runs * (nruns + 1) + 1;
+	out = malloc(cap * sizeof(*out));
+	if (!out)
 		return -ENOMEM;
 	for (i = 0; i < nruns; i++) {
-		nr[i].vcn = runs[i].vcn;
-		nr[i].lcn = runs[i].lcn;
-		nr[i].len = runs[i].len;
+		out[n_out].vcn = runs[i].vcn;
+		out[n_out].lcn = runs[i].lcn;
+		out[n_out].len = runs[i].len;
+		n_out++;
+	}
+	/* Add the parts of the old runs that no new run covers. */
+	for (i = 0; i < img->n_mft_runs; i++) {
+		uint64_t ov = img->mft_runs[i].vcn;
+		uint64_t ol = img->mft_runs[i].len;
+		uint64_t oe = ov + ol;
+
+		for (j = 0; j < nruns && runs[j].vcn < oe; j++) {
+			uint64_t nv = runs[j].vcn;
+			uint64_t ne = nv + runs[j].len;
+
+			if (ne <= ov)
+				continue;
+			if (nv > ov) {
+				/* Piece before this new run. */
+				if (n_out == cap) {
+					err = -ENOMEM;
+					goto fail;
+				}
+				out[n_out].vcn = ov;
+				out[n_out].lcn = img->mft_runs[i].lcn +
+					(ov - img->mft_runs[i].vcn);
+				out[n_out].len = nv - ov;
+				n_out++;
+			}
+			if (ne >= oe) {
+				ov = oe;
+				break;
+			}
+			ov = ne;
+		}
+		if (ov < oe) {
+			if (n_out == cap) {
+				err = -ENOMEM;
+				goto fail;
+			}
+			out[n_out].vcn = ov;
+			out[n_out].lcn = img->mft_runs[i].lcn +
+				(ov - img->mft_runs[i].vcn);
+			out[n_out].len = oe - ov;
+			n_out++;
+		}
+	}
+	/* Sort by VCN (insertion sort; the list is short). The sort
+	 * is stable, and the new runs were added first, so where a
+	 * new run and an old piece start at the same VCN the new
+	 * run sorts first and wins the first-match map. */
+	for (i = 1; i < n_out; i++) {
+		struct ntfs_img_run tmp = out[i];
+
+		j = i;
+		while (j > 0 && out[j - 1].vcn > tmp.vcn) {
+			out[j] = out[j - 1];
+			j--;
+		}
+		out[j] = tmp;
 	}
 	free(img->mft_runs);
-	img->mft_runs = nr;
-	img->n_mft_runs = nruns;
+	img->mft_runs = out;
+	img->n_mft_runs = n_out;
 	return 0;
+fail:
+	free(out);
+	return err;
 }
 
 void ntfs_image_apply(struct ntfs_image *img, struct ntfs_log_apply *ap)
