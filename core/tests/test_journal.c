@@ -29825,6 +29825,7 @@ static void test_g32_index_root_extent_journaled(void)
 	int err = 0, i, batch;
 	int haveR = 0, nonres = 0, list_state = -1;
 	int in_base;
+	unsigned long ab0;
 
 	printf("test_g32_index_root_extent_journaled\n");
 	scratch_path(orig, sizeof(orig), "g32orig");
@@ -29979,6 +29980,8 @@ static void test_g32_index_root_extent_journaled(void)
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 	/* Phase N: 500 mkdir+create pairs in the root, no sync —
 	 * every mkdir must journal its $INDEX_ALLOCATION entry. */
+	extern unsigned long ntfs_test_split_aborts;
+	ab0 = ntfs_test_split_aborts;
 	for (i = 0; i < 500; i++) {
 		snprintf(sub, sizeof(sub), "g%05d", i);
 		err = ntfs_mkdir(root, sub, 0100755, &d);
@@ -29996,6 +29999,13 @@ static void test_g32_index_root_extent_journaled(void)
 		d = NULL;
 	}
 	CHECK_MSG(i == 500, "phase N stopped early at pair %d (err %d)", i, err);
+	/* Round 178: no split-guard abort may occur in phase N.
+	 * The G49 redesign (round 92, landed with G40a in round
+	 * 94) stages every split shape in this window, so the
+	 * +1 slack below is the log-window boundary only.
+	 * Bracketed per-test (round 93 lesson: the counter is
+	 * cumulative across the binary). */
+	CHECK_EQ(ntfs_test_split_aborts, ab0);
 	/* Crash snapshot: copy the live image with no sync. */
 	CHECK_EQ(copy_file(orig, snap), 0);
 out_umount:
@@ -30027,18 +30037,17 @@ out_umount:
 	 * entry lands in the split's block-content records
 	 * instead), so one Add is missing per split — while the
 	 * paired file create still stages its AddIndexEntryRoot.
-	 * The slack is 2: one for the log-window start boundary
-	 * (the walk starts mid-stream, so the first pair in the
-	 * window can be half-counted), and one for the residual
-	 * split-guard aborts (G49) — a split the guard cannot
-	 * describe drops the Add and proceeds unjournaled. A
-	 * temporary round-90 measurement on this fixture read
-	 * diff 6 against splits 4, with 1 reparent abort and 10
-	 * sizes-guard (cascade) aborts across the whole test
-	 * (the counters are whole-test, not window-aligned, so
-	 * they are not the bound's input — the +1 for G49 is the
-	 * window's residual, measured at 1–2). G49, when it lands
-	 * the guard redesign, should tighten this to splits + 1.
+	 * The slack is 1: the log-window start boundary (the walk
+	 * starts mid-stream, so the first pair in the window can
+	 * be half-counted). The second slack the bound used to
+	 * carry — the residual split-guard aborts (G49) — is
+	 * gone: the guard redesign landed with G40a (round 94),
+	 * and phase N above asserts zero aborts in the window.
+	 * Round 178 measured on the live head, 3 runs, identical
+	 * numbers: alloc 114, root 119, splits 7, diff 5, aborts
+	 * 0 in phase N — diff 5 <= splits + 1 = 8. (Round 90's
+	 * temporary measurement read diff 6 against splits 4,
+	 * with 1 reparent abort and 10 sizes-guard aborts.)
 	 * The bound still catches a real regression: an unjournaled
 	 * mkdir class drives alloc to 0 and the diff to ~root. */
 	{
@@ -30046,7 +30055,7 @@ out_umount:
 
 		if (diff < 0)
 			diff = -diff;
-		CHECK_MSG(diff <= gs.splits + 2,
+		CHECK_MSG(diff <= gs.splits + 1,
 			  "mkdir/file-create counts diverge (alloc %d, root %d, splits %d)",
 			  gs.add_idx_alloc, gs.add_idx_root, gs.splits);
 	}
