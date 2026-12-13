@@ -1175,6 +1175,8 @@ static bool op_is_mft(uint16_t op)
 	case LOP_WriteEndOfFileRecordSegment:
 	case LOP_CreateAttribute:
 	case LOP_DeleteAttribute:
+	case LOP_CreateAttributeKeepLink:
+	case LOP_DeleteAttributeKeepLink:
 	case LOP_UpdateResidentValue:
 	case LOP_UpdateMappingPairs:
 	case LOP_SetNewAttributeSizes:
@@ -1572,6 +1574,7 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			lf_put32(rec + MR_BYTES_IN_USE, LF_ALIGN8(roff + dlen));
 			break;
 		case LOP_CreateAttribute:
+		case LOP_CreateAttributeKeepLink:
 			if (dlen < AT_RESIDENT_SIZE)
 				return INCOHERENT(r, "CreateAttribute: short data");
 			asize = lf_get32(data + AT_LENGTH);
@@ -1584,17 +1587,30 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			lf_put32(rec + MR_BYTES_IN_USE, used + asize);
 			if (lf_get16(rec + MR_NEXT_ATTR_ID) <= lf_get16(data + AT_INSTANCE))
 				lf_put16(rec + MR_NEXT_ATTR_ID, lf_get16(data + AT_INSTANCE) + 1);
-			if (!attr[AT_NON_RESIDENT] && (attr[AT_RES_FLAGS] & ATTR_RES_FLAG_INDEXED))
+			/* Round 189: the keep-link Create (the undo of a
+			 * keep-link Delete) leaves the link count alone
+			 * — the attribute moved records, it did not
+			 * gain a directory reference. */
+			if (op != LOP_CreateAttributeKeepLink &&
+			    !attr[AT_NON_RESIDENT] && (attr[AT_RES_FLAGS] & ATTR_RES_FLAG_INDEXED))
 				lf_put16(rec + MR_LINK_COUNT, lf_get16(rec + MR_LINK_COUNT) + 1);
 			break;
 		case LOP_DeleteAttribute:
+		case LOP_DeleteAttributeKeepLink:
 			if (!check_if_attr(rec, rs, roff))
 				return INCOHERENT(r, "DeleteAttribute: bad offset");
 			asize = lf_get32(attr + AT_LENGTH);
 			used = lf_get32(rec + MR_BYTES_IN_USE);
 			if (!asize || roff + asize > used)
 				return INCOHERENT(r, "DeleteAttribute: bad size");
-			if (!attr[AT_NON_RESIDENT] && (attr[AT_RES_FLAGS] & ATTR_RES_FLAG_INDEXED))
+			/* Round 189: the keep-link Delete (a $FILE_NAME
+			 * moving to an extent record) leaves the link
+			 * count alone — the base record still holds the
+			 * directory reference. A plain Delete here would
+			 * drop $MFT's link count to 0 and ntfsck flags
+			 * the orphan. */
+			if (op != LOP_DeleteAttributeKeepLink &&
+			    !attr[AT_NON_RESIDENT] && (attr[AT_RES_FLAGS] & ATTR_RES_FLAG_INDEXED))
 				lf_put16(rec + MR_LINK_COUNT, lf_get16(rec + MR_LINK_COUNT) - 1);
 			memmove(attr, attr + asize, used - asize - roff);
 			lf_put32(rec + MR_BYTES_IN_USE, used - asize);
@@ -1887,6 +1903,8 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 		case LOP_WriteEndOfFileRecordSegment:
 		case LOP_CreateAttribute:
 		case LOP_DeleteAttribute:
+		case LOP_CreateAttributeKeepLink:
+		case LOP_DeleteAttributeKeepLink:
 		case LOP_UpdateResidentValue:
 		case LOP_UpdateMappingPairs:
 		case LOP_SetNewAttributeSizes:

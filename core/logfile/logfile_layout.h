@@ -193,7 +193,17 @@ enum ntfs_log_op {
 	LOP_UpdateRelativeDataInIndex	= 0x23,
 	LOP_UpdateRelativeDataInIndex2	= 0x24,
 	LOP_ZeroEndOfFileRecord		= 0x25,
-	LOP__MAX			= 0x26,
+	/* Round 189, phase 2: a $FILE_NAME move's Delete must not
+	 * shift the base record's link count (round 94): the
+	 * attribute still lives, in an extent record, and the base
+	 * record still holds its directory reference. The redo
+	 * deletes without touching the count; the undo is the
+	 * matching Create, which likewise leaves the count alone.
+	 * The pair is symmetric: a keep-link Delete undone by a
+	 * plain Create would bump the count to 2. */
+	LOP_DeleteAttributeKeepLink	= 0x26,
+	LOP_CreateAttributeKeepLink	= 0x27,
+	LOP__MAX			= 0x28,
 };
 
 /* Restart table header (0x18 bytes), used for the transaction, dirty page

@@ -598,6 +598,8 @@ static const char *const op_names[LOP__MAX] = {
 	[LOP_UpdateRelativeDataInIndex] = "UpdateRelativeDataInIndex",
 	[LOP_UpdateRelativeDataInIndex2] = "UpdateRelativeDataInIndex2",
 	[LOP_ZeroEndOfFileRecord] = "ZeroEndOfFileRecord",
+	[LOP_DeleteAttributeKeepLink] = "DeleteAttributeKeepLink",
+	[LOP_CreateAttributeKeepLink] = "CreateAttributeKeepLink",
 };
 
 const char *ntfs_log_op_name(unsigned op)

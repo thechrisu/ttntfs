@@ -159,6 +159,43 @@ struct ntfs_journal_txn {
 	 * (round 55's test never caught it: its sizes assertion is
 	 * satisfied by non-extending creates). */
 	int data_len_delta;
+	/* $MFT record 0's $FILE_NAME and $BITMAP attribute bytes at
+	 * begin (round 189, phase 2): the repack eviction moves them
+	 * to an extent record, reassigning their instance numbers in
+	 * the target record, so the live bytes cannot serve as a
+	 * DeleteAttribute undo payload — the undo must restore the
+	 * pre-move bytes, instance included (only the instance
+	 * differs: move_to copies the attribute verbatim, then
+	 * rewrites instance/next_attr_instance). NULL/0 when the
+	 * attribute was not in record 0 at begin (already in an
+	 * extent, or absent) — the eviction staging then cannot fire
+	 * for it and aborts instead. Allocated at begin, freed in
+	 * free_mft_snapshots. */
+	u8 *snap_fn_attr;
+	u32 snap_fn_attr_len;
+	u8 *snap_bmp_attr;
+	u32 snap_bmp_attr_len;
+	/* The repack extent record (round 189, phase 2): the record
+	 * the eviction moved $FILE_NAME/$BITMAP to, when
+	 * stage_mft_repack_eviction staged the move. 0 when no
+	 * eviction was staged. stage_mft_attr_seg recognises a
+	 * segment that moved there (its pairs/sizes are unchanged —
+	 * only the location moved, carried by the list Create and
+	 * the extent Initialize) and stages nothing for it. */
+	u64 mft_repack_extent;
+	/* Evicted attributes (round 189, phase 2): snapshot offset
+	 * and length of each attribute the repack moved out of
+	 * record 0, in snapshot-offset order. stage_mft_attr_seg
+	 * subtracts the evicted length before an attribute from the
+	 * D5 allowance: $DATA's shift is the list growth minus the
+	 * evicted length before it, not the list growth. At most
+	 * two entries ($FILE_NAME, $BITMAP — the only attributes a
+	 * record-0 repack moves). */
+	struct {
+		u16 snap_off;
+		u16 len;
+	} mft_evict[2];
+	int n_mft_evict;
 	/* $Reparse's MFT record number, when the create staged a $R
 	 * index entry there (a symlink): the commit stamps its MR_LSN
 	 * too, so the replay skips the $R entry record. 0 when no $R
@@ -739,6 +776,14 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	t->snap_list.grown_attr = NULL;
 	t->snap_list.grown_attr_len = 0;
 	t->snap_list.present = false;
+	kfree(t->snap_fn_attr);
+	t->snap_fn_attr = NULL;
+	t->snap_fn_attr_len = 0;
+	kfree(t->snap_bmp_attr);
+	t->snap_bmp_attr = NULL;
+	t->snap_bmp_attr_len = 0;
+	t->mft_repack_extent = 0;
+	t->n_mft_evict = 0;
 	kfree(t->snap_root);
 	t->snap_root = NULL;
 	t->snap_root_len = 0;
@@ -945,6 +990,49 @@ static int snapshot_mft_attr_segs(struct ntfs_volume *vol, __le32 type,
  * never nested. On error the snapshot is left clean (val NULL,
  * n_segs 0, present false) so free_mft_snapshots is a no-op.
  */
+/*
+ * Snapshot one record-0 attribute's full bytes at begin (round 189,
+ * phase 2): the repack eviction moves $FILE_NAME/$BITMAP to an extent
+ * record, reassigning their instance numbers, so the live bytes cannot
+ * serve as the DeleteAttribute undo payload — the undo must restore
+ * the pre-move bytes, instance included. Returns 0 with *buf_out NULL
+ * when the attribute is absent from record 0 (not an error: the
+ * attribute was already in an extent at begin, or does not exist —
+ * the eviction staging then cannot fire for it), or -ENOMEM.
+ */
+static int snapshot_mft_rec0_attr(struct ntfs_volume *vol, __le32 type,
+				  u8 **buf_out, u32 *len_out)
+{
+	struct ntfs_inode *ni = NULL;
+	struct mft_record *m;
+	const struct attr_record *a;
+	u16 off = 0;
+	u32 len;
+	u8 *buf;
+
+	*buf_out = NULL;
+	*len_out = 0;
+	m = map_mft_seg_record(vol, 0, &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	a = find_attr(m, type, NULL, 0, &off);
+	if (!a) {
+		unmap_mft_seg_record(vol, 0, ni);
+		return 0;
+	}
+	len = le32_to_cpu(a->length);
+	buf = kmalloc(len, GFP_NOFS);
+	if (!buf) {
+		unmap_mft_seg_record(vol, 0, ni);
+		return -ENOMEM;
+	}
+	memcpy(buf, a, len);
+	*buf_out = buf;
+	*len_out = len;
+	unmap_mft_seg_record(vol, 0, ni);
+	return 0;
+}
+
 static int snapshot_mft_list(struct ntfs_volume *vol,
 			     struct mft_list_snapshot *snap)
 {
@@ -1087,6 +1175,12 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->snap_list.present = false;
 	jt->list_len_delta = 0;
 	jt->data_len_delta = 0;
+	jt->snap_fn_attr = NULL;
+	jt->snap_fn_attr_len = 0;
+	jt->snap_bmp_attr = NULL;
+	jt->snap_bmp_attr_len = 0;
+	jt->mft_repack_extent = 0;
+	jt->n_mft_evict = 0;
 	jt->reparse_mft_no = 0;
 	jt->snap_root = NULL;
 	jt->snap_root_len = 0;
@@ -1209,6 +1303,19 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	 * a begin failure, as for $DATA/$BITMAP. */
 	if (!err)
 		err = snapshot_mft_list(vol, &jt->snap_list);
+	/* Snapshot record 0's $FILE_NAME and $BITMAP bytes too
+	 * (round 189, phase 2): the repack eviction's Delete undo
+	 * payloads. Absence is fine (the attribute was not in
+	 * record 0 at begin); ENOMEM is a begin failure, as for
+	 * the other snapshots. */
+	if (!err)
+		err = snapshot_mft_rec0_attr(vol, AT_FILE_NAME,
+					     &jt->snap_fn_attr,
+					     &jt->snap_fn_attr_len);
+	if (!err)
+		err = snapshot_mft_rec0_attr(vol, AT_BITMAP,
+					     &jt->snap_bmp_attr,
+					     &jt->snap_bmp_attr_len);
 	if (err) {
 		free_mft_snapshots(jt);
 		(void)ntfs_log_txn_abort(jt->t);
@@ -3615,6 +3722,20 @@ int ntfs_journal_create_bitmap(struct ntfs_journal_txn *t,
 				       (u32)mft_no, 1, true);
 }
 
+/* Length evicted out of record 0 before @off (round 189, phase 2):
+ * the repack moved attributes out of record 0, so an attribute after
+ * them shifts by the list growth minus the evicted length, not the
+ * list growth. Sums the staged eviction table (snapshot offsets). */
+static int mft_evict_len_before(struct ntfs_journal_txn *t, u16 off)
+{
+	int i, n = 0;
+
+	for (i = 0; i < t->n_mft_evict; i++)
+		if (t->mft_evict[i].snap_off < off)
+			n += t->mft_evict[i].len;
+	return n;
+}
+
 /*
  * Stage one $MFT-attribute segment's extension: the mapping pairs
  * first (redo order is extend the runs, then the sizes that name
@@ -3644,8 +3765,11 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 	u64 alloc, valid, data, total;
 	int err;
 
-	if (MREF(mref) != snap->mft_no)
-		return -ENOENT;
+	/* A segment that moved records since begin is not an
+	 * immediate abort: stage_mft_repack_eviction may have moved
+	 * it to the eviction extent (round 189, phase 2 — handled
+	 * below, once the attribute is found). Any other move
+	 * aborts there. */
 	m = map_mft_seg_record(t->vol, mref, &ni);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
@@ -3675,6 +3799,36 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 	if (type == AT_DATA && snap->mft_no == 0 && snap->lowest_vcn == 0)
 		t->data_len_delta = (int)len -
 			(int)(snap->pairs_off + snap->pairs_len);
+	/* A segment the repack moved to the eviction extent (round
+	 * 189, phase 2): its location changed, its content did not
+	 * — the pairs and sizes match the snapshot, so there is
+	 * nothing to stage (the move itself is carried by the list
+	 * Create and the extent Initialize staged before it). Any
+	 * content change in a moved segment cannot be described
+	 * here: abort to unjournaled. */
+	if (MREF(mref) != snap->mft_no) {
+		if (MREF(mref) != t->mft_repack_extent ||
+		    !t->mft_repack_extent || pairs_off >= len ||
+		    le16_to_cpu(a->flags) != snap->flags ||
+		    le16_to_cpu(a->name_offset) != snap->name_off ||
+		    len - pairs_off != snap->pairs_len ||
+		    memcmp((const u8 *)a + pairs_off, snap->pairs,
+			   snap->pairs_len) != 0) {
+			err = -ENOENT;
+			goto out;
+		}
+		total = pairs_off >= 0x48 ?
+			le64_to_cpu(a->data.non_resident.compressed_size) : 0;
+		if (le64_to_cpu(a->data.non_resident.allocated_size) != snap->alloc ||
+		    le64_to_cpu(a->data.non_resident.initialized_size) != snap->valid ||
+		    le64_to_cpu(a->data.non_resident.data_size) != snap->data ||
+		    total != snap->total) {
+			err = -ENOENT;
+			goto out;
+		}
+		err = 0;
+		goto out;
+	}
 	/* The create path extends $MFT $DATA/$BITMAP by allocation, never
 	 * by a hole, so the header never flips here: the old and new
 	 * flags, name_off and pairs_off are the same. If they ever
@@ -3683,22 +3837,21 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 	 * explained amount: $DATA by the $ATTRIBUTE_LIST growth
 	 * staged in this same transaction (round 67, F27, D5), and
 	 * $BITMAP by that plus $DATA's own length growth (this
-	 * round's data_len_delta). A shift the list growth cannot
-	 * explain is the repack evicting an attribute out of
-	 * record 0 — the list is created exactly when record 0 is
-	 * full, so the repack moves $FILE_NAME/$BITMAP to an extent
-	 * record and the net shift is the list length minus the
-	 * evicted length, not the list length. That shift cannot be
-	 * described as one record: the replay's CreateAttribute
-	 * inserts the list but does not reproduce the eviction, so
-	 * the staged roff would not be a boundary at replay. Return
+	 * round's data_len_delta) — minus the length the repack
+	 * evicted before the attribute (round 189, phase 2: the
+	 * list is created exactly when record 0 is full, so the
+	 * repack moves $FILE_NAME/$BITMAP to an extent record and
+	 * the net shift is the list length minus the evicted
+	 * length, not the list length). A shift no staged growth
+	 * or eviction can explain is undescribable: return
 	 * -EAGAIN for it (the list changed in this transaction) so
 	 * the caller aborts and force-writes the new layout to disk
 	 * (D7) instead of logging a record the replay cannot apply.
 	 * Any other shift is undescribable and aborts to unjournaled
 	 * as before (-ENOENT). */
 	{
-		int allowed = list_len_delta;
+		int allowed = list_len_delta -
+			mft_evict_len_before(t, snap->attr_off);
 
 		if (type == AT_BITMAP)
 			allowed += t->data_len_delta;
@@ -3763,6 +3916,312 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 	err = 0;
 out:
 	unmap_mft_seg_record(t->vol, mref, ni);
+	return err;
+}
+
+/*
+ * Stage a record-0 repack eviction (round 189, phase 2): creating the
+ * $ATTRIBUTE_LIST in a full record 0 repacks $FILE_NAME/$BITMAP out
+ * to an extent record, and the $DATA/$BITMAP staging below cannot
+ * describe the move (the D5 comment: the shift is the list length
+ * minus the evicted length). Stage the move here, before the list
+ * creation, so the replay applies it in an order that composes both
+ * ways:
+ *   redo: Initialize(extent, live bytes) -> Delete($FILE_NAME) ->
+ *         Delete($BITMAP) -> Create($ATTRIBUTE_LIST) -> $DATA ...
+ *   undo (reverse): ... -> Delete($ATTRIBUTE_LIST) ->
+ *         Create($BITMAP) -> Create($FILE_NAME) -> Deallocate(extent)
+ * The deletes use the roff each attribute occupies when the delete
+ * applies — the $BITMAP's is its post-$FILE_NAME-delete offset, not
+ * its snapshot offset — so the undo Creates land at the same offsets
+ * (the list is already gone by then, the record back to its snapshot
+ * shape). The $FILE_NAME delete is the keep-link variant (round 94):
+ * a plain Delete would drop record 0's link count to 0 (measured:
+ * ntfsck then reports one orphan error on the replayed volume).
+ * The $BITMAP delete is plain (non-resident: no link effect). The
+ * extent's $MFT:$BITMAP bit is staged with its Initialize, as in
+ * phase 1. The extent itself is staged as a whole-record Initialize
+ * (phase 1's lesson): a CreateAttribute cannot apply into the stale
+ * record, and the Initialize carries the live bytes exactly
+ * (link count, instances). No-op when nothing was evicted. Returns
+ * 0 or -ENOENT (caller aborts to unjournaled); the snapshot
+ * consistency checks prove the evicted attributes were in record 0
+ * at begin — any shape they cannot prove aborts instead of staging
+ * from a guessed layout.
+ */
+static int stage_mft_repack_eviction(struct ntfs_journal_txn *t)
+{
+	struct ntfs_volume *vol = t->vol;
+	u64 fn_mrefs[1], fn_vcns[1], bmp_mrefs[1], bmp_vcns[1];
+	u64 ext = 0;
+	bool fn_evicted = false, bmp_evicted = false;
+	struct ntfs_inode *ni = NULL;
+	struct mft_record *m;
+	const struct attr_record *a;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	u8 *copy = NULL;
+	u32 copy_len;
+	int n_fn, n_bmp, err = 0, i;
+	/* Evicted attributes in snapshot-offset order. */
+	struct {
+		__le32 type;
+		u16 snap_off;
+		u16 len;
+		u16 del_off;
+		const u8 *undo_attr;
+		u32 undo_attr_len;
+		bool keep_link;
+	} ev[2];
+	int n_ev = 0;
+	u16 si_end = 0, fn_snap_off = 0;
+	u32 fn_len = 0, bmp_len = 0;
+
+	if (t->n_data < 1 || t->n_bmp < 1)
+		return -ENOENT;
+	n_fn = resolve_mft_attr_segs(vol, AT_FILE_NAME, NULL, 0,
+				     fn_mrefs, fn_vcns, 1);
+	n_bmp = resolve_mft_attr_segs(vol, AT_BITMAP, NULL, 0,
+				      bmp_mrefs, bmp_vcns, 1);
+	if (n_fn < 0 || n_bmp < 0)
+		return -ENOENT;
+	fn_evicted = MREF(fn_mrefs[0]) != 0;
+	bmp_evicted = MREF(bmp_mrefs[0]) != 0;
+	/* A repack eviction is genuine only if the attribute was in
+	 * record 0 at begin. If it was already in the extent at begin
+	 * (an earlier transaction evicted it — the conversion base
+	 * already has $FILE_NAME/$BITMAP in extent 6132), the live
+	 * and snapshot states agree and there is nothing to stage
+	 * for it in this transaction; staging an eviction for it
+	 * would abort on the fresh-extent check. $FILE_NAME's begin
+	 * location is the begin snapshot: snap_fn_attr is NULL iff
+	 * it was not in record 0 (snapshot_mft_rec0_attr returns an
+	 * empty buffer then). $BITMAP's is snap_bmp[0].mft_no; a
+	 * non-zero begin record other than the live extent is an
+	 * extent-to-extent move, which this staging does not cover.
+	 * The repack only moves attributes out of record 0, so a
+	 * $FILE_NAME already in an extent at begin was already in
+	 * the live one. */
+	if (fn_evicted && !t->snap_fn_attr)
+		fn_evicted = false;
+	if (bmp_evicted) {
+		if (t->n_bmp == 1 &&
+		    t->snap_bmp[0].mft_no == MREF(bmp_mrefs[0]))
+			bmp_evicted = false;
+		else if (t->n_bmp != 1 || t->snap_bmp[0].mft_no != 0)
+			return -ENOENT;
+	}
+	if (!fn_evicted && !bmp_evicted)
+		return 0;
+	if (fn_evicted && bmp_evicted &&
+	    MREF(fn_mrefs[0]) != MREF(bmp_mrefs[0]))
+		return -ENOENT;
+	ext = fn_evicted ? MREF(fn_mrefs[0]) : MREF(bmp_mrefs[0]);
+	/* A fresh extent: no snapshot segment uses this record. */
+	for (i = 0; i < t->n_data; i++)
+		if (t->snap_data[i].mft_no == ext)
+			return -ENOENT;
+	for (i = 0; i < t->n_bmp; i++)
+		if (t->snap_bmp[i].mft_no == ext)
+			return -ENOENT;
+	for (i = 0; i < t->snap_list.n_segs; i++)
+		if (t->snap_list.segs[i].mft_no == ext)
+			return -ENOENT;
+	/* The extent record must be a usable base-0 extent holding
+	 * exactly the evicted attributes. */
+	m = map_mft_seg_record(vol,
+			       fn_evicted ? fn_mrefs[0] : bmp_mrefs[0], &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = -ENOENT;
+	if (!ntfs_is_mft_record(m->magic))
+		goto out;
+	if (MREF_LE(m->base_mft_record) != 0)
+		goto out;
+	if (!(m->flags & MFT_RECORD_IN_USE))
+		goto out;
+	if (le16_to_cpu(m->sequence_number) !=
+	    MSEQNO(fn_evicted ? fn_mrefs[0] : bmp_mrefs[0]))
+		goto out;
+	{
+		u16 off = le16_to_cpu(m->attrs_offset);
+		u32 used = le32_to_cpu(m->bytes_in_use);
+		bool saw_fn = false, saw_bmp = false;
+
+		while (off + 0x18 <= used) {
+			u32 atype, alen;
+
+			a = (const struct attr_record *)((const u8 *)m + off);
+			atype = le32_to_cpu(a->type);
+			alen = le32_to_cpu(a->length);
+			if (atype == 0xffffffff || alen < 0x18 ||
+			    off + alen > used)
+				break;
+			if (atype == le32_to_cpu(AT_FILE_NAME)) {
+				if (saw_fn)
+					goto out;
+				saw_fn = true;
+				fn_len = alen;
+			} else if (atype == le32_to_cpu(AT_BITMAP)) {
+				if (saw_bmp)
+					goto out;
+				saw_bmp = true;
+				bmp_len = alen;
+			} else {
+				goto out;
+			}
+			off += alen;
+		}
+		if (saw_fn != fn_evicted || saw_bmp != bmp_evicted)
+			goto out;
+	}
+	/* Snapshot consistency: $BITMAP sat right after $DATA in
+	 * record 0 at begin, and $FILE_NAME right before $DATA
+	 * (after $SI, or after the list when one existed). These
+	 * equalities prove both attributes were in record 0 at
+	 * begin — without them the eviction is a guess. */
+	if (t->snap_data[0].mft_no != 0 || t->snap_bmp[0].mft_no != 0)
+		goto out;
+	if (t->snap_bmp[0].attr_off !=
+	    (u16)(t->snap_data[0].attr_off +
+		  t->snap_data[0].pairs_off + t->snap_data[0].pairs_len))
+		goto out;
+	{
+		u16 off = 0;
+
+		unmap_mft_seg_record(vol,
+				     fn_evicted ? fn_mrefs[0] : bmp_mrefs[0],
+				     ni);
+		ni = NULL;
+		m = map_mft_seg_record(vol, 0, &ni);
+		if (IS_ERR(m))
+			return PTR_ERR(m);
+		a = find_attr(m, AT_STANDARD_INFORMATION, NULL, 0, &off);
+		if (!a) {
+			unmap_mft_seg_record(vol, 0, ni);
+			return -ENOENT;
+		}
+		si_end = (u16)(off + le32_to_cpu(a->length));
+		unmap_mft_seg_record(vol, 0, ni);
+		m = NULL;
+	}
+	if (fn_evicted) {
+		fn_snap_off = (u16)(t->snap_data[0].attr_off - fn_len);
+		if (fn_snap_off !=
+		    (t->snap_list.present ?
+		     (u16)(t->snap_list.attr_off + t->snap_list.attr_len) :
+		     si_end))
+			return -ENOENT;
+		if (!t->snap_fn_attr ||
+		    t->snap_fn_attr_len != fn_len ||
+		    ((const struct attr_record *)t->snap_fn_attr)->type !=
+			    AT_FILE_NAME)
+			return -ENOENT;
+	}
+	if (bmp_evicted) {
+		if (!t->snap_bmp_attr ||
+		    t->snap_bmp_attr_len != bmp_len ||
+		    ((const struct attr_record *)t->snap_bmp_attr)->type !=
+			    AT_BITMAP)
+			return -ENOENT;
+	}
+	/* Delete roffs in snapshot-offset order: each attribute is
+	 * deleted at the offset it occupies once the earlier deletes
+	 * have applied. $FILE_NAME precedes $BITMAP in the snapshot
+	 * record, so it deletes first at its snapshot offset and the
+	 * $BITMAP deletes at its snapshot offset minus the
+	 * $FILE_NAME's length. */
+	if (fn_evicted) {
+		ev[n_ev].type = AT_FILE_NAME;
+		ev[n_ev].snap_off = fn_snap_off;
+		ev[n_ev].len = (u16)fn_len;
+		ev[n_ev].del_off = fn_snap_off;
+		ev[n_ev].undo_attr = t->snap_fn_attr;
+		ev[n_ev].undo_attr_len = t->snap_fn_attr_len;
+		ev[n_ev].keep_link = true;
+		n_ev++;
+	}
+	if (bmp_evicted) {
+		ev[n_ev].type = AT_BITMAP;
+		ev[n_ev].snap_off = t->snap_bmp[0].attr_off;
+		ev[n_ev].len = (u16)bmp_len;
+		ev[n_ev].del_off = (u16)(t->snap_bmp[0].attr_off -
+					 (fn_evicted ? fn_len : 0));
+		ev[n_ev].undo_attr = t->snap_bmp_attr;
+		ev[n_ev].undo_attr_len = t->snap_bmp_attr_len;
+		ev[n_ev].keep_link = false;
+		n_ev++;
+	}
+	/* Record the eviction for the $DATA/$BITMAP staging below:
+	 * their D5 allowance is the list growth minus the evicted
+	 * length before them, and a segment that moved to this
+	 * extent stages nothing. */
+	t->mft_repack_extent = ext;
+	for (i = 0; i < n_ev; i++) {
+		t->mft_evict[i].snap_off = ev[i].snap_off;
+		t->mft_evict[i].len = ev[i].len;
+	}
+	t->n_mft_evict = n_ev;
+	/* The extent Initialize first, with its $MFT:$BITMAP bit
+	 * (phase 1's shape): the deletes and the list Create below
+	 * need the extent usable at replay. */
+	m = map_mft_seg_record(vol,
+			       fn_evicted ? fn_mrefs[0] : bmp_mrefs[0], &ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = -ENOENT;
+	copy_len = le32_to_cpu(m->bytes_in_use);
+	if (!copy_len || copy_len > vol->mft_record_size)
+		goto out;
+	copy = kmalloc(copy_len, GFP_NOFS);
+	if (!copy) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(copy, m, copy_len);
+	err = mft_coords(vol, ext, &vcn, &cluster_off, &page_lcn);
+	if (!err)
+		err = ntfs_log_txn_init_record(t->t,
+					       vol->log_mft_data_attr,
+					       vcn, cluster_off, page_lcn,
+					       copy, copy_len);
+	kfree(copy);
+	copy = NULL;
+	unmap_mft_seg_record(vol,
+			     fn_evicted ? fn_mrefs[0] : bmp_mrefs[0], ni);
+	m = NULL;
+	if (err)
+		return -ENOENT;
+	err = ntfs_journal_create_bitmap(t, vol, ext);
+	if (err)
+		return -ENOENT;
+	/* The deletes, in snapshot-offset order, against record 0. */
+	err = mft_coords(vol, 0, &vcn, &cluster_off, &page_lcn);
+	if (err)
+		return -ENOENT;
+	for (i = 0; i < n_ev && !err; i++) {
+		if (ev[i].keep_link)
+			err = ntfs_log_txn_delete_attr_keep_link(
+				t->t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				ev[i].del_off,
+				ev[i].undo_attr, ev[i].undo_attr_len);
+		else
+			err = ntfs_log_txn_delete_attr(
+				t->t, vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				ev[i].del_off,
+				ev[i].undo_attr, ev[i].undo_attr_len);
+	}
+	if (err)
+		return -ENOENT;
+	return 0;
+out:
+	if (m)
+		unmap_mft_seg_record(vol,
+				     fn_evicted ? fn_mrefs[0] : bmp_mrefs[0],
+				     ni);
+	kfree(copy);
 	return err;
 }
 
@@ -9521,6 +9980,13 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 * records too (round 55): the replay stamps each one's MR_LSN
 	 * as it applies, exactly as it stamps record 0's.
 	 */
+	/* The repack eviction's Initialize + Deletes go first (round
+	 * 189): before the list creation, so the replay applies the
+	 * deletes into the snapshot layout and the list Create into
+	 * the freed record (see stage_mft_repack_eviction). */
+	err = stage_mft_repack_eviction(t);
+	if (err)
+		goto out;
 	/* The new $DATA segment's Initialize goes first (round
 	 * 188): before the list conversion, so replay's attribute
 	 * load still sees the old resident list (see

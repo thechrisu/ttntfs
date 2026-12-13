@@ -480,6 +480,23 @@ int ntfs_log_txn_delete_attr(ntfs_log_txn_t *t, uint32_t mft_attr,
 			     uint64_t page_lcn, uint16_t record_off,
 			     const void *attr, uint32_t attr_len);
 /*
+ * DeleteAttributeKeepLink (round 189, phase 2): the attribute at
+ * @record_off is removed on redo WITHOUT touching the record's link
+ * count; the undo is CreateAttributeKeepLink with the attribute
+ * bytes in @attr, which likewise leaves the count alone. For a
+ * $FILE_NAME moving to an extent record: the file still lives, in
+ * the extent, and the base record still holds its directory
+ * reference, so neither side of the move shifts the count. A plain
+ * DeleteAttribute here would drop $MFT's link count to 0 (measured:
+ * ntfsck then reports one orphan error on the replayed volume).
+ * The undo bytes must be the pre-move bytes (instance included —
+ * the move reassigns the instance in the target record).
+ */
+int ntfs_log_txn_delete_attr_keep_link(ntfs_log_txn_t *t, uint32_t mft_attr,
+				       uint64_t target_vcn, uint16_t cluster_off,
+				       uint64_t page_lcn, uint16_t record_off,
+				       const void *attr, uint32_t attr_len);
+/*
  * DeleteIndexEntryRoot: the index entry at @attr_off in the $INDEX_ROOT
  * attribute at @record_off is removed on redo; the undo is
  * AddIndexEntryRoot with the entry bytes in @entry, re-inserted at the

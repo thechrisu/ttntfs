@@ -3739,22 +3739,29 @@ out_umount:
  * journals it in the create transaction that performs it, in three
  * forms: creation (CreateAttribute), resident growth
  * (UpdateResidentValue), non-resident growth (pairs + sizes, then
- * UpdateNonresidentValue with a real undo). In practice the
- * creation always takes the D7 fallback (abort + force-write
+ * UpdateNonresidentValue with a real undo). Until round 189 the
+ * creation always took the D7 fallback (abort + force-write
  * record 0) rather than the journaled form, because the repack
  * that makes room for the list evicts attributes and the resulting
  * record-offset shift is the net of insertion minus eviction, not
- * the list length — so the creation cannot be described as
- * per-attribute records (design doc D5, corrected).
+ * the list length — so the creation could not be described as
+ * per-attribute records (design doc D5, corrected). Round 189
+ * (phase 2 of the round-187 design) stages the repack eviction
+ * itself (whole-record Initialize of the extent, a keep-link
+ * Delete for $FILE_NAME, a plain Delete for $BITMAP), so the
+ * creation now takes the journaled form and the D7 fallback no
+ * longer runs for this shape.
  *
  * Two snapshots, both proving the growth is durable and the volume
  * consistent:
  *
  *   R (resident creation): grown from a fresh volume in batches of
  *   5 mkdir+create pairs, no sync. The list is detected on disk
- *   with no sync — that detection is the D7 proof (the creation
- *   went through abort + force-write). The volume is then synced
- *   and snapshotted, so the replay is clean (redone 0), the
+ *   after the loop's sync — the creation is journaled (round 189),
+ *   so it reaches disk through writeback after the sync, not
+ *   through the D7 force-write. The volume is then synced
+ *   and snapshotted, so the replay is clean (redone 0 — the
+ *   logged creation is already applied on disk), the
  *   growth file is present, the replayed list equals the on-disk
  *   one, and ntfsck -n is clean. The sync is needed because a raw
  *   crash snapshot hits a separate index replay bug
@@ -3867,11 +3874,12 @@ static void test_create_journaled_list_growth(void)
 	 * no sync. After each batch, copy to cur and check whether
 	 * the list is on disk yet. Stop at the first batch where
 	 * it is (state 0 resident, or 1 if it already went
-	 * non-resident): the creation went through the D7 fallback
-	 * (abort + force-write record 0), so the list is durable
-	 * with no sync, and cur is the creation batch's snapshot.
-	 * Each mkdir goes in the root and each create in its own
-	 * fresh subdirectory, so the creates stay journaled. */
+	 * non-resident): the creation is journaled (round 189), so
+	 * the list reaches disk through writeback after the loop's
+	 * sync at the end of the previous batch, and cur is the
+	 * creation batch's snapshot. Each mkdir goes in the root
+	 * and each create in its own fresh subdirectory, so the
+	 * creates stay journaled. */
 	for (batch = 0; batch < 400 && !haveR; batch++) {
 		for (i = 0; i < 5; i++) {
 			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
@@ -3897,10 +3905,9 @@ static void test_create_journaled_list_growth(void)
 		CHECK_EQ(walk_log_ext(cur, &es), 0);
 		list_state = mft_attrlist_nonresident(cur);
 		if (list_state == 0 || list_state == 1) {
-			/* The list is on disk: the creation went
-			 * through the D7 fallback (abort + force-write
-			 * record 0), so it is durable with no sync.
-			 * That detection is the D7 proof. Sync now so
+			/* The list is on disk: the creation is journaled
+			 * (round 189) and reached disk through the
+			 * previous batch's sync. Sync now so
 			 * the snapshot is clean (the replay then does
 			 * not trip over the separate index-block
 			 * replay issue — see the design doc). */
@@ -4034,27 +4041,28 @@ out_umount:
 		return;
 	}
 
-	/* Resident snapshot: the list creation went through the D7
-	 * fallback (abort + force-write record 0), so the on-disk
-	 * list is already present with no sync — that is the
-	 * creation's crash-safety property. The log holds no list
-	 * creation (it was synced, not logged); $MFT sizes records
-	 * are still staged by the journaled creates around it.
-	 * Without the fix the creation aborts with no sync at all,
-	 * so the on-disk list is absent here and the first check
-	 * fails. */
+	/* Resident snapshot: the list creation is journaled (round
+	 * 189), so the log holds the creation and the on-disk list
+	 * is durable via the sync before snapshotting — that is the
+	 * creation's crash-safety property. $MFT sizes records are
+	 * still staged by the journaled creates around it. The
+	 * logged creation must be present (count >= 1): if the
+	 * creation had gone through the D7 fallback instead, the
+	 * log would hold none. Without the fix the creation aborts
+	 * with no sync at all, so the on-disk list is absent here
+	 * and the first check fails. */
 	memset(&es, 0, sizeof(es));
 	CHECK_EQ(walk_log_ext(snapR, &es), 0);
 	CHECK(es.sizes_count >= 1);
-	CHECK_MSG(es.list_create_count == 0, "list creation unexpectedly in the log (create %d) — the D7 fallback did not run", es.list_create_count);
+	CHECK_MSG(es.list_create_count >= 1, "list creation missing from the log (count %d) — the creation went through the D7 fallback instead of journaling", es.list_create_count);
 	err = read_mft_list_len(snapR, &list_len_R, &nonres);
 	CHECK_EQ(err, 0);
 	CHECK(list_len_R > 0);
 	/* Replay the resident snapshot: it must succeed (no
 	 * SetNewAttributeSizes refusal), the growth file must be
 	 * present, and the replayed list must be the same length
-	 * as the on-disk one (already durable via D7; the replay
-	 * neither grows nor shortens it). */
+	 * as the on-disk one (already durable via the sync; the
+	 * replay neither grows nor shortens it). */
 	CHECK_EQ(copy_file(snapR, snapR1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snapR1, &an), 0);
@@ -4068,9 +4076,8 @@ out_umount:
 
 	/* Non-resident snapshot preconditions: the on-disk list may
 	 * still be LN (the growth is journaled, not yet on disk)
-	 * or longer (the growth went through the D7 fallback and
-	 * was synced); either way the log holds $MFT sizes
-	 * records. */
+	 * or longer (the growth was journaled and synced); either
+	 * way the log holds $MFT sizes records. */
 	CHECK_EQ(read_mft_list_len(snapN, &list_len_N1, &nonres), 0);
 	CHECK(nonres == 1);
 	CHECK(list_len_N1 >= list_len_N);

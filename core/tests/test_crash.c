@@ -2450,6 +2450,525 @@ static void test_journaled_create_list_conversion_cut_points(void)
 }
 
 
+/* ---- round 189: the $MFT growth cut-point test (phase 2) ------------ */
+
+/*
+ * $MFT $DATA allocated size in clusters on the unmounted image, or
+ * (uint64_t)-1. Reuses the round-185 raw record-0 reader.
+ */
+static uint64_t r186_mft_data_alloc(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return (uint64_t)-1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x80 && !rec[off + 9] && rec[off + 8])
+			return r185_le(rec + off + 0x28, 8) / 4096;
+	}
+	return (uint64_t)-1;
+}
+
+/*
+ * The growth-test list pin: record 0 holds no $ATTRIBUTE_LIST yet
+ * (the first $MFT growth has not happened) or exactly one
+ * well-formed one. Unlike the round-185 pin, "no list" is a
+ * correct state here, not a torn one.
+ */
+static int r186_list_wellformed(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len, found = 0;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return 0;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t != 0x20 || rec[off + 9])
+			continue;
+		found++;
+		if (found > 1)
+			return 0;
+		if (rec[off + 8]) {
+			uint32_t poff = (uint32_t)r185_le(rec + off + 0x20, 2);
+			uint64_t asize = r185_le(rec + off + 0x28, 8);
+			uint64_t dsize = r185_le(rec + off + 0x30, 8);
+
+			if (r185_le(rec + off + 0x10, 8) != 0 || !dsize ||
+			    asize < dsize || poff < 0x40 || poff >= len)
+				return 0;
+		} else {
+			uint32_t vlen = (uint32_t)r185_le(rec + off + 0x10, 4);
+			uint32_t voff = (uint32_t)r185_le(rec + off + 0x14, 2);
+
+			if (!vlen || voff < 0x18 || voff + vlen > len)
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/*
+ * Base image for the growth sweep: a 32 MiB volume with a directory
+ * "d", positioned exactly one create before the first $MFT $DATA
+ * growth that happens while the list is still absent or resident —
+ * i.e. a plain $MFT growth, with no list form change in play. The
+ * shape is found empirically: empty e-files in batches of 100,
+ * tracking $MFT $DATA allocated size after each batch, then
+ * single-stepping the growth batch. Returns 0 with *growth_out set
+ * to the growth create's e-file index, or -1.
+ */
+static int make_base_mft_growth(const char *base, const char *prebatch,
+				int *growth_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	char name[32];
+	uint8_t *wbuf;
+	int err, i, nfiles = 0, batch_start = 0, growth = -1, st;
+
+	/* Phase A: the same fragmentation driver as the conversion
+	 * base — 3000 x 8 KiB files, evens deleted — so record 0's
+	 * $DATA runlist is long enough that a later growth needs an
+	 * extent record. A plain growth on a fresh volume does NOT
+	 * create an extent (the runlist still fits in record 0, as
+	 * the e01508 growth proved), so the fresh-volume shape
+	 * cannot discriminate this defect. */
+	if (make_image_mb(base, 32) != 0)
+		return -1;
+	if (lc_mount(base, &dev, &vol) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		lc_umount(dev, vol);
+		return -1;
+	}
+	err = ntfs_mkdir(root, "d", 0100755, &d);
+	if (err) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	wbuf = malloc(8192);
+	if (!wbuf) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	free(wbuf);
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	/* Grow $MFT with empty e-files until the list is first
+	 * created (absent -> resident). Plain $DATA growths before
+	 * that do not create an extent and are skipped. */
+	while (nfiles < 20000) {
+		batch_start = nfiles;
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		for (i = 0; i < 100 && nfiles < 20000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		st = r185_list_state(base);
+		if (st == 0)
+			break;
+		if (st == 1 || st == -2)
+			return -1;
+	}
+	if (r185_list_state(base) != 0)
+		return -1;
+	/* Single-step the creation batch from its pre-batch copy. */
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	for (i = batch_start; i < batch_start + 100; i++) {
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		snprintf(name, sizeof(name), "e%05d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(root);
+			lc_umount(dev, vol);
+			return -1;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		st = r185_list_state(base);
+		if (st == 0) {
+			growth = i;
+			break;
+		}
+		if (st == 1 || st == -2)
+			return -1;
+	}
+	if (growth < 0)
+		return -1;
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	if (r185_list_state(base) != -1)
+		return -1;
+	*growth_out = growth;
+	return 0;
+}
+
+/* Round 189 (phase 2 of the round-187 design): cut-point proof for
+ * the $MFT growth case. Fixed in round 189: the repack eviction is
+ * staged (whole-record Initialize of the extent record, a keep-link
+ * Delete for $FILE_NAME, a plain Delete for $BITMAP, plus the
+ * $DATA/$BITMAP pairs/sizes), so the growing create's transaction
+ * commits and the sweep is clean. Pre-fix, the list-creation create
+ * aborted to unjournaled inside ntfs_journal_create_mft_sizes: the
+ * list creation staged fine, but stage_mft_attr_seg returned -EAGAIN
+ * from the D5 roff check — creating the list in a full record 0
+ * repacks $FILE_NAME/$BITMAP out to an extent record, so $DATA's
+ * offset shifts by (list length - evicted length), which
+ * list_len_delta could not explain. The log therefore held nothing
+ * for the create and replay could not repair the torn state (round
+ * 187: the "log never flushes" story was a symptom, not the cause —
+ * the commit never ran). This test is the discriminator for that
+ * defect: the base is positioned one create before a plain $MFT
+ * growth — no list form change, the list is absent or resident
+ * throughout — so the harness create (d/j.txt) grows $MFT and
+ * creates the first list entry, and nothing else about the
+ * transaction is special. If the sweep fails here too, the defect
+ * is general, not conversion-specific. Every cut must be
+ * ntfsck-clean after replay, mount, and hold a well-formed (or
+ * absent) list. No saw_redo pin: the existing create sweep pins no
+ * saw_redo either (once the transaction commits, its records append
+ * synchronously and replay redoes them — round 187 — but the pin
+ * stays dropped per the create-sweep precedent).
+ *
+ * NOTE on the fixture: the base MUST be the r185 fixture's
+ * list-creation create (e04753), not a plain $MFT growth. A plain
+ * growth on a fresh volume does not create an extent record at all
+ * — the $DATA runlist still fits in record 0 — so it cannot
+ * discriminate this defect (and it exposed a separate replay
+ * failure, cuts 15-30 "Replay failed part-way (-2)", recorded as
+ * a follow-up). Only once record 0's runlist is full (after the
+ * phase-A fragmentation) does a growth move a $DATA segment to a
+ * new extent record and create the list — the shape this test
+ * positions the base before. */
+static void test_journaled_create_mft_growth_cut_points(void)
+{
+	char base[1024], work[1024], work2[1024], prebatch[1024];
+	struct geometry g;
+	long total, pre, cut, n_cuts = 0;
+	int n_pre_bad = 0, n_post_bad = 0, n_present = 0, n_absent = 0;
+	int growth = -1, saw_active = 0;
+	unsigned long s7_before, s7_after;
+	uint64_t alloc_base, alloc_work;
+	struct aftermath a;
+
+	scratch_path(base, sizeof(base), "mg-base");
+	scratch_path(work, sizeof(work), "mg-work");
+	scratch_path(work2, sizeof(work2), "mg-work2");
+	scratch_path(prebatch, sizeof(prebatch), "mg-prebatch");
+	if (make_base_mft_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_create_mft_growth_cut_points: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_create_mft_growth_cut_points: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	alloc_base = r186_mft_data_alloc(base);
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the list-creation create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"growth base does not pass ntfsck; the "
+				"cut-point table below is not meaningful\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	s7_before = ntfs_test_s7_aborted_creates;
+	total = crash_run_journaled(work, LONG_MAX);
+	s7_after = ntfs_test_s7_aborted_creates;
+	/* The unlimited run must grow $MFT with no abort: the s7 pin
+	 * is the staging pin for the whole create — pre-fix the
+	 * list-creation create aborted to unjournaled (s7 +1) in
+	 * stage_mft_attr_seg's D5 check, past the list creation
+	 * staging (which returns 0), so the list-form counter alone
+	 * cannot discriminate the eviction staging. */
+	checks++;
+	if (s7_after != s7_before) {
+		failures++;
+		fprintf(stderr, "FAIL: list-creation create aborted %lu time(s) "
+				"— the repack eviction did not stage\n",
+				s7_after - s7_before);
+	}
+	alloc_work = r186_mft_data_alloc(work);
+	/* The harness create must have grown $MFT and left the list
+	 * resident (created, not converted): otherwise the base was
+	 * not positioned at a growth boundary. */
+	checks++;
+	if (alloc_work == (uint64_t)-1 || alloc_work <= alloc_base) {
+		failures++;
+		fprintf(stderr, "FAIL: unlimited run did not grow $MFT "
+				"(alloc %llu -> %llu) — the base is not "
+				"positioned at a growth boundary\n",
+				(unsigned long long)alloc_base,
+				(unsigned long long)alloc_work);
+	}
+	checks++;
+	if (r185_list_state(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: unlimited run did not leave a resident "
+				"list (state %d) — the harness create did not "
+				"create the list, so this is not the "
+				"list-creation shape\n", r185_list_state(work));
+	}
+	a = remount(work, "d", "j.txt");
+	checks++;
+	if (!a.file_present) {
+		failures++;
+		fprintf(stderr, "FAIL: unlimited run lost j.txt\n");
+	}
+	/* The landmark runs on a FRESH copy: the full run above already
+	 * created j.txt in work, so a second create there would fail
+	 * with EEXIST and report a pre of 0. */
+	if (copy_file(base, work2) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	pre = crash_run_create_nosync(work2);
+	if (total <= 0 || pre < 0 || pre >= total) {
+		FAILF("growth sweep landmarks invalid (pre %ld, total %ld)\n",
+		      pre, total);
+		unlink(base);
+		unlink(work);
+		unlink(work2);
+		unlink(prebatch);
+		return;
+	}
+	printf("  (growth e%05d, %ld writes through create, %ld total)\n",
+	       growth, pre, total);
+	printf("\n  cut  pre-replay          replay (redo/undo/active)  "
+	       "post-replay   mounts  j.txt  list\n");
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- ------ ------\n");
+
+	for (cut = 1; cut <= total; cut++) {
+		char msg_pre[256] = "", msg_post[256] = "";
+		enum verdict v_pre, v_post;
+		struct ntfs_logfile_analysis an, an2;
+		struct aftermath a2;
+		u64 bad_lcn = 0, bad_ino = 0;
+		int cov_pre = 0, cov_post = 0, err_rep, err_rep2;
+		int list_ok;
+		bool pre_bad, post_bad;
+
+		if (copy_file(base, work) != 0) { FAILF("copy failed\n"); break; }
+		crash_run_journaled(work, cut);
+		n_cuts++;
+
+		v_pre = run_ntfsck(work, msg_pre, sizeof(msg_pre));
+		if (geometry_open(&g, work) == 0) {
+			cov_pre = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		pre_bad = (v_pre != V_CLEAN) || (cov_pre == 1);
+		if (pre_bad)
+			n_pre_bad++;
+
+		err_rep = replay_image(work, &an);
+		if (an.transactions_active > 0 || an.records_undone > 0)
+			saw_active = 1;
+
+		v_post = run_ntfsck(work, msg_post, sizeof(msg_post));
+		if (geometry_open(&g, work) == 0) {
+			cov_post = allocation_covered(&g, &bad_ino, &bad_lcn);
+			geometry_close(&g);
+		}
+		list_ok = r186_list_wellformed(work);
+		post_bad = (err_rep != 0) || an.needs_chkdsk ||
+			   (v_post != V_CLEAN) || (cov_post == 1) || !list_ok;
+		if (post_bad)
+			n_post_bad++;
+
+		err_rep2 = replay_image(work, &an2);
+
+		a2 = remount(work, "d", "j.txt");
+		if (a2.file_present)
+			n_present++;
+		else
+			n_absent++;
+
+		printf("  %4ld %-19s redo %u undo %u active %u   %-14s %-8s %-7s %s\n",
+		       cut, verdict_name[v_pre],
+		       an.records_redone, an.records_undone,
+		       an.transactions_active,
+		       verdict_name[v_post], a2.mounts ? "yes" : "NO",
+		       a2.file_present ? "present" : "absent",
+		       list_ok ? "ok" : "TORN");
+
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: replay "
+					"refused the volume (%d: %s)\n",
+					cut, err_rep, an.message);
+		}
+		checks++;
+		if (!err_rep && an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: replay "
+					"succeeded but needs chkdsk (%s)\n",
+					cut, an.message);
+		}
+		checks++;
+		if (v_post != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: ntfsck "
+					"after replay is %s: %s\n",
+					cut, verdict_name[v_post], msg_post);
+		}
+		checks++;
+		if (cov_post == 1) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: inode "
+					"%llu references cluster %llu, which "
+					"$Bitmap marks free, after replay\n",
+					cut, (unsigned long long)bad_ino,
+					(unsigned long long)bad_lcn);
+		}
+		checks++;
+		if (!list_ok) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: record 0 "
+					"holds a torn $ATTRIBUTE_LIST after "
+					"replay\n", cut);
+		}
+		checks++;
+		if (!a2.mounts) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: the "
+					"volume no longer mounts after replay\n",
+					cut);
+		}
+		checks++;
+		if (a2.file_present && a2.size > a2.alloc) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: j.txt "
+					"has size %llu but only %llu bytes "
+					"allocated after replay\n",
+					cut, (unsigned long long)a2.size,
+					(unsigned long long)a2.alloc);
+		}
+		checks++;
+		if (err_rep2 != 0 || an2.records_redone != 0 ||
+		    an2.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL growth cut %ld: second "
+					"replay is not a no-op (err %d, redo %u, "
+					"undo %u)\n",
+					cut, err_rep2, an2.records_redone,
+					an2.records_undone);
+		}
+	}
+	printf("  ---- ------------------- -------------------------- "
+	       "-------------- -------- ------ ------\n");
+	printf("  %ld cut points (growth e%05d, writes 1-%ld): %d inconsistent "
+	       "before replay, %d still bad after it; j.txt present %d times, "
+	       "absent %d times; replay rolled one back in %s\n",
+	       n_cuts, growth, total, n_pre_bad, n_post_bad,
+	       n_present, n_absent,
+	       saw_active ? "some cut" : "no cut");
+
+	checks++;
+	if (!n_pre_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: no cut point left the raw crash state "
+				"inconsistent before replay — the sweep did not "
+				"exercise the journal at all\n");
+	}
+	checks++;
+	if (n_post_bad) {
+		failures++;
+		fprintf(stderr, "FAIL: %d growth cut points are still bad "
+				"after replay\n", n_post_bad);
+	}
+
+	unlink(base);
+	unlink(work);
+	unlink(work2);
+	unlink(prebatch);
+	printf("test_journaled_create_mft_growth_cut_points\n");}
+
+
 /* The flush-notification sweep (Phase 4 step 2). Same create+sync as
  * the create sweep, but cut densely — step 1 — across the sync tail
  * only, from the first write after the create returns to the last
@@ -9586,6 +10105,7 @@ int main(void)
 	test_cut_points();
 	test_journaled_create_cut_points();
 	test_journaled_create_list_conversion_cut_points();
+	test_journaled_create_mft_growth_cut_points();
 	test_journaled_flush_notify_cut_points();
 	test_journaled_unlink_cut_points();
 	test_journaled_unlink_reparse_cut_points();

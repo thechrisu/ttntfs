@@ -1944,6 +1944,19 @@ int ntfs_log_txn_delete_attr(ntfs_log_txn_t *t, uint32_t mft_attr,
 		       NULL, 0, attr, (uint16_t)attr_len);
 }
 
+int ntfs_log_txn_delete_attr_keep_link(ntfs_log_txn_t *t, uint32_t mft_attr,
+				       uint64_t target_vcn, uint16_t cluster_off,
+				       uint64_t page_lcn, uint16_t record_off,
+				       const void *attr, uint32_t attr_len)
+{
+	if (!attr || !attr_len || attr_len > 0xffff)
+		return -EINVAL;
+	return txn_add(t, LOP_DeleteAttributeKeepLink,
+		       LOP_CreateAttributeKeepLink, mft_attr,
+		       1, record_off, 0, cluster_off, target_vcn, &page_lcn,
+		       NULL, 0, attr, (uint16_t)attr_len);
+}
+
 int ntfs_log_txn_delete_index_root(ntfs_log_txn_t *t, uint32_t mft_attr,
 				   uint64_t target_vcn, uint16_t cluster_off,
 				   uint64_t page_lcn, uint16_t record_off,
