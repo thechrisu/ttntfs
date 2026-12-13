@@ -18882,6 +18882,25 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 		    bmp_ni->allocated_size != et->mft_bmp_alloc ||
 		    i_size_read(vol->mftbmp_ino) != et->mft_bmp_size ||
 		    mft_ni->attr_list_size != et->mft_list_len) {
+			/* Round 191, sub-case (B): the op grew $MFT
+			 * (a new $DATA segment, and a resident -> non-
+			 * resident $ATTRIBUTE_LIST conversion when the
+			 * resident list was full), so the transaction
+			 * aborts unjournaled — but the new layout is in
+			 * memory only, and the abort below marks it only
+			 * when something was staged (mft_ext_nstaged is
+			 * 0 here). Without this flag the next journaled
+			 * begin snapshots the new layout without
+			 * force-writing it, and a later $MFT-growing
+			 * create stages sizes against a layout that is
+			 * still old on disk — replay then refuses the
+			 * whole log (-22, F27 §1). Set the flag here, as
+			 * the truncate and cwrite classes already do on
+			 * their growth-check failures: the next begin
+			 * force-writes the layout first. The EA itself
+			 * stays lost on crash, by design (round 134 (a));
+			 * only the poisoning is fixed. */
+			vol->mft_ext_unjournaled = true;
 			return -EAGAIN;
 		}
 	}

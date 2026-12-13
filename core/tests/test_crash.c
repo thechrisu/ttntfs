@@ -190,6 +190,71 @@ static enum verdict run_ntfsck(const char *path, char *msg, size_t msglen)
 	return V_REFUSED;
 }
 
+/* ntfsck verdict that excuses only the $Bitmap lag (round 158,
+ * test_journal.c's run_ntfsck_allow_bitmap_lag). After a replay the
+ * on-disk $Bitmap can disagree with the MFT-derived allocation state:
+ * bitmap data pages flush on a different schedule from the records
+ * they describe. A "Cluster bitmap" line is that lag; any other
+ * diagnostic is a real error. Returns 0 if clean-or-only-bitmap-lag,
+ * 1 if any other finding, -1 if ntfsck could not run. Round 191's
+ * replayed image needs this allowance: the aborted EA op allocated
+ * an extent record and a $EA value cluster in memory (bitmap bits set
+ * there), a later force-write flushed those bits, but the aborted
+ * transaction never wrote the records — record 6348 stays 0xab fill
+ * and the cluster unreferenced, so ntfsck reports the two bitmap
+ * lines and nothing else. That leaked-bits residue is a follow-up
+ * (aborted-transaction allocations leaking bitmap bits), not the
+ * log-refusal poisoning this round fixes. */
+static int run_ntfsck_allow_bitmap_lag(const char *path)
+{
+	char cmd[2600], out[1024], line[512];
+	FILE *p;
+	int rc, saw_other = 0;
+
+	snprintf(out, sizeof(out), "%s/ttntfs-crash-%d-ntfsck.txt",
+		 tmpdir, (int)getpid());
+	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >'%s' 2>&1",
+		 ntfsck_path, path, out);
+	rc = system(cmd);
+	if (rc == -1)
+		return -1;
+	if (WIFEXITED(rc) && WEXITSTATUS(rc) == 0)
+		return 0;
+	p = fopen(out, "r");
+	if (!p)
+		return -1;
+	while (fgets(line, sizeof(line), p)) {
+		if (strstr(line, "Errors remains:") ||
+		    strstr(line, "errors left"))
+			continue;
+		if (strstr(line, "Parse #") ||
+		    strstr(line, "percent completed") ||
+		    strstr(line, "100.00"))
+			continue;
+		/* A "Fix it?" prompt means ntfsck found something to
+		 * repair: the diagnostic and the prompt share one line
+		 * (no newline between them), so the prompt suffix must
+		 * not swallow the finding. The only excused repair is
+		 * the $Bitmap lag. */
+		if (strstr(line, "Fix it?")) {
+			if (!strstr(line, "Cluster bitmap"))
+				saw_other = 1;
+			continue;
+		}
+		if (strstr(line, "Cluster bitmap"))
+			continue;
+		/* Any other diagnostic line is a real error. */
+		if (strstr(line, "Inode") || strstr(line, "orphan") ||
+		    strstr(line, "Found") || strstr(line, "error") ||
+		    strstr(line, "Error") || strstr(line, "INDX") ||
+		    strstr(line, "index"))
+			saw_other = 1;
+	}
+	fclose(p);
+	unlink(out);
+	return saw_other;
+}
+
 /* ---- the crashing block device --------------------------------------- */
 
 /*
@@ -9324,6 +9389,258 @@ static void test_journaled_ea_remove_root_cut_points(void)
 	sweep_ea_cut_points(EA_REMOVE_ROOT);
 }
 
+/* Round 191, sub-case (B): an EA op that grows $MFT must not poison
+ * the next journaled create.
+ *
+ * Defect (probe_r191a.c on the round-185 conversion base): a
+ * pair-less 1536-byte $EA allocates an extent record; on a volume
+ * whose $MFT free pool is empty that grows $MFT $DATA (a new segment,
+ * and a resident -> non-resident $ATTRIBUTE_LIST conversion when the
+ * resident list was full). The EA class stages no $MFT sizes/pairs,
+ * so stage_ea_mft_extension's growth check aborts the transaction
+ * (-EAGAIN) — but the abort marks the new layout only when something
+ * was staged (mft_ext_nstaged is 0 here), and the EA class has no
+ * op-end force-write, so the new layout sat in memory only with the
+ * flag clear. The next $MFT-growing create then staged sizes against
+ * a layout still old on disk, and a crash refused the whole log on
+ * replay (-22): the EA and every later create were lost.
+ *
+ * Fix (journal.c, one line + comment): set vol->mft_ext_unjournaled
+ * on the EA growth-check failure, as the truncate and cwrite classes
+ * already do — the next journaled begin force-writes the layout to
+ * disk before snapshotting it. The EA itself stays lost on crash, by
+ * design (round 134 follow-up (a)); only the poisoning is fixed.
+ *
+ * Fixture: the fresh-growth base (make_base_mft_fresh_growth) — one
+ * create before $MFT growth, no list, free pool empty — so one
+ * stripped EA op grows $MFT and creates the list. The conversion
+ * shape itself is covered by the probe evidence (kept in tmp/); the
+ * growth-check flag is the same code path for both.
+ *
+ * Pins: (a) the first create after the EA op bumps
+ * ntfs_test_s7_begin_syncs by exactly 1 (the begin force-wrote the
+ * EA-grown layout); pre-fix the delta is 0. (b) No create aborts.
+ * (c) After crash + replay: replay err 0, no chkdsk needed, all 20
+ * creates present, ntfsck clean apart from the excused $Bitmap lag
+ * (the aborted EA op's allocation bits leak onto disk — see
+ * run_ntfsck_allow_bitmap_lag; a follow-up, not this fix).
+ * Pre-fix the replay fails -22 and the creates are gone. */
+extern unsigned long ntfs_test_s7_begin_syncs;
+int ntfs_ea_strip_wsl_vfs(struct inode *vi);
+int ntfs_ea_pair_exists_vfs(struct inode *vi);
+
+static void test_journaled_ea_mft_growth_unpoisoned(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char ebuf[1536], gbuf[1600];
+	int growth = -1, err, i;
+	unsigned long bs_before, bs_after_first, bs_after_all;
+	unsigned long s7_before, s7_after;
+	int err_rep;
+
+	scratch_path(base, sizeof(base), "r191-base");
+	scratch_path(work, sizeof(work), "r191-work");
+	scratch_path(prebatch, sizeof(prebatch), "r191-prebatch");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_unpoisoned: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_unpoisoned: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	bs_before = ntfs_test_s7_begin_syncs;
+	s7_before = ntfs_test_s7_aborted_creates;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	/* The trigger: a pair-less 1536-byte $EA allocates an extent
+	 * record, which grows $MFT (free pool empty on this base) and
+	 * creates its $ATTRIBUTE_LIST. Without the strip the $EA goes
+	 * non-resident in the base record and allocates nothing (the
+	 * probe's first two runs measured exactly that). */
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on e00000: "
+				"%d, want 1536 (the op must apply in memory)\n",
+				err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	/* 20 creates: $MFT grows 4 clusters (16 records) per extension
+	 * and the EA extent took 1, so 15 free records remain — 20
+	 * creates force at least one $MFT-growing create after the EA
+	 * op, the poisoned shape pre-fix. */
+	for (i = 0; i < 20; i++) {
+		char name[16];
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "r191c%d", i);
+		err = ntfs_create(root, name, 0100644, &c);
+		if (i == 0)
+			bs_after_first = ntfs_test_s7_begin_syncs;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: create %s: err=%d\n",
+					name, err);
+		}
+		if (!err)
+			ntfs_inode_put(c);
+	}
+	bs_after_all = ntfs_test_s7_begin_syncs;
+	s7_after = ntfs_test_s7_aborted_creates;
+	checks++;
+	if (bs_after_first != bs_before + 1) {
+		failures++;
+		fprintf(stderr, "FAIL: first create after the EA op did not "
+				"begin-sync (s7_begin_syncs %lu -> %lu, want "
+				"+1) — the EA growth-check abort left "
+				"mft_ext_unjournaled clear\n",
+				bs_before, bs_after_first);
+	}
+	checks++;
+	if (bs_after_all != bs_before + 1) {
+		failures++;
+		fprintf(stderr, "FAIL: s7_begin_syncs moved again after the "
+				"first create (%lu -> %lu) — the flag was "
+				"not consumed exactly once\n",
+				bs_after_first, bs_after_all);
+	}
+	checks++;
+	if (s7_after != s7_before) {
+		failures++;
+		fprintf(stderr, "FAIL: %lu create(s) aborted after the EA op\n",
+				s7_after - s7_before);
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0) — the EA-grown $MFT layout "
+				"poisoned the later creates\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed: err=%d\n",
+				err_rep);
+	}
+	for (i = 0; i < 20; i++) {
+		char name[16];
+		struct aftermath a;
+
+		snprintf(name, sizeof(name), "r191c%d", i);
+		a = remount(work, NULL, name);
+		checks++;
+		if (!a.file_present) {
+			failures++;
+			fprintf(stderr, "FAIL: replay lost %s\n", name);
+		}
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass ntfsck "
+				"(apart from the excused $Bitmap lag)\n");
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	printf("test_journaled_ea_mft_growth_unpoisoned\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
+
+
+
 /* ---- compressed-write ------------------------------------------------- */
 
 enum cwrite_op {
@@ -10554,6 +10871,7 @@ int main(void)
 	test_journaled_ea_remove_cut_points();
 	test_journaled_ea_create_root_cut_points();
 	test_journaled_ea_remove_root_cut_points();
+	test_journaled_ea_mft_growth_unpoisoned();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();
