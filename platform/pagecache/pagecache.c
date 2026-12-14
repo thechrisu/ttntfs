@@ -1160,11 +1160,42 @@ static int for_each_mapping(struct super_block *sb, bool reverse,
  * once per mapping, which is the same lock a task dirtying its first folio
  * needs. Split, so the common tick only costs the dirty ones.
  */
+/*
+ * Round 198 (writer-ordering design, docs/R192-WRITER-ORDERING-DESIGN.md
+ * §3): the periodic writer applies pagecache_sync_sb's two-pass
+ * content-before-bitmap ordering. Pass 1 flushes every dirty mapping
+ * whose host is not inode 0 (file data, index blocks, the volume
+ * $Bitmap, $EA value clusters) in registry order; pass 2 flushes the
+ * inode-0 mappings ($MFT/$DATA, $MFT:$BITMAP and the other attribute
+ * inodes) newest first. Both passes share the cutoff and the
+ * mapping_syncs_last() predicate with the sync path, so the two paths
+ * cannot drift apart silently; the callbacks differ only because the
+ * writer never waits (no pruning) while the sync path does. The
+ * two-pass shape guarantees cross-pass ordering only: within a pass
+ * the order is still registry insertion order, and a content folio
+ * dirtied after the cutoff can still lag a bitmap folio dirtied
+ * before it — the window narrows, it does not close (§4). The
+ * $MFT-record half is unchanged by design: $MFT:$BITMAP and the
+ * extent record it describes are both inode 0, so the bitmap still
+ * lands first (record-without-bitmap is the dangerous direction).
+ */
+struct writer_pass_arg {
+	u64 cutoff;
+	bool last_pass;
+};
+
+/* Forward: defined below with pagecache_sync_sb's ordering comment. */
+static bool mapping_syncs_last(const struct address_space *m);
+
+void (*ntfs_test_writer_between_passes_hook)(void) = NULL;
+
 static int writer_pass_fn(struct address_space *m, void *arg)
 {
-	u64 cutoff = *(u64 *)arg;
+	struct writer_pass_arg *a = arg;
 
-	return write_range(m, 0, (pgoff_t)-1, cutoff, NULL);
+	if (mapping_syncs_last(m) != a->last_pass)
+		return 0;
+	return write_range(m, 0, (pgoff_t)-1, a->cutoff, NULL);
 }
 
 static int reclaim_pass_fn(struct address_space *m, void *arg)
@@ -1227,7 +1258,19 @@ static void *writer_main(void *arg)
 		cutoff = now_ns() - (u64)NTFS_WRITEBACK_INTERVAL_MS * NSEC_PER_MSEC;
 		/* No pruning here: write_range() starts writeback but does not
 		 * wait for it, so "clean" would not yet mean "nothing in flight". */
-		for_each_dirty_mapping(NULL, false, false, writer_pass_fn, &cutoff);
+		{
+			struct writer_pass_arg first = { .cutoff = cutoff,
+							 .last_pass = false };
+			struct writer_pass_arg last = { .cutoff = cutoff,
+							.last_pass = true };
+
+			for_each_dirty_mapping(NULL, false, false,
+					       writer_pass_fn, &first);
+			if (ntfs_test_writer_between_passes_hook)
+				ntfs_test_writer_between_passes_hook();
+			for_each_dirty_mapping(NULL, true, false,
+					       writer_pass_fn, &last);
+		}
 		if (folios_over_cap() > 0)
 			for_each_mapping(NULL, false, reclaim_pass_fn, NULL);
 		pthread_mutex_lock(&writer_lock);

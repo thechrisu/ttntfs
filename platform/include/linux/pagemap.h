@@ -172,6 +172,14 @@ static inline void file_ra_state_init(struct file_ra_state *ra, struct address_s
 /* Background writer thread. One per process; started on first mapping. */
 int  pagecache_writeback_start(void);
 void pagecache_writeback_stop(void);
+/* Round 198 (test hook): called by the background writer between its
+ * first (non-inode-0) and second (inode-0) passes, on every tick.
+ * Lets a test observe the on-disk state after the content pass and
+ * before the bitmap pass — the cut the writer-ordering design needs to
+ * discriminate (docs/R192-WRITER-ORDERING-DESIGN.md §6 step 2). NULL
+ * by default; tests set and clear it. Called with no pagecache lock
+ * held; the hook must not take registry_lock. */
+extern void (*ntfs_test_writer_between_passes_hook)(void);
 /* Flush every dirty folio of every mapping belonging to @sb (NULL = all).
  * Ordering (platform review, see docs/progress/platform-review.md): mappings
  * whose host inode is not inode 0 are flushed first, in creation order; the

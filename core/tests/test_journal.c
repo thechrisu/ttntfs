@@ -240,6 +240,11 @@ extern int ntfs_test_evict_oldest(struct super_block *sb);
  * vfs.h). */
 extern void (*ntfs_test_pre_force_write_hook)(void);
 
+/* Round 198 writer between-passes hook (platform/pagecache/pagecache.c).
+ * Declared in platform/include/linux/pagemap.h; re-declared here (the
+ * test TU does not include it). */
+extern void (*ntfs_test_writer_between_passes_hook)(void);
+
 /* §2.2 ACL test hooks (security.c / ea.c): the SD for a
  * security_id, mapped to Unix mode bits, and the $LXMOD strip.
  * Declared here rather than including security.h: core/ntfs is NOT
@@ -29918,6 +29923,189 @@ out_umount:
 	unlink(replay);
 }
 
+/* Round 198 — writer-ordering design step 2 (docs/R192-WRITER-ORDERING-
+ * DESIGN.md §3, §6): the background writer flushes content before
+ * bitmaps. The probe (probe_r198a.c) showed the single-pass writer
+ * visits the $MFT:$BITMAP mapping before the file-data mapping on the
+ * same tick (insertion order: the create dirties the bitmap, the
+ * write dirties the data after it), so the bitmap bit could reach
+ * disk ahead of the content it describes. With the two-pass writer
+ * the content pass runs first and the $MFT:$BITMAP pass second, so at
+ * the cut between the passes the file data must already be durable
+ * while the $MFT:$BITMAP bit for the file's record is still clear.
+ *
+ * The cut is the ntfs_test_writer_between_passes_hook, which the
+ * writer calls between its passes on every tick. The hook snapshots
+ * the on-disk state only once the data is durable; the test then
+ * asserts the bitmap bit is still clear in that snapshot. A single
+ * post-sleep assertion would be vacuous — both passes run in the same
+ * tick, so the window between them is only observable through the
+ * hook. Whole-page writes go direct (do_write), so the test writes
+ * 8 KiB to force the file non-resident and then overwrites the
+ * first 100 bytes — the partial-page edge dirties data folio 0 via
+ * cached_write, which is what the writer flushes. */
+static char r198_image_path[1024];
+static uint64_t r198_file_mft_no;
+static volatile int r198_hook_armed;
+static volatile int r198_snapshot_taken;
+static int r198_snap_data_durable;
+static int r198_snap_bit;
+
+/* True when the 100 'C' bytes are durable anywhere in the image. The
+ * file's data is the only 'C' run in a fresh image, so a whole-image
+ * scan is the data-durability check — no data-cluster LCN needed. */
+static int r198_data_on_disk(void)
+{
+	uint8_t *buf;
+	struct stat st;
+	int fd, found = 0;
+	size_t i, run = 0;
+
+	fd = open(r198_image_path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+		close(fd);
+		return 0;
+	}
+	buf = malloc((size_t)st.st_size);
+	if (!buf) {
+		close(fd);
+		return 0;
+	}
+	if (read(fd, buf, (size_t)st.st_size) != (ssize_t)st.st_size) {
+		free(buf);
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	for (i = 0; i < (size_t)st.st_size; i++) {
+		if (buf[i] == 'C') {
+			if (++run >= 100) {
+				found = 1;
+				break;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	free(buf);
+	return found;
+}
+
+static void r198_writer_hook(void)
+{
+	int abit = -1;
+
+	if (!r198_hook_armed || r198_snapshot_taken)
+		return;
+	/* Pass 1 flushed the file data iff the 100 'C' bytes are on disk.
+	 * Not yet: wait for a later tick — the folios are still younger
+	 * than the cutoff. */
+	if (!r198_data_on_disk())
+		return;
+	/* Content durable after pass 1. Pass 2 has not run yet in this
+	 * tick, so the $MFT:$BITMAP bit for the file's record must
+	 * still be clear on disk. */
+	if (g197_mft_bitmap_bit(r198_image_path, r198_file_mft_no,
+				&abit) != 0)
+		return;
+	r198_snap_data_durable = 1;
+	r198_snap_bit = abit;
+	r198_snapshot_taken = 1;
+	r198_hook_armed = 0;
+}
+
+static void test_g198_writer_two_pass_orders_bitmaps_last(void)
+{
+	char orig[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	uint8_t *wbuf = NULL;
+	const char *tmpdir = getenv("TMPDIR");
+	int err = 0, waited = 0;
+
+	printf("test_g198_writer_two_pass_orders_bitmaps_last\n");
+	scratch_path(orig, sizeof(orig), "g198orig");
+	if (!tmpdir)
+		tmpdir = "/tmp";
+	r198_hook_armed = 0;
+	r198_snapshot_taken = 0;
+	r198_snap_data_durable = 0;
+	r198_snap_bit = -1;
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_g198_writer_two_pass_orders_bitmaps_last: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 'B', 8192);
+	CHECK_EQ(ntfs_create(root, "w.txt", 0100644, &f), 0);
+	if (!f)
+		goto out_umount;
+	CHECK_EQ(ntfs_write(f, wbuf, 8192, 0), 8192);
+	/* Partial-page edge: dirties data folio 0 via cached_write. */
+	memset(wbuf, 'C', 100);
+	CHECK_EQ(ntfs_write(f, wbuf, 100, 0), 100);
+	/* The $MFT record for a fresh create is not on disk yet (it
+	 * lands through writeback, replayed from the journal on crash),
+	 * so the record number comes from the live inode: i_ino is the
+	 * mft_no. The data-cluster LCN is not needed — the hook scans
+	 * the image for the 'C' run instead. */
+	r198_file_mft_no = (uint64_t)((struct inode *)f)->i_ino;
+	snprintf(r198_image_path, sizeof(r198_image_path), "%s", orig);
+	ntfs_inode_put(f);
+	f = NULL;
+	/* Arm only now: no tick before the 1000 ms cutoff can flush
+	 * these folios, so the first tick that can flush is also the
+	 * first tick that can snapshot — the arming cannot miss it. */
+	ntfs_test_writer_between_passes_hook = r198_writer_hook;
+	r198_hook_armed = 1;
+	/* Wait for the snapshot: the first post-cutoff tick (200 ms
+	 * period, 1000 ms cutoff) takes it. 10 s is far past that;
+	 * a missing snapshot is a failure, not a skip. */
+	while (!r198_snapshot_taken && waited < 100) {
+		usleep(100 * 1000);
+		waited++;
+	}
+	ntfs_test_writer_between_passes_hook = NULL;
+	r198_hook_armed = 0;
+	CHECK_MSG(r198_snapshot_taken,
+		  "no between-passes snapshot in 10 s (writer hook never fired with durable data)");
+	if (!r198_snapshot_taken)
+		goto out_umount;
+	CHECK_MSG(r198_snap_data_durable,
+		  "between-passes snapshot without durable data");
+	CHECK_MSG(r198_snap_bit == 0,
+		  "file record %llu $MFT:$BITMAP bit is SET at the between-passes cut (pass 1 did not run before the bitmap pass)",
+		  (unsigned long long)r198_file_mft_no);
+out_umount:
+	ntfs_test_writer_between_passes_hook = NULL;
+	r198_hook_armed = 0;
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	unlink(orig);
+}
+
 static void test_mft_segment_mid_replay(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -30640,6 +30828,7 @@ static void run_journal_part1(void)
 	test_mft_segment_mid_replay();
 	test_g56_s7_abort_regression_journaled();
 	test_g197_begin_sync_flushes_bitmaps();
+	test_g198_writer_two_pass_orders_bitmaps_last();
 	test_g32_index_root_extent_journaled();
 }
 
