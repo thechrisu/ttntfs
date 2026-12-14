@@ -10335,7 +10335,17 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
  * begin-syncs are the remaining gap. Best-effort like the rest
  * of the function: a failure leaves the folios dirty for later
  * writeback and the callers clear the flag unconditionally, so
- * the next begin re-runs this flush. */
+ * the next begin re-runs this flush.
+ *
+ * Round 201 (abort-undo step 4): the compensating transactions
+ * are forgotten at the end of this helper, after sync_blockdev —
+ * the layout and both bitmaps are durable, which is exactly the
+ * forget's precondition (the undo only touches bitmap bits).
+ * This closes the failed-force-write residual at every caller:
+ * a begin-path sync after a failed force-write no longer leaves
+ * an ACTIVE compensating transaction pointing at a landed
+ * layout. The force-write's own end-forget and the sync_fs
+ * forget remain as retries. */
 void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 {
 	struct inode *attr_vi;
@@ -10351,6 +10361,27 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 	write_inode_now(vol->lcnbmp_ino, 1);
 	up_write(&vol->lcnbmp_lock);
 	sync_blockdev(vol->sb->s_bdev);
+	/* Round 201, abort-undo step 4 (forget protocol remainder):
+	 * forget the compensating transactions here, last, after the
+	 * layout and both bitmaps are durable — the §3.5 order
+	 * (docs/R192-ABORT-UNDO-DESIGN.md). The compensating undo
+	 * only touches bitmap bits, so once the layout (record 0)
+	 * and the bitmaps are on disk the undo is no longer needed:
+	 * forgetting here closes the residual at every caller of
+	 * this helper at once — the create/xattr/EA begin flag paths,
+	 * the D7 namei path, and the op-end force-write — including
+	 * the failed-force-write window, where the layout sync has
+	 * already run but the record write (and the end-of-force-
+	 * write forget) is skipped. The end-of-force-write forget in
+	 * ntfs_setxattr_force_write_extent and the ntfs_sync_fs
+	 * forget stay as retry sites (a tid recorded by a concurrent
+	 * EA abort during the force-write is caught there); all three
+	 * are no-ops when no tids are recorded. Best-effort like the
+	 * rest of this function: the forget runs even if a writeback
+	 * above failed, so the worst case is the bounded over-claim
+	 * leak (bits flushed later while the layout is old), never a
+	 * cross-link. */
+	ntfs_journal_forget_comp_txns(vol);
 }
 
 /*

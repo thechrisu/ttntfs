@@ -2308,6 +2308,14 @@ int ntfs_count_extents(struct ntfs_inode *ni)
  * default: no behaviour change when unset. Defined in api.c. */
 void (*ntfs_test_pre_force_write_hook)(void) = NULL;
 
+/* Round 201 test hook: when set, ntfs_setxattr_force_write_extent
+ * fails closed right after the $MFT layout sync — modelling a
+ * file-record write failure (list-pages flush / __ntfs_write_inode)
+ * with the layout already durable. The flag is set for the next
+ * begin to retry and the forget is skipped. 0 by default: no
+ * behaviour change when unset. Defined in api.c. */
+int ntfs_test_fail_force_write_records = 0;
+
 void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 				     struct inode *vi)
 {
@@ -2315,6 +2323,10 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 	int err = 0;
 
 	ntfs_journal_sync_mft_list_layout(vol);
+	if (ntfs_test_fail_force_write_records) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
 	/* Round 107, G42 (D7 order): the file's $ATTRIBUTE_LIST
 	 * data pages first — a non-resident list's value lives in
 	 * clusters the record does not carry, and writing the

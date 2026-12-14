@@ -623,8 +623,8 @@ int ntfs_log_txn_abort(ntfs_log_txn_t *t);
  * Round 200, abort-undo step 3: append the transaction's staged
  * records as an ACTIVE compensating transaction, so the next
  * replay-after-crash applies their undo records (docs/R192-ABORT-
- * UNDO-DESIGN.md §3.1). The staged records go first (open-attribute
- * records, then the stage, the failed-commit order); no
+ * UNDO-DESIGN.md §3.1). The open-attribute records go first, then
+ * the stage (the failed-commit order); no
  * CommitTransaction record is appended and the table entry is left
  * ACTIVE, so replay's undo pass rolls the records back. On
  * success *tid_out is the compensating transaction's id (0 when

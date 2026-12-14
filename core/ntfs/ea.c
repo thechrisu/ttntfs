@@ -1239,11 +1239,19 @@ extern void (*ntfs_test_pre_force_write_hook)(void);
  * fails closed — the caller then sets mft_ext_unjournaled and
  * skips the record write, leaving the old state on disk.
  */
+/* Round 201 test hook: when set, ntfs_ea_flush_value fails closed,
+ * modelling a value-flush failure — the op-end force-write is
+ * skipped entirely and the flag is set for the next begin to retry.
+ * 0 by default: no behaviour change when unset. Defined in ea.c. */
+int ntfs_test_fail_ea_value_flush = 0;
+
 static int ntfs_ea_flush_value(struct inode *inode)
 {
 	struct inode *ea_vi;
 	int err;
 
+	if (ntfs_test_fail_ea_value_flush)
+		return -EIO;
 	ea_vi = ntfs_attr_iget(inode, AT_EA, NULL, 0);
 	if (IS_ERR(ea_vi))
 		return PTR_ERR(ea_vi);

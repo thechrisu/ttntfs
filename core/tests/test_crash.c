@@ -10905,6 +10905,689 @@ out_unmount:
 	unlink(prebatch);
 }
 
+extern int ntfs_test_fail_ea_value_flush;
+extern int ntfs_test_fail_force_write_records;
+
+/* Round 201: collect the 0->1 bits between two bitmap snapshots.
+ * Returns the count, or -1 when a 1->0 bit appears (a free the op
+ * must not do), -2 on overflow. */
+static int r201_diff_bits(const u8 *before, int blen, const u8 *after,
+			  int alen, u64 *bits, int max)
+{
+	u64 max_bit = (u64)(blen > alen ? blen : alen) * 8, bitno;
+	int n = 0;
+
+	for (bitno = 0; bitno < max_bit; bitno++) {
+		if (r199_bit(before, blen, bitno) &&
+		    !r199_bit(after, alen, bitno))
+			return -1;
+		if (!r199_bit(before, blen, bitno) &&
+		    r199_bit(after, alen, bitno)) {
+			if (n >= max)
+				return -2;
+			bits[n++] = bitno;
+		}
+	}
+	return n;
+}
+
+/* Round 201: how many of @mft_bits/@vol_bits are CLEAR in the live
+ * bitmaps of the mounted @vol — the cross-link count (a cleared bit
+ * for an allocation the on-disk layout still references). Returns
+ * the count, or -1 when the snapshots cannot be read. */
+static int r201_bits_lost(ntfs_volume_t *vol, const u64 *mft_bits,
+			  int nmft, const u64 *vol_bits, int nvol)
+{
+	u8 mftb[4096], volb[4096];
+	int ml, vl, i, lost = 0;
+
+	if (r199_snap(vol, mftb, volb, sizeof(mftb), &ml, &vl) != 0)
+		return -1;
+	for (i = 0; i < nmft; i++)
+		if (!r199_bit(mftb, ml, mft_bits[i]))
+			lost++;
+	for (i = 0; i < nvol; i++)
+		if (!r199_bit(volb, vl, vol_bits[i]))
+			lost++;
+	return lost;
+}
+
+/* Round 201: ntfsck -n on the replayed F/G0 image may report exactly
+ * the over-claim symptoms and nothing else. Returns 0 when the
+ * output contains only: (a) "Cluster bitmap" lines (the leaked
+ * bits — the extent record and the value cluster — set but
+ * unreferenced), (b) the stale leaked extent record's lines —
+ * "Record <rec> has no FILE magic" and "Inode(<rec>) open failed"
+ * — plus the fixup warning emitted while scanning it, (c)
+ * progress/summary lines. Any other diagnostic is a real error.
+ * @rec is the leaked extent record number (the single $MFT diff
+ * bit). This pin bounds the post-fix state; it does not
+ * discriminate pre/post fix (pre-fix the image shows only the
+ * bitmap lines, which are excused here too) — the discrimination
+ * is in the forget/replay/bit pins. */
+static int r201_ntfsck_only_overclaim(const char *path, u64 rec)
+{
+	char cmd[2600], out[1024], line[512], rec_line[64], ino_line[64];
+	FILE *p;
+	int rc, saw_other = 0;
+
+	snprintf(rec_line, sizeof(rec_line), "Record %llu has no FILE magic",
+		 (unsigned long long)rec);
+	snprintf(ino_line, sizeof(ino_line), "Inode(%llu) open failed",
+		 (unsigned long long)rec);
+	snprintf(out, sizeof(out), "%s/ttntfs-crash-%d-ntfsck-r201.txt",
+		 tmpdir, (int)getpid());
+	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >'%s' 2>&1",
+		 ntfsck_path, path, out);
+	rc = system(cmd);
+	if (rc == -1)
+		return -1;
+	p = fopen(out, "r");
+	if (!p)
+		return -1;
+	while (fgets(line, sizeof(line), p)) {
+		if (strstr(line, "Errors remains:") ||
+		    strstr(line, "errors left"))
+			continue;
+		if (strstr(line, "Parse #") ||
+		    strstr(line, "percent completed") ||
+		    strstr(line, "100.00"))
+			continue;
+		if (strstr(line, "Cluster bitmap"))
+			continue;
+		if (strstr(line, rec_line) || strstr(line, ino_line))
+			continue;
+		/* The fixup warning ntfsck emits while scanning the
+		 * stale record: in this test the leaked extent record
+		 * is the only record with a bad fixup. */
+		if (strstr(line, "ntfs_mst_post_read_fixup_warn"))
+			continue;
+		if (strstr(line, "Fix it?") ||
+		    strstr(line, "Inode") || strstr(line, "orphan") ||
+		    strstr(line, "Found") || strstr(line, "error") ||
+		    strstr(line, "Error") || strstr(line, "INDX") ||
+		    strstr(line, "index"))
+			saw_other = 1;
+	}
+	fclose(p);
+	unlink(out);
+	return saw_other;
+}
+
+/* Round 201: record 0's $MFT $DATA data_size on the image at @path
+ * (-1 when unreadable). The layout pin for this fixture: record 0
+ * never gains a list here (the $MFT $DATA grows in place, 11 -> 15
+ * clusters), so the growth is visible only in the $DATA sizes —
+ * 45056 on the fresh-growth base, 50176 once the EA-grown layout
+ * has landed (round 195). */
+static int r201_rec0_mft_data_size(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return -1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x80 && !rec[off + 9] &&
+		    r185_le(rec + off + 0x10, 8) == 0)
+			return (int)r185_le(rec + off + 0x30, 8);
+	}
+	return -1;
+}
+
+/*
+ * Round 201 setup shared by the scenarios: mount @work, strip
+ * e00000's $EA pair, snapshot the live bitmaps, run the growing EA
+ * op with @fail_mode (0 = no failure, 1 = value-flush failure, 2 =
+ * record-write failure), snapshot again and collect the op's 0->1
+ * diff bits. Leaves the volume mounted with root/f held; the caller
+ * puts them and crashes or unmounts. Returns 0, or -1 when a
+ * precondition breaks (checks already failed).
+ */
+static int r201_ea_abort_setup(const char *work, int fail_mode,
+			       struct ntfs_bdev **dev_out,
+			       ntfs_volume_t **vol_out,
+			       ntfs_inode_t **root_out,
+			       ntfs_inode_t **f_out,
+			       u64 *mft_bits, int *nmft_out,
+			       u64 *vol_bits, int *nvol_out,
+			       u32 *append_tid_out)
+{
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	u8 mft_before[4096], mft_after[4096];
+	u8 vol_before[4096], vol_after[4096];
+	unsigned char ebuf[1536];
+	int mbl, vbl, mal, val, err;
+
+	if (lc_mount(work, &dev, &vol) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0)
+		goto fail;
+	if (ntfs_lookup(root, "e00000", &f) != 0)
+		goto fail;
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f)) {
+		failures++;
+		fprintf(stderr, "FAIL: r201 setup: e00000 strip failed or "
+				"the pair survives\n");
+		goto fail;
+	}
+	if (r199_snap(vol, mft_before, vol_before, sizeof(mft_before),
+		      &mbl, &vbl) != 0)
+		goto fail;
+	ntfs_test_abort_undo_reset();
+	ntfs_test_ea_mft_ext_err = 0;
+	if (fail_mode == 1)
+		ntfs_test_fail_ea_value_flush = 1;
+	else if (fail_mode == 2)
+		ntfs_test_fail_force_write_records = 1;
+	memset(ebuf, 'B', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	ntfs_test_fail_ea_value_flush = 0;
+	ntfs_test_fail_force_write_records = 0;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r201 setup: ea_crash_set returned "
+				"%d, want 0 (live success)\n", err);
+		goto fail;
+	}
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: r201 setup: ea_mft_ext_err %d, "
+				"want -EAGAIN\n", ntfs_test_ea_mft_ext_err);
+		goto fail;
+	}
+	*append_tid_out = ntfs_test_abort_undo_tid();
+	checks++;
+	if (*append_tid_out == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r201 setup: the EA abort appended "
+				"no compensating transaction (tid 0)\n");
+		goto fail;
+	}
+	if (r199_snap(vol, mft_after, vol_after, sizeof(mft_after),
+		      &mal, &val) != 0)
+		goto fail;
+	*nmft_out = r201_diff_bits(mft_before, mbl, mft_after, mal,
+				   mft_bits, 64);
+	*nvol_out = r201_diff_bits(vol_before, vbl, vol_after, val,
+				   vol_bits, 128);
+	checks++;
+	if (*nmft_out <= 0 || *nvol_out <= 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r201 setup: empty or bad EA diff "
+				"(mft %d, vol %d) — the op did not "
+				"allocate, or freed something\n",
+				*nmft_out, *nvol_out);
+		goto fail;
+	}
+	*dev_out = dev;
+	*vol_out = vol;
+	*root_out = root;
+	*f_out = f;
+	return 0;
+
+fail:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+	}
+	return -1;
+}
+
+/*
+ * Round 201: abort-undo step 4 — the forget protocol remainder.
+ *
+ * Round 200 landed the abort-time append with the minimal forget
+ * hookup (end of ntfs_setxattr_force_write_extent and end of
+ * ntfs_sync_fs). The residual: a failed force-write leaves the
+ * compensating tids recorded and mft_ext_unjournaled set; the next
+ * begin's flag-path sync then lands record 0 without a forget, so a
+ * crash there could cross-link the extent record — the on-disk
+ * layout references allocations whose bits the ACTIVE compensating
+ * transaction's undo clears on replay.
+ *
+ * Fixture: the fresh-growth base (make_base_mft_fresh_growth) — one
+ * create before $MFT growth, no list, free pool empty — so one
+ * stripped EA op grows $MFT and creates the list. Two failure
+ * injections (round-201 hooks) model the two force-write failure
+ * points.
+ *
+ * Scenario F (value-flush failure): the force-write is skipped
+ * entirely, so the layout is NOT durable yet; the next create
+ * begin's flag-path sync must land the layout AND forget the
+ * compensating transaction. Pins: begin syncs +1, forget tid ==
+ * append tid after the mkdir, on-disk record 0 $MFT $DATA
+ * data_size 50176 (the grown layout landed), replay err 0 with 0
+ * active / 0 undone, no diff bit lost after replay, and ntfsck
+ * findings bounded to the over-claim symptoms (the bitmap lines
+ * plus the stale leaked record's lines) below.
+ *
+ * Scenario G0 (record-write failure): the force-write's layout sync
+ * lands record 0 and the bitmaps, then the file-record write fails
+ * and the forget is skipped — with no intervening begin, the crash
+ * comes immediately. Pins: forget tid == append tid already after
+ * the op (the forget fired inside the layout sync), on-disk record
+ * 0 $MFT $DATA data_size 50176 (the grown layout landed), replay
+ * err 0 with 0 active / 0 undone, no diff bit lost after replay,
+ * and ntfsck findings bounded to the over-claim symptoms. G0 is
+ * what discriminates the forget-inside-the-layout-sync design from
+ * forget-only-in-the-begin-paths.
+ *
+ * Scenario U (unmount): after a failed force-write, a clean
+ * unmount must fire the forget through ntfs_sync_fs. Pins: forget
+ * tid == append tid after the unmount.
+ *
+ * The stale-extent-record lines ("Record N has no FILE magic") are
+ * expected in F and G0 — the extent record's content never landed —
+ * so STRICT ntfsck is NOT pinned there. What IS pinned is that
+ * ntfsck finds nothing beyond the over-claim symptoms: the bitmap
+ * lines plus the stale leaked record's own lines. The fix trades the
+ * cross-link for the bounded over-claim leak (round 192 class) —
+ * the extent record's bit and the value cluster's bit stay SET
+ * while nothing on disk references them, so ntfsck flags the
+ * bitmaps (2 Cluster bitmap lines pre-fix, 4 post-fix: the volume
+ * $Bitmap and the $MFT:$BITMAP each flag the leaked bit). The
+ * alternative — letting replay undo the bits — would clear the
+ * $MFT-growth clusters record 0's landed $DATA references, a live
+ * cross-link. The undo is all-or-nothing per transaction, so the
+ * over-claim (1 record + 1 cluster per aborted op) is the price
+ * of keeping the referenced bits.
+ */
+static void test_journaled_ea_abort_forget_begin(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int growth = -1, err, err_rep;
+	u64 mft_bits[64], vol_bits[128];
+	int nmft, nvol, i;
+	u32 append_tid, forget_tid;
+
+	scratch_path(base, sizeof(base), "r201-base");
+	scratch_path(work, sizeof(work), "r201-work");
+	scratch_path(prebatch, sizeof(prebatch), "r201-prebatch");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_abort_forget_begin: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_abort_forget_begin: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a "
+				"list (state %d)\n", r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the fresh-growth base does not pass "
+				"ntfsck\n");
+	}
+	checks++;
+	if (r201_rec0_mft_data_size(base) != 45056) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base record 0 $MFT "
+				"$DATA data_size %d, want 45056 — the "
+				"fixture moved, so the 50176 layout pins "
+				"below are stale\n",
+				r201_rec0_mft_data_size(base));
+	}
+
+	/* Scenario F: value-flush failure, then a create begin. */
+	if (copy_file(base, work) != 0) {
+		FAILF("F: copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (r201_ea_abort_setup(work, 1, &dev, &vol, &root, &f,
+				mft_bits, &nmft, vol_bits, &nvol,
+				&append_tid) == 0) {
+		ntfs_inode_t *d = NULL;
+		unsigned long bs_before, bs_after;
+		int lost;
+
+		printf("r201 F: append tid %u, mft diff %d bits "
+		       "(first %llu), vol diff %d bits (first %llu)\n",
+		       append_tid, nmft, mft_bits[0], nvol, vol_bits[0]);
+		/* The forget must NOT have fired yet: nothing
+		 * force-wrote. */
+		checks++;
+		forget_tid = ntfs_test_forget_comp_tid();
+		if (forget_tid != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: forget tid %u fired "
+					"before any begin-path sync (want "
+					"0)\n", forget_tid);
+		}
+		bs_before = ntfs_test_s7_begin_syncs;
+		err = ntfs_mkdir(root, "r201dir", 0100755, &d);
+		bs_after = ntfs_test_s7_begin_syncs;
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: mkdir after the failed "
+					"force-write returned %d\n", err);
+		}
+		if (d)
+			ntfs_inode_put(d);
+		checks++;
+		if (bs_after != bs_before + 1) {
+			failures++;
+			fprintf(stderr, "FAIL: F: begin syncs %lu -> %lu, "
+					"want exactly +1 (the flag path)\n",
+					bs_before, bs_after);
+		}
+		/* The begin-path sync must have forgotten the
+		 * compensating transaction. */
+		checks++;
+		forget_tid = ntfs_test_forget_comp_tid();
+		if (forget_tid != append_tid || forget_tid == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: begin-path forget tid "
+					"%u, want the appended tid %u\n",
+					forget_tid, append_tid);
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		/* The crash: no sync, no unmount (unmount syncs). */
+		ntfs_test_cancel_precalc(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		ntfs_bdev_close(dev);
+		ntfs_test_discard_mount(vol);
+		vol = NULL;
+		checks++;
+		if (r201_rec0_mft_data_size(work) != 50176) {
+			failures++;
+			fprintf(stderr, "FAIL: F: on-disk record 0 $MFT "
+					"$DATA data_size %d, want 50176 "
+					"(base %d — the begin-path sync did "
+					"not land the grown layout)\n",
+					r201_rec0_mft_data_size(work),
+					r201_rec0_mft_data_size(base));
+		}
+		err_rep = replay_image(work, &an);
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: replay failed: err=%d "
+					"(want 0)\n", err_rep);
+		}
+		checks++;
+		if (an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL: F: replayed image needs "
+					"chkdsk\n");
+		}
+		checks++;
+		if (an.transactions_active != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: replay saw %u active "
+					"transactions, want 0 (the "
+					"compensating transaction was "
+					"forgotten at the begin-path sync)\n",
+					an.transactions_active);
+		}
+		checks++;
+		if (an.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: replay undid %u records, "
+					"want 0 (the forget ran before the "
+					"crash)\n", an.records_undone);
+		}
+		err_rep = replay_image(work, &an);
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: second replay failed: "
+					"err=%d\n", err_rep);
+		}
+		if (lc_mount(work, &dev, &vol) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: post-replay mount "
+					"failed\n");
+		} else {
+			lost = r201_bits_lost(vol, mft_bits, nmft,
+					      vol_bits, nvol);
+			checks++;
+			if (lost != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: F: replay lost %d "
+						"of the EA op's %d+%d diff "
+						"bits — the undo cleared "
+						"allocations the on-disk "
+						"layout references\n",
+						lost, nmft, nvol);
+			}
+			for (i = 0; i < nmft; i++)
+				printf("r201 F: mft diff bit %llu\n",
+				       mft_bits[i]);
+			for (i = 0; i < nvol; i++)
+				printf("r201 F: vol diff bit %llu\n",
+				       vol_bits[i]);
+			ntfs_volume_sync(vol);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+			vol = NULL;
+		}
+		/* The replayed image carries the bounded over-claim leak
+		 * by design: the extent record's bit (44) and the value
+		 * cluster's bit (4608) stay SET while nothing on disk
+		 * references them (the extent record never landed), so
+		 * ntfsck flags the bitmaps and the stale record — but
+		 * nothing else may be wrong. The checker excuses
+		 * exactly those symptoms, keyed to the leaked record. */
+		checks++;
+		if (nmft != 1) {
+			failures++;
+			fprintf(stderr, "FAIL: F: %d $MFT diff bits, want "
+					"exactly 1 (the leaked extent "
+					"record) — the fixture moved\n",
+					nmft);
+		} else if (r201_ntfsck_only_overclaim(work, mft_bits[0])
+			   != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: F: ntfsck reports findings "
+					"beyond the over-claim symptoms on "
+					"the replayed image\n");
+		}
+		unlink(work);
+	}
+
+	/* Scenario G0: record-write failure, crash immediately. */
+	if (copy_file(base, work) != 0) {
+		FAILF("G0: copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (r201_ea_abort_setup(work, 2, &dev, &vol, &root, &f,
+				mft_bits, &nmft, vol_bits, &nvol,
+				&append_tid) == 0) {
+		int lost;
+
+		printf("r201 G0: append tid %u, mft diff %d bits "
+		       "(first %llu), vol diff %d bits (first %llu)\n",
+		       append_tid, nmft, mft_bits[0], nvol, vol_bits[0]);
+		/* The forget must already have fired, inside the
+		 * layout sync — no begin ran. */
+		checks++;
+		forget_tid = ntfs_test_forget_comp_tid();
+		if (forget_tid != append_tid || forget_tid == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: forget tid %u after "
+					"the failed force-write, want the "
+					"appended tid %u (the forget must "
+					"fire inside the layout sync)\n",
+					forget_tid, append_tid);
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		ntfs_test_cancel_precalc(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		ntfs_bdev_close(dev);
+		ntfs_test_discard_mount(vol);
+		vol = NULL;
+		checks++;
+		if (r201_rec0_mft_data_size(work) != 50176) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: on-disk record 0 $MFT "
+					"$DATA data_size %d, want 50176 "
+					"(base %d — the force-write's layout "
+					"sync did not land the grown "
+					"layout)\n",
+					r201_rec0_mft_data_size(work),
+					r201_rec0_mft_data_size(base));
+		}
+		err_rep = replay_image(work, &an);
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: replay failed: err=%d "
+					"(want 0)\n", err_rep);
+		}
+		checks++;
+		if (an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: replayed image needs "
+					"chkdsk\n");
+		}
+		checks++;
+		if (an.transactions_active != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: replay saw %u active "
+					"transactions, want 0 (the "
+					"compensating transaction was "
+					"forgotten inside the layout sync)\n",
+					an.transactions_active);
+		}
+		checks++;
+		if (an.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: replay undid %u records, "
+					"want 0 (the forget ran before the "
+					"crash)\n", an.records_undone);
+		}
+		err_rep = replay_image(work, &an);
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: second replay failed: "
+					"err=%d\n", err_rep);
+		}
+		if (lc_mount(work, &dev, &vol) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: post-replay mount "
+					"failed\n");
+		} else {
+			lost = r201_bits_lost(vol, mft_bits, nmft,
+					      vol_bits, nvol);
+			checks++;
+			if (lost != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: G0: replay lost %d "
+						"of the EA op's %d+%d diff "
+						"bits — the undo cleared "
+						"allocations the on-disk "
+						"layout references\n",
+						lost, nmft, nvol);
+			}
+			for (i = 0; i < nmft; i++)
+				printf("r201 G0: mft diff bit %llu\n",
+				       mft_bits[i]);
+			for (i = 0; i < nvol; i++)
+				printf("r201 G0: vol diff bit %llu\n",
+				       vol_bits[i]);
+			ntfs_volume_sync(vol);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+			vol = NULL;
+		}
+		/* As in F: the bounded over-claim leak (bits 44 and 4608
+		 * set but unreferenced) is the only finding ntfsck may
+		 * report. */
+		checks++;
+		if (nmft != 1) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: %d $MFT diff bits, want "
+					"exactly 1 (the leaked extent "
+					"record) — the fixture moved\n",
+					nmft);
+		} else if (r201_ntfsck_only_overclaim(work, mft_bits[0])
+			   != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: G0: ntfsck reports findings "
+					"beyond the over-claim symptoms on "
+					"the replayed image\n");
+		}
+		unlink(work);
+	}
+
+	/* Scenario U: after a failed force-write, a clean unmount must
+	 * fire the forget through ntfs_sync_fs. */
+	if (copy_file(base, work) != 0) {
+		FAILF("U: copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (r201_ea_abort_setup(work, 1, &dev, &vol, &root, &f,
+				mft_bits, &nmft, vol_bits, &nvol,
+				&append_tid) == 0) {
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+		checks++;
+		forget_tid = ntfs_test_forget_comp_tid();
+		if (forget_tid != append_tid || forget_tid == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: U: forget tid %u after a "
+					"clean unmount, want the appended "
+					"tid %u (the ntfs_sync_fs forget "
+					"must fire)\n",
+					forget_tid, append_tid);
+		}
+		unlink(work);
+	}
+	unlink(base);
+	unlink(prebatch);
+	printf("test_journaled_ea_abort_forget_begin\n");
+}
+
 
 
 /* ---- compressed-write ------------------------------------------------- */
@@ -12141,6 +12824,7 @@ int main(void)
 	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_alloc_ledger();
 	test_journaled_ea_abort_undo();
+	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();
