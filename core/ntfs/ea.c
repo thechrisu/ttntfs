@@ -1269,6 +1269,10 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	struct ntfs_journal_ea *et = NULL;
 	struct ntfs_journal_setattr *st = NULL;
 	int extents_before = 0;
+	/* Round 202: whether this op allocated anything ($MFT
+	 * records or clusters), read off the live ledger just
+	 * before the finish ends it (below). */
+	bool op_allocated = false;
 	int err;
 	__le32 fattr;
 
@@ -1429,6 +1433,17 @@ out:
 		NInoSetFileNameDirty(ni);
 		mark_inode_dirty(inode);
 	}
+	/* Round 202: whether this op allocated anything ($MFT
+	 * records or clusters), read off the live ledger before
+	 * the finish ends it — the finish stages no allocations,
+	 * so this is the count at abort. The extent-count gate
+	 * below misses cluster-only allocations (a $EA turning
+	 * non-resident without a new extent record), which still
+	 * need the force-write's forget once the carrier appends
+	 * a compensating transaction at abort. Only the $EA path
+	 * carries a ledger here: on the flags path et is NULL
+	 * and the setattr transaction owns the ledger. */
+	op_allocated = et && ntfs_alloc_ledger_count(ni->vol) > 0;
 	if (et) {
 		/* Stage the $SI and $EA pair records from the live
 		 * record and commit — or abort when the setxattr
@@ -1506,8 +1521,13 @@ out:
 	 * landed in this round): record 0 must not reach the disk
 	 * before the $DATA-segment extent it references. A value
 	 * flush failure fails closed: set mft_ext_unjournaled and
-	 * skip the record write, leaving the old state on disk. */
-	if (ntfs_count_extents(ni) > extents_before) {
+	 * skip the record write, leaving the old state on disk. Round
+	 * 202: the gate also fires when the op allocated clusters
+	 * without growing extents (a $EA turning non-resident) —
+	 * the abort-appended compensating transaction needs this
+	 * force-write's forget just as much, and the extent count
+	 * alone would miss it. */
+	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		if (ntfs_ea_flush_value(inode) != 0)

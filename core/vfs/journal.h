@@ -978,4 +978,9 @@ void ntfs_alloc_ledger_record_clusters(struct ntfs_volume *vol, s64 start_lcn,
 void ntfs_alloc_ledger_begin(struct ntfs_volume *vol);
 void ntfs_alloc_ledger_end(struct ntfs_volume *vol);
 
+/* Round 202: live entry count of the installed allocation ledger,
+ * 0 when no ledger is installed. Declared here; defined in
+ * journal.c. */
+u32 ntfs_alloc_ledger_count(struct ntfs_volume *vol);
+
 #endif /* NTFS_JOURNAL_H */

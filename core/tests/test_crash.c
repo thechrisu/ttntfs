@@ -10234,7 +10234,7 @@ static void test_journaled_ea_abort_undo(void)
 	if (err_rep != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
-				"(want 0)\n", err_rep);
+				"(%s) (want 0)\n", err_rep, an.message);
 	}
 	checks++;
 	if (an.needs_chkdsk) {
@@ -10262,7 +10262,7 @@ static void test_journaled_ea_abort_undo(void)
 	if (err_rep != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: scenario A second replay failed: "
-				"err=%d\n", err_rep);
+				"err=%d (%s)\n", err_rep, an.message);
 	}
 	checks++;
 	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
@@ -10328,6 +10328,548 @@ out_unmount:
 	unlink(pre);
 }
 
+
+/* Round 202, abort-undo step 5: the xattr carrier's wiring —
+ * ledger install at begin, abort-append at abort, and the
+ * op-end force-write gate widened to fire on any allocation.
+ * Same fixture and trigger as test_journaled_ea_abort_undo — a
+ * small ADS fills e00000's base record until one allocates an
+ * extent record, grows $MFT, and aborts at the $MFT growth
+ * check (-EAGAIN) — but the op here is an ADS create, so the
+ * wiring under test is the xattr carrier's, not the EA's.
+ *
+ * Pins: (a) the growth check fired (-EAGAIN) and the abort
+ * appended a compensating transaction (tid != 0); (b) the
+ * ledger snapshot holds the aborted op's allocations (an $MFT
+ * record entry for the new extent); (c) the op-end force-write
+ * forgot that same tid once the layout was durable; (d)
+ * scenario A (the pre-force-write snapshot): replay undoes the
+ * compensating transaction (exactly one active transaction,
+ * records undone > 0), the replayed image passes STRICT ntfsck,
+ * and the trigger ADS is lost; (e) scenario B (the work image
+ * after the force-write): replay undoes nothing, the trigger
+ * ADS survives whole, and the image passes STRICT ntfsck.
+ * Phase 2 pins the widened gate on its own: a big ADS on a
+ * fresh file allocates clusters without growing extents, so the
+ * old extent-only gate would not force-write; the new gate must
+ * fire (the pre-force-write hook runs).
+ *
+ * The hook pins discriminate: pre-fix the abort appends nothing
+ * (both tids read 0), scenario A replays with 0 undone records
+ * and 0 active transactions and STRICT ntfsck fails on the
+ * leaked bits. */
+extern int ntfs_test_xattr_mft_ext_err;
+
+static bool r202_gate_hook_fired;
+
+static void r202_gate_hook(void)
+{
+	r202_gate_hook_fired = true;
+}
+
+static void test_journaled_xattr_abort_undo(void)
+{
+	char base[1024], work[1024], prebatch[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *f2 = NULL;
+	struct ntfs_logfile_analysis an;
+	char gbuf[8192 + 64];
+	char big8[8192];
+	char fname[16];
+	size_t glen = 0;
+	int growth = -1, err;
+	int err_rep;
+	u32 append_tid = 0, forget_tid = 0;
+	int led_present = 0, led_count = -1, led_failed = -1;
+	int led_overflow = -1, led_has_record = 0;
+	int trigger_idx = -1;
+	int i, k;
+	unsigned entry_failures = failures;
+
+	scratch_path(base, sizeof(base), "r202-base");
+	scratch_path(work, sizeof(work), "r202-work");
+	scratch_path(prebatch, sizeof(prebatch), "r202-prebatch");
+	scratch_path(pre, sizeof(pre), "r202-pre");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_xattr_abort_undo: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_xattr_abort_undo: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		ntfs_inode_put(f);
+		f = NULL;
+		goto out_unmount;
+	}
+	/* The strip bypasses the journal transaction by design
+	 * (ea.c: it "deliberately bypasses ... its journal
+	 * transaction"), so the stripped record is only in memory:
+	 * the on-disk record still carries the $EA pair (488 used).
+	 * The fill ADSs stage against the stripped live record
+	 * (368 used), so a replay from the on-disk record would
+	 * apply them to the unstripped layout and the 12th
+	 * CreateAttribute would overflow it ("CreateAttribute:
+	 * inconsistent sizes", measured on the kept pre image).
+	 * Unmount cleanly first — that flushes the stripped
+	 * record — and remount, so the on-disk record and the live
+	 * record agree before the fills. (The EA test does not
+	 * need this: its trigger op replaces the base record
+	 * wholesale, so its replay never depends on the strip.) */
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("remount after strip failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root after strip-remount?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 after strip-remount failed\n");
+		goto out_unmount;
+	}
+	/* Fill e00000's base record with small ADSs until one
+	 * allocates an extent record, grows $MFT, and aborts at
+	 * the growth check. The pre-force-write hook is installed
+	 * for the whole loop: only an extent-growing op
+	 * force-writes, and the loop stops at the trigger, so the
+	 * last snapshot is the trigger's pre-force-write state
+	 * (compensating transaction ACTIVE, layout not yet
+	 * durable). The hook pins are read after every op — the
+	 * next op's ledger end would overwrite the snapshot. */
+	snprintf(r200_work_path, sizeof(r200_work_path), "%s", work);
+	snprintf(r200_pre_path, sizeof(r200_pre_path), "%s", pre);
+	ntfs_test_pre_force_write_hook = r200_pre_force_write_hook;
+	/* 24 is headroom, not a tight bound: a small ADS costs
+	 * ~48 bytes of record, the stripped base record is 368
+	 * used (488 on disk minus the 120-byte $EA pair), so 13
+	 * ADSs fit (992 used) and the 14th allocates the first
+	 * extent. */
+	for (i = 0; i < 24 && trigger_idx < 0; i++) {
+		snprintf(fname, sizeof(fname), "user.f%d", i);
+		ntfs_test_abort_undo_reset();
+		ntfs_test_xattr_mft_ext_err = 0;
+		ntfs_test_alloc_ledger_reset();
+		err = ntfs_setxattr(f, fname, "abc", 3, 0);
+		append_tid = ntfs_test_abort_undo_tid();
+		forget_tid = ntfs_test_forget_comp_tid();
+		led_present = ntfs_test_alloc_ledger_state(
+			&led_count, &led_failed, &led_overflow);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: fill ADS %s on e00000: "
+					"err=%d, want 0 (the op must apply "
+					"live even when it aborts)\n",
+					fname, err);
+			break;
+		}
+		if (ntfs_test_xattr_mft_ext_err == -EAGAIN &&
+		    append_tid != 0) {
+			trigger_idx = i;
+			led_has_record = 0;
+			for (k = 0; k < led_count; k++) {
+				int kind = 0;
+				u64 id = 0, len = 0;
+
+				if (ntfs_test_alloc_ledger_entry(
+					    k, &kind, &id, &len) == 0 &&
+				    kind == 1)
+					led_has_record = 1;
+			}
+		}
+	}
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (trigger_idx < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: no fill ADS aborted at the $MFT "
+				"growth check with a compensating transaction "
+				"— the trigger never fired after %d fills "
+				"(last ext err %d, last append tid %u)\n",
+				i, ntfs_test_xattr_mft_ext_err, append_tid);
+		ntfs_inode_put(f);
+		f = NULL;
+		goto out_unmount;
+	}
+	checks++;
+	if (forget_tid != append_tid || forget_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the op-end force-write forgot tid "
+				"%u, want the appended tid %u — the "
+				"compensating transaction would undo the "
+				"landed layout on replay\n",
+				forget_tid, append_tid);
+	}
+	checks++;
+	if (!led_present || led_count <= 0 || led_failed ||
+	    led_overflow || !led_has_record) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger ledger present=%d count=%d "
+				"failed=%d overflow=%d has-record=%d — want "
+				"a snapshot with an $MFT-record entry for "
+				"the new extent\n",
+				led_present, led_count, led_failed,
+				led_overflow, led_has_record);
+	}
+	/* The trigger ADS must read back in session: the op
+	 * applied live despite the abort. */
+	snprintf(fname, sizeof(fname), "user.f%d", trigger_idx);
+	memset(gbuf, 0, sizeof(gbuf));
+	glen = 0;
+	err = ntfs_getxattr(f, fname, gbuf, sizeof(gbuf), &glen);
+	checks++;
+	if (err != 0 || glen != 3 || memcmp(gbuf, "abc", 3) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: in-session getxattr %s on e00000: "
+				"err=%d len=%zu, want 0/3/\"abc\" (the op must "
+				"apply in memory)\n",
+				fname, err, glen);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* Scenario B first (the work image, after the force-write):
+	 * replay, then the trigger ADS must read back whole. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay undid %u records, "
+				"want 0 (the compensating transaction was "
+				"forgotten at the force-write)\n",
+				an.records_undone);
+	}
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"e00000 failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			glen = 0;
+			err = ntfs_getxattr(f, fname, gbuf, sizeof(gbuf),
+					    &glen);
+			checks++;
+			if (err != 0 || glen != 3 ||
+			    memcmp(gbuf, "abc", 3) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario B post-replay "
+						"getxattr %s on e00000: err=%d "
+						"len=%zu, want 0/3/\"abc\" (the "
+						"ADS was lost on crash)\n",
+						fname, err, glen);
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image does not "
+				"pass STRICT ntfsck\n");
+	}
+
+	/* Scenario A (the pre-force-write snapshot): the
+	 * compensating transaction is ACTIVE, so replay must undo
+	 * it and clear the leaked bits. */
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
+				"(%s) (want 0)\n", err_rep, an.message);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.transactions_active != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay saw %u active "
+				"transactions, want 1 (the compensating "
+				"transaction)\n",
+				an.transactions_active);
+	}
+	checks++;
+	if (an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay undid 0 records — "
+				"the compensating transaction's undo did "
+				"not run\n");
+	}
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A second replay failed: "
+				"err=%d (%s)\n", err_rep, an.message);
+	}
+	checks++;
+	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image does not "
+				"pass STRICT ntfsck — a leaked bit remains\n");
+	}
+	/* The trigger ADS must be lost here: its layout never
+	 * landed, and the undo cleared the allocations the aborted
+	 * op made. */
+	checks++;
+	if (lc_mount(pre, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"e00000 failed\n");
+		} else {
+			err = ntfs_getxattr(f, fname, gbuf, sizeof(gbuf),
+					    &glen);
+			checks++;
+			if (err == 0) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario A post-replay "
+						"getxattr %s on e00000 returned "
+						"0 (len %zu) — the aborted ADS "
+						"survived the undo\n",
+						fname, glen);
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+
+	/* Phase 2: the widened force-write gate. On a fresh file a
+	 * big ADS allocates clusters without growing extents, so
+	 * the old extent-only gate would not force-write; the new
+	 * gate must fire (the pre-force-write hook runs). The op
+	 * commits (no $MFT growth — the pool has room after the
+	 * trigger's growth), so no compensating transaction is
+	 * involved; the pin is purely that the force-write ran. */
+	/* Replay does not clear VOLUME_IS_DIRTY (round 53 D1), so
+	 * the plain mopts mount falls back to read-only and the
+	 * create fails -EROFS; mount with CLEAR_DIRTY ("Mount R/W
+	 * Anyway"), which is safe here after scenario B's clean
+	 * replay and STRICT ntfsck. */
+	static const struct ntfs_mount_options mopts_rw = {
+		.flags = NTFS_MOUNT_CLEAR_DIRTY | NTFS_MOUNT_RDONLY_FALLBACK,
+		.uid = 0, .gid = 0, .fmask = 022, .dmask = 022,
+	};
+	checks++;
+	dev = crash_bdev_open(work, LONG_MAX);
+	if (!dev) {
+		failures++;
+		fprintf(stderr, "FAIL: phase 2 mount failed (bdev)\n");
+	} else if (ntfs_mount(dev, &mopts_rw, &vol) != 0) {
+		failures++;
+		ntfs_bdev_close(dev);
+		fprintf(stderr, "FAIL: phase 2 mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: phase 2 root?\n");
+		} else if ((err = ntfs_create(root, "gate.bin", 0100644,
+					    &f2)) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: phase 2 create gate.bin "
+					"failed: err=%d\n", err);
+		} else {
+			memset(big8, 'X', sizeof(big8));
+			r202_gate_hook_fired = false;
+			ntfs_test_pre_force_write_hook = r202_gate_hook;
+			err = ntfs_setxattr(f2, "user.big", big8,
+					    sizeof(big8), 0);
+			ntfs_test_pre_force_write_hook = NULL;
+			checks++;
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: phase 2 big ADS on "
+						"gate.bin: err=%d, want 0\n",
+						err);
+			}
+			checks++;
+			if (!r202_gate_hook_fired) {
+				failures++;
+				fprintf(stderr, "FAIL: phase 2 force-write "
+						"did not run for a cluster-only "
+						"allocation — the widened gate "
+						"missed it\n");
+			}
+			memset(gbuf, 0, sizeof(gbuf));
+			glen = 0;
+			err = ntfs_getxattr(f2, "user.big", gbuf,
+					    sizeof(gbuf), &glen);
+			checks++;
+			if (err != 0 || glen != sizeof(big8)) {
+				failures++;
+				fprintf(stderr, "FAIL: phase 2 getxattr "
+						"user.big on gate.bin: err=%d "
+						"len=%zu, want 0/%zu\n",
+						err, glen, sizeof(big8));
+			}
+			ntfs_inode_put(f2);
+			f2 = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: phase 2 image does not pass STRICT "
+				"ntfsck\n");
+	}
+	/* Keep the images when this test added a failure, so the
+	 * failing state can be replayed and inspected offline
+	 * (round-185/186 kept cut images the same way); a clean
+	 * run unlinks them as usual. */
+	if (failures == entry_failures) {
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		unlink(pre);
+	} else {
+		fprintf(stderr, "r202: keeping images base=%s work=%s "
+				"prebatch=%s pre=%s\n",
+				base, work, prebatch, pre);
+	}
+	printf("test_journaled_xattr_abort_undo\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (f2)
+		ntfs_inode_put(f2);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	unlink(pre);
+}
 
 
 /* ---- round 199: abort-undo ledger -------------------------------------- */
@@ -12824,6 +13366,7 @@ int main(void)
 	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_alloc_ledger();
 	test_journaled_ea_abort_undo();
+	test_journaled_xattr_abort_undo();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();

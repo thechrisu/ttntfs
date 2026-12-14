@@ -119,6 +119,15 @@ unsigned long ntfs_test_s7_begin_syncs = 0;
  * no behaviour change. Defined here; declared in core/vfs/vfs.h. */
 int ntfs_test_ea_mft_ext_err = 0;
 
+/* Round 202 test hook: the return value of
+ * stage_xattr_mft_extension for the last xattr finish (0 = staged
+ * or nothing to stage, else the abort -errno — -EAGAIN when the
+ * $MFT growth check fires). The EA hook's shape, round 195. Set
+ * on every xattr finish, so a test reads its own op's outcome.
+ * Test-only, no behaviour change. Defined here; declared in
+ * core/vfs/vfs.h. */
+int ntfs_test_xattr_mft_ext_err = 0;
+
 /* Round 145: bounds for the generalised split staging. The
  * ancestor chain a split can cascade through is bounded by the
  * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
@@ -1532,6 +1541,27 @@ void ntfs_alloc_ledger_end(struct ntfs_volume *vol)
 	 * thread-identity guard. */
 	vol->alloc_ledger_owner = (pthread_t)0;
 	ntfs_test_alloc_ledger_present = true;
+}
+
+/* Round 202: live entry count of the installed allocation
+ * ledger, 0 when no ledger is installed (no transaction open,
+ * begin failed, or the ledger was already ended). Used by the
+ * op-end force-write gates (ntfs_setxattr, ntfs_ea_set) to
+ * decide whether the op allocated anything: the extent-count
+ * gate alone misses cluster-only allocations (an ADS/$EA
+ * turning non-resident without a new extent record), which
+ * still need the force-write's forget once the carrier
+ * appends a compensating transaction at abort. Read while the
+ * transaction is still open (before the finish), when the
+ * ledger is live and owned by this thread; the finish stages
+ * no allocations, so the count at that point is the count at
+ * abort. A failed ledger (OOM at install, append failure)
+ * reports its partial count — the abort then falls back to a
+ * plain abort with no compensating transaction, and the
+ * force-write firing anyway is harmless. */
+u32 ntfs_alloc_ledger_count(struct ntfs_volume *vol)
+{
+	return vol && vol->alloc_ledger ? vol->alloc_ledger->count : 0;
 }
 
 void ntfs_test_alloc_ledger_reset(void)
@@ -16719,6 +16749,10 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 		goto out_free;
 	}
 	atomic_inc(&vol->log_txn_open);
+	/* Round 202, abort-undo step 5: install the abort-undo
+	 * ledger for this transaction (the EA class's shape,
+	 * round 199). */
+	ntfs_alloc_ledger_begin(vol);
 	*out = xt;
 	return 0;
 
@@ -16743,7 +16777,24 @@ void ntfs_journal_xattr_abort(struct ntfs_journal_xattr *xt)
 	 * The round-76 create_abort shape. */
 	if (xt->mft_ext_nstaged)
 		xt->vol->mft_ext_unjournaled = true;
-	(void)ntfs_log_txn_abort(xt->t);
+	/* Round 202, abort-undo step 5: append the ledger's
+	 * compensating undo as an ACTIVE transaction, so the next
+	 * replay clears the bits this aborted op set (design
+	 * §3.1; the EA abort's shape, round 200). The ledger is
+	 * read before it is snapshotted and cleared by
+	 * ntfs_alloc_ledger_end below. When the append is skipped
+	 * (no ledger, an incomplete or empty ledger, a staging
+	 * failure, or a full compensating-tid list) fall back to
+	 * a plain abort — today's leak, not a corruption. The
+	 * compensating transaction is forgotten by the xattr
+	 * op-end force-write (ntfs_setxattr_force_write_extent)
+	 * once the layout is durable; until then it stays ACTIVE
+	 * by design, and replaying it undoes exactly the bits
+	 * the aborted op set. */
+	if (!ntfs_journal_abort_append_comp(xt->vol, xt->t))
+		(void)ntfs_log_txn_abort(xt->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(xt->vol);
 	atomic_dec(&xt->vol->log_txn_open);
 	mutex_unlock(&xt->vol->log_txn_lock);
 	xattr_free_snapshot(xt);
@@ -16819,6 +16870,10 @@ static int ntfs_journal_xattr_commit(struct ntfs_journal_xattr *xt,
 		if (!err)
 			stamp_mr_lsn_extents(ni, last_lsn);
 	}
+	/* Round 202, abort-undo step 5: snapshot the ledger to
+	 * the test hook and clear it (the EA commit's shape,
+	 * round 199). */
+	ntfs_alloc_ledger_end(xt->vol);
 	atomic_dec(&xt->vol->log_txn_open);
 	mutex_unlock(&xt->vol->log_txn_lock);
 	xattr_free_snapshot(xt);
@@ -18804,6 +18859,7 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	 * offsets are valid against it. The extension staging is
 	 * a no-op when the op created no list. */
 	err = stage_xattr_mft_extension(xt, ni, mrec);
+	ntfs_test_xattr_mft_ext_err = err;
 	if (err)
 		goto out_abort;
 

@@ -2395,6 +2395,10 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	struct ntfs_journal_xattr *xt = NULL;
 	int ulen, err = 0;
 	int extents_before = 0;
+	/* Round 202: whether this op allocated anything ($MFT
+	 * records or clusters), read off the live ledger just
+	 * before the finish ends it (below). */
+	bool op_allocated = false;
 
 	if (!h || (!buf && size))
 		return -EINVAL;
@@ -2516,6 +2520,15 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		NInoSetFileNameDirty(ni);
 		mark_inode_dirty(vi);
 	}
+	/* Round 202: whether this op allocated anything ($MFT
+	 * records or clusters), read off the live ledger before
+	 * the finish ends it — the finish stages no allocations,
+	 * so this is the count at abort. The extent-count gate
+	 * below misses cluster-only allocations (an ADS turning
+	 * non-resident without a new extent record), which still
+	 * need the force-write's forget once the carrier appends
+	 * a compensating transaction at abort. */
+	op_allocated = xt && ntfs_alloc_ledger_count(vol) > 0;
 	if (xt) {
 		/*
 		 * Stage the $SI and ADS records from the live record
@@ -2555,8 +2568,12 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 * the op committed, aborted or ran unjournaled and
 	 * regardless of err — the extension stands in memory either
 	 * way. Harmless on the committed path (replay skips via
-	 * MR_LSN). */
-	if (ntfs_count_extents(ni) > extents_before) {
+	 * MR_LSN). Round 202: the gate also fires when the op
+	 * allocated clusters without growing extents (an ADS
+	 * turning non-resident) — the abort-appended compensating
+	 * transaction needs this force-write's forget just as much,
+	 * and the extent count alone would miss it. */
+	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		ntfs_setxattr_force_write_extent(vol, vi);

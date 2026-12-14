@@ -248,6 +248,12 @@ extern unsigned long ntfs_test_s7_begin_syncs;
  * growth check. Defined in journal.c. */
 extern int ntfs_test_ea_mft_ext_err;
 
+/* Round 202 test hook: stage_xattr_mft_extension's return value
+ * for the last xattr finish (0 = staged or nothing to stage, else
+ * the abort -errno). The xattr-growth test pins -EAGAIN from the
+ * $MFT growth check. Defined in journal.c. */
+extern int ntfs_test_xattr_mft_ext_err;
+
 /* Round 199 test hooks: the abort-undo ledger snapshot. Reset the
  * snapshot before an op; after the op's transaction ends (commit or
  * abort), state() reports whether a snapshot is present and how many

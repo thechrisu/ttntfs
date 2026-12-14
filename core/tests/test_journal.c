@@ -17217,20 +17217,22 @@ out_grow:
  * hook fires inside ntfs_setxattr, between the commit and the
  * op-end force-write; it copies the live image to the case-2 path
  * (plain file copy — the driver holds no lock a file copy can
- * deadlock on) and disarms itself so it fires exactly once, on
- * the extension op. */
+ * deadlock on). Round 202: it snapshots on EVERY fire and the
+ * last one wins — the widened force-write gate fires on
+ * cluster-only allocations too, so the first fire is no longer
+ * the extension op (in the G75 fixture the $SD conversion at a8
+ * force-writes first); the extension op is the last force-write
+ * in the loop (a9 is the final ADS), so the final snapshot is the
+ * extension's. The caller clears the hook after the loop. */
 static char g73_live[1024];
 static char g73_case2[1024];
 static int g73_hook_fired;
 
 static void g73_snapshot_hook(void)
 {
-	if (g73_hook_fired)
-		return;
 	g73_hook_fired = 1;
 	if (copy_file(g73_live, g73_case2) != 0)
 		fprintf(stderr, "G73 hook: snapshot copy failed\n");
-	ntfs_test_pre_force_write_hook = NULL;
 }
 
 /*
@@ -20189,7 +20191,16 @@ static void test_xattr_listed_file_journaled(void)
 
 	/* The walk: the last committed transaction is the a11 create,
 	 * the previous one the a10 create — both plain ADS creates on
-	 * a listed file (the list value + header updates ride along). */
+	 * a listed file (the list value + header updates ride along).
+	 * Round 202: prev_setbits is 2, not 0 — the a9 extension op
+	 * aborts at the $MFT growth check (this fixture does not
+	 * pre-grow $MFT, unlike the extension test) and appends a
+	 * compensating transaction with 2 SetBits (1 $MFT record +
+	 * 1 cluster, the aborted extension's undo); the walker groups
+	 * by Commit, not by tid, so those 2 SetBits ride in a10's
+	 * commit bucket (they land between the a9 abort and a10's
+	 * commit). The a9 ADS itself survives — the op-end
+	 * force-write persists the record and forgets the comp txn. */
 	CHECK_EQ(walk_log_xattr_ext(snap, ino, &s), 0);
 	CHECK(s.last_seen);
 	CHECK_EQ(s.last_init, 0);
@@ -20214,7 +20225,7 @@ static void test_xattr_listed_file_journaled(void)
 	CHECK_EQ(s.prev_upd_fnroot, 1);
 	CHECK_EQ(s.prev_ads_del, 0);
 	CHECK_EQ(s.prev_ea_create, 0);
-	CHECK_EQ(s.prev_setbits, 0);
+	CHECK_EQ(s.prev_setbits, 2);
 
 	/* Replay the crash snapshot: a10/a11 survive (they are
 	 * journaled now — before the fix they staged nothing and
@@ -24463,37 +24474,50 @@ static void test_xattr_big_replace_remove_journaled(void)
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	/* Round 53: the "sub" mkdir in the root now journals, so the
-	 * walk holds 61 records: the "sub" mkdir's 19 (3 opens, the
-	 * $MFT extension UpdateMappingPairs + size record, the new
-	 * record + 5 attributes, the allocation index entry, the
-	 * bitmap SetBits, Commit, 4 dumps and Forget), the create's
-	 * 13 (2 opens, the size extension, the new record + 5
-	 * attributes, the root index entry, the bitmap SetBits,
-	 * Commit and Forget — no dumps: its commit does not
-	 * checkpoint, the mkdir's already wrote one), the sync's
-	 * five DeleteDirtyClusters records, the create-xattr's 7
-	 * (two opens, the $SI record, the ADS CreateAttribute,
-	 * the SetBits for its two clusters, Commit, Forget, with
-	 * no dumps), the replace transaction's 8 (two opens, the
-	 * $SI record, sizes, pairs, SetBits, Commit, Forget, with
-	 * no dumps), then the remove transaction's 7 (two opens,
-	 * the $SI record, DeleteAttribute, ClearBits, Commit,
-	 * Forget, with no dumps), plus the sync's two
-	 * DeleteDirtyClusters records. The mkdir's and the
-	 * create's records are NOT gone, unlike at every=1: the
-	 * sync after the create (in truncate_setup) flushed the
-	 * $MFT folios and the bitmap folio and the flush
-	 * notification (Phase 4 step 2) retired the create's
-	 * dirty pages, but retirement alone does not move
-	 * oldest_lsn — only a checkpoint does, and at the 128
-	 * default none of the xattr commits checkpoint, so
-	 * oldest_lsn stays at the mkdir's first open (its
+	 * walk holds 73 records (measured composition, TTNTFS_DUMP_WALK
+	 * on both the round-202 tree and the live head — the two dumps
+	 * differ only in the 4 DeleteDirtyClusters records noted
+	 * below): the "sub" mkdir's 22 (4 opens, the $MFT extension
+	 * UpdateMappingPairs + size record, the bitmap SetBits, the
+	 * new record + 5 attributes, the $SI UpdateResidentValue,
+	 * the allocation index entry, the bitmap SetBits, Commit,
+	 * 4 dumps and Forget), the create's 13 (2 opens, the size
+	 * extension, the new record + 5 attributes, the root index
+	 * entry, the bitmap SetBits, Commit and Forget — no dumps:
+	 * its commit does not checkpoint, the mkdir's already wrote
+	 * one), the sync's six DeleteDirtyClusters records, the
+	 * create-xattr's 8 (two opens, the $SI record, the ADS
+	 * CreateAttribute, the SetBits for its two clusters, the
+	 * $FILE_NAME UpdateFileNameRoot, Commit, Forget, with no
+	 * dumps), then the replace transaction's 9 (two opens, the
+	 * $SI record, sizes, pairs, SetBits, the $FILE_NAME
+	 * UpdateFileNameRoot, Commit, Forget, with no dumps), then
+	 * the remove transaction's 8 (two opens, the $SI record,
+	 * DeleteAttribute, ClearBits, the $FILE_NAME
+	 * UpdateFileNameRoot, Commit, Forget, with no dumps), plus
+	 * the final sync's three DeleteDirtyClusters records. Round
+	 * 202: the walk holds 4 more DeleteDirtyClusters than the
+	 * live head's 69 — 2 after the create-xattr's Forget and 2
+	 * after the replace's — because the widened force-write
+	 * gate fires on those cluster-only allocations (the big
+	 * ADS's two clusters, the replace's growth) and the
+	 * force-write's flush retires the dirty pages, appending
+	 * the DeleteDirtyClusters records synchronously; without
+	 * the force-write those pages flush later, outside the
+	 * walked window. The mkdir's and the create's records are
+	 * NOT gone, unlike at every=1: the sync after the create
+	 * (in truncate_setup) flushed the $MFT folios and the
+	 * bitmap folio and the flush notification (Phase 4 step 2)
+	 * retired the create's dirty pages, but retirement alone
+	 * does not move oldest_lsn — only a checkpoint does, and
+	 * at the 128 default none of the xattr commits checkpoint,
+	 * so oldest_lsn stays at the mkdir's first open (its
 	 * first-commit checkpoint). No sync runs between the three
 	 * xattr calls, so the create-xattr's and the replace's
 	 * records stay live. */
 	set_ads_name("user.big");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 69);
+	CHECK_EQ(s.n, 73);
 	if (s.n == 69) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */
