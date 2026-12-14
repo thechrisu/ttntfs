@@ -128,6 +128,16 @@ int ntfs_test_ea_mft_ext_err = 0;
  * core/vfs/vfs.h. */
 int ntfs_test_xattr_mft_ext_err = 0;
 
+/* Round 204 test hook: the return value of
+ * stage_cwrite_mft_extension for the last cwrite finish (0 = staged
+ * or nothing to stage, else the abort -errno — -EAGAIN when the
+ * $MFT growth check fires). The EA/xattr hooks' shape, rounds
+ * 195/202, recorded in stage_cwrite_spill just after the call. Set
+ * on every cwrite finish that reaches the spill path, so a test
+ * reads its own op's outcome. Test-only, no behaviour change.
+ * Defined here; declared in core/vfs/vfs.h. */
+int ntfs_test_cwrite_mft_ext_err = 0;
+
 /* Round 145: bounds for the generalised split staging. The
  * ancestor chain a split can cascade through is bounded by the
  * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
@@ -1730,6 +1740,26 @@ static bool ntfs_journal_abort_append_comp(struct ntfs_volume *vol,
 	return true;
 }
 
+/* Round 204: whether any compensating transaction is recorded as
+ * awaiting forget (design §4.4). The cwrite op-end gate in
+ * do_write uses it to decide whether the aborted op needs its
+ * post-rollback force-write: a recorded id means the abort
+ * appended an undo that must be forgotten once the layout is
+ * durable, and firing the force-write then is also the retry for
+ * a stale id an earlier op left behind. Best-effort read under
+ * comp_tid_lock; a stale id only causes a harmless extra flush. */
+bool ntfs_journal_comp_txns_pending(struct ntfs_volume *vol)
+{
+	bool pending;
+
+	if (!vol)
+		return false;
+	mutex_lock(&vol->comp_tid_lock);
+	pending = vol->ncomp_tids > 0;
+	mutex_unlock(&vol->comp_tid_lock);
+	return pending;
+}
+
 /*
  * Forget every recorded compensating transaction (design §4.4):
  * append a ForgetTransaction record per id and free its table
@@ -1831,6 +1861,104 @@ int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 		index++;
 	}
 	return (int)copied;
+}
+
+/* Round 204 test-only helpers: the allocator's own view of the
+ * $MFT record pool, for positioning a test fixture at the exact
+ * growth boundary. ntfs_test_mft_data_alloc returns the live $MFT
+ * $DATA allocated_size. ntfs_test_mft_allocatable_free returns the
+ * number of $MFT records the next normal allocation can take
+ * without growing $MFT: clear bits in the live $MFT:$BITMAP over
+ * [FIRST_NORMAL_MFT_RECORD, pass_end) — the range
+ * mft_bitmap_alloc_free_rec searches (mft.c), where pass_end is
+ * min($MFT allocated records, $MFT:$BITMAP initialized bits) —
+ * minus the dynamic tail reserve the allocator holds for $MFT
+ * metadata. Records below 24 and inside the reserve read as free
+ * but are never handed to a normal file, so counting them would
+ * overshoot the boundary (probe_r204: the pool stalls at 12
+ * apparent-free bits — 8 below the search floor, 4 reserved —
+ * while $MFT keeps growing). Returns -1 on error. */
+uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol)
+{
+	if (!vol || !vol->mft_ino)
+		return (uint64_t)-1;
+	return NTFS_I(vol->mft_ino)->allocated_size;
+}
+
+int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol)
+{
+	s64 mft_recs, bmp_bits, pass_end;
+	s64 reserve = 0;
+	u64 nbytes, i;
+	u8 *buf;
+	int err, nfree = 0;
+
+	if (!vol || !vol->mft_ino || !vol->mftbmp_ino)
+		return -1;
+	mft_recs = (s64)(NTFS_I(vol->mft_ino)->allocated_size >>
+			  vol->mft_record_size_bits);
+	bmp_bits = (s64)NTFS_I(vol->mftbmp_ino)->initialized_size << 3;
+	pass_end = mft_recs < bmp_bits ? mft_recs : bmp_bits;
+	/* FIRST_NORMAL_MFT_RECORD is 24 (mft.c: the search floor for
+	 * normal files); the literal is used here because the
+	 * symbol is file-local to mft.c. */
+	if (pass_end <= 24)
+		return -1;
+	nbytes = ((u64)pass_end + 7) / 8;
+	buf = kmalloc(nbytes, GFP_NOFS);
+	if (!buf)
+		return -1;
+	err = ntfs_test_live_bitmap(vol, 1, buf, nbytes);
+	if (err < 0 || (u64)err < nbytes) {
+		kfree(buf);
+		return -1;
+	}
+	for (i = 24; i < (u64)pass_end; i++) {
+		if (!(buf[i / 8] & (1u << (i % 8))))
+			nfree++;
+	}
+	kfree(buf);
+	if (vol->mft_record_reserve_end > vol->mft_record_reserve_pos)
+		reserve = vol->mft_record_reserve_end -
+			  vol->mft_record_reserve_pos;
+	nfree -= (int)reserve;
+	return nfree < 0 ? 0 : nfree;
+}
+
+/* Round 204 test-only helpers: a file's base-record state, for the
+ * cwrite test's fixture pins. ntfs_test_file_rec_free returns the
+ * free bytes in the file's base $MFT record (record size minus
+ * bytes_in_use), or -1 on error. ntfs_test_file_has_list returns 1
+ * when the file has an $ATTRIBUTE_LIST, 0 when it does not, -1 on
+ * error. Single-threaded test reads only: the caller calls them
+ * between ops, never during one. */
+int ntfs_test_file_rec_free(struct inode *vi)
+{
+	struct ntfs_inode *ni;
+	struct mft_record *m;
+	int free_bytes;
+
+	if (!vi)
+		return -1;
+	ni = NTFS_I(vi);
+	mutex_lock(&ni->mrec_lock);
+	m = map_mft_record(ni);
+	if (IS_ERR(m)) {
+		mutex_unlock(&ni->mrec_lock);
+		return -1;
+	}
+	free_bytes = (int)ni->vol->mft_record_size -
+		     (int)le32_to_cpu(m->bytes_in_use);
+	unmap_mft_record(ni);
+	mutex_unlock(&ni->mrec_lock);
+	return free_bytes;
+}
+
+int ntfs_test_file_has_list(struct inode *vi)
+{
+	if (!vi)
+		return -1;
+	return NTFS_I(vi)->attr_list ? 1 : 0;
 }
 
 /* Stamp MR_LSN into $Reparse's record. A transaction that added or
@@ -20526,6 +20654,12 @@ int ntfs_journal_cwrite_begin(struct ntfs_volume *vol,
 		goto out_free;
 	}
 	atomic_inc(&vol->log_txn_open);
+	/* Round 204, abort-undo step 5 (cwrite carrier): install the
+	 * allocation ledger, the EA/xattr/rename shape (rounds
+	 * 199/200/202/203). Every cluster run and $MFT record this
+	 * write allocates is recorded until commit or abort, so the
+	 * abort can append a compensating undo for them. */
+	ntfs_alloc_ledger_begin(vol);
 	*out = t;
 	return 0;
 
@@ -20539,7 +20673,36 @@ void ntfs_journal_cwrite_abort(struct ntfs_journal_cwrite *t)
 {
 	if (!t)
 		return;
-	(void)ntfs_log_txn_abort(t->t);
+	/* Round 204, abort-undo step 5 (cwrite carrier): when the
+	 * finish staged an $MFT extension and then aborted (a later
+	 * stage site failed), the extension is in memory only —
+	 * neither journaled nor on disk. Mark it so the next
+	 * journaled begin forces the $MFT layout to disk before
+	 * snapshotting. The EA shape (round 115), keyed on this
+	 * carrier's ext_staged flag; the growth-check abort itself
+	 * already sets the flag inside stage_cwrite_mft_extension.
+	 * The op-end force-write (ntfs_cwrite_force_write) lands
+	 * the extension when it runs, so the flag is now the net
+	 * for the cases the force-write does not cover. */
+	if (t->ext_staged)
+		t->vol->mft_ext_unjournaled = true;
+	/* Round 204: append the ledger's compensating undo as an
+	 * ACTIVE transaction, so the next replay clears the bits
+	 * this aborted op set (design §3.1; the EA abort's shape,
+	 * round 200). The ledger is read before it is snapshotted
+	 * and cleared by ntfs_alloc_ledger_end below. When the
+	 * append is skipped (no ledger, an incomplete or empty
+	 * ledger, a staging failure, or a full compensating-tid
+	 * list) fall back to a plain abort — today's leak, not a
+	 * corruption. The compensating transaction is forgotten by
+	 * the cwrite op-end force-write (ntfs_cwrite_force_write)
+	 * once the layout is durable; until then it stays ACTIVE
+	 * by design, and replaying it undoes exactly the bits the
+	 * aborted op set. */
+	if (!ntfs_journal_abort_append_comp(t->vol, t->t))
+		(void)ntfs_log_txn_abort(t->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(t->vol);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
 	free_cwrite_snapshot(t);
@@ -20575,6 +20738,8 @@ static int ntfs_journal_cwrite_commit(struct ntfs_journal_cwrite *t,
 		if (!err)
 			stamp_mr_lsn_extents(ni, last_lsn);
 	}
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(t->vol);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
 	free_cwrite_snapshot(t);
@@ -20933,6 +21098,7 @@ static int stage_cwrite_spill(struct ntfs_journal_cwrite *t,
 	if (err)
 		return err;
 	err = stage_cwrite_mft_extension(t, ni, mrec);
+	ntfs_test_cwrite_mft_ext_err = err;
 	if (err)
 		return err;
 	/* The $FILE_NAME dup: $DATA's sizes from wherever $DATA

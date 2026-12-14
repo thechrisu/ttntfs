@@ -1707,6 +1707,11 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 	 * is unjournaled (not compressed, resident at begin, no
 	 * writer). Owned here from begin to the done block. */
 	struct ntfs_journal_cwrite *cw = NULL;
+	/* Round 204: whether this write opened a cwrite
+	 * transaction. Read once after the begin: the abort and
+	 * finish free the carrier, so cw itself dangles after
+	 * them and must not be re-read at the done gate below. */
+	bool cw_open = false;
 
 	old_data_size = ni->data_size;
 	old_init_size = ni->initialized_size;
@@ -1738,6 +1743,7 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 			err = 0;
 			cw = NULL;
 		}
+		cw_open = (cw != NULL);
 		/*
 		 * PORT: a fresh compressed file starts resident, and the
 		 * compressed writer only runs on non-resident attributes.
@@ -1915,6 +1921,26 @@ done:
 	} else if (cw) {
 		/* Nothing written: nothing to stage. */
 		ntfs_journal_cwrite_abort(cw);
+	}
+	/* Round 204, abort-undo step 5 (cwrite carrier): one gate
+	 * for all four abort sites (the failure abort + rollback
+	 * above, the map-failure abort and the finish's internal
+	 * abort in the success path, the nothing-written abort).
+	 * The transaction is closed by now and no mrec_lock is
+	 * held, so the WAL gate is down and the force-write lands.
+	 * It fires only when a compensating transaction is
+	 * recorded as awaiting forget — i.e. this op (or an
+	 * earlier one, as a retry) aborted after allocating — and
+	 * lands the rolled-back layout/records/bitmaps before the
+	 * write returns, forgetting the transaction once they are
+	 * durable. Best-effort and never fails the write; on a
+	 * committed write with a stale id it is a harmless retry
+	 * flush. The hook snapshots the crash window for the
+	 * test (round 131's shape). */
+	if (cw_open && ntfs_journal_comp_txns_pending(vol)) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_cwrite_force_write(vol, vi);
 	}
 	kfree(fh.r);
 	return ret;
@@ -2365,6 +2391,171 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 	 * image failed ntfsck (cluster 2624 set in the live
 	 * bitmap, clear on disk). The lcnbmp_lock is the file.c
 	 * shape for flushing the volume bitmap. */
+	if (!err) {
+		down_write(&vol->lcnbmp_lock);
+		err = write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
+	if (!err)
+		sync_blockdev(vol->sb->s_bdev);
+	if (err)
+		vol->mft_ext_unjournaled = true;
+	if (!err)
+		/* Round 200: the layout and both bitmap flushes are
+		 * durable now (design §3.5), so forget any
+		 * compensating transactions recorded at abort — the
+		 * next replay must not undo allocations this write
+		 * just landed. Best-effort: a forget failure leaves
+		 * the id recorded for the next forget site
+		 * (ntfs_sync_fs) to retry. */
+		ntfs_journal_forget_comp_txns(vol);
+}
+
+static int ntfs_rename_flush_index_alloc(struct inode *dir_vi);
+
+/*
+ * Flush one parent directory's $FILE_NAME for a cwrite force-write
+ * (round 204): the fsync shape (file.c), under the file's mrec_lock
+ * (the caller holds no mrec_lock at the op-end force-write site).
+ * A directory with no $INDEX_ALLOCATION returns an error from
+ * ntfs_index_iget and is skipped cleanly — most files live in a
+ * directory whose entry sits in $INDEX_ROOT. Best-effort: a failure
+ * is reported, never fatal.
+ */
+static int ntfs_cwrite_flush_parent(struct inode *parent_vi)
+{
+	int err = 0;
+
+	err = ntfs_rename_flush_index_alloc(parent_vi);
+	if (!err)
+		err = write_inode_now(parent_vi, 1);
+	return err;
+}
+
+/*
+ * Flush every parent directory's $FILE_NAME for a cwrite
+ * force-write (round 204): the fsync walk (file.c) over the file's
+ * $FILE_NAME attributes, opening each parent by its mft number and
+ * flushing its $INDEX_ALLOCATION pages plus its record. Returns 0
+ * or the first error; a parent that cannot be opened is skipped,
+ * as in fsync.
+ *
+ * Why this exists: __ntfs_write_inode syncs the filename in memory
+ * (the parent's index entry gets the file's new sizes) and
+ * sync-writes $INDEX_ALLOCATION blocks when no transaction is open
+ * — but an entry in the parent's $INDEX_ROOT only marks the
+ * parent's record dirty, and nothing flushes it. The force-write
+ * lands the file's record with its new sizes, so the parent's dup
+ * must land with it: without this, ntfsck flags the landed state
+ * "Allocated size is different with IDX/$FN(524288),
+ * MFT/$DATA(786432)" (measured on the round-204 fixture, where
+ * f.txt is the only file in sub/ and its entry sits in sub's
+ * $INDEX_ROOT). A failure is recorded by the caller but does not
+ * stop the bitmap flushes and the forget: the file record is
+ * already on disk by then, so failing closed would leave the
+ * record pointing at bits the next replay's undo clears — two
+ * inconsistencies instead of one repairable size mismatch.
+ */
+static int ntfs_cwrite_flush_parents(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_attr_search_ctx *ctx;
+	int err = 0, ret = 0;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	while (!(err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, 0, 0, NULL, 0,
+					 ctx))) {
+		if (ctx->attr->type == AT_FILE_NAME) {
+			struct file_name_attr *fn =
+				(struct file_name_attr *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->data.resident.value_offset));
+			struct inode *parent_vi;
+
+			parent_vi = ntfs_iget(vi->i_sb,
+					       MREF_LE(fn->parent_directory));
+			if (IS_ERR(parent_vi))
+				continue;
+			if (ntfs_cwrite_flush_parent(parent_vi) != 0 &&
+			    ret == 0)
+				ret = -EIO;
+			iput(parent_vi);
+		}
+	}
+	mutex_unlock(&ni->mrec_lock);
+	ntfs_attr_put_search_ctx(ctx);
+	return ret;
+}
+
+/*
+ * Force a compressed write's allocations to disk (round 204,
+ * abort-undo step 5): the cwrite analogue of
+ * ntfs_setxattr_force_write_extent. The carrier appends a
+ * compensating transaction at abort, and the allocations it covers
+ * — the data clusters the write allocated and an $MFT extent
+ * record for a spilled $DATA — are live-only until this write
+ * lands them and forgets the transaction, before the write returns
+ * and userspace can close/fsync.
+ *
+ * Order: $MFT's layout (which forgets the compensating transaction
+ * once layout + bitmaps are durable, round 201), then the file's
+ * records (a non-resident $ATTRIBUTE_LIST's data pages first, the
+ * D7 order, as in ntfs_setxattr_force_write_extent), then the
+ * parent directories' $FILE_NAME dups (their new sizes must land
+ * with the file's record — see ntfs_cwrite_flush_parents), then
+ * both bitmaps, the block device, and a retry forget. The test hook
+ * models a record-write failure with the layout already durable.
+ * No data-page flush: the compressed clusters were written by
+ * direct pwrite during the op (ntfs_compress_write), and the
+ * layout sync's sync_blockdev orders those pwrites before the
+ * record lands. Best-effort throughout: a failure sets
+ * mft_ext_unjournaled and never fails the write itself.
+ */
+void ntfs_cwrite_force_write(struct ntfs_volume *vol, struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	int err = 0;
+
+	ntfs_journal_sync_mft_list_layout(vol);
+	if (ntfs_test_fail_force_write_records) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
+	/* Round 107, G42 (D7 order): the file's $ATTRIBUTE_LIST
+	 * data pages first — a non-resident list's value lives in
+	 * clusters the record does not carry, and writing the
+	 * record first would leave it pointing at stale clusters.
+	 * A resident list has no data pages (no-op). If the list
+	 * exists but its inode cannot be opened or its pages
+	 * cannot be flushed, fail closed: skip the record write
+	 * entirely and let the next begin retry the sync. */
+	if (ni->attr_list) {
+		struct inode *attr_vi;
+
+		attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, NULL, 0);
+		if (IS_ERR(attr_vi)) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+		err = filemap_write_and_wait(attr_vi->i_mapping);
+		iput(attr_vi);
+		if (err) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+	}
+	err = __ntfs_write_inode(vi, 1, false);
+	/* Round 204: land the parent directories' $FILE_NAME dups with
+	 * the file's new sizes (their $INDEX_ROOT entry would otherwise
+	 * stay stale on disk even though the file's record landed).
+	 * A failure here is recorded but does not stop the bitmap
+	 * flushes and the forget — see ntfs_cwrite_flush_parents. */
+	if (!err && ntfs_cwrite_flush_parents(vi) != 0)
+		vol->mft_ext_unjournaled = true;
+	if (!err)
+		err = write_inode_now(vol->mftbmp_ino, 1);
 	if (!err) {
 		down_write(&vol->lcnbmp_lock);
 		err = write_inode_now(vol->lcnbmp_ino, 1);

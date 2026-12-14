@@ -189,6 +189,11 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol);
  */
 void ntfs_journal_forget_comp_txns(struct ntfs_volume *vol);
 
+/* Round 204: whether any compensating transaction is recorded as
+ * awaiting forget. The cwrite op-end gate in do_write fires its
+ * force-write on a pending id. Defined in journal.c. */
+bool ntfs_journal_comp_txns_pending(struct ntfs_volume *vol);
+
 /* Op-end $MFT-extension force-write (round 107, G42; defined in
  * api.c): flush an extension the op just allocated to disk —
  * $MFT's layout first, then the file's records (base + all
@@ -216,6 +221,15 @@ void ntfs_rename_force_write(struct ntfs_volume *vol,
 			     struct inode *old_dir_vi,
 			     struct inode *new_dir_vi,
 			     struct inode *target_vi);
+
+/* Round 204, abort-undo step 5 (cwrite carrier): the cwrite analogue
+ * of ntfs_setxattr_force_write_extent — force a compressed write's
+ * allocations to disk (the $MFT layout first, then the file's
+ * records, then both bitmaps, then the block device) and forget any
+ * compensating transaction the aborted write appended. Defined in
+ * api.c. Best-effort: a failure sets mft_ext_unjournaled and never
+ * fails the write itself. */
+void ntfs_cwrite_force_write(struct ntfs_volume *vol, struct inode *vi);
 
 /* Count the file's distinct extent records (round 107, G42;
  * defined in api.c): distinct non-base mft_reference values in

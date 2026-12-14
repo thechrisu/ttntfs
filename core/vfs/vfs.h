@@ -254,6 +254,12 @@ extern int ntfs_test_ea_mft_ext_err;
  * $MFT growth check. Defined in journal.c. */
 extern int ntfs_test_xattr_mft_ext_err;
 
+/* Round 204 test hook: stage_cwrite_mft_extension's return value
+ * for the last cwrite finish (0 = staged or nothing to stage, else
+ * the abort -errno). The cwrite-growth test pins -EAGAIN from the
+ * $MFT growth check. Defined in journal.c. */
+extern int ntfs_test_cwrite_mft_ext_err;
+
 /* Round 199 test hooks: the abort-undo ledger snapshot. Reset the
  * snapshot before an op; after the op's transaction ends (commit or
  * abort), state() reports whether a snapshot is present and how many
@@ -262,8 +268,11 @@ extern int ntfs_test_xattr_mft_ext_err;
  * record, id = record number, len = 1; 2 = cluster run, id = start
  * LCN, len = run length). live_bitmap() reads the live (in-memory,
  * possibly dirty) bitmap bytes: which 0 = volume $Bitmap, 1 =
- * $MFT:$BITMAP; returns the bytes copied, or -1 on error. Defined
- * in journal.c. */
+ * $MFT:$BITMAP; returns the bytes copied, or -1 on error.
+ * mft_data_alloc() returns the live $MFT $DATA allocated_size;
+ * mft_allocatable_free() returns the $MFT records the next normal
+ * allocation can take without growing $MFT (round 204: the growth
+ * boundary for the cwrite test). Defined in journal.c. */
 void ntfs_test_alloc_ledger_reset(void);
 int ntfs_test_alloc_ledger_state(int *count_out, int *failed_out,
 				 int *overflow_out);
@@ -271,6 +280,10 @@ int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
 				 u64 *len_out);
 int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 			  size_t len);
+uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
+int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
+int ntfs_test_file_rec_free(struct inode *vi);
+int ntfs_test_file_has_list(struct inode *vi);
 
 /* Round 200, abort-undo step 3: reset the abort/forget hook ids
  * before an op; abort_undo_tid() is the compensating transaction

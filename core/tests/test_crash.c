@@ -5265,6 +5265,26 @@ void ntfs_test_abort_undo_reset(void);
 u32 ntfs_test_abort_undo_tid(void);
 u32 ntfs_test_forget_comp_tid(void);
 
+/* Round 204: the cwrite $MFT-extension hook and the live $MFT /
+ * file-state helpers (journal.c). Declared here like the
+ * round-199/200 hooks above: core/vfs is NOT on this target's
+ * include path. cwrite_mft_ext_err is the return value of
+ * stage_cwrite_mft_extension for the last cwrite finish that
+ * reached the spill path (-EAGAIN when the $MFT growth check
+ * fires). mft_data_alloc() is the live $MFT $DATA allocated_size;
+ * mft_allocatable_free() the $MFT records the next normal
+ * allocation can take without growing $MFT; file_rec_free() the
+ * free bytes in a file's base $MFT record; file_has_list() 1/0 for
+ * whether the file has an $ATTRIBUTE_LIST. The volume helpers take
+ * the core struct ntfs_volume *, so callers must unwrap the handle
+ * first; the file helpers take the VFS inode, as the EA crash
+ * helpers do. */
+extern int ntfs_test_cwrite_mft_ext_err;
+uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
+int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
+int ntfs_test_file_rec_free(struct inode *vi);
+int ntfs_test_file_has_list(struct inode *vi);
+
 /* Crash-test hook (super_glue.c): discard a mounted volume without
  * writing anything to its device — the simulated power cut's
  * teardown. The device must already be closed (and its precalc work
@@ -11358,6 +11378,649 @@ out_unmount:
 }
 
 
+/* ---- round 204: cwrite carrier abort-undo ------------------------ */
+
+/* Forward declarations: the compressed-write helpers are defined
+ * below (the cwrite sweep section); this test needs them here. */
+static void cwrite_fill_random(unsigned char *p, size_t n, unsigned seed);
+static int cwrite_set_compressed(ntfs_inode_t *h);
+
+/* Read sub/f.txt after mounting @path (no replay, no sync): the
+ * cwrite_read_after_mount shape, for the round-204 file. Returns 0
+ * with *size_out set and the file's bytes in @buf (cap-checked). */
+static int r204_read_file(const char *path, unsigned char *buf,
+			  size_t cap, u64 *size_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_attr at;
+	ssize_t r;
+	int err;
+
+	dev = ntfs_bdev_open_path(path, false);
+	if (!dev)
+		return -EIO;
+	err = ntfs_mount(dev, &mopts, &vol);
+	if (err) {
+		ntfs_bdev_close(dev);
+		return err;
+	}
+	err = ntfs_volume_root(vol, &root);
+	if (err)
+		goto out_vol;
+	err = ntfs_lookup(root, "sub", &d);
+	if (err)
+		goto out_vol;
+	err = ntfs_lookup(d, "f.txt", &f);
+	if (err)
+		goto out_d;
+	err = ntfs_getattr(f, &at);
+	if (err)
+		goto out_f;
+	if (at.size > cap) {
+		err = -EIO;
+		goto out_f;
+	}
+	r = ntfs_read(f, buf, at.size, 0);
+	err = r == (ssize_t)at.size ? 0 : (r < 0 ? (int)r : -EIO);
+	if (!err)
+		*size_out = at.size;
+out_f:
+	if (f)
+		ntfs_inode_put(f);
+out_d:
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+out_vol:
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+/* Round 204, abort-undo step 5: the cwrite carrier's wiring —
+ * ledger install at begin, abort-append at abort, and the op-end
+ * force-write gate in do_write. Trigger: a compressed file whose
+ * $DATA spills out of the base record into a new extent record
+ * (round 116 shape F) at the exact moment the $MFT record pool is
+ * empty, so the extent allocation grows $MFT and the finish aborts
+ * at the $MFT growth check (-EAGAIN) — the write succeeds live,
+ * the abort appends a compensating undo, and the force-write lands
+ * the layout and forgets it before the write returns.
+ *
+ * Fixture (32 MiB, one mount): two-wave fragmentation (1-cluster
+ * fillers, every other deleted, refilled — probe_r204: 5818 +
+ * 2772), a compressed sub/f.txt, 8 setup writes of 64 KiB
+ * incompressible data (record free 96, no list — the shape-F
+ * boundary), then live growth-positioning: empty e-files in root
+ * until the allocatable $MFT pool (free bits in the allocator's
+ * search range minus the tail reserve) hits exactly 0, with no
+ * $MFT growth during positioning (probe_r204: 1521 files).
+ *
+ * Pins: (a) the trigger write returns the full 262144 bytes and
+ * the file survives in-session; (b) the hook reads -EAGAIN; (c)
+ * the abort appended a compensating transaction (tid != 0); (d)
+ * the force-write forgot that same tid; (e) the ledger snapshot
+ * is present, non-empty, not failed, holds cluster-run entries,
+ * and overflows the 64-entry snapshot (the trigger allocates 64
+ * data clusters plus the extent record and the $MFT-growth
+ * clusters — the $MFT-record entry itself is past the snapshot
+ * cap, so it is pinned functionally by scenario A, not by kind);
+ * (f) $MFT $DATA alloc grew across the trigger write; (g)
+ * scenario B (the work image after the force-write): replay
+ * undoes nothing, the write survives whole (786432 bytes, setup
+ * + measured content), and the image passes STRICT ntfsck; (h)
+ * scenario A (the pre-force-write snapshot): replay undoes the
+ * compensating transaction (exactly one active transaction,
+ * records undone > 0), the image passes STRICT ntfsck, and the
+ * file reverts to its 524288 setup bytes with the setup content
+ * intact (no cross-link: the measured tail is absent).
+ *
+ * The hook pins discriminate: pre-fix the abort appends nothing
+ * (both tids read 0) and scenario A replays with 0 undone records
+ * and 0 active transactions. The setup files are the trigger
+ * file's own earlier writes, so scenario A pins survival of the
+ * pre-write content, not of a separately synced file. */
+static void test_journaled_cwrite_abort_undo(void)
+{
+	char work[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *e = NULL;
+	struct ntfs_volume *vcore;
+	struct ntfs_logfile_analysis an;
+	unsigned char *wbuf = NULL, *exp_setup = NULL, *exp_meas = NULL;
+	unsigned char *got = NULL;
+	char name[32];
+	u64 alloc_before, alloc_after;
+	u64 sz = 0;
+	int err, err_rep, i, n0 = 0, n1 = 0, npos = 0, woff = 0;
+	int free_rec, allocatable;
+	u32 append_tid, forget_tid;
+	int led_present = 0, led_count = 0, led_failed = 0;
+	int led_overflow = 0, led_has_cluster = 0;
+	unsigned entry_failures = failures;
+	ssize_t w;
+
+	scratch_path(work, sizeof(work), "r204-work");
+	scratch_path(pre, sizeof(pre), "r204-pre");
+	wbuf = malloc(256 * 1024);
+	exp_setup = malloc(512 * 1024);
+	exp_meas = malloc(256 * 1024);
+	got = malloc(768 * 1024 + 1024);
+	if (!wbuf || !exp_setup || !exp_meas || !got) {
+		fprintf(stderr, "SKIP test_journaled_cwrite_abort_undo: "
+				"out of memory\n");
+		goto out_free;
+	}
+	memset(wbuf, 'W', 256 * 1024);
+	if (make_image_mb(work, 32) != 0) {
+		fprintf(stderr, "SKIP test_journaled_cwrite_abort_undo: "
+				"make_image_mb failed\n");
+		goto out_free;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_cwrite_abort_undo: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		goto out_free;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		goto out_free;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	/* Fragmentation, round-116 shape F: wave 0 fills the volume
+	 * with 1-cluster files, every other is deleted, wave 1
+	 * refills the holes — leaving isolated free singles, so the
+	 * setup writes take a new run per compression unit and the
+	 * mapping pairs grow 48 bytes per write. A write that fails
+	 * with ENOSPC ends the wave: the just-created (empty) filler
+	 * is unlinked and not counted (the probe's idiom). Every
+	 * other filler is deleted after each wave, including wave 1
+	 * — those freed singles are the space the setup writes and
+	 * the positioning $MFT growth allocate from. */
+	for (i = 0; i < 8000; i++) {
+		snprintf(name, sizeof(name), "a%05d", i);
+		err = ntfs_create(root, name, 0100644, &e);
+		if (err)
+			break;
+		w = ntfs_write(e, wbuf, 4096, 0);
+		ntfs_inode_put(e);
+		e = NULL;
+		if (w != 4096) {
+			ntfs_unlink(root, name);
+			break;
+		}
+		n0++;
+	}
+	checks++;
+	if (n0 < 4000) {
+		failures++;
+		fprintf(stderr, "FAIL: wave 0 made %d fillers, want >4000 "
+				"— the volume did not fill as shape F expects\n",
+			n0);
+		goto out_unmount;
+	}
+	for (i = 0; i < n0; i += 2) {
+		snprintf(name, sizeof(name), "a%05d", i);
+		err = ntfs_unlink(root, name);
+		if (err) {
+			fprintf(stderr, "FAIL: unlink wave-0 filler %s: "
+					"err=%d\n", name, err);
+			failures++;
+			goto out_unmount;
+		}
+	}
+	for (i = 0; i < 8000; i++) {
+		snprintf(name, sizeof(name), "b%05d", i);
+		err = ntfs_create(root, name, 0100644, &e);
+		if (err)
+			break;
+		w = ntfs_write(e, wbuf, 4096, 0);
+		ntfs_inode_put(e);
+		e = NULL;
+		if (w != 4096) {
+			ntfs_unlink(root, name);
+			break;
+		}
+		n1++;
+	}
+	checks++;
+	if (n1 < 1000) {
+		failures++;
+		fprintf(stderr, "FAIL: wave 1 made %d fillers, want >1000 "
+				"— the holes did not refill as shape F expects\n",
+			n1);
+		goto out_unmount;
+	}
+	for (i = 0; i < n1; i += 2) {
+		snprintf(name, sizeof(name), "b%05d", i);
+		err = ntfs_unlink(root, name);
+		if (err) {
+			fprintf(stderr, "FAIL: unlink wave-1 filler %s: "
+					"err=%d\n", name, err);
+			failures++;
+			goto out_unmount;
+		}
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create sub/f.txt failed\n");
+		goto out_unmount;
+	}
+	if (cwrite_set_compressed(f) != 0) {
+		FAILF("set compressed on sub/f.txt failed\n");
+		goto out_unmount;
+	}
+	/* Setup writes: 64 KiB incompressible blocks (LCG seed
+	 * off+1, the probe's generator) until the base record is
+	 * nearly full (free <= 128) — the spill boundary. The
+	 * file must still have no attribute list: a spill during
+	 * setup would leave the trigger write unjournaled (the
+	 * begin refuses listed files) and the hook pin below
+	 * would fail. */
+	for (i = 0; i < 40; i++) {
+		int off = i * 65536;
+
+		cwrite_fill_random(wbuf, 65536, (unsigned)(off + 1));
+		w = ntfs_write(f, wbuf, 65536, off);
+		if (w != 65536) {
+			fprintf(stderr, "FAIL: setup write %d returned %zd, "
+					"want 65536\n", i, w);
+			failures++;
+			goto out_unmount;
+		}
+		free_rec = ntfs_test_file_rec_free((struct inode *)f);
+		if (free_rec < 0) {
+			FAILF("record-free read failed during setup\n");
+			goto out_unmount;
+		}
+		if (free_rec <= 128)
+			break;
+	}
+	checks++;
+	if (i >= 40) {
+		failures++;
+		fprintf(stderr, "FAIL: setup did not reach record free "
+				"<= 128 in 40 writes — the spill boundary "
+				"moved\n");
+		goto out_unmount;
+	}
+	woff = (i + 1) * 65536;
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: sub/f.txt already has an attribute "
+				"list after setup — the spill happened "
+				"early, the trigger write is unjournaled\n");
+		goto out_unmount;
+	}
+	/* Growth-positioning: empty e-files in root, one $MFT
+	 * record each, until the allocatable pool is exactly 0.
+	 * Sync every 100 to checkpoint the log. No $MFT growth
+	 * may happen here: the pool must empty without it, so the
+	 * trigger write's extent allocation is the growth. */
+	alloc_before = ntfs_test_mft_data_alloc(vcore);
+	if (alloc_before == (uint64_t)-1) {
+		FAILF("$MFT alloc read failed before positioning\n");
+		goto out_unmount;
+	}
+	for (;;) {
+		allocatable = ntfs_test_mft_allocatable_free(vcore);
+		if (allocatable < 0) {
+			FAILF("allocatable-pool read failed during "
+			      "positioning\n");
+			goto out_unmount;
+		}
+		if (allocatable == 0)
+			break;
+		snprintf(name, sizeof(name), "e%05d", npos);
+		err = ntfs_create(root, name, 0100644, &e);
+		if (err) {
+			fprintf(stderr, "FAIL: positioning create %s: "
+					"err=%d at npos=%d (pool %d)\n",
+				name, err, npos, allocatable);
+			failures++;
+			goto out_unmount;
+		}
+		ntfs_inode_put(e);
+		e = NULL;
+		npos++;
+		if (npos % 100 == 0) {
+			err = ntfs_volume_sync(vol);
+			if (err) {
+				fprintf(stderr, "FAIL: positioning sync: "
+						"err=%d at npos=%d\n",
+					err, npos);
+				failures++;
+				goto out_unmount;
+			}
+		}
+		if (npos > 10000) {
+			FAILF("positioning did not converge in 10000 "
+			      "creates — the pool never emptied\n");
+			goto out_unmount;
+		}
+	}
+	alloc_after = ntfs_test_mft_data_alloc(vcore);
+	checks++;
+	if (alloc_after != alloc_before) {
+		failures++;
+		fprintf(stderr, "FAIL: positioning grew $MFT $DATA alloc "
+				"%llu -> %llu — the trigger write is not "
+				"the growth\n",
+			(unsigned long long)alloc_before,
+			(unsigned long long)alloc_after);
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: sub/f.txt gained an attribute list "
+				"during positioning\n");
+		goto out_unmount;
+	}
+	/* The trigger: one 256 KiB write at EOF. The spill moves
+	 * $DATA to extent record 5852 (probe_r204) and grows $MFT,
+	 * so the finish aborts at the growth check — but the write
+	 * itself succeeds live. */
+	alloc_before = alloc_after;
+	snprintf(r200_work_path, sizeof(r200_work_path), "%s", work);
+	snprintf(r200_pre_path, sizeof(r200_pre_path), "%s", pre);
+	ntfs_test_abort_undo_reset();
+	ntfs_test_alloc_ledger_reset();
+	ntfs_test_cwrite_mft_ext_err = 0;
+	ntfs_test_pre_force_write_hook = r200_pre_force_write_hook;
+	cwrite_fill_random(wbuf, 262144, (unsigned)(woff + 1));
+	w = ntfs_write(f, wbuf, 262144, woff);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (w != 262144) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger write returned %zd, want "
+				"262144 (the write must succeed live even "
+				"though the finish aborts)\n", w);
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_test_cwrite_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: cwrite $MFT-extension staging "
+				"returned %d, want -EAGAIN (the $MFT growth "
+				"check) — the abort site moved\n",
+			ntfs_test_cwrite_mft_ext_err);
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: sub/f.txt has no attribute list "
+				"after the trigger write — the spill did "
+				"not happen\n");
+	}
+	alloc_after = ntfs_test_mft_data_alloc(vcore);
+	checks++;
+	if (alloc_after <= alloc_before) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT $DATA alloc did not grow "
+				"across the trigger write (%llu -> %llu)\n",
+			(unsigned long long)alloc_before,
+			(unsigned long long)alloc_after);
+	}
+	/* The hook pins: the abort must have appended a
+	 * compensating transaction, and the op-end force-write
+	 * must have forgotten that same id once the layout was
+	 * durable. */
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the cwrite abort appended no "
+				"compensating transaction (tid 0) — the "
+				"aborted op's allocations are unjournaled\n");
+	}
+	checks++;
+	if (forget_tid != append_tid || forget_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the op-end force-write forgot tid "
+				"%u, want the appended tid %u — the "
+				"compensating transaction would undo the "
+				"landed layout on replay\n",
+			forget_tid, append_tid);
+	}
+	/* The ledger pins: the snapshot holds the trigger's
+	 * allocations — 64 cluster-run entries (the 64 data
+	 * clusters, one run each on the fragmented singles) and
+	 * an overflow flag, because the extent record and the
+	 * $MFT-growth clusters push the live ledger past the
+	 * 64-entry snapshot cap. The $MFT-record entry is past
+	 * the cap, so it is pinned functionally by scenario A
+	 * (STRICT ntfsck clean after the undo) rather than by
+	 * kind here. */
+	led_present = ntfs_test_alloc_ledger_state(&led_count, &led_failed,
+						   &led_overflow);
+	checks++;
+	if (!led_present || led_count <= 0 || led_failed || !led_overflow) {
+		failures++;
+		fprintf(stderr, "FAIL: ledger present=%d count=%d "
+				"failed=%d overflow=%d — want present, "
+				"non-empty, not failed, overflowing (the "
+				"trigger allocates 64 data clusters plus "
+				"the extent record)\n",
+			led_present, led_count, led_failed, led_overflow);
+	}
+	for (i = 0; i < led_count; i++) {
+		int kind = 0;
+		u64 id = 0, len = 0;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) == 0 &&
+		    kind == 2)
+			led_has_cluster = 1;
+	}
+	checks++;
+	if (!led_has_cluster) {
+		failures++;
+		fprintf(stderr, "FAIL: ledger holds no cluster-run entry "
+				"— the trigger's data allocations were not "
+				"recorded\n");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* Expected contents: the setup blocks (seed off+1 per
+	 * block) and the measured block (seed woff+1). */
+	for (i = 0; i < 8; i++)
+		cwrite_fill_random(exp_setup + i * 65536, 65536,
+				   (unsigned)(i * 65536 + 1));
+	cwrite_fill_random(exp_meas, 262144, (unsigned)(woff + 1));
+
+	/* Scenario B first (the work image, after the force-write):
+	 * replay, then the write must read back whole. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay undid %u records, "
+				"want 0 (the compensating transaction was "
+				"forgotten at the force-write)\n",
+			an.records_undone);
+	}
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (r204_read_file(work, got, 768 * 1024 + 1024, &sz) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B post-replay read of "
+				"sub/f.txt failed\n");
+	} else {
+		checks++;
+		if (sz != 786432) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay "
+					"sub/f.txt is %llu bytes, want 786432 "
+					"(the trigger write was lost on "
+					"crash)\n",
+				(unsigned long long)sz);
+		} else if (memcmp(got, exp_setup, 524288) != 0 ||
+			   memcmp(got + 524288, exp_meas, 262144) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay "
+					"sub/f.txt content is not setup + "
+					"measured — the force-write did not "
+					"land the write whole\n");
+		}
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image does not "
+				"pass STRICT ntfsck\n");
+	}
+
+	/* Scenario A (the pre-force-write snapshot): the
+	 * compensating transaction is ACTIVE, so replay must undo
+	 * it and clear the leaked bits. */
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
+				"(%s) (want 0)\n", err_rep, an.message);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.transactions_active != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay saw %u active "
+				"transactions, want 1 (the compensating "
+				"transaction)\n",
+			an.transactions_active);
+	}
+	checks++;
+	if (an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay undid 0 records — "
+				"the compensating transaction's undo did "
+				"not run\n");
+	}
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A second replay failed: "
+				"err=%d (%s)\n", err_rep, an.message);
+	}
+	checks++;
+	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image does not "
+				"pass STRICT ntfsck — a leaked bit remains\n");
+	}
+	/* The trigger write must be lost here: its layout never
+	 * landed, and the undo cleared the allocations the aborted
+	 * op made. The setup content must survive whole. */
+	checks++;
+	if (r204_read_file(pre, got, 768 * 1024 + 1024, &sz) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A post-replay read of "
+				"sub/f.txt failed\n");
+	} else {
+		checks++;
+		if (sz != 524288) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay "
+					"sub/f.txt is %llu bytes, want 524288 "
+					"(the aborted write survived the "
+					"undo)\n",
+				(unsigned long long)sz);
+		} else if (memcmp(got, exp_setup, 524288) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay "
+					"sub/f.txt setup content is not intact "
+					"— the undo cleared live data\n");
+		}
+	}
+	/* Keep the images on failure so the failing state can be
+	 * replayed and inspected offline (round-185/186 kept cut
+	 * images the same way); a clean run unlinks them as usual. */
+	if (failures == entry_failures) {
+		unlink(work);
+		unlink(pre);
+	} else {
+		fprintf(stderr, "r204: keeping images work=%s pre=%s\n",
+			work, pre);
+	}
+	printf("test_journaled_cwrite_abort_undo\n");
+	goto out_free;
+
+out_unmount:
+	if (e)
+		ntfs_inode_put(e);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+	unlink(pre);
+out_free:
+	free(wbuf);
+	free(exp_setup);
+	free(exp_meas);
+	free(got);
+}
+
+
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
 /* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
@@ -13854,6 +14517,7 @@ int main(void)
 	test_journaled_ea_abort_undo();
 	test_journaled_xattr_abort_undo();
 	test_journaled_rename_abort_undo();
+	test_journaled_cwrite_abort_undo();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
