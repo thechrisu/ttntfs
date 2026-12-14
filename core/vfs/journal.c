@@ -18791,9 +18791,12 @@ void ntfs_journal_ea_abort(struct ntfs_journal_ea *et)
 	 * and then aborted (a later stage site failed), the
 	 * extension is in memory only — neither journaled nor on
 	 * disk. Mark it so the next journaled begin forces the
-	 * $MFT layout to disk before snapshotting; the EA path has
-	 * no op-end force-write, so the flag is the durability
-	 * net. The xattr class's shape (round 107, G42). */
+	 * $MFT layout to disk before snapshotting. Round 194 added
+	 * an EA op-end force-write (ea.c) that lands the extension
+	 * when the op grew extents, so the flag is now the net for
+	 * the cases the force-write does not cover (a force-write
+	 * failure, or an abort with no extent growth). The xattr
+	 * class's shape (round 107, G42). */
 	if (et->mft_ext_nstaged)
 		et->vol->mft_ext_unjournaled = true;
 	(void)ntfs_log_txn_abort(et->t);
@@ -19492,10 +19495,12 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	 * list's value, $MFT:$BITMAP SetBits); a second extension
 	 * aborts D7 with the flag set (G67); no extension stages
 	 * nothing. The later stages then read their offsets
-	 * against the post-extension layout. The EA path has NO
-	 * op-end force-write, so the flag is the durability net
-	 * when staging aborts — it forces the $MFT layout to disk
-	 * at the next begin. */
+	 * against the post-extension layout. Round 194 added an EA
+	 * op-end force-write (ea.c) that lands the extension at
+	 * op-end when the op grew extents; the flag remains the
+	 * durability net when staging aborts and the force-write does
+	 * not cover it — it forces the $MFT layout to disk at the
+	 * next begin. */
 	err = stage_ea_mft_extension(et, ni, mrec);
 	ntfs_test_ea_mft_ext_err = err;
 	if (err)
