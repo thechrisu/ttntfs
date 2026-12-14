@@ -9893,7 +9893,22 @@ static int stage_mft_attr_list(struct ntfs_journal_txn *t)
  * self-consistent; the reverse order would leave record 0
  * pointing at stale list clusters. Follows the ntfs_vfs_fsync
  * idiom (filemap_write_and_wait on the attribute inode's mapping,
- * write_inode_now on the base inode, sync_blockdev). */
+ * write_inode_now on the base inode, sync_blockdev).
+ *
+ * Round 197 (writer-ordering step 1): the bitmaps are flushed
+ * after the layout, before the final sync_blockdev, so a crash
+ * after the layout lands cannot leave referenced allocations
+ * with clear bits (the round-192 mirror-image under-claim —
+ * measured on the live head in step 0: the begin-sync landed a
+ * layout covering record 9164 while its $MFT:$BITMAP bit was
+ * still clear on disk, and ntfsck flagged the volume $Bitmap
+ * afterwards). Uses the ntfs_setxattr_force_write_extent idiom
+ * (write_inode_now on mftbmp, then lcnbmp under lcnbmp_lock);
+ * the helper already does this after the records, so the
+ * begin-syncs are the remaining gap. Best-effort like the rest
+ * of the function: a failure leaves the folios dirty for later
+ * writeback and the callers clear the flag unconditionally, so
+ * the next begin re-runs this flush. */
 void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 {
 	struct inode *attr_vi;
@@ -9904,6 +9919,10 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 		iput(attr_vi);
 	}
 	write_inode_now(vol->mft_ino, 1);
+	write_inode_now(vol->mftbmp_ino, 1);
+	down_write(&vol->lcnbmp_lock);
+	write_inode_now(vol->lcnbmp_ino, 1);
+	up_write(&vol->lcnbmp_lock);
 	sync_blockdev(vol->sb->s_bdev);
 }
 

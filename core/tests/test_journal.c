@@ -29532,6 +29532,392 @@ out_umount:
 	unlink(replay);
 }
 
+/* ---- Round 197 (writer-ordering step 1): the begin-sync must
+ * flush the bitmaps after the layout ----
+ * Step 0 measured the round-192 mirror-image under-claim on the
+ * live head: the begin-sync landed a layout covering the aborted
+ * record (on-disk $MFT $DATA data_size 9384960 > 9164 * 1024)
+ * while its $MFT:$BITMAP bit was still CLEAR on disk, and ntfsck
+ * then flagged the volume $Bitmap (1 error, "Cluster bitmap of
+ * fsck and disk are different") on the crash image. The EA path
+ * is already closed (round 194's op-end force-write flushes both
+ * bitmaps after the records); the begin-syncs are the remaining
+ * gap, and ntfs_journal_sync_mft_list_layout now flushes both
+ * bitmaps after record 0.
+ *
+ * Fixture mirrors the G56 test (same setup, same phase N to the
+ * §7 conjunction). The pin is the aborted record's $MFT:$BITMAP
+ * bit on the crash snapshot (no sync before the copy): it was
+ * dirtied during the aborted mkdir, milliseconds before the
+ * crash-cut, so the 1 s background writer cannot have flushed
+ * it; the referencing create's commit journals SetBits only for
+ * its own file's record, never for the aborted record's bit, and
+ * does not flush bitmap folios. The begin-sync is the only
+ * mechanism that can have made the bit durable before the cut —
+ * CLEAR without the fix, SET with it. No timing dependence.
+ *
+ * The bit is also checked after replay: replay never journaled
+ * the bit, so it must still be SET on the replayed image (with
+ * the fix) — the under-claim survives replay, it is not healed
+ * by it. */
+
+/* Read the on-disk $MFT:$BITMAP bit for @mft_no from the image at
+ * @path. The $BITMAP attribute may live in an extent record (the
+ * round-189 repack eviction moves it), so every $MFT segment is
+ * scanned and the runs merged. A VCN beyond the bitmap's runs
+ * reads as a clear bit (the bitmap's data_size lags $MFT growth).
+ * Returns 0 on success (bit in *bit_out), -ENOENT if no $BITMAP
+ * attribute is found, -EIO on a read error. */
+static int g197_mft_bitmap_bit(const char *path, uint64_t mft_no,
+			       int *bit_out)
+{
+	struct g66_run runs[2048];
+	int nruns = 0, i;
+	uint64_t n_mft = 0, m, byte_idx, vcn, lcn;
+	uint8_t boot[512], byte = 0;
+	uint32_t cluster_size;
+	int fd;
+
+	*bit_out = 0;
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -EIO;
+	if (pread(fd, boot, sizeof(boot), 0) != (ssize_t)sizeof(boot)) {
+		close(fd);
+		return -EIO;
+	}
+	cluster_size = (uint32_t)g66_get16(boot + 11) * boot[13];
+	if (cluster_size == 0 || cluster_size > 65536) {
+		close(fd);
+		return -EIO;
+	}
+	{
+		uint8_t *r0 = NULL;
+		uint32_t rec_size = 0;
+		int off;
+
+		if (read_mft_record_raw(path, 0, &r0, &rec_size) != 0) {
+			close(fd);
+			return -EIO;
+		}
+		off = g66_find_attr_named(r0, rec_size, 0x80, NULL);
+		if (off < 0 || r0[off + 8] == 0) {
+			free(r0);
+			close(fd);
+			return -EIO;
+		}
+		n_mft = g66_get64(r0 + off + 48) / rec_size;
+		free(r0);
+	}
+	for (m = 0; m < n_mft; m++) {
+		uint8_t *rec = NULL;
+		uint32_t rec_size = 0;
+		uint64_t base;
+		int off;
+
+		if (read_mft_record_raw(path, m, &rec, &rec_size) != 0)
+			continue;
+		if (memcmp(rec, "FILE", 4) != 0) {
+			free(rec);
+			continue;
+		}
+		base = g66_get64(rec + 0x20) & 0xffffffffffffULL;
+		if (m != 0 && base != 0) {
+			free(rec);
+			continue;
+		}
+		off = g66_find_attr_named(rec, rec_size, 0xB0, NULL);
+		if (off < 0 || rec[off + 8] == 0) {
+			free(rec);
+			continue;
+		}
+		{
+			struct g66_run seg[2048];
+			int ns = g66_attr_runs(rec, off, rec_size, seg, 2048);
+
+			if (ns > 0) {
+				for (i = 0; i < ns && nruns < 2048; i++)
+					runs[nruns++] = seg[i];
+			}
+		}
+		free(rec);
+	}
+	if (nruns == 0) {
+		close(fd);
+		return -ENOENT;
+	}
+	byte_idx = mft_no / 8;
+	vcn = byte_idx / cluster_size;
+	if (g66_runs_to_lcn(runs, nruns, vcn, &lcn) != 0) {
+		/* Beyond the bitmap's runs: the bit is clear. */
+		close(fd);
+		*bit_out = 0;
+		return 0;
+	}
+	if (pread(fd, &byte, 1,
+		  (off_t)(lcn * cluster_size +
+			  (byte_idx % cluster_size))) != 1) {
+		close(fd);
+		return -EIO;
+	}
+	close(fd);
+	*bit_out = (byte >> (mft_no % 8)) & 1;
+	return 0;
+}
+
+static void test_g197_begin_sync_flushes_bitmaps(void)
+{
+	char orig[1024], snap[1024], replay[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	uint8_t *wbuf = NULL;
+	char sub[32], abname[32];
+	const char *tmpdir = getenv("TMPDIR");
+	int err = 0, i, batch, list_state = -1, nonres = 0;
+	int haveR = 0, haveConj = 0, abit = -1;
+	uint64_t list_len_setup = 0, abmft = 0;
+	uint64_t dsize_before = 0, dsize_after = 0;
+	unsigned long aborted0, beginsync0;
+
+	abname[0] = '\0';
+
+	printf("test_g197_begin_sync_flushes_bitmaps\n");
+	scratch_path(orig, sizeof(orig), "g197orig");
+	scratch_path(snap, sizeof(snap), "g197snap");
+	scratch_path(replay, sizeof(replay), "g197replay");
+	if (!tmpdir)
+		tmpdir = "/tmp";
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_g197_begin_sync_flushes_bitmaps: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	wbuf = malloc(8192);
+	CHECK(wbuf != NULL);
+	if (!wbuf)
+		goto out_umount;
+	memset(wbuf, 0xAB, 8192);
+	for (i = 0; i < 3000; i++) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		if (ntfs_create(root, sub, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 8192, 0) != 8192) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	for (i = 0; i < 3000; i += 2) {
+		snprintf(sub, sizeof(sub), "d%05d", i);
+		ntfs_unlink(root, sub);
+	}
+	free(wbuf);
+	wbuf = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	for (batch = 0; batch < 1200 && !haveR; batch++) {
+		for (i = 0; i < 5; i++) {
+			snprintf(sub, sizeof(sub), "r%05d", batch * 5 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state == 0 || list_state == 1) {
+			haveR = 1;
+			break;
+		}
+	}
+	CHECK_MSG(haveR, "no on-disk $ATTRIBUTE_LIST in 1200 batches (last err %d, list state %d)", err, list_state);
+	if (!haveR)
+		goto out_umount;
+	list_state = mft_attrlist_nonresident(orig);
+	for (batch = 0; list_state != 1 && batch < 1200; batch++) {
+		for (i = 0; i < 10; i++) {
+			snprintf(sub, sizeof(sub), "q%05d", batch * 10 + i);
+			err = ntfs_mkdir(root, sub, 0100755, &d);
+			if (err != 0)
+				break;
+			err = ntfs_create(d, "f.txt", 0100644, &f);
+			if (err != 0) {
+				ntfs_inode_put(d);
+				d = NULL;
+				break;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		if (err != 0)
+			break;
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		list_state = mft_attrlist_nonresident(orig);
+		if (list_state < 0 && list_state != -ENOENT)
+			break;
+	}
+	CHECK_MSG(list_state == 1, "list never became non-resident (state %d)", list_state);
+	if (list_state != 1)
+		goto out_umount;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(read_mft_list_len(orig, &list_len_setup, &nonres), 0);
+	CHECK(nonres == 1);
+	CHECK(list_len_setup > 0);
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol)
+		ntfs_unmount(vol);
+	vol = NULL;
+	if (dev)
+		ntfs_bdev_close(dev);
+	dev = NULL;
+	/* Re-mount the synced setup image for phase N. */
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	/* Phase N: find the first mkdir that aborts after staging an
+	 * $MFT extension (same bound and determinism as the G56
+	 * test). */
+	for (i = 0; i < 4400 && !haveConj; i++) {
+		if (i > 0 && i % 100 == 0 && i < 1000)
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+		snprintf(sub, sizeof(sub), "n%05d", i);
+		aborted0 = ntfs_test_s7_aborted_creates;
+		err = ntfs_mkdir(root, sub, 0100755, &d);
+		if (err != 0)
+			break;
+		if (ntfs_test_s7_aborted_creates != aborted0 &&
+		    ntfs_test_s7_last_abort_nstaged > 0) {
+			int pruns = 0, pplen = 0;
+			uint64_t phvcn = 0, pdsize = 0;
+
+			snprintf(abname, sizeof(abname), "%s", sub);
+			abmft = ntfs_inode_number(d);
+			beginsync0 = ntfs_test_s7_begin_syncs;
+			haveConj = 1;
+			/* The on-disk layout must not yet cover the
+			 * aborted record (it exists in memory only). */
+			CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
+						 &pdsize, &pplen), 0);
+			dsize_before = pdsize;
+			CHECK_MSG(dsize_before <= abmft * 1024,
+				  "on-disk $MFT $DATA already covers aborted record %llu before the next create (dsize %llu)",
+				  (unsigned long long)abmft,
+				  (unsigned long long)dsize_before);
+			/* Checkpoint the log on the next commit, so
+			 * the referencing transaction's commit retires
+			 * the aborted Initialize. */
+			CHECK_EQ(set_checkpoint_every(vol, 1), 0);
+		}
+		/* The referencing transaction: a file inside the
+		 * (possibly just-aborted) directory. On the
+		 * conjunction iteration this is T2; its begin must
+		 * consume the mft_ext_unjournaled flag. */
+		err = ntfs_create(d, "f.txt", 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(d);
+			d = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	CHECK_MSG(haveConj, "no §7 conjunction (abort staging $MFT extension) in %d pairs", i);
+	if (!haveConj)
+		goto out_umount;
+	/* The next journaled create's begin consumed the flag. */
+	CHECK_EQ(ntfs_test_s7_begin_syncs, beginsync0 + 1);
+	/* The on-disk $MFT layout now covers the aborted record. */
+	{
+		int pruns = 0, pplen = 0;
+		uint64_t phvcn = 0, pdsize = 0;
+
+		CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
+					 &pdsize, &pplen), 0);
+		dsize_after = pdsize;
+		CHECK_MSG(dsize_after > abmft * 1024,
+			  "on-disk $MFT $DATA does not cover aborted record %llu after the next create (dsize %llu, was %llu)",
+			  (unsigned long long)abmft,
+			  (unsigned long long)dsize_after,
+			  (unsigned long long)dsize_before);
+	}
+	/* Crash snapshot: copy the live image with no sync. The
+	 * aborted record's $MFT:$BITMAP bit must be durable in it:
+	 * the begin-sync flushed the bitmaps after the layout, and
+	 * no other mechanism could have made it durable (the bit
+	 * was dirtied during the aborted mkdir, milliseconds
+	 * before the cut). */
+	CHECK_EQ(copy_file(orig, snap), 0);
+out_umount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		ntfs_unmount(vol);
+	if (dev)
+		ntfs_bdev_close(dev);
+	if (wbuf)
+		free(wbuf);
+	if (!haveConj) {
+		unlink(orig);
+		unlink(snap);
+		return;
+	}
+	CHECK_EQ(g197_mft_bitmap_bit(snap, abmft, &abit), 0);
+	CHECK_MSG(abit == 1,
+		  "aborted record %llu $MFT:$BITMAP bit is CLEAR on the crash snapshot (begin-sync did not flush the bitmaps)",
+		  (unsigned long long)abmft);
+	/* Replay the crash snapshot: replay never journaled the bit,
+	 * so it must still be SET on the replayed image. */
+	CHECK_EQ(copy_file(snap, replay), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(replay, &an), 0);
+	CHECK(an.records_redone > 0u);
+	CHECK_EQ(g56_record_on_disk(replay, abmft, abname), 0);
+	abit = -1;
+	CHECK_EQ(g197_mft_bitmap_bit(replay, abmft, &abit), 0);
+	CHECK_MSG(abit == 1,
+		  "aborted record %llu $MFT:$BITMAP bit is CLEAR after replay (replay does not re-set unjournaled bits)",
+		  (unsigned long long)abmft);
+	unlink(orig);
+	unlink(snap);
+	unlink(replay);
+}
+
 static void test_mft_segment_mid_replay(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -30253,6 +30639,7 @@ static void run_journal_part1(void)
 	test_create_journaled_index_split();
 	test_mft_segment_mid_replay();
 	test_g56_s7_abort_regression_journaled();
+	test_g197_begin_sync_flushes_bitmaps();
 	test_g32_index_root_extent_journaled();
 }
 
