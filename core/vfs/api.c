@@ -2385,6 +2385,147 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 		ntfs_journal_forget_comp_txns(vol);
 }
 
+/*
+ * Flush one rename participant's $I30 $INDEX_ALLOCATION pages (round
+ * 203): the fsync shape (file.c), under the directory's mrec_lock
+ * (the caller holds no mrec_lock at the op-end force-write site).
+ * A directory with no $INDEX_ALLOCATION returns an error from
+ * ntfs_index_iget and is skipped cleanly — most renames do not
+ * split. Best-effort: a failure is reported, never fatal.
+ */
+static int ntfs_rename_flush_index_alloc(struct inode *dir_vi)
+{
+	struct inode *ia_vi;
+	int err = 0;
+
+	mutex_lock_nested(&NTFS_I(dir_vi)->mrec_lock,
+			  NTFS_INODE_MUTEX_NORMAL);
+	ia_vi = ntfs_index_iget(dir_vi, I30, 4);
+	mutex_unlock(&NTFS_I(dir_vi)->mrec_lock);
+	if (IS_ERR(ia_vi))
+		return 0;
+	err = write_inode_now(ia_vi, 1);
+	iput(ia_vi);
+	return err;
+}
+
+/*
+ * Flush one rename participant's records (round 203): a non-resident
+ * $ATTRIBUTE_LIST's data pages first (the D7 order, as in
+ * ntfs_setxattr_force_write_extent), then the records themselves
+ * (__ntfs_write_inode writes extents before base, round 194). The
+ * caller holds no mrec_lock and no transaction is open, so the WAL
+ * gate is down and the write lands. Best-effort: a failure is
+ * reported, never fatal.
+ */
+static int ntfs_rename_write_inode(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	int err = 0;
+
+	if (ni->attr_list) {
+		struct inode *attr_vi;
+
+		attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, NULL, 0);
+		if (IS_ERR(attr_vi))
+			return PTR_ERR(attr_vi);
+		err = filemap_write_and_wait(attr_vi->i_mapping);
+		iput(attr_vi);
+		if (err)
+			return err;
+	}
+	return __ntfs_write_inode(vi, 1, false);
+}
+
+/*
+ * Force a rename's allocations to disk (round 203, abort-undo step 5):
+ * the rename analogue of ntfs_setxattr_force_write_extent. The
+ * carrier appends a compensating transaction at abort, and the
+ * allocations it covers — an $INDEX_ALLOCATION block on an index
+ * split, an $MFT extent record for a new $FILE_NAME — are live-only
+ * until this write lands them and forgets the transaction, before
+ * the rename returns and userspace can close/fsync.
+ *
+ * Order: both directories' $INDEX_ALLOCATION pages first (a record
+ * landing before its index-block content would leave the directory
+ * pointing at a stale block; content-first leaves at worst an
+ * allocated-but-unreferenced block), then $MFT's layout (which
+ * forgets the compensating transaction once layout + bitmaps are
+ * durable, round 201), then the participants' records, then both
+ * bitmaps, the block device, and a retry forget. The test hook
+ * models a record-write failure with the layout already durable.
+ * Best-effort throughout: a failure sets mft_ext_unjournaled and
+ * never fails the rename itself.
+ */
+void ntfs_rename_force_write(struct ntfs_volume *vol,
+			     struct inode *moved_vi,
+			     struct inode *old_dir_vi,
+			     struct inode *new_dir_vi,
+			     struct inode *target_vi)
+{
+	struct inode *targets[4];
+	int i, err = 0;
+
+	/* The $INDEX_ALLOCATION pages first (see the header). The
+	 * source directory may have lost an entry or merged/freed
+	 * blocks, the target directory may have split or gained one;
+	 * a directory that never had $IA is skipped cleanly. */
+	if (old_dir_vi)
+		err = ntfs_rename_flush_index_alloc(old_dir_vi);
+	if (!err && new_dir_vi && new_dir_vi != old_dir_vi)
+		err = ntfs_rename_flush_index_alloc(new_dir_vi);
+	if (err)
+		goto fail;
+	ntfs_journal_sync_mft_list_layout(vol);
+	if (ntfs_test_fail_force_write_records) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
+	/* The participants' records: moved file, both directories, and
+	 * the replaced target when there is one. A directory twice (a
+	 * same-directory rename) is written once. */
+	targets[0] = moved_vi;
+	targets[1] = old_dir_vi;
+	targets[2] = new_dir_vi;
+	targets[3] = target_vi;
+	for (i = 0; i < 4 && !err; i++) {
+		struct inode *vi = targets[i];
+		int j;
+
+		if (!vi)
+			continue;
+		for (j = 0; j < i; j++) {
+			if (targets[j] == vi)
+				break;
+		}
+		if (j < i)
+			continue;
+		err = ntfs_rename_write_inode(vi);
+	}
+	if (err)
+		goto fail;
+	err = write_inode_now(vol->mftbmp_ino, 1);
+	if (!err) {
+		down_write(&vol->lcnbmp_lock);
+		err = write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
+	if (!err)
+		sync_blockdev(vol->sb->s_bdev);
+	if (err)
+		goto fail;
+	/* Round 200: the layout and both bitmap flushes are durable
+	 * now (design §3.5), so forget any compensating transactions
+	 * recorded at abort — the next replay must not undo allocations
+	 * this write just landed. Best-effort: a forget failure leaves
+	 * the id recorded for the next forget site (ntfs_sync_fs) to
+	 * retry. */
+	ntfs_journal_forget_comp_txns(vol);
+	return;
+fail:
+	vol->mft_ext_unjournaled = true;
+}
+
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {

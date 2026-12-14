@@ -10637,15 +10637,62 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	 * so the flush is WAL-safe. */
 	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
+	/* Round 203: install the abort-undo ledger for this transaction.
+	 * The allocators record into it from here until commit/abort
+	 * (the EA/xattr shape, round 199). Pure unlink allocates nothing,
+	 * so its ledger stays empty and the abort-append below is a no-op;
+	 * rename can allocate ($INDEX_ALLOCATION on an index split, an
+	 * $MFT extent record for a new $FILE_NAME). */
+	ntfs_alloc_ledger_begin(vol);
 	*out = u;
 	return 0;
 }
 
 void ntfs_journal_unlink_abort(struct ntfs_journal_unlink *u)
 {
+	struct ntfs_alloc_ledger *led;
+	u32 i;
+	bool alloc_mft_record = false;
+
 	if (!u)
 		return;
-	(void)ntfs_log_txn_abort(u->t);
+	/* Round 203, abort-undo step 5 (rename carrier): when the op
+	 * allocated an $MFT record, its extension is in memory only —
+	 * neither journaled nor on disk. The op-end force-write lands it
+	 * when it runs; this flag is the net for the cases it does not
+	 * cover (a force-write failure, or an abort the gate misses), so
+	 * the next journaled begin forces the $MFT layout to disk before
+	 * snapshotting. The EA/xattr shape (rounds 107/115), read off the
+	 * ledger — rename stages no $MFT extension records itself, so
+	 * there is no mft_ext_nstaged to key on. Over-setting is safe:
+	 * the flag only forces a layout sync at the next begin. */
+	led = u->vol->alloc_ledger;
+	if (led) {
+		for (i = 0; i < led->count; i++) {
+			if (led->entries[i].kind == NTFS_ALLOC_MFT_RECORD) {
+				alloc_mft_record = true;
+				break;
+			}
+		}
+	}
+	if (alloc_mft_record)
+		u->vol->mft_ext_unjournaled = true;
+	/* Round 203: append the ledger's compensating undo as an ACTIVE
+	 * transaction, so the next replay clears the bits this aborted op
+	 * set (design §3.1; the EA abort's shape, round 200). The ledger
+	 * is read before it is snapshotted and cleared by
+	 * ntfs_alloc_ledger_end below. When the append is skipped (no
+	 * ledger, an incomplete or empty ledger, a staging failure, or a
+	 * full compensating-tid list) fall back to a plain abort — today's
+	 * leak, not a corruption. The compensating transaction is
+	 * forgotten by the rename op-end force-write
+	 * (ntfs_rename_force_write) once the layout is durable; until
+	 * then it stays ACTIVE by design, and replaying it undoes exactly
+	 * the bits the aborted op set. */
+	if (!ntfs_journal_abort_append_comp(u->vol, u->t))
+		(void)ntfs_log_txn_abort(u->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	kfree(u);
@@ -10725,6 +10772,10 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 						      last_lsn);
 		}
 	}
+	/* Round 203, abort-undo step 5: snapshot the ledger to
+	 * the test hook and clear it (the EA commit's shape,
+	 * round 199). */
+	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	kfree(u);
@@ -13589,6 +13640,10 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 		 * record. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
 	}
+	/* Round 203, abort-undo step 5: snapshot the ledger to
+	 * the test hook and clear it (the EA commit's shape,
+	 * round 199). */
+	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	kfree(u);

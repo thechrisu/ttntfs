@@ -1943,6 +1943,15 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	 * case-only rename goes through a temporary name in two
 	 * calls, so it writes two transactions. */
 	struct ntfs_journal_unlink *ut = NULL;
+	/* Round 203: the extent counts before the mutation, the
+	 * force-write trigger's begin side (the xattr shape, round 107,
+	 * G42 — ntfs_count_extents needs a non-NULL ntfs_inode, so the
+	 * target count is 0 when there is no target); and whether this
+	 * op allocated anything ($MFT records or clusters), read off the
+	 * live ledger just before the transaction closes (below). */
+	int extents_old_before = 0, extents_old_dir_before = 0;
+	int extents_new_dir_before = 0;
+	bool op_allocated = false;
 
 	old_ni = NTFS_I(old_inode);
 
@@ -2002,6 +2011,15 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 		ntfs_warning(vol->sb,
 			   "journal begin failed (%d); renaming unjournaled.\n",
 			   err);
+	/* Round 203: the extent counts before the mutation (see the
+	 * declaration above). Read after the begin, before any lock is
+	 * taken or anything mutates; the begin itself mutates no inode.
+	 * The target is not compared after the op — it is being removed,
+	 * so its count can only shrink — but its record still lands in
+	 * the force-write below. */
+	extents_old_before = ntfs_count_extents(old_ni);
+	extents_old_dir_before = ntfs_count_extents(old_dir_ni);
+	extents_new_dir_before = ntfs_count_extents(new_dir_ni);
 
 	/*
 	 * D15 lock order (upstream eb94f5a41a19): old inode, then the
@@ -2067,6 +2085,14 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
 	if (err)
 		goto err_out;
+	/* Round 203: capture the ledger while it is still live. The
+	 * allocations are complete here — stage_link stages only, and
+	 * the old-name delete below is removal-only (round 202) — so
+	 * this is the count at abort. It must be captured here, not only
+	 * at err_out: the stage_link abort path ends the ledger before
+	 * err_out runs. */
+	if (ut)
+		op_allocated = ntfs_alloc_ledger_count(vol) > 0;
 
 	/*
 	 * PORT: journal the link half (docs/JOURNAL-DESIGN.md Phase 3).
@@ -2124,6 +2150,13 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	inode_inc_iversion(new_dir);
 
 err_out:
+	/* Round 203: the ledger is still live here when ut is non-NULL
+	 * (only the stage_link abort path ends it early, and that path's
+	 * allocations were captured above), so this covers the
+	 * link-failure and target-delete-failure paths too. */
+	if (ut)
+		op_allocated = op_allocated ||
+			ntfs_alloc_ledger_count(vol) > 0;
 	/*
 	 * PORT: commit the rename transaction (docs/JOURNAL-DESIGN.md
 	 * Phase 3), before the unlocks — the locks stay held across
@@ -2162,6 +2195,28 @@ err_out:
 	if (new_ni)
 		mutex_unlock(&new_ni->mrec_lock);
 	mutex_unlock(&old_ni->mrec_lock);
+
+	/* Round 203, abort-undo step 5: the op allocated something —
+	 * force it to disk with a synchronous forget before the rename
+	 * returns. The transaction is closed (the WAL gate is down) and
+	 * the mrec locks are down (__ntfs_write_inode takes mrec_lock
+	 * itself), while both directories' i_rwsem and rename_mutex are
+	 * still held and ntfs_vfs_rename has not yet iput the inodes —
+	 * so no record can land before the forget. Runs whether the op
+	 * committed, aborted or ran unjournaled and regardless of err —
+	 * the extension stands in memory either way — and the gate also
+	 * fires when the op allocated clusters without growing extents
+	 * (an $INDEX_ALLOCATION split), which the extent count alone
+	 * would miss (round 202). */
+	if (ntfs_count_extents(old_ni) > extents_old_before ||
+	    ntfs_count_extents(old_dir_ni) > extents_old_dir_before ||
+	    ntfs_count_extents(new_dir_ni) > extents_new_dir_before ||
+	    op_allocated) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_rename_force_write(vol, old_inode, old_dir, new_dir,
+					new_inode);
+	}
 
 	return err;
 }

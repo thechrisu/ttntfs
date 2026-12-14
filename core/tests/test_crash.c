@@ -10872,6 +10872,492 @@ out_unmount:
 }
 
 
+/* Round 203, abort-undo step 5: the rename carrier's wiring — ledger
+ * install at begin, abort-append at abort, and the op-end force-write
+ * with a synchronous forget. Same fixture as test_journaled_ea_abort_undo
+ * (fresh $MFT growth, directory "d"), but the trigger is a rename that
+ * allocates: "d" is filled with exactly 3 files — the probe
+ * (probe_r203_split.c) measured that a driver-made directory's
+ * $INDEX_ROOT holds 3 entries, so the 4th index-add splits — and a
+ * file with 64 resident bytes is renamed from root into "d" as the
+ * 4th entry. The link succeeds live, the $INDEX_ALLOCATION split
+ * allocates a cluster, stage_link cannot find the entry in
+ * $INDEX_ROOT (-ENOENT) and aborts, and the rename proceeds
+ * unjournaled and returns 0.
+ *
+ * Pins: (a) the rename returns 0 and the file is under its new name
+ * in-session with its content whole; (b) the abort appended a
+ * compensating transaction (tid != 0); (c) the ledger snapshot holds
+ * the split's cluster-run entry; (d) the op-end force-write forgot
+ * that same tid once the layout was durable; (e) scenario B (the work
+ * image after the force-write): replay undoes nothing, the rename
+ * survives whole (new name present with content, old name absent),
+ * and the image passes STRICT ntfsck; (f) scenario A (the
+ * pre-force-write snapshot): replay undoes the compensating
+ * transaction (exactly one active transaction, records undone > 0),
+ * the replayed image passes STRICT ntfsck, and the file survives
+ * under its OLD name with its content (no cross-link: the new name
+ * is absent).
+ *
+ * The hook pins discriminate: pre-fix the abort appends nothing (both
+ * tids read 0) and scenario A replays with 0 undone records and 0
+ * active transactions. The setup files are synced and the volume
+ * remounted before the rename, so the moved file exists on disk
+ * beforehand — otherwise scenario A could not pin survival under the
+ * old name. */
+static void test_journaled_rename_abort_undo(void)
+{
+	char base[1024], work[1024], prebatch[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL;
+	struct ntfs_logfile_analysis an;
+	char wbuf[64], rbuf[64];
+	unsigned entry_failures = failures;
+	int growth = -1, err, err_rep, i;
+	u32 append_tid, forget_tid;
+	int led_present = 0, led_count = 0, led_failed = 0;
+	int led_overflow = 0, led_has_cluster = 0;
+
+	scratch_path(base, sizeof(base), "r203-base");
+	scratch_path(work, sizeof(work), "r203-work");
+	scratch_path(prebatch, sizeof(prebatch), "r203-prebatch");
+	scratch_path(pre, sizeof(pre), "r203-pre");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_rename_abort_undo: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_rename_abort_undo: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	/* Setup: fill "d" with exactly 3 files (probe: the root holds
+	 * 3), create "move.me" in root with 64 resident bytes, then
+	 * sync and remount — the rename below must see the files on
+	 * disk, so scenario A can pin survival under the old name. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("setup mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("setup root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "d", &d) != 0) {
+		FAILF("setup lookup d failed\n");
+		goto out_unmount;
+	}
+	for (i = 0; i < 3; i++) {
+		char fname[32];
+
+		snprintf(fname, sizeof(fname), "f%03d", i);
+		if (ntfs_create(d, fname, 0100644, &f) != 0) {
+			FAILF("setup create %s in d failed\n", fname);
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	memset(wbuf, 'M', sizeof(wbuf));
+	if (ntfs_create(root, "move.me", 0100644, &f) != 0) {
+		FAILF("setup create move.me failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_write(f, wbuf, sizeof(wbuf), 0) != (ssize_t)sizeof(wbuf)) {
+		FAILF("setup write move.me failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	/* Remount for the trigger op. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "d", &d) != 0) {
+		FAILF("lookup d failed\n");
+		goto out_unmount;
+	}
+	/* Install the snapshot hook and reset the abort/forget pins
+	 * before the op: the setup above does not force-write, so no
+	 * stale hook value can survive from it, but a begin failure
+	 * would leave a stale abort pin behind. */
+	snprintf(r200_work_path, sizeof(r200_work_path), "%s", work);
+	snprintf(r200_pre_path, sizeof(r200_pre_path), "%s", pre);
+	ntfs_test_abort_undo_reset();
+	ntfs_test_alloc_ledger_reset();
+	ntfs_test_pre_force_write_hook = r200_pre_force_write_hook;
+	err = ntfs_rename(root, "move.me", d, "move.me");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: rename move.me root -> d: err=%d, "
+				"want 0 (the link must succeed live even "
+				"when staging aborts)\n", err);
+	}
+	/* The hook pins: the abort must have appended a compensating
+	 * transaction, and the op-end force-write must have forgotten
+	 * that same id once the layout was durable. */
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the rename abort appended no "
+				"compensating transaction (tid 0) — the "
+				"aborted op's allocations are unjournaled\n");
+	}
+	checks++;
+	if (forget_tid != append_tid || forget_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the op-end force-write forgot tid "
+				"%u, want the appended tid %u — the "
+				"compensating transaction would undo the "
+				"landed layout on replay\n",
+				forget_tid, append_tid);
+	}
+	/* The ledger pin: the split's cluster-run entry must be there.
+	 * Read now — the next op's ledger end would overwrite it. */
+	led_present = ntfs_test_alloc_ledger_state(&led_count, &led_failed,
+						   &led_overflow);
+	checks++;
+	if (!led_present || led_count <= 0 || led_failed || led_overflow) {
+		failures++;
+		fprintf(stderr, "FAIL: rename ledger present=%d count=%d "
+				"failed=%d overflow=%d — the carrier did "
+				"not end a ledger for the rename\n",
+				led_present, led_count, led_failed,
+				led_overflow);
+	} else {
+		for (i = 0; i < led_count; i++) {
+			int kind = 0;
+			u64 id = 0, len = 0;
+
+			if (ntfs_test_alloc_ledger_entry(i, &kind, &id,
+							 &len) == 0 &&
+			    kind == 2)
+				led_has_cluster = 1;
+		}
+		checks++;
+		if (!led_has_cluster) {
+			failures++;
+			fprintf(stderr, "FAIL: rename ledger holds no "
+					"cluster-run entry — the index split "
+					"did not allocate (count %d)\n",
+					led_count);
+		}
+	}
+	/* In-session: the file is under its new name with its content,
+	 * and the old name is gone. */
+	if (ntfs_lookup(d, "move.me", &g) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: in-session lookup d/move.me failed "
+				"after the rename\n");
+	} else {
+		memset(rbuf, 0, sizeof(rbuf));
+		err = ntfs_read(g, rbuf, sizeof(rbuf), 0);
+		checks++;
+		if (err != (int)sizeof(rbuf) ||
+		    memcmp(rbuf, wbuf, sizeof(wbuf)) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: in-session read d/move.me: "
+					"%d bytes, want 64 'M' (the rename "
+					"must not disturb the content)\n",
+					err);
+		}
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	checks++;
+	if (ntfs_lookup(root, "move.me", &g) == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: in-session lookup root/move.me "
+				"succeeded after the rename — the old name "
+				"was not removed\n");
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* Scenario B first (the work image, after the force-write):
+	 * replay, then the rename must read back whole. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay undid %u records, "
+				"want 0 (the compensating transaction was "
+				"forgotten at the force-write)\n",
+				an.records_undone);
+	}
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay root?\n");
+		} else if (ntfs_lookup(root, "d", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"d failed\n");
+		} else if (ntfs_lookup(d, "move.me", &g) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"d/move.me failed — the rename was "
+					"lost on crash\n");
+		} else {
+			memset(rbuf, 0, sizeof(rbuf));
+			err = ntfs_read(g, rbuf, sizeof(rbuf), 0);
+			checks++;
+			if (err != (int)sizeof(rbuf) ||
+			    memcmp(rbuf, wbuf, sizeof(wbuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario B post-replay "
+						"read d/move.me: %d bytes, "
+						"want 64 'M'\n", err);
+			}
+			ntfs_inode_put(g);
+			g = NULL;
+		}
+		checks++;
+		if (root && ntfs_lookup(root, "move.me", &g) == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"root/move.me succeeded — the old "
+					"name survived alongside the new "
+					"one\n");
+			ntfs_inode_put(g);
+			g = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image does not "
+				"pass STRICT ntfsck\n");
+	}
+
+	/* Scenario A (the pre-force-write snapshot): the compensating
+	 * transaction is ACTIVE, so replay must undo it and clear the
+	 * leaked bits — and the file must survive under its old name. */
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
+				"(%s) (want 0)\n", err_rep, an.message);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.transactions_active != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay saw %u active "
+				"transactions, want 1 (the compensating "
+				"transaction)\n",
+				an.transactions_active);
+	}
+	checks++;
+	if (an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay undid 0 records — "
+				"the compensating transaction's undo did "
+				"not run\n");
+	}
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A second replay failed: "
+				"err=%d (%s)\n", err_rep, an.message);
+	}
+	checks++;
+	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image does not "
+				"pass STRICT ntfsck — a leaked bit remains\n");
+	}
+	/* The file must survive under its old name with its content,
+	 * and the new name must be absent (no cross-link). */
+	checks++;
+	if (lc_mount(pre, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay root?\n");
+		} else if (ntfs_lookup(root, "move.me", &g) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"root/move.me failed — the file was "
+					"lost by the undo\n");
+		} else {
+			memset(rbuf, 0, sizeof(rbuf));
+			err = ntfs_read(g, rbuf, sizeof(rbuf), 0);
+			checks++;
+			if (err != (int)sizeof(rbuf) ||
+			    memcmp(rbuf, wbuf, sizeof(wbuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario A post-replay "
+						"read root/move.me: %d bytes, "
+						"want 64 'M'\n", err);
+			}
+			ntfs_inode_put(g);
+			g = NULL;
+		}
+		checks++;
+		if (root && ntfs_lookup(root, "d", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"d failed\n");
+		} else if (d && ntfs_lookup(d, "move.me", &g) == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"d/move.me succeeded — the aborted "
+					"rename's new name survived the undo "
+					"(cross-link)\n");
+			ntfs_inode_put(g);
+			g = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	/* Keep the images when this test added a failure, so the
+	 * failing state can be replayed and inspected offline
+	 * (round-185/186 kept cut images the same way); a clean
+	 * run unlinks them as usual. */
+	if (failures == entry_failures) {
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		unlink(pre);
+	} else {
+		fprintf(stderr, "r203: keeping images base=%s work=%s "
+				"prebatch=%s pre=%s\n",
+				base, work, prebatch, pre);
+	}
+	printf("test_journaled_rename_abort_undo\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (g)
+		ntfs_inode_put(g);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	unlink(pre);
+}
+
+
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
 /* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
@@ -13367,6 +13853,7 @@ int main(void)
 	test_journaled_alloc_ledger();
 	test_journaled_ea_abort_undo();
 	test_journaled_xattr_abort_undo();
+	test_journaled_rename_abort_undo();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();

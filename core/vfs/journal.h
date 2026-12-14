@@ -200,6 +200,23 @@ void ntfs_journal_forget_comp_txns(struct ntfs_volume *vol);
 void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 				     struct inode *vi);
 
+/* Op-end rename force-write (round 203; defined in api.c): flush a
+ * rename's allocations to disk — both directories' $I30
+ * $INDEX_ALLOCATION pages first, then $MFT's layout, then the moved
+ * file's, both directories' and the replaced target's records (base +
+ * all extents), then the $MFT:$BITMAP bits, then the block device —
+ * and forget any compensating transaction the aborted rename appended.
+ * The caller holds both directories' i_rwsem and rename_mutex and no
+ * mrec_lock, and no transaction is open; the inodes are the VFS
+ * inodes from the rename (target may be NULL, and either directory
+ * may equal the other). Best-effort like the xattr helper: a failure
+ * sets mft_ext_unjournaled and never fails the rename itself. */
+void ntfs_rename_force_write(struct ntfs_volume *vol,
+			     struct inode *moved_vi,
+			     struct inode *old_dir_vi,
+			     struct inode *new_dir_vi,
+			     struct inode *target_vi);
+
 /* Count the file's distinct extent records (round 107, G42;
  * defined in api.c): distinct non-base mft_reference values in
  * ni->attr_list. The force-write trigger — the xattr and EA
