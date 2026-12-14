@@ -1999,6 +1999,57 @@ static int r185_list_state(const char *path)
 }
 
 /*
+ * Does the image at @path contain a run of @len bytes all equal to
+ * @byte? Round 194: the op-end force-write pin for a $EA value —
+ * the value lives in dirty folios only until ntfs_ea_flush_value
+ * lands it, so a 'B' run is present on disk right after the op
+ * only when the flush ran (pre-fix the value cluster is still
+ * 0xab fill).
+ */
+static bool image_has_byte_run(const char *path, uint8_t byte, size_t len)
+{
+	FILE *fp = fopen(path, "rb");
+	uint8_t *buf;
+	long n;
+	size_t i, run = 0;
+
+	if (!fp)
+		return false;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return false;
+	}
+	n = ftell(fp);
+	if (n <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
+		fclose(fp);
+		return false;
+	}
+	buf = malloc((size_t)n);
+	if (!buf) {
+		fclose(fp);
+		return false;
+	}
+	if (fread(buf, 1, (size_t)n, fp) != (size_t)n) {
+		free(buf);
+		fclose(fp);
+		return false;
+	}
+	fclose(fp);
+	for (i = 0; i < (size_t)n; i++) {
+		if (buf[i] == byte) {
+			if (++run >= len) {
+				free(buf);
+				return true;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	free(buf);
+	return false;
+}
+
+/*
  * The list-consistency pin: record 0 holds exactly one $ATTRIBUTE_LIST
  * and its header is well-formed — length inside the record, and for a
  * non-resident list lowest_vcn 0, data_size > 0, allocated >= data, and
@@ -9639,6 +9690,228 @@ out_unmount:
 	unlink(prebatch);
 }
 
+/* Round 194: the EA itself must survive a crash, not just the
+ * creates after it. Same fixture and trigger as
+ * test_journaled_ea_mft_growth_unpoisoned — a pair-less 1536-byte
+ * $EA allocates an extent record, so the EA transaction aborts D7
+ * (round 134 (a)) — but the op-end force-write must have made the
+ * EA durable at op-end: no creates follow, the crash comes
+ * immediately after the ea_set returns. Measured on this fixture
+ * the extent comes from the already-initialized $MFT pool, so
+ * $MFT does not grow and record 0 holds no list (alloc/size/
+ * list_len stay at the base values 61440/50176/0); the growing-
+ * $MFT layout landing is covered by the probe instead
+ * (probe_r191a.c, fixed run). Pins: the $EA value is on disk
+ * right after the op (the force-write flushed it, not a later
+ * create's begin-sync); after crash + replay the EA reads back
+ * whole (1536 bytes, all 'B' — length alone would pass with a
+ * stale value cluster); the replayed image passes ntfsck apart
+ * from the excused $Bitmap lag. */
+static void test_journaled_ea_mft_growth_ea_survives(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char ebuf[1536], gbuf[1600];
+	int growth = -1, err;
+	int err_rep;
+
+	scratch_path(base, sizeof(base), "r194-base");
+	scratch_path(work, sizeof(work), "r194-work");
+	scratch_path(prebatch, sizeof(prebatch), "r194-prebatch");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_ea_survives: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_ea_survives: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on e00000: "
+				"%d, want 1536 (the op must apply in memory)\n",
+				err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	/* The force-write pin: the $EA value must be on disk already,
+	 * with no later create to begin-sync it and no sync in
+	 * between. Pre-fix the value cluster is still 0xab fill here
+	 * (round 191): the value lives in dirty folios only, and the
+	 * aborted EA transaction journals nothing for it. On this
+	 * fixture $MFT does not grow — the extent record comes from
+	 * the already-initialized pool, so $MFT alloc/size/list_len
+	 * stay at the base values (measured: 61440/50176/0) and
+	 * record 0 legitimately holds no list; the pin is the value,
+	 * not the layout. The growing-$MFT layout landing is covered
+	 * by the probe (probe_r191a.c, fixed run: on-disk record 0
+	 * non-resident after the EA op, EA survives, ntfsck clean). */
+	checks++;
+	if (!image_has_byte_run(work, 'B', sizeof(ebuf))) {
+		failures++;
+		fprintf(stderr, "FAIL: $EA value not on disk right after "
+				"the EA op — the op-end force-write did not "
+				"flush it\n");
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs), no creates
+	 * in between. The barrier-run shape: cancel precalc, close
+	 * the device, then discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed: err=%d\n",
+				err_rep);
+	}
+	/* The EA must read back whole — length AND content. A stale
+	 * value cluster (0xab fill) still returns length 1536. */
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup e00000 "
+					"failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big on e00000: %d, want "
+						"1536 (the EA was lost on "
+						"crash)\n", err);
+			} else if (memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay EA "
+						"value is not all 'B' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass ntfsck "
+				"(apart from the excused $Bitmap lag)\n");
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	printf("test_journaled_ea_mft_growth_ea_survives\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
+
 
 
 /* ---- compressed-write ------------------------------------------------- */
@@ -10872,6 +11145,7 @@ int main(void)
 	test_journaled_ea_create_root_cut_points();
 	test_journaled_ea_remove_root_cut_points();
 	test_journaled_ea_mft_growth_unpoisoned();
+	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();

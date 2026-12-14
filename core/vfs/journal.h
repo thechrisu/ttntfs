@@ -176,6 +176,23 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t);
  * the WAL gate refuses writes while a transaction is open. */
 void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol);
 
+/* Op-end $MFT-extension force-write (round 107, G42; defined in
+ * api.c): flush an extension the op just allocated to disk —
+ * $MFT's layout first, then the file's records (base + all
+ * extents), then the $MFT:$BITMAP bits, then the block device.
+ * The xattr class calls it from ntfs_setxattr; since round 194
+ * the EA class calls it too, after flushing the $EA value (the
+ * helper does not flush attribute values). The caller holds no
+ * lock and no transaction is open. */
+void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
+				     struct inode *vi);
+
+/* Count the file's distinct extent records (round 107, G42;
+ * defined in api.c): distinct non-base mft_reference values in
+ * ni->attr_list. The force-write trigger — the xattr and EA
+ * classes compare it before and after the op. */
+int ntfs_count_extents(struct ntfs_inode *ni);
+
 /* Commit: append the staged records, the Commit record, a checkpoint
  * and the Forget record; stamp MR_LSN = the last LSN into the new
  * record and the parent record; lower the WAL gate; release the lock.

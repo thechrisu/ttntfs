@@ -2243,8 +2243,10 @@ out:
  * stops the count where it stands (the count is only a
  * force-write trigger, so an undercount is a missed write, never
  * a wrong one — the staging, not this count, is the journaling).
+ * Non-static (round 194): the EA class in core/ntfs/ea.c uses
+ * the same trigger for its op-end force-write.
  */
-static int ntfs_count_extents(struct ntfs_inode *ni)
+int ntfs_count_extents(struct ntfs_inode *ni)
 {
 	u64 seen[8];
 	int n = 0;
@@ -2280,7 +2282,9 @@ static int ntfs_count_extents(struct ntfs_inode *ni)
 /*
  * Force an $MFT extension the op just allocated to disk (round
  * 107, G42): the round-76 §7 record force-write, for the xattr
- * class. Runs after the transaction closed and the locks are
+ * class — and, since round 194, for the EA class too (the EA
+ * handler in core/ntfs/ea.c calls it after its own $EA value
+ * flush). Runs after the transaction closed and the locks are
  * down, so the $MFT layout and the file's records flush
  * synchronously: $MFT's $ATTRIBUTE_LIST and $DATA/$BITMAP first
  * (the new record's $MFT slot), then the file's records (base +
@@ -2292,7 +2296,8 @@ static int ntfs_count_extents(struct ntfs_inode *ni)
  * the staged records via MR_LSN); it is the only durability for
  * the aborted and unjournaled cases, where the extension exists
  * in memory only. The caller holds no lock and no transaction is
- * open (the WAL gate is down).
+ * open (the WAL gate is down). Non-static (round 194): the EA
+ * class shares this helper.
  */
 /* Round 131, G73 test hook. When set, called in ntfs_setxattr
  * after the commit and before the op-end force-write, exactly
@@ -2303,8 +2308,8 @@ static int ntfs_count_extents(struct ntfs_inode *ni)
  * default: no behaviour change when unset. Defined in api.c. */
 void (*ntfs_test_pre_force_write_hook)(void) = NULL;
 
-static void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
-					     struct inode *vi)
+void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
+				     struct inode *vi)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	int err = 0;

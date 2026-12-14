@@ -1217,6 +1217,41 @@ static bool ntfs_caller_is_privileged(void)
 	return false;
 }
 
+/* Pre-force-write test hook (round 131, G73). Declared in
+ * core/vfs/vfs.h; core/ntfs does not include vfs.h. Called in
+ * ntfs_setxattr() below after the transaction closes and before
+ * the op-end force-write, exactly when the op grew the extent
+ * count. NULL by default: no behaviour change when unset. */
+extern void (*ntfs_test_pre_force_write_hook)(void);
+
+/*
+ * Flush the $EA value clusters to disk (round 194): the $EA value
+ * is written through the page cache (ntfs_write_ea's pwrite,
+ * sync=false), so after the op it lives in dirty folios only —
+ * measured on the round-185 base, the value cluster is still
+ * 0xab fill on disk after the op. The op-end force-write writes
+ * records, not values, so without this flush a crash leaves the
+ * extent record pointing at a stale value cluster. The value
+ * must land BEFORE the records that reference it (the extent
+ * record's $EA runs), so the caller runs this before
+ * ntfs_setxattr_force_write_extent. A resident $EA has no pages
+ * (no-op); no $EA at all (a removal that allocated nothing)
+ * fails closed — the caller then sets mft_ext_unjournaled and
+ * skips the record write, leaving the old state on disk.
+ */
+static int ntfs_ea_flush_value(struct inode *inode)
+{
+	struct inode *ea_vi;
+	int err;
+
+	ea_vi = ntfs_attr_iget(inode, AT_EA, NULL, 0);
+	if (IS_ERR(ea_vi))
+		return PTR_ERR(ea_vi);
+	err = filemap_write_and_wait(ea_vi->i_mapping);
+	iput(ea_vi);
+	return err;
+}
+
 static int ntfs_setxattr(const struct xattr_handler *handler,
 		struct mnt_idmap *idmap, struct dentry *unused,
 		struct inode *inode, const char *name, const void *value,
@@ -1225,6 +1260,7 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ntfs_journal_ea *et = NULL;
 	struct ntfs_journal_setattr *st = NULL;
+	int extents_before = 0;
 	int err;
 	__le32 fattr;
 
@@ -1239,6 +1275,12 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	 * system.ntfs_dos_attrib) changes $SI flags, no $EA, and
 	 * belongs to the setattr class. */
 	inode_lock(inode);
+
+	/* Round 194: the op-end force-write trigger (the xattr
+	 * class's shape, round 107, G42) — the extent count before
+	 * any mutation, read under the inode lock with the record
+	 * stable. */
+	extents_before = ntfs_count_extents(ni);
 
 	if (ntfs_is_reserved_lxattr(name) && !ntfs_caller_is_privileged()) {
 		err = -EPERM;
@@ -1435,6 +1477,36 @@ out:
 		mutex_unlock(&ni->mrec_lock);
 	}
 	inode_unlock(inode);
+	/* Round 194: the op allocated an extent record — force the
+	 * extension to disk. The staging (when the transaction
+	 * committed) is the atomic mechanism; this write is the only
+	 * durability for the aborted and unjournaled cases, where
+	 * the extension exists in memory only — the EA class's
+	 * $MFT-growth abort (round 134 (a)) leaves the whole EA
+	 * lost on crash without it. Runs after the transaction
+	 * closed and the locks are down (the WAL gate is down),
+	 * whether the op committed, aborted or ran unjournaled and
+	 * regardless of err — the extension stands in memory either
+	 * way. Harmless on the committed path (replay skips via
+	 * MR_LSN). Order: the $EA value clusters first (they live
+	 * in dirty folios only — the pwrite is sync=false — and the
+	 * extent record's $EA runs point at them), then the shared
+	 * force-write helper ($MFT layout, file records, bitmaps).
+	 * The helper's record writes are safe in the $MFT-growth
+	 * case only because __ntfs_write_inode writes extent
+	 * records before the base record (round 186's reorder,
+	 * landed in this round): record 0 must not reach the disk
+	 * before the $DATA-segment extent it references. A value
+	 * flush failure fails closed: set mft_ext_unjournaled and
+	 * skip the record write, leaving the old state on disk. */
+	if (ntfs_count_extents(ni) > extents_before) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		if (ntfs_ea_flush_value(inode) != 0)
+			ni->vol->mft_ext_unjournaled = true;
+		else
+			ntfs_setxattr_force_write_extent(ni->vol, inode);
+	}
 	return err;
 }
 

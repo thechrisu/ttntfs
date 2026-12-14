@@ -3376,44 +3376,30 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 	if ((vi->i_sb->s_flags & SB_ACTIVE) && NInoTestClearFileNameDirty(ni))
 		ntfs_inode_sync_filename(ni, force);
 
-	/* Now the access times are updated, write the base mft record. */
-	if (NInoDirty(ni)) {
-		down_read(&mft_ni->runlist.lock);
-		err = ntfs_get_block_mft_record(mft_ni, ni);
-		up_read(&mft_ni->runlist.lock);
-		if (err)
-			goto unm_err_out;
-
-		/* G54 (round 117): re-check the WAL gate immediately
-		 * before the write. A transaction may have opened
-		 * after the entry check — a concurrent rename racing
-		 * this fsync, ABBA-style — and writing this record
-		 * now would put its uncommitted mutations on disk
-		 * ahead of the log; an abort would leave them there
-		 * with no undo. The check runs under mrec_lock,
-		 * which the transaction's staging also needs, so a
-		 * transaction for this record cannot open between
-		 * the check and the write. Defer instead: skip the
-		 * write, leave NInoDirty set, and the next writeback
-		 * after the commit picks it up — as the entry gate
-		 * above already does. G77 (round 137): @force skips
-		 * this re-check too (see the function header). Round
-		 * 183: re-mark dirty as at the entry gate — the $SI
-		 * sync above may have modified the record and set
-		 * NInoDirty, and the base write is deferred, so
-		 * restore the VFS dirty state the caller cleared.
-		 */
-		if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
-			mark_inode_dirty(vi);
-			goto defer_wal;
-		}
-		err = write_mft_record(ni, m, sync);
-		if (err)
-			ntfs_error(vi->i_sb, "write_mft_record failed, err : %d\n", err);
-	}
-defer_wal:
-	unmap_mft_record(ni);
-
+	/* Round 186: write the extent records BEFORE the base record.
+	 * The base record's $ATTRIBUTE_LIST references the extent
+	 * records, so a crash between a base write and the extent
+	 * writes leaves a dangling reference on disk — and the log
+	 * never flushes in the create+sync window, so replay cannot
+	 * repair it (round 185: 11/27 cuts fail, record 0 corrupt;
+	 * the growth discriminator fails 6/24 the same way). The
+	 * reverse order is the safe torn state: an extent record
+	 * with no base reference is unreferenced on disk, exactly
+	 * as if its allocation had never happened. This is the
+	 * extent analogue of the bitmap-before-MFT-record
+	 * invariant. The extent list cannot change here (mrec_lock
+	 * is held), and the base record stays mapped across the
+	 * extent writes — the extent writes touch only their own
+	 * records, and the G41 coalescer only ever writes dirty
+	 * siblings in the same cluster, never the base record
+	 * (record 0 lives in cluster 0; extents live in later
+	 * clusters). If an extent write fails, skip the base
+	 * write too: a base that references an extent that did
+	 * not reach the disk is the torn state above. Round 194
+	 * lands this reorder as the ordering half of the EA
+	 * op-end force-write: the force-write is only safe with
+	 * extents durable before the base records that reference
+	 * them. */
 	/* Map any unmapped extent mft records with LCNs. */
 	down_read(&mft_ni->runlist.lock);
 	mutex_lock(&ni->extent_lock);
@@ -3426,8 +3412,7 @@ defer_wal:
 			if (err) {
 				mutex_unlock(&ni->extent_lock);
 				up_read(&mft_ni->runlist.lock);
-				mutex_unlock(&ni->mrec_lock);
-				goto err_out;
+				goto unm_err_out;
 			}
 		}
 	}
@@ -3479,15 +3464,19 @@ defer_wal:
 				}
 
 				/* G54 (round 117): same re-check as the
-				 * base write above, per extent: a
+				 * base write below, per extent: a
 				 * transaction for this extent (a spill
 				 * stages Initialize per new extent) may
-				 * have opened after the base write. Skip
-				 * the write and leave the extent dirty;
-				 * the next writeback after the commit
-				 * picks it up. G77 (round 137): @force
-				 * skips this re-check too (see the
-				 * function header). */
+				 * have opened after the entry check.
+				 * Skip the write and leave the extent
+				 * dirty; the next writeback after the
+				 * commit picks it up. Round 194: the
+				 * extent writes now run before the base
+				 * write (extent-before-base order), so
+				 * the check guards the entry-check gap,
+				 * not the base write. G77 (round 137):
+				 * @force skips this re-check too (see
+				 * the function header). */
 				if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
 					unmap_mft_record(tni);
 					mutex_unlock(&tni->mrec_lock);
@@ -3506,8 +3495,50 @@ defer_wal:
 			atomic_dec(&tni->count);
 		}
 	}
-	mutex_unlock(&ni->mrec_lock);
+	/* An extent failed to reach the disk (or its mapping
+	 * failed): do not write a base record that references
+	 * it. Both stay dirty and the next writeback retries. */
+	if (err)
+		goto defer_wal;
 
+	/* Now the access times are updated, write the base mft record. */
+	if (NInoDirty(ni)) {
+		down_read(&mft_ni->runlist.lock);
+		err = ntfs_get_block_mft_record(mft_ni, ni);
+		up_read(&mft_ni->runlist.lock);
+		if (err)
+			goto unm_err_out;
+
+		/* G54 (round 117): re-check the WAL gate immediately
+		 * before the write. A transaction may have opened
+		 * after the entry check — a concurrent rename racing
+		 * this fsync, ABBA-style — and writing this record
+		 * now would put its uncommitted mutations on disk
+		 * ahead of the log; an abort would leave them there
+		 * with no undo. The check runs under mrec_lock,
+		 * which the transaction's staging also needs, so a
+		 * transaction for this record cannot open between
+		 * the check and the write. Defer instead: skip the
+		 * write, leave NInoDirty set, and the next writeback
+		 * after the commit picks it up — as the entry gate
+		 * above already does. G77 (round 137): @force skips
+		 * this re-check too (see the function header). Round
+		 * 183: re-mark dirty as at the entry gate — the $SI
+		 * sync above may have modified the record and set
+		 * NInoDirty, and the base write is deferred, so
+		 * restore the VFS dirty state the caller cleared.
+		 */
+		if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
+			mark_inode_dirty(vi);
+			goto defer_wal;
+		}
+		err = write_mft_record(ni, m, sync);
+		if (err)
+			ntfs_error(vi->i_sb, "write_mft_record failed, err : %d\n", err);
+	}
+defer_wal:
+	unmap_mft_record(ni);
+	mutex_unlock(&ni->mrec_lock);
 	if (unlikely(err))
 		goto err_out;
 	if (need_iput)
