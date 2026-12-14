@@ -939,4 +939,30 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
  * explicitly. Returns -ENODEV when journaling is inactive. */
 int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol, uint32_t n);
 
+/* ---- Abort-undo ledger (round 199, step 1) --------------------------- */
+
+/* Record one allocation the currently open journaled transaction made:
+ * an $MFT record (a bit in $MFT:$BITMAP) or a cluster run (bits in the
+ * volume $Bitmap). No-ops when no ledger is installed (no journaled
+ * transaction open, or the ledger failed to install) or when
+ * log_txn_lock is not held (the pointer would be stale). Called from
+ * the allocators: ntfs_mft_record_alloc on its success return,
+ * ntfs_cluster_alloc on its success path for each run with lcn >= 0.
+ * The record functions take no lock of their own: the caller holds
+ * the bitmap lock and log_txn_lock (when journaled). */
+void ntfs_alloc_ledger_record_mft(struct ntfs_volume *vol, u64 mft_no);
+void ntfs_alloc_ledger_record_clusters(struct ntfs_volume *vol, s64 start_lcn,
+				       s64 len);
+
+/* Install a fresh ledger for the transaction that just began (called
+ * at the end of a carrier's begin, after log_txn_begin succeeded),
+ * and end it at the carrier's commit/abort (called while still
+ * holding log_txn_lock, before the unlock): end snapshots the ledger
+ * to the test hook, frees it and clears the pointer. A ledger that
+ * could not be installed (OOM) sets vol->alloc_ledger_failed instead.
+ * The joined truncate carrier must NOT call either: the outer setattr
+ * transaction owns the ledger. */
+void ntfs_alloc_ledger_begin(struct ntfs_volume *vol);
+void ntfs_alloc_ledger_end(struct ntfs_volume *vol);
+
 #endif /* NTFS_JOURNAL_H */

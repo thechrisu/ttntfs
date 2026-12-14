@@ -18,6 +18,7 @@
 #include "lcnalloc.h"
 #include "bitmap.h"
 #include "ntfs.h"
+#include "../vfs/journal.h"	/* PORT: round 199 abort-undo ledger */
 
 /*
  * ntfs_cluster_free_from_rl_nolock - free clusters from runlist
@@ -852,6 +853,20 @@ out:
 		}
 		if (is_dealloc == true)
 			ntfs_release_dirty_clusters(vol, rl->length);
+		/* Round 199: record the newly allocated clusters in the
+		 * abort-undo ledger of the currently open journaled
+		 * transaction, if any. Every run in rl[0..rlpos-1] had
+		 * its bits set above; the terminator at rl[rlpos] is not
+		 * an allocation. */
+		{
+			int i;
+
+			for (i = 0; i < rlpos; i++) {
+				if (rl[i].lcn >= 0 && rl[i].length > 0)
+					ntfs_alloc_ledger_record_clusters(vol,
+						rl[i].lcn, rl[i].length);
+			}
+		}
 		ntfs_debug("Done.");
 		goto out_restore;
 	}

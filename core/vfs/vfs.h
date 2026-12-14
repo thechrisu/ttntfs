@@ -248,6 +248,24 @@ extern unsigned long ntfs_test_s7_begin_syncs;
  * growth check. Defined in journal.c. */
 extern int ntfs_test_ea_mft_ext_err;
 
+/* Round 199 test hooks: the abort-undo ledger snapshot. Reset the
+ * snapshot before an op; after the op's transaction ends (commit or
+ * abort), state() reports whether a snapshot is present and how many
+ * entries it holds (plus whether the ledger failed or overflowed the
+ * 64-entry snapshot), and entry() reads one entry (kind: 1 = $MFT
+ * record, id = record number, len = 1; 2 = cluster run, id = start
+ * LCN, len = run length). live_bitmap() reads the live (in-memory,
+ * possibly dirty) bitmap bytes: which 0 = volume $Bitmap, 1 =
+ * $MFT:$BITMAP; returns the bytes copied, or -1 on error. Defined
+ * in journal.c. */
+void ntfs_test_alloc_ledger_reset(void);
+int ntfs_test_alloc_ledger_state(int *count_out, int *failed_out,
+				 int *overflow_out);
+int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
+				 u64 *len_out);
+int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
+			  size_t len);
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

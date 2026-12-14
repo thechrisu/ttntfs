@@ -151,6 +151,41 @@ struct ntfs_sd_cache_entry {
 	unsigned int perm;
 };
 
+/*
+ * Round 199, abort-undo ledger (step 1 of docs/R192-ABORT-UNDO-DESIGN.md):
+ * the per-transaction allocation ledger. Each entry records one
+ * allocation a journaled transaction made — an $MFT record or a
+ * cluster run — so a later step can append the compensating undo
+ * (ClearBits) when the transaction aborts. The ledger is installed on
+ * the volume by a carrier's begin and cleared by its commit/abort; at
+ * most one journaled transaction is open per volume (log_txn_lock
+ * serializes begins), so one vol-scoped pointer suffices. The ledger
+ * records allocations only, never frees, and is a test-visible record
+ * only in this round: it changes no on-disk behaviour.
+ */
+enum ntfs_alloc_kind {
+	NTFS_ALLOC_MFT_RECORD = 1,	/* an $MFT record: id is the record
+					 * number, len is 1; owns a bit in
+					 * $MFT:$BITMAP */
+	NTFS_ALLOC_CLUSTER_RUN = 2,	/* a cluster run: id is the start
+					 * LCN, len the run length; owns bits
+					 * in the volume $Bitmap */
+};
+
+struct ntfs_alloc_entry {
+	u8 kind;
+	u64 id;
+	u64 len;
+};
+
+struct ntfs_alloc_ledger {
+	struct ntfs_alloc_entry *entries;
+	u32 count;
+	u32 cap;
+	bool failed;	/* an append failed (OOM): the ledger is incomplete
+			 * and the abort path must skip the undo */
+};
+
 struct ntfs_volume {
 	struct super_block *sb;
 	s64 nr_blocks;
@@ -233,6 +268,14 @@ struct ntfs_volume {
 	atomic_t log_txn_open;
 	struct mutex log_txn_lock;
 	bool mft_ext_unjournaled;
+	/* Round 199: the abort-undo ledger for the currently open
+	 * journaled transaction, or NULL when none is open. Installed
+	 * by the carrier's begin, cleared by its commit/abort, both
+	 * under log_txn_lock. alloc_ledger_failed is set when the
+	 * ledger could not be installed or an append failed; the abort
+	 * path must then skip the undo. */
+	struct ntfs_alloc_ledger *alloc_ledger;
+	bool alloc_ledger_failed;
 	struct ntfs_sd_cache_entry sd_cache[NTFS_SD_CACHE_SIZE];
 	unsigned int sd_cache_next;
 	struct mutex sd_cache_lock;

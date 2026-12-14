@@ -5238,6 +5238,25 @@ int ntfs_sd_mode(struct ntfs_volume *vol, u32 security_id, bool is_dir,
  * reason as ntfs_sd_mode above. */
 void ntfs_test_cancel_precalc(struct ntfs_volume *vol);
 
+/* Round 199 test hooks (journal.c): the abort-undo ledger snapshot and
+ * the live bitmap reader. Declared here rather than including vfs.h:
+ * core/ntfs is NOT on this target's include path. The ledger snapshot
+ * is the last transaction ended (commit or abort); reset it before an
+ * op, then state() reports whether a snapshot is present and how many
+ * entries it holds, and entry() reads one entry (kind 1 = $MFT record,
+ * id = record number, len = 1; kind 2 = cluster run, id = start LCN,
+ * len = run length). live_bitmap() reads the live (in-memory,
+ * possibly dirty) bitmap bytes: which 0 = volume $Bitmap, 1 =
+ * $MFT:$BITMAP; it takes the core struct ntfs_volume *, so callers
+ * must unwrap the handle first. */
+void ntfs_test_alloc_ledger_reset(void);
+int ntfs_test_alloc_ledger_state(int *count_out, int *failed_out,
+				 int *overflow_out);
+int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
+				 u64 *len_out);
+int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
+			  size_t len);
+
 /* Crash-test hook (super_glue.c): discard a mounted volume without
  * writing anything to its device — the simulated power cut's
  * teardown. The device must already be closed (and its precalc work
@@ -9940,6 +9959,583 @@ out_unmount:
 
 
 
+/* ---- round 199: abort-undo ledger -------------------------------------- */
+
+/* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
+ * @len bytes? Bytes past @len read as 0 (the bitmap grew). */
+static int r199_bit(const u8 *snap, int len, u64 bitno)
+{
+	u64 byte = bitno >> 3;
+
+	if (byte >= (u64)len)
+		return 0;
+	return (snap[byte] >> (bitno & 7)) & 1;
+}
+
+/* Round 199: does the ledger snapshot hold bit @bitno of bitmap @which
+ * (0 = volume $Bitmap, 1 = $MFT:$BITMAP)? Scans the snapshot entries:
+ * an $MFT-record entry holds one bit, a cluster-run entry holds the
+ * whole run. */
+static int r199_ledger_holds(int which, u64 bitno)
+{
+	int count, failed, overflow, i;
+
+	if (!ntfs_test_alloc_ledger_state(&count, &failed, &overflow))
+		return 0;
+	for (i = 0; i < count; i++) {
+		int kind;
+		u64 id, len;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) != 0)
+			continue;
+		if (kind == 1 && which == 1 && id == bitno)
+			return 1;
+		if (kind == 2 && which == 0 && bitno >= id &&
+		    bitno < id + len)
+			return 1;
+	}
+	return 0;
+}
+
+/* Round 199: snapshot both live bitmaps into @mftb/@volb (each @len
+ * bytes). Returns 0 on success, -1 when the helper fails or a bitmap
+ * did not fit whole (the snapshot would be truncated, and a truncated
+ * comparison is worse than a skip). */
+static int r199_snap(ntfs_volume_t *vol, u8 *mftb, u8 *volb, size_t len,
+		     int *mft_len_out, int *vol_len_out)
+{
+	struct ntfs_volume_handle_test *h =
+		(struct ntfs_volume_handle_test *)vol;
+	int ml, vl;
+
+	ml = ntfs_test_live_bitmap(h->vol, 1, mftb, len);
+	vl = ntfs_test_live_bitmap(h->vol, 0, volb, len);
+	if (ml < 0 || vl < 0 || (size_t)ml >= len || (size_t)vl >= len)
+		return -1;
+	*mft_len_out = ml;
+	*vol_len_out = vl;
+	return 0;
+}
+
+/* Round 199: compare the ledger snapshot against the live bitmap diff
+ * between the before/after snapshots. Returns the number of
+ * mismatches: every ledger bit must be a 0->1 diff bit, and every
+ * 0->1 diff bit must be in the ledger, and the counts must agree. A
+ * 1->0 bit (a free the ledger does not record) is a mismatch too —
+ * these ops must not free anything. @want_nonempty, when true, also
+ * requires the diff to be non-empty, so a trigger that did not fire
+ * cannot pass vacuously. */
+static int r199_check_ledger_vs_diff(const char *phase,
+				     const u8 *mft_before, int mbl,
+				     const u8 *mft_after, int mal,
+				     const u8 *vol_before, int vbl,
+				     const u8 *vol_after, int val,
+				     int want_nonempty)
+{
+	int count, failed, overflow, present;
+	int diff_bits = 0, ledger_bits = 0, mismatches = 0;
+	int which, i;
+	u64 bitno, max_bit;
+
+	checks++;
+	present = ntfs_test_alloc_ledger_state(&count, &failed, &overflow);
+	if (!present) {
+		failures++;
+		fprintf(stderr, "FAIL: %s: no ledger snapshot after the op "
+				"— the carrier did not end a ledger\n", phase);
+		return 1;
+	}
+	checks++;
+	if (failed || overflow) {
+		failures++;
+		fprintf(stderr, "FAIL: %s: ledger failed=%d overflow=%d "
+				"(count %d)\n", phase, failed, overflow,
+			count);
+		return 1;
+	}
+	/* Count the ledger's bits. */
+	for (i = 0; i < count; i++) {
+		int kind;
+		u64 id, len;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: %s: entry %d unreadable\n",
+				phase, i);
+			return 1;
+		}
+		if (kind != 1 && kind != 2) {
+			failures++;
+			fprintf(stderr, "FAIL: %s: entry %d has bad kind "
+					"%d\n", phase, i, kind);
+			return 1;
+		}
+		ledger_bits += (kind == 1) ? 1 : (int)len;
+	}
+	/* Scan both bitmaps for 0->1 (and 1->0) bits. */
+	for (which = 0; which < 2; which++) {
+		const u8 *before = which ? mft_before : vol_before;
+		const u8 *after = which ? mft_after : vol_after;
+		int blen = which ? mbl : vbl;
+		int alen = which ? mal : val;
+
+		max_bit = (u64)(blen > alen ? blen : alen) * 8;
+		for (bitno = 0; bitno < max_bit; bitno++) {
+			int b = r199_bit(before, blen, bitno);
+			int a = r199_bit(after, alen, bitno);
+
+			if (b && !a) {
+				failures++;
+				fprintf(stderr, "FAIL: %s: %s bit %llu "
+						"freed (1->0) — the ledger "
+						"records allocations only\n",
+					phase, which ? "$MFT:$BITMAP" :
+					"volume $Bitmap",
+					(unsigned long long)bitno);
+				mismatches++;
+			} else if (!b && a) {
+				diff_bits++;
+				if (!r199_ledger_holds(which, bitno)) {
+					failures++;
+					fprintf(stderr, "FAIL: %s: %s bit "
+							"%llu allocated but not "
+							"in the ledger\n",
+						phase, which ? "$MFT:$BITMAP" :
+						"volume $Bitmap",
+						(unsigned long long)bitno);
+					mismatches++;
+				}
+			}
+		}
+	}
+	/* Every ledger bit must be a diff bit. */
+	for (i = 0; i < count; i++) {
+		int kind;
+		u64 id, len, b;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) != 0)
+			continue;
+		if (kind == 1) {
+			if (!r199_bit(mft_after, mal, id) ||
+			    r199_bit(mft_before, mbl, id)) {
+				failures++;
+				fprintf(stderr, "FAIL: %s: ledger record %llu "
+						"is not a 0->1 $MFT:$BITMAP "
+						"bit\n", phase,
+					(unsigned long long)id);
+				mismatches++;
+			}
+		} else {
+			for (b = id; b < id + len; b++) {
+				if (!r199_bit(vol_after, val, b) ||
+				    r199_bit(vol_before, vbl, b)) {
+					failures++;
+					fprintf(stderr, "FAIL: %s: ledger "
+							"cluster %llu is not a "
+							"0->1 volume $Bitmap "
+							"bit\n", phase,
+						(unsigned long long)b);
+					mismatches++;
+					break;
+				}
+			}
+		}
+	}
+	checks++;
+	if (ledger_bits != diff_bits) {
+		failures++;
+		fprintf(stderr, "FAIL: %s: ledger holds %d bits, diff holds "
+				"%d\n", phase, ledger_bits, diff_bits);
+		mismatches++;
+	}
+	if (want_nonempty) {
+		checks++;
+		if (diff_bits == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: %s: the op allocated nothing "
+					"— the trigger did not fire\n",
+				phase);
+			mismatches++;
+		}
+	}
+	return mismatches;
+}
+
+/* Round 199, abort-undo ledger step 1: the per-transaction allocation
+ * ledger records allocations accurately and changes nothing else.
+ * On the round-190 fresh-growth fixture (32 MiB, $MFT grows 11 -> 15
+ * clusters on the EA op), four ops run on one mount, each bracketed
+ * by live bitmap snapshots and a ledger-hook reset: (A) a small
+ * resident $EA set allocates nothing, so both the ledger and the diff
+ * must be empty; (B) the stripped 1536-byte $EA set (round 191's
+ * trigger) allocates an extent record, $MFT growth clusters, list
+ * clusters and the value cluster; (C) a create allocates an $MFT
+ * record; (D) a truncate-extend of a non-resident file (written to
+ * 64 KiB first, then extended to 128 KiB) allocates NOTHING — the
+ * extend uses HOLES_OK, so the new space is a hole — which pins the
+ * wired truncate carrier's empty ledger; (E) 40 creates that exhaust
+ * the $MFT free pool and force $MFT growth, each compared on its own,
+ * so the growing creates pin the create carrier's cluster allocation.
+ * The comparison is dynamic — the ledger's bit-set must equal the live
+ * bitmap diff (0->1 bits) in both directions — so no cluster or
+ * record number is hardcoded. The ledger alone changes no on-disk
+ * behaviour: the test ends with a clean unmount and a strict ntfsck.
+ * The setattr carrier is not exercised directly: its ledger is the
+ * same vol-scoped pointer the joined truncate shares, and the
+ * truncate phases (D, plus the joined path in the main suite) cover
+ * the wiring; a dedicated setattr-allocating op is step-5 audit
+ * material. */
+static void test_journaled_alloc_ledger(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int growth = -1, err, i;
+	u8 mft_before[4096], mft_after[4096];
+	u8 vol_before[4096], vol_after[4096];
+	int mbl, mal, vbl, val;
+	char ebuf[1536], gbuf[1600];
+	char tiny[16];
+	char wbuf[16 * 1024];
+
+	scratch_path(base, sizeof(base), "r199-base");
+	scratch_path(work, sizeof(work), "r199-work");
+	scratch_path(prebatch, sizeof(prebatch), "r199-prebatch");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_alloc_ledger: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_alloc_ledger: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	/* Phase A: a small resident $EA set allocates nothing. */
+	if (ntfs_lookup(root, "e00001", &f) != 0) {
+		FAILF("lookup e00001 failed\n");
+		goto out_unmount;
+	}
+	if (r199_snap(vol, mft_before, vol_before, sizeof(mft_before),
+		      &mbl, &vbl) != 0) {
+		FAILF("phase A: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	ntfs_test_alloc_ledger_reset();
+	memset(tiny, 'T', sizeof(tiny));
+	err = ea_crash_set(f, "user.tiny", tiny, sizeof(tiny));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: phase A: ea_set user.tiny 16: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.tiny", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 16) {
+		failures++;
+		fprintf(stderr, "FAIL: phase A: ea_get user.tiny: %d, "
+				"want 16\n", err);
+	}
+	if (r199_snap(vol, mft_after, vol_after, sizeof(mft_after),
+		      &mal, &val) != 0) {
+		FAILF("phase A: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	r199_check_ledger_vs_diff("phase A (resident EA)",
+				  mft_before, mbl, mft_after, mal,
+				  vol_before, vbl, vol_after, val, 0);
+	ntfs_inode_put(f);
+	f = NULL;
+	/* Phase B: the stripped 1536-byte $EA set (round 191's trigger):
+	 * an extent record, $MFT growth, list clusters, value cluster. */
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 "
+				"pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	if (r199_snap(vol, mft_before, vol_before, sizeof(mft_before),
+		      &mbl, &vbl) != 0) {
+		FAILF("phase B: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	ntfs_test_alloc_ledger_reset();
+	ntfs_test_ea_mft_ext_err = 0;
+	memset(ebuf, 'B', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: phase B: EA $MFT-extension staging "
+				"returned %d, want -EAGAIN (the $MFT growth "
+				"check) — the abort site moved\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: phase B: ea_set user.big 1536: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: phase B: ea_get user.big in-session: "
+				"%d, want 1536\n", err);
+	}
+	if (r199_snap(vol, mft_after, vol_after, sizeof(mft_after),
+		      &mal, &val) != 0) {
+		FAILF("phase B: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	r199_check_ledger_vs_diff("phase B (growing EA)",
+				  mft_before, mbl, mft_after, mal,
+				  vol_before, vbl, vol_after, val, 1);
+	ntfs_inode_put(f);
+	f = NULL;
+	/* Phase C: a create allocates an $MFT record (plus $MFT growth
+	 * clusters if the free pool is empty — after phase B the pool
+	 * holds the growth's spare records, so this create takes one
+	 * of them; the comparison is dynamic either way). */
+	if (r199_snap(vol, mft_before, vol_before, sizeof(mft_before),
+		      &mbl, &vbl) != 0) {
+		FAILF("phase C: live bitmap snapshot failed\n");
+		goto out_unmount;
+	}
+	ntfs_test_alloc_ledger_reset();
+	{
+		ntfs_inode_t *c = NULL;
+
+		err = ntfs_create(root, "r199c0", 0100644, &c);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: phase C: create r199c0: "
+					"err=%d\n", err);
+		}
+		if (!err)
+			ntfs_inode_put(c);
+	}
+	if (r199_snap(vol, mft_after, vol_after, sizeof(mft_after),
+		      &mal, &val) != 0) {
+		FAILF("phase C: live bitmap snapshot failed\n");
+		goto out_unmount;
+	}
+	r199_check_ledger_vs_diff("phase C (create)",
+				  mft_before, mbl, mft_after, mal,
+				  vol_before, vbl, vol_after, val, 1);
+	/* Phase D: truncate-extend of a non-resident file. The file is
+	 * made non-resident first (a 64 KiB write through the cwrite
+	 * class, which this round does not wire — its allocations sit
+	 * outside the measured window), then extended to 128 KiB
+	 * through the truncate class. The extend allocates NOTHING:
+	 * __ntfs_attr_truncate_vfs expands a non-resident attribute
+	 * with HOLES_OK, so the newly extended space is a hole and no
+	 * clusters are allocated on disk (ntfs_attr_truncate_i: "no
+	 * real allocation on disk is performed"). The truncate carrier
+	 * is wired, so the ledger must still be present — installed
+	 * at begin, ended at commit — and empty, and the diff must be
+	 * empty too. The explicit count pin below asserts the empty
+	 * behaviour itself, not just ledger == diff. */
+	{
+		ntfs_inode_t *c = NULL;
+
+		err = ntfs_create(root, "r199t0", 0100644, &c);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: phase D: create r199t0: "
+					"err=%d\n", err);
+			goto out_unmount;
+		}
+		memset(wbuf, 'W', sizeof(wbuf));
+		for (i = 0; i < 4; i++) {
+			ssize_t w = ntfs_write(c, wbuf, sizeof(wbuf),
+					       (u64)i * sizeof(wbuf));
+
+			checks++;
+			if (w != (ssize_t)sizeof(wbuf)) {
+				failures++;
+				fprintf(stderr, "FAIL: phase D: write chunk "
+						"%d: %zd, want %zu\n", i, w,
+					sizeof(wbuf));
+			}
+		}
+		ntfs_inode_put(c);
+	}
+	if (ntfs_lookup(root, "r199t0", &f) != 0) {
+		FAILF("lookup r199t0 failed\n");
+		goto out_unmount;
+	}
+	if (r199_snap(vol, mft_before, vol_before, sizeof(mft_before),
+		      &mbl, &vbl) != 0) {
+		FAILF("phase D: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	ntfs_test_alloc_ledger_reset();
+	err = ntfs_truncate(f, 128 * 1024);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: phase D: truncate to 128 KiB: "
+				"err=%d\n", err);
+	}
+	if (r199_snap(vol, mft_after, vol_after, sizeof(mft_after),
+		      &mal, &val) != 0) {
+		FAILF("phase D: live bitmap snapshot failed\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	r199_check_ledger_vs_diff("phase D (truncate-extend)",
+				  mft_before, mbl, mft_after, mal,
+				  vol_before, vbl, vol_after, val, 0);
+	checks++;
+	{
+		int dcnt = 0, dfailed = 0, doverflow = 0;
+
+		if (!ntfs_test_alloc_ledger_state(&dcnt, &dfailed,
+						  &doverflow) || dcnt != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: phase D: ledger holds %d "
+					"entries, want 0 — the "
+					"truncate-extend allocates nothing "
+					"(HOLES_OK)\n", dcnt);
+		}
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	/* Phase E: creates that exhaust the $MFT free pool and force
+	 * $MFT growth, through the create carrier. Each create is
+	 * bracketed by its own bitmap snapshots and ledger reset, so
+	 * each comparison pins exactly that create's allocations: a
+	 * plain create records one $MFT record; a growing create
+	 * records the record plus the $MFT growth clusters (and any
+	 * list or index-block clusters). At least one create must grow
+	 * $MFT — the pool holds ~13 free records after phases C and D,
+	 * so 40 creates force it. */
+	{
+		int grew = 0;
+
+		for (i = 0; i < 40; i++) {
+			char name[16];
+			ntfs_inode_t *c = NULL;
+			int cnt = 0, fl = 0, ov = 0, k;
+			char ph[32];
+
+			snprintf(name, sizeof(name), "r199e%d", i);
+			if (r199_snap(vol, mft_before, vol_before,
+				      sizeof(mft_before), &mbl, &vbl) != 0) {
+				FAILF("phase E: live bitmap snapshot failed\n");
+				goto out_unmount;
+			}
+			ntfs_test_alloc_ledger_reset();
+			err = ntfs_create(root, name, 0100644, &c);
+			checks++;
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: phase E: create %s: "
+						"err=%d\n", name, err);
+				goto out_unmount;
+			}
+			ntfs_inode_put(c);
+			if (r199_snap(vol, mft_after, vol_after,
+				      sizeof(mft_after), &mal, &val) != 0) {
+				FAILF("phase E: live bitmap snapshot failed\n");
+				goto out_unmount;
+			}
+			snprintf(ph, sizeof(ph), "phase E (%s)", name);
+			r199_check_ledger_vs_diff(ph,
+						  mft_before, mbl,
+						  mft_after, mal,
+						  vol_before, vbl,
+						  vol_after, val, 1);
+			/* Did this create grow $MFT (a cluster entry)? */
+			if (ntfs_test_alloc_ledger_state(&cnt, &fl, &ov)) {
+				for (k = 0; k < cnt; k++) {
+					int kind;
+					u64 id, len;
+
+					if (ntfs_test_alloc_ledger_entry(k, &kind,
+						&id, &len) == 0 && kind == 2)
+						grew++;
+				}
+			}
+		}
+		checks++;
+		if (!grew) {
+			failures++;
+			fprintf(stderr, "FAIL: phase E: no create in 40 grew "
+					"$MFT — the free pool was larger than "
+					"expected, so the growth-cluster path "
+					"went unexercised\n");
+		}
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the ledger test's clean unmount does "
+				"not pass ntfsck\n");
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	printf("test_journaled_alloc_ledger\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
+
+
+
 /* ---- compressed-write ------------------------------------------------- */
 
 enum cwrite_op {
@@ -11172,6 +11768,7 @@ int main(void)
 	test_journaled_ea_remove_root_cut_points();
 	test_journaled_ea_mft_growth_unpoisoned();
 	test_journaled_ea_mft_growth_ea_survives();
+	test_journaled_alloc_ledger();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();

@@ -1332,6 +1332,9 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	}
 	jt->snap_ok = true;
 	atomic_inc(&vol->log_txn_open);
+	/* Round 199: install the abort-undo ledger for this transaction.
+	 * The allocators record into it from here until commit/abort. */
+	ntfs_alloc_ledger_begin(vol);
 	*out = jt;
 	return 0;
 }
@@ -1360,6 +1363,8 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 	if (t->mft_ext_nstaged)
 		t->vol->mft_ext_unjournaled = true;
 	(void)ntfs_log_txn_abort(t->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(t->vol);
 	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
@@ -1376,6 +1381,226 @@ void ntfs_test_hold_wal_gate(struct ntfs_volume *vol)
 void ntfs_test_release_wal_gate(struct ntfs_volume *vol)
 {
 	atomic_dec(&vol->log_txn_open);
+}
+
+/* ---- Abort-undo ledger (round 199, step 1) --------------------------- */
+
+/*
+ * The per-transaction allocation ledger: one entry per allocation the
+ * currently open journaled transaction made. Installed on the volume
+ * by a carrier's begin (after log_txn_begin succeeds), cleared by its
+ * commit/abort while still holding log_txn_lock. The allocator hooks
+ * (ntfs_mft_record_alloc, ntfs_cluster_alloc) append through the
+ * vol-scoped pointer; a later step will build the compensating undo
+ * from the ledger at abort time. This round the ledger is a
+ * test-visible record only: it changes no on-disk behaviour.
+ *
+ * A record is skipped when log_txn_lock is not held: the pointer
+ * would be stale (a missed clear) or the allocation ran outside any
+ * journaled transaction, and attributing it to a transaction that did
+ * not make it would be a wrong undo. Note the guard does NOT stop a
+ * concurrent unjournaled allocator from recording into a live
+ * transaction's ledger — the lock is held by the transaction's owner
+ * while the op runs, and there is no thread-identity facility to
+ * tell the allocator whose it is. That is a step-3 open item; the
+ * test suite is single-threaded, so the ledger is exact there.
+ *
+ * Identical (kind, id, len) entries are deduplicated on append: an
+ * allocation the allocator reports twice is one allocation.
+ */
+#define NTFS_ALLOC_LEDGER_INITIAL_CAP	16
+#define NTFS_TEST_ALLOC_LEDGER_MAX	64
+
+/* Test snapshot: the ledger of the last transaction ended, copied at
+ * end time. Reset by the test before each op; the accessors below are
+ * the test's only view (core/ntfs is not on the test's include path,
+ * so the entry type stays here). */
+static struct ntfs_alloc_entry ntfs_test_alloc_ledger_entries[NTFS_TEST_ALLOC_LEDGER_MAX];
+static u32 ntfs_test_alloc_ledger_count;
+static bool ntfs_test_alloc_ledger_overflow;
+static bool ntfs_test_alloc_ledger_failed;
+static bool ntfs_test_alloc_ledger_present;
+
+static void ntfs_alloc_ledger_append(struct ntfs_volume *vol, u8 kind,
+				     u64 id, u64 len)
+{
+	struct ntfs_alloc_ledger *led;
+	u32 i;
+
+	if (!vol)
+		return;
+	if (!mutex_is_locked(&vol->log_txn_lock))
+		return;
+	led = vol->alloc_ledger;
+	if (!led)
+		return;
+	if (led->failed)
+		return;
+	for (i = 0; i < led->count; i++) {
+		if (led->entries[i].kind == kind &&
+		    led->entries[i].id == id &&
+		    led->entries[i].len == len)
+			return;
+	}
+	if (led->count == led->cap) {
+		struct ntfs_alloc_entry *n;
+		u32 ncap = led->cap ? led->cap * 2 :
+				NTFS_ALLOC_LEDGER_INITIAL_CAP;
+
+		n = krealloc(led->entries, ncap * sizeof(*n), GFP_NOFS);
+		if (!n) {
+			led->failed = true;
+			return;
+		}
+		led->entries = n;
+		led->cap = ncap;
+	}
+	led->entries[led->count].kind = kind;
+	led->entries[led->count].id = id;
+	led->entries[led->count].len = len;
+	led->count++;
+}
+
+void ntfs_alloc_ledger_record_mft(struct ntfs_volume *vol, u64 mft_no)
+{
+	ntfs_alloc_ledger_append(vol, NTFS_ALLOC_MFT_RECORD, mft_no, 1);
+}
+
+void ntfs_alloc_ledger_record_clusters(struct ntfs_volume *vol, s64 start_lcn,
+				       s64 len)
+{
+	if (start_lcn < 0 || len <= 0)
+		return;
+	ntfs_alloc_ledger_append(vol, NTFS_ALLOC_CLUSTER_RUN,
+				(u64)start_lcn, (u64)len);
+}
+
+void ntfs_alloc_ledger_begin(struct ntfs_volume *vol)
+{
+	struct ntfs_alloc_ledger *led;
+
+	kfree(vol->alloc_ledger);
+	vol->alloc_ledger = NULL;
+	vol->alloc_ledger_failed = false;
+	led = kmalloc(sizeof(*led), GFP_NOFS);
+	if (!led) {
+		vol->alloc_ledger_failed = true;
+		return;
+	}
+	led->entries = NULL;
+	led->count = 0;
+	led->cap = 0;
+	led->failed = false;
+	vol->alloc_ledger = led;
+}
+
+void ntfs_alloc_ledger_end(struct ntfs_volume *vol)
+{
+	struct ntfs_alloc_ledger *led = vol->alloc_ledger;
+	u32 i;
+
+	ntfs_test_alloc_ledger_count = 0;
+	ntfs_test_alloc_ledger_overflow = false;
+	ntfs_test_alloc_ledger_failed = vol->alloc_ledger_failed;
+	if (led) {
+		ntfs_test_alloc_ledger_failed |= led->failed;
+		for (i = 0; i < led->count; i++) {
+			if (ntfs_test_alloc_ledger_count <
+			    NTFS_TEST_ALLOC_LEDGER_MAX)
+				ntfs_test_alloc_ledger_entries[
+					ntfs_test_alloc_ledger_count++] =
+						led->entries[i];
+			else
+				ntfs_test_alloc_ledger_overflow = true;
+		}
+		kfree(led->entries);
+		kfree(led);
+	}
+	vol->alloc_ledger = NULL;
+	vol->alloc_ledger_failed = false;
+	ntfs_test_alloc_ledger_present = true;
+}
+
+void ntfs_test_alloc_ledger_reset(void)
+{
+	ntfs_test_alloc_ledger_count = 0;
+	ntfs_test_alloc_ledger_overflow = false;
+	ntfs_test_alloc_ledger_failed = false;
+	ntfs_test_alloc_ledger_present = false;
+}
+
+int ntfs_test_alloc_ledger_state(int *count_out, int *failed_out,
+				 int *overflow_out)
+{
+	if (count_out)
+		*count_out = (int)ntfs_test_alloc_ledger_count;
+	if (failed_out)
+		*failed_out = ntfs_test_alloc_ledger_failed ? 1 : 0;
+	if (overflow_out)
+		*overflow_out = ntfs_test_alloc_ledger_overflow ? 1 : 0;
+	return ntfs_test_alloc_ledger_present ? 1 : 0;
+}
+
+int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
+				 u64 *len_out)
+{
+	if (idx < 0 || (u32)idx >= ntfs_test_alloc_ledger_count)
+		return -1;
+	if (kind_out)
+		*kind_out = ntfs_test_alloc_ledger_entries[idx].kind;
+	if (id_out)
+		*id_out = ntfs_test_alloc_ledger_entries[idx].id;
+	if (len_out)
+		*len_out = ntfs_test_alloc_ledger_entries[idx].len;
+	return 0;
+}
+
+/* Read the live (in-memory, possibly dirty) bitmap bytes into @out,
+ * up to @len bytes or the bitmap's initialized size, whichever is
+ * smaller. @which selects the bitmap: 0 = volume $Bitmap
+ * (vol->lcnbmp_ino), 1 = $MFT:$BITMAP (vol->mftbmp_ino). Returns the
+ * bytes copied, or -1 on error. Same folio pattern as bitmap.c: the
+ * folio read_mapping_folio returns is referenced and unlocked, so it
+ * is locked before mapping and unlocked + put after. Test-only. */
+int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
+			  size_t len)
+{
+	struct inode *vi;
+	struct ntfs_inode *ni;
+	struct address_space *mapping;
+	size_t copied = 0;
+	pgoff_t index = 0;
+
+	if (!vol || !out || !len)
+		return -1;
+	vi = (which == 1) ? vol->mftbmp_ino : vol->lcnbmp_ino;
+	if (!vi || !vi->i_mapping)
+		return -1;
+	ni = NTFS_I(vi);
+	mapping = vi->i_mapping;
+	while (copied < len) {
+		struct folio *folio;
+		u8 *kaddr;
+		size_t avail, take;
+
+		if ((s64)copied >= ni->initialized_size)
+			break;
+		folio = read_mapping_folio(mapping, index, NULL);
+		if (IS_ERR(folio))
+			return -1;
+		folio_lock(folio);
+		kaddr = kmap_local_folio(folio, 0);
+		avail = (size_t)min_t(s64, ni->initialized_size - (s64)copied,
+				      (s64)PAGE_SIZE);
+		take = min(avail, len - copied);
+		memcpy(out + copied, kaddr, take);
+		kunmap_local(kaddr);
+		folio_unlock(folio);
+		folio_put(folio);
+		copied += take;
+		index++;
+	}
+	return (int)copied;
 }
 
 /* Stamp MR_LSN into $Reparse's record. A transaction that added or
@@ -1603,6 +1828,8 @@ int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 						      last_lsn);
 		}
 	}
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(t->vol);
 	free_mft_snapshots(t);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
@@ -13388,6 +13615,8 @@ int ntfs_journal_truncate_begin(struct ntfs_volume *vol,
 		goto out_free;
 	}
 	atomic_inc(&vol->log_txn_open);
+	/* Round 199: install the abort-undo ledger for this transaction. */
+	ntfs_alloc_ledger_begin(vol);
 	*out = t;
 	return 0;
 
@@ -13531,6 +13760,10 @@ void ntfs_journal_truncate_abort(struct ntfs_journal_truncate *t)
 		return;
 	if (!t->joined) {
 		(void)ntfs_log_txn_abort(t->t);
+		/* Round 199: snapshot the ledger to the test hook and
+		 * clear it. A joined carrier owns no ledger: the outer
+		 * setattr transaction ends it. */
+		ntfs_alloc_ledger_end(t->vol);
 		atomic_dec(&t->vol->log_txn_open);
 		mutex_unlock(&t->vol->log_txn_lock);
 	}
@@ -14702,6 +14935,8 @@ int ntfs_journal_truncate_commit(struct ntfs_journal_truncate *t,
 		if (!err)
 			stamp_mr_lsn_extents(ni, last_lsn);
 	}
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(t->vol);
 	atomic_dec(&t->vol->log_txn_open);
 	mutex_unlock(&t->vol->log_txn_lock);
 	free_truncate_snapshot(t);
@@ -14890,6 +15125,10 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 		goto out_free;
 	}
 	atomic_inc(&vol->log_txn_open);
+	/* Round 199: install the abort-undo ledger for this transaction.
+	 * A joined truncate carrier records into it through the outer
+	 * transaction's ledger; it never installs or ends its own. */
+	ntfs_alloc_ledger_begin(vol);
 	*out = st;
 	return 0;
 
@@ -14915,6 +15154,8 @@ void ntfs_journal_setattr_abort(struct ntfs_journal_setattr *st)
 	if (!st)
 		return;
 	(void)ntfs_log_txn_abort(st->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(st->vol);
 	atomic_dec(&st->vol->log_txn_open);
 	mutex_unlock(&st->vol->log_txn_lock);
 	free_setattr_snapshot(st);
@@ -15681,6 +15922,8 @@ static int ntfs_journal_setattr_commit(struct ntfs_journal_setattr *st,
 			}
 		}
 	}
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(st->vol);
 	atomic_dec(&st->vol->log_txn_open);
 	mutex_unlock(&st->vol->log_txn_lock);
 	free_setattr_snapshot(st);
@@ -18783,6 +19026,8 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		goto out_free;
 	}
 	atomic_inc(&vol->log_txn_open);
+	/* Round 199: install the abort-undo ledger for this transaction. */
+	ntfs_alloc_ledger_begin(vol);
 	*out = et;
 	return 0;
 
@@ -18819,6 +19064,8 @@ void ntfs_journal_ea_abort(struct ntfs_journal_ea *et)
 	if (et->mft_ext_nstaged)
 		et->vol->mft_ext_unjournaled = true;
 	(void)ntfs_log_txn_abort(et->t);
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(et->vol);
 	atomic_dec(&et->vol->log_txn_open);
 	mutex_unlock(&et->vol->log_txn_lock);
 	ea_free_snapshot(et);
@@ -18853,6 +19100,8 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
 		if (!err)
 			stamp_mr_lsn_extents(ni, last_lsn);
 	}
+	/* Round 199: snapshot the ledger to the test hook and clear it. */
+	ntfs_alloc_ledger_end(et->vol);
 	atomic_dec(&et->vol->log_txn_open);
 	mutex_unlock(&et->vol->log_txn_lock);
 	ea_free_snapshot(et);

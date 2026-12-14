@@ -3284,6 +3284,13 @@ mft_rec_already_initialized:
 	ntfs_debug("Returning opened, allocated %sinode 0x%llx.",
 			base_ni ? "extent " : "", bit);
 	(*ni)->mft_no = bit;
+	/* Round 199: record the allocated record in the abort-undo
+	 * ledger of the currently open journaled transaction, if any.
+	 * The bit for this record — and only this record — was set
+	 * above (reserve records are formatted but their bits are not
+	 * set at creation; the retry path's earlier bit is a
+	 * pre-existing quirk and is not the allocated record). */
+	ntfs_alloc_ledger_record_mft(vol, (u64)bit);
 	if (ni_mrec)
 		*ni_mrec = (*ni)->mrec;
 	if (!forced_reserved_record)
