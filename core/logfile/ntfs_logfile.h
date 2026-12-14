@@ -619,6 +619,36 @@ int ntfs_log_txn_commit(ntfs_log_txn_t *t, uint64_t *first_lsn_out,
 			uint64_t *last_lsn_out);
 int ntfs_log_txn_abort(ntfs_log_txn_t *t);
 
+/*
+ * Round 200, abort-undo step 3: append the transaction's staged
+ * records as an ACTIVE compensating transaction, so the next
+ * replay-after-crash applies their undo records (docs/R192-ABORT-
+ * UNDO-DESIGN.md §3.1). The staged records go first (open-attribute
+ * records, then the stage, the failed-commit order); no
+ * CommitTransaction record is appended and the table entry is left
+ * ACTIVE, so replay's undo pass rolls the records back. On
+ * success *tid_out is the compensating transaction's id (0 when
+ * the stage was empty, which frees the entry like an abort) and
+ * the handle is freed either way; the caller must not call
+ * ntfs_log_txn_abort afterwards. On failure with records already
+ * appended the entry stays ACTIVE (the failed-commit shape) and
+ * *tid_out is the id; on failure with nothing appended the entry
+ * is freed and *tid_out is 0. Returns 0 or a negative errno.
+ */
+int ntfs_log_txn_abort_append(ntfs_log_txn_t *t, uint32_t *tid_out);
+
+/*
+ * Round 200: append a ForgetTransaction record for @tid and free
+ * its table entry (abort-undo design §4.4). The entry must be
+ * ACTIVE (a compensating transaction appended by
+ * ntfs_log_txn_abort_append) or already forgotten, in which case
+ * this is a no-op returning 0. A checkpoint is forced afterwards,
+ * so the forget is durable before the caller relies on it. The
+ * writer lock is recursive, so calling this while holding it is
+ * safe. Returns 0 or a negative errno.
+ */
+int ntfs_log_txn_forget_tid(ntfs_log_writer_t *w, uint32_t tid);
+
 /* Number of records staged into @t so far (0 when @t is NULL). The
  * create class uses it to count the $MFT-extension records staged
  * by ntfs_journal_create_mft_sizes (round 76). */

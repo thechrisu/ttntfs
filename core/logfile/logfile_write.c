@@ -2635,3 +2635,117 @@ int ntfs_log_txn_abort(ntfs_log_txn_t *t)
 	txn_free(t);
 	return 0;
 }
+
+int ntfs_log_txn_abort_append(ntfs_log_txn_t *t, uint32_t *tid_out)
+{
+	ntfs_log_writer_t *w;
+	size_t pos = 0;
+	uint32_t appended = 0;
+	uint32_t tid;
+	int err = 0;
+
+	if (!t || t->done)
+		return -EINVAL;
+	w = t->w;
+	tid = t->tid;
+	t->done = true;
+	/* The whole append runs under the writer lock, the commit
+	 * order: the staged records, the open records and the
+	 * table entry all mutate the writer's cursor and tables. */
+	pthread_mutex_lock(&w->lock);
+	if (!t->nstaged) {
+		/* Nothing was ever staged: free the empty entry. */
+		lfs_table_free_idx(&w->trtbl, tid);
+		if (tid_out)
+			*tid_out = 0;
+		txn_free(t);
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	/* The open records come first, as in a commit: replay's
+	 * analysis needs the attributes registered before it can
+	 * apply any data record. */
+	err = txn_append_open_records(t);
+	while (!err && pos < t->stage_len) {
+		uint32_t len = lf_get32(t->stage + pos);
+		uint64_t lsn;
+
+		err = txn_append_one(t, t->stage + pos + 4, len, &lsn);
+		if (err)
+			break;
+		appended++;
+		pos += 4 + len;
+	}
+	/* No CommitTransaction record and no Forget: the entry
+	 * stays ACTIVE with its undo_next pointing at the last
+	 * data record (txn_append_one maintains it), so the next
+	 * replay's undo pass rolls these records back. On failure
+	 * with nothing appended the entry is freed (an abort in
+	 * all but name); on failure with records appended it stays
+	 * ACTIVE, the failed-commit shape. */
+	if (err && !appended)
+		lfs_table_free_idx(&w->trtbl, tid);
+	if (err)
+		/* Sweep B4: the handle is freed either way, so a
+		 * failed append never appends again — drop the
+		 * dirty-page entries it staged that no record
+		 * referenced and no other live transaction staged.
+		 * On success the entries stay (they are stamped
+		 * and live); only the side-table keys are dropped. */
+		writer_drop_unclaimed_staged(w, tid);
+	else
+		writer_drop_staged_keys(w, tid);
+	if (tid_out)
+		*tid_out = (err && !appended) ? 0 : tid;
+	txn_free(t);
+	pthread_mutex_unlock(&w->lock);
+	return err;
+}
+
+int ntfs_log_txn_forget_tid(ntfs_log_writer_t *w, uint32_t tid)
+{
+	uint8_t *e;
+	uint8_t *ce;
+	uint32_t n;
+	uint64_t last_lsn;
+	int err = 0;
+
+	if (!w || !tid)
+		return -EINVAL;
+	pthread_mutex_lock(&w->lock);
+	if (!lfs_table_entry_ok(&w->trtbl, tid)) {
+		/* Already forgotten (or never existed): nothing
+		 * to do. */
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	e = w->trtbl.buf + tid;
+	if (e[TR_STATE] != TRANSACTION_ACTIVE) {
+		/* Committed transactions forget themselves at
+		 * commit; a second forget is a no-op. */
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	last_lsn = lf_get64(e + TR_UNDO_NEXT_LSN);
+	err = txn_build_crec(LOP_ForgetTransaction, LOP_Noop, 0, 0,
+			     0, 0, 0, 0, NULL, NULL, 0, NULL, 0,
+			     &ce, &n);
+	if (!err) {
+		err = txn_append_retry(w, LFS_RECORD_TYPE_CLIENT,
+				       tid, last_lsn, ce, n, NULL);
+		free(ce);
+	}
+	if (!err)
+		lfs_table_free_idx(&w->trtbl, tid);
+	if (!err)
+		/* Design §4.4: force a checkpoint after the
+		 * forget, so it is durable before the caller
+		 * relies on it. The writer lock is recursive,
+		 * so this is safe while holding it. The Forget
+		 * record itself is already on the log and
+		 * effective on replay even if the checkpoint
+		 * fails; the error is reported honestly. */
+		err = ntfs_log_writer_checkpoint(w, NULL);
+	pthread_mutex_unlock(&w->lock);
+	return err;
+}

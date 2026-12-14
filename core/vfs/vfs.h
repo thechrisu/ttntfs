@@ -266,6 +266,15 @@ int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
 int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 			  size_t len);
 
+/* Round 200, abort-undo step 3: reset the abort/forget hook ids
+ * before an op; abort_undo_tid() is the compensating transaction
+ * id appended at the last abort (0 when nothing was appended),
+ * forget_comp_tid() the last id forgotten (0 when nothing was
+ * forgotten). Defined in journal.c. */
+void ntfs_test_abort_undo_reset(void);
+u32 ntfs_test_abort_undo_tid(void);
+u32 ntfs_test_forget_comp_tid(void);
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);

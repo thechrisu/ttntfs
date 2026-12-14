@@ -1391,19 +1391,20 @@ void ntfs_test_release_wal_gate(struct ntfs_volume *vol)
  * by a carrier's begin (after log_txn_begin succeeds), cleared by its
  * commit/abort while still holding log_txn_lock. The allocator hooks
  * (ntfs_mft_record_alloc, ntfs_cluster_alloc) append through the
- * vol-scoped pointer; a later step will build the compensating undo
- * from the ledger at abort time. This round the ledger is a
- * test-visible record only: it changes no on-disk behaviour.
+ * vol-scoped pointer; round 200 builds the compensating undo from
+ * the ledger at abort time (ntfs_journal_abort_append_comp).
  *
  * A record is skipped when log_txn_lock is not held: the pointer
  * would be stale (a missed clear) or the allocation ran outside any
  * journaled transaction, and attributing it to a transaction that did
- * not make it would be a wrong undo. Note the guard does NOT stop a
- * concurrent unjournaled allocator from recording into a live
- * transaction's ledger — the lock is held by the transaction's owner
- * while the op runs, and there is no thread-identity facility to
- * tell the allocator whose it is. That is a step-3 open item; the
- * test suite is single-threaded, so the ledger is exact there.
+ * not make it would be a wrong undo. Round 200 adds the
+ * thread-identity guard (alloc_ledger_owner, recorded at begin):
+ * a concurrent unjournaled allocator running while the
+ * transaction's owner holds log_txn_lock is a different thread,
+ * so its append is ignored. The owner is recorded with
+ * pthread_self(), the mrec_lock_owner precedent in
+ * core/vfs/inode.c. The test suite is single-threaded, so the
+ * ledger is exact there; the guard is the multi-threaded net.
  *
  * Identical (kind, id, len) entries are deduplicated on append: an
  * allocation the allocator reports twice is one allocation.
@@ -1430,6 +1431,12 @@ static void ntfs_alloc_ledger_append(struct ntfs_volume *vol, u8 kind,
 	if (!vol)
 		return;
 	if (!mutex_is_locked(&vol->log_txn_lock))
+		return;
+	/* Round 200: only the ledger owner's thread records. A
+	 * concurrent unjournaled allocator holds no journaled
+	 * transaction, so its allocations must not land in this
+	 * transaction's undo. */
+	if (!pthread_equal(vol->alloc_ledger_owner, pthread_self()))
 		return;
 	led = vol->alloc_ledger;
 	if (!led)
@@ -1482,6 +1489,8 @@ void ntfs_alloc_ledger_begin(struct ntfs_volume *vol)
 	kfree(vol->alloc_ledger);
 	vol->alloc_ledger = NULL;
 	vol->alloc_ledger_failed = false;
+	/* Round 200: this thread owns the ledger until end. */
+	vol->alloc_ledger_owner = pthread_self();
 	led = kmalloc(sizeof(*led), GFP_NOFS);
 	if (!led) {
 		vol->alloc_ledger_failed = true;
@@ -1518,6 +1527,10 @@ void ntfs_alloc_ledger_end(struct ntfs_volume *vol)
 	}
 	vol->alloc_ledger = NULL;
 	vol->alloc_ledger_failed = false;
+	/* Round 200: release the owner with the ledger, so a
+	 * later append without a begin can never pass the
+	 * thread-identity guard. */
+	vol->alloc_ledger_owner = (pthread_t)0;
 	ntfs_test_alloc_ledger_present = true;
 }
 
@@ -1553,6 +1566,193 @@ int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
 	if (len_out)
 		*len_out = ntfs_test_alloc_ledger_entries[idx].len;
 	return 0;
+}
+
+/* ---- Abort-undo step 3 (round 200) ------------------------------------ */
+
+/* Test hooks: the compensating transaction id appended at the last
+ * abort (0 when the abort appended nothing), and the last id
+ * forgotten by ntfs_journal_forget_comp_txns (0 when nothing was
+ * forgotten). Reset by the test before each op; the abort hook is
+ * set by ntfs_journal_abort_append_comp, the forget hook by the
+ * forget helper. */
+static u32 ntfs_test_abort_undo_tid_val;
+static u32 ntfs_test_forget_comp_tid_val;
+
+void ntfs_test_abort_undo_reset(void)
+{
+	ntfs_test_abort_undo_tid_val = 0;
+	ntfs_test_forget_comp_tid_val = 0;
+}
+
+u32 ntfs_test_abort_undo_tid(void)
+{
+	return ntfs_test_abort_undo_tid_val;
+}
+
+u32 ntfs_test_forget_comp_tid(void)
+{
+	return ntfs_test_forget_comp_tid_val;
+}
+
+/*
+ * Stage the ledger's compensating undo into @t, the still-open
+ * transaction being aborted (design §3.1): one SetBits record per
+ * ledger entry — redo SetBits (0x15), undo ClearBits (0x16) — so
+ * the next replay's undo pass clears the bits the aborted op set.
+ * $MFT-record entries stage a single bit through the $MFT:$BITMAP
+ * attribute (the ntfs_journal_create_bitmap pattern); cluster
+ * runs stage through the volume $Bitmap, chunked per page by
+ * stage_bitmap_range_txn. The records are appended as one
+ * transaction by ntfs_log_txn_abort_append, which leaves it
+ * ACTIVE; the forget protocol (ntfs_journal_forget_comp_txns)
+ * removes it once the allocations are durable. Returns 0 or a
+ * negative errno; on failure the caller falls back to a plain
+ * abort, which drops the stage.
+ */
+static int stage_bitmap_range_txn(struct ntfs_volume *vol,
+				  ntfs_log_txn_t *txn,
+				  u64 bit, u64 nbits, bool set);
+static int stage_alloc_ledger_undo(struct ntfs_volume *vol,
+				   ntfs_log_txn_t *t)
+{
+	struct ntfs_alloc_ledger *led = vol->alloc_ledger;
+	u32 i;
+	int err = 0;
+
+	if (!led || led->failed)
+		return -ENOENT;
+	for (i = 0; i < led->count && !err; i++) {
+		struct ntfs_alloc_entry *e = &led->entries[i];
+
+		if (e->kind == NTFS_ALLOC_MFT_RECORD) {
+			u64 vcn, page_lcn;
+			u16 cluster_off;
+
+			err = bitmap_coords(vol, e->id,
+					    &vcn, &cluster_off,
+					    &page_lcn);
+			if (err)
+				break;
+			err = ntfs_log_txn_set_bitmap(
+				t, vol->log_mft_bitmap_attr,
+				vcn, cluster_off, page_lcn,
+				(u32)e->id, 1, true);
+		} else if (e->kind == NTFS_ALLOC_CLUSTER_RUN) {
+			err = stage_bitmap_range_txn(vol, t, e->id,
+						     e->len, true);
+		}
+		/* Unknown kinds are ignored: the ledger only ever
+		 * records the two kinds above, and a future kind
+		 * must not fail an abort it cannot undo. */
+	}
+	return err;
+}
+
+/*
+ * Abort-time append for one carrier: stage the ledger's
+ * compensating undo into @t and append the whole stage (the op's
+ * own staged records first, the failed-commit order, then the
+ * compensating records) as an ACTIVE compensating transaction.
+ * The id is recorded on the volume for the forget protocol.
+ * Returns true when the handle was consumed by
+ * ntfs_log_txn_abort_append (the caller must NOT call
+ * ntfs_log_txn_abort afterwards), false when nothing was
+ * appended and the caller must do a plain abort instead:
+ * no ledger, an incomplete ledger, an empty ledger, a staging
+ * failure, or a full compensating-tid list (in which case the
+ * append is skipped entirely and the op degrades to today's
+ * leak rather than append an un-forgettable transaction).
+ * Runs under log_txn_lock, the carrier's abort context.
+ */
+static bool ntfs_journal_abort_append_comp(struct ntfs_volume *vol,
+					   ntfs_log_txn_t *t)
+{
+	struct ntfs_alloc_ledger *led = vol->alloc_ledger;
+	u32 tid = 0;
+	int err;
+
+	if (!vol || !t)
+		return false;
+	if (!led || led->failed || !led->count)
+		return false;
+	mutex_lock(&vol->comp_tid_lock);
+	if (vol->ncomp_tids >= NTFS_MAX_COMP_TIDS) {
+		mutex_unlock(&vol->comp_tid_lock);
+		return false;
+	}
+	mutex_unlock(&vol->comp_tid_lock);
+	err = stage_alloc_ledger_undo(vol, t);
+	if (err)
+		return false;
+	err = ntfs_log_txn_abort_append(t, &tid);
+	/* A failure with nothing appended frees the entry and
+	 * returns tid 0 (an abort in all but name); a failure
+	 * with records appended leaves it ACTIVE with the id
+	 * returned, and the undo still applies on replay. */
+	ntfs_test_abort_undo_tid_val = tid;
+	if (!tid)
+		return true;
+	mutex_lock(&vol->comp_tid_lock);
+	if (vol->ncomp_tids < NTFS_MAX_COMP_TIDS)
+		vol->comp_tids[vol->ncomp_tids++] = tid;
+	mutex_unlock(&vol->comp_tid_lock);
+	return true;
+}
+
+/*
+ * Forget every recorded compensating transaction (design §4.4):
+ * append a ForgetTransaction record per id and free its table
+ * entry, forcing a checkpoint after each forget. Callers are the
+ * paths that make a compensating transaction's allocations
+ * durable: the EA op-end force-write (after the layout and both
+ * bitmap flushes) and ntfs_sync_fs (after its writeback). A
+ * forget failure is best-effort: the id stays recorded for the
+ * next forget site to retry. The list is guarded by
+ * comp_tid_lock; the writer lock is recursive, so forgetting
+ * while holding it (a nested sync during a begin) is safe.
+ */
+void ntfs_journal_forget_comp_txns(struct ntfs_volume *vol)
+{
+	u32 tids[NTFS_MAX_COMP_TIDS];
+	u32 n = 0;
+	u32 i;
+
+	if (!vol || !vol->log_writer)
+		return;
+	mutex_lock(&vol->comp_tid_lock);
+	n = vol->ncomp_tids;
+	for (i = 0; i < n; i++)
+		tids[i] = vol->comp_tids[i];
+	mutex_unlock(&vol->comp_tid_lock);
+	for (i = 0; i < n; i++) {
+		int err = ntfs_log_txn_forget_tid(vol->log_writer,
+						  tids[i]);
+
+		if (err)
+			continue;
+		ntfs_test_forget_comp_tid_val = tids[i];
+		mutex_lock(&vol->comp_tid_lock);
+		/* Remove the forgotten id, preserving the order of
+		 * the rest; a concurrent append may have added
+		 * entries after the snapshot, so search by id
+		 * rather than assuming the index. */
+		{
+			u32 j;
+
+			for (j = 0; j < vol->ncomp_tids; j++) {
+				if (vol->comp_tids[j] == tids[i]) {
+					memmove(&vol->comp_tids[j],
+						&vol->comp_tids[j + 1],
+						(vol->ncomp_tids - j - 1) *
+						sizeof(u32));
+					vol->ncomp_tids--;
+					break;
+				}
+			}
+		}
+		mutex_unlock(&vol->comp_tid_lock);
+	}
 }
 
 /* Read the live (in-memory, possibly dirty) bitmap bytes into @out,
@@ -19063,7 +19263,21 @@ void ntfs_journal_ea_abort(struct ntfs_journal_ea *et)
 	 * class's shape (round 107, G42). */
 	if (et->mft_ext_nstaged)
 		et->vol->mft_ext_unjournaled = true;
-	(void)ntfs_log_txn_abort(et->t);
+	/* Round 200, abort-undo step 3: append the ledger's
+	 * compensating undo as an ACTIVE transaction, so the next
+	 * replay clears the bits this aborted op set (design
+	 * §3.1). The ledger is read before it is snapshotted and
+	 * cleared by ntfs_alloc_ledger_end below. When the append
+	 * is skipped (no ledger, an incomplete or empty ledger, a
+	 * staging failure, or a full compensating-tid list) fall
+	 * back to a plain abort — today's leak, not a corruption.
+	 * The compensating transaction is forgotten by the EA
+	 * op-end force-write (ntfs_setxattr_force_write_extent)
+	 * once the layout is durable; until then it stays ACTIVE
+	 * by design, and replaying it undoes exactly the bits
+	 * the aborted op set. */
+	if (!ntfs_journal_abort_append_comp(et->vol, et->t))
+		(void)ntfs_log_txn_abort(et->t);
 	/* Round 199: snapshot the ledger to the test hook and clear it. */
 	ntfs_alloc_ledger_end(et->vol);
 	atomic_dec(&et->vol->log_txn_open);

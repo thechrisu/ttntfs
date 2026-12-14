@@ -176,6 +176,19 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t);
  * the WAL gate refuses writes while a transaction is open. */
 void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol);
 
+/*
+ * Round 200, abort-undo step 3 (design §4.4): forget every
+ * compensating transaction recorded on @vol — append a
+ * ForgetTransaction record per id and free its table entry,
+ * forcing a checkpoint after each forget. Called by the paths
+ * that make a compensating transaction's allocations durable:
+ * ntfs_setxattr_force_write_extent (after the layout and both
+ * bitmap flushes) and ntfs_sync_fs (after its writeback).
+ * Best-effort: a forget failure leaves the id recorded for the
+ * next forget site to retry. Defined in journal.c.
+ */
+void ntfs_journal_forget_comp_txns(struct ntfs_volume *vol);
+
 /* Op-end $MFT-extension force-write (round 107, G42; defined in
  * api.c): flush an extension the op just allocated to disk —
  * $MFT's layout first, then the file's records (base + all

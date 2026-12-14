@@ -5256,6 +5256,14 @@ int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
 				 u64 *len_out);
 int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 			  size_t len);
+/* Round 200: the abort/forget hook ids (journal.c). reset() clears
+ * both before an op; abort_undo_tid() is the compensating
+ * transaction id appended at the last abort (0 when nothing was
+ * appended), forget_comp_tid() the last id forgotten (0 when
+ * nothing was forgotten). */
+void ntfs_test_abort_undo_reset(void);
+u32 ntfs_test_abort_undo_tid(void);
+u32 ntfs_test_forget_comp_tid(void);
 
 /* Crash-test hook (super_glue.c): discard a mounted volume without
  * writing anything to its device — the simulated power cut's
@@ -9497,6 +9505,7 @@ static void test_journaled_ea_remove_root_cut_points(void)
  * Pre-fix the replay fails -22 and the creates are gone. */
 extern unsigned long ntfs_test_s7_begin_syncs;
 extern int ntfs_test_ea_mft_ext_err;
+extern void (*ntfs_test_pre_force_write_hook)(void);
 int ntfs_ea_strip_wsl_vfs(struct inode *vi);
 int ntfs_ea_pair_exists_vfs(struct inode *vi);
 
@@ -9955,6 +9964,368 @@ out_unmount:
 	unlink(base);
 	unlink(work);
 	unlink(prebatch);
+}
+
+
+
+/* ---- round 200: abort-undo step 3 -------------------------------------- */
+
+/* Round 200: the pre-force-write hook snapshots the work image at
+ * the instant the op-end force-write is about to run — the abort
+ * has already appended the compensating transaction, the
+ * force-write has not yet forgotten it. The paths are set by the
+ * test before the EA op. */
+static char r200_pre_path[1024];
+static char r200_work_path[1024];
+
+static void r200_pre_force_write_hook(void)
+{
+	if (r200_pre_path[0] && r200_work_path[0])
+		copy_file(r200_work_path, r200_pre_path);
+}
+
+/* Round 200, abort-undo step 3: the aborted EA op's allocations
+ * must be undone by replay, not leaked, and the EA itself must
+ * still survive (the force-write forgets the compensating
+ * transaction once the layout is durable). Same fixture and
+ * trigger as test_journaled_ea_mft_growth_unpoisoned — a pair-less
+ * 1536-byte $EA allocates an extent record, grows $MFT, and aborts
+ * at the $MFT growth check (-EAGAIN).
+ *
+ * Two crash images are replayed. Scenario A is the pre-force-write
+ * snapshot: the compensating transaction is ACTIVE in the log, so
+ * replay must undo it (records_undone > 0, exactly one active
+ * transaction), clearing the bits the aborted op set; the
+ * replayed image passes STRICT ntfsck (not the bitmap-lag
+ * variant: no leaked bit may remain); the EA is lost (the op
+ * aborted and its layout never landed). Scenario B is the work
+ * image after the force-write: the compensating transaction was
+ * forgotten there, so replay undoes nothing, the EA survives
+ * whole (1536 'B'), and the image passes STRICT ntfsck.
+ *
+ * The hook pins discriminate: pre-fix the abort appends nothing
+ * (both hooks read 0), scenario A replays with 0 undone records
+ * and 0 active transactions. Scenario B's pins do not
+ * discriminate (round 194 already covers the EA surviving) but
+ * must still hold — they prove the forget did not break the
+ * force-write path. */
+static void test_journaled_ea_abort_undo(void)
+{
+	char base[1024], work[1024], prebatch[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char ebuf[1536], gbuf[1600];
+	int growth = -1, err;
+	int err_rep;
+	u32 append_tid, forget_tid;
+
+	scratch_path(base, sizeof(base), "r200-base");
+	scratch_path(work, sizeof(work), "r200-work");
+	scratch_path(prebatch, sizeof(prebatch), "r200-prebatch");
+	scratch_path(pre, sizeof(pre), "r200-pre");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_abort_undo: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_abort_undo: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+				r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	/* Install the snapshot hook and reset the abort/forget
+	 * pins before the op: the strip above does not force-write,
+	 * so no stale hook value can survive from it, but a begin
+	 * failure would leave a stale abort pin behind. */
+	snprintf(r200_work_path, sizeof(r200_work_path), "%s", work);
+	snprintf(r200_pre_path, sizeof(r200_pre_path), "%s", pre);
+	ntfs_test_abort_undo_reset();
+	ntfs_test_ea_mft_ext_err = 0;
+	ntfs_test_pre_force_write_hook = r200_pre_force_write_hook;
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want -EAGAIN (the $MFT growth check) — "
+				"the abort site moved\n",
+				ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on e00000: "
+				"%d, want 1536 (the op must apply in memory)\n",
+				err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	/* The hook pins: the abort must have appended a
+	 * compensating transaction, and the op-end force-write
+	 * must have forgotten that same id once the layout was
+	 * durable. */
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the EA abort appended no "
+				"compensating transaction (tid 0) — the "
+				"aborted op's allocations are unjournaled\n");
+	}
+	checks++;
+	if (forget_tid != append_tid || forget_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the op-end force-write forgot tid "
+				"%u, want the appended tid %u — the "
+				"compensating transaction would undo the "
+				"landed layout on replay\n",
+				forget_tid, append_tid);
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* Scenario B first (the work image, after the force-write):
+	 * replay, then the EA must read back whole. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay undid %u records, "
+				"want 0 (the compensating transaction was "
+				"forgotten at the force-write)\n",
+				an.records_undone);
+	}
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"e00000 failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario B post-replay "
+						"ea_get user.big on e00000: %d, "
+						"want 1536 (the EA was lost on "
+						"crash)\n", err);
+			} else if (memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario B post-replay "
+						"EA value is not all 'B' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image does not "
+				"pass STRICT ntfsck\n");
+	}
+
+	/* Scenario A (the pre-force-write snapshot): the
+	 * compensating transaction is ACTIVE, so replay must undo
+	 * it and clear the leaked bits. */
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.transactions_active != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay saw %u active "
+				"transactions, want 1 (the compensating "
+				"transaction)\n",
+				an.transactions_active);
+	}
+	checks++;
+	if (an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay undid 0 records — "
+				"the compensating transaction's undo did "
+				"not run\n");
+	}
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image does not "
+				"pass STRICT ntfsck — a leaked bit remains\n");
+	}
+	/* The EA must be lost here: its layout never landed, and
+	 * the undo cleared the allocations the aborted op made. */
+	checks++;
+	if (lc_mount(pre, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"e00000 failed\n");
+		} else {
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err == 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: scenario A post-replay "
+						"ea_get user.big on e00000 "
+						"returned 1536 — the aborted "
+						"EA survived the undo\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	unlink(pre);
+	printf("test_journaled_ea_abort_undo\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	unlink(pre);
 }
 
 
@@ -11769,6 +12140,7 @@ int main(void)
 	test_journaled_ea_mft_growth_unpoisoned();
 	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_alloc_ledger();
+	test_journaled_ea_abort_undo();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();

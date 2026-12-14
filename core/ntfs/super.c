@@ -37,6 +37,7 @@
 #include "ntfs.h"
 #include "ea.h"
 #include "volume.h"
+#include "../vfs/journal.h"	/* PORT: round 200 forget protocol */
 #undef ntfs_attr
 #undef ntfs_getattr
 #undef ntfs_setattr
@@ -2197,6 +2198,18 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 				err = -EIO;
 		}
 	}
+	/* Round 200: the writeback above landed every dirty inode
+	 * (including any $MFT layout a compensating transaction's
+	 * allocations reference) and the block device, so forget any
+	 * recorded compensating transactions — the next replay must
+	 * not undo allocations this sync just made durable. Only on
+	 * a successful sync: a failed writeback may have left the
+	 * layout in memory, where the undo still belongs. This also
+	 * covers the unmount path (ntfs_unmount syncs first) and
+	 * ntfs_volume_sync. Best-effort: a forget failure leaves
+	 * the id recorded for the next sync to retry. */
+	if (!err)
+		ntfs_journal_forget_comp_txns(vol);
 	return err;
 }
 
@@ -2950,6 +2963,10 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 	 * make_rw attaches one; the gate starts closed (0 open txns). */
 	mutex_init(&vol->log_txn_lock);
 	atomic_set(&vol->log_txn_open, 0);
+	/* Round 200: the compensating-tid list (abort-undo §3.4)
+	 * starts empty. */
+	mutex_init(&vol->comp_tid_lock);
+	vol->ncomp_tids = 0;
 	/* $SDS lookup cache (docs/ACL-DESIGN.md §2.3): the array starts
 	 * zeroed (security_id 0 marks an empty slot); only the lock needs
 	 * initialising. The $Secure allocation lock (design §3.2)

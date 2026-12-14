@@ -186,6 +186,12 @@ struct ntfs_alloc_ledger {
 			 * and the abort path must skip the undo */
 };
 
+/* Round 200: maximum compensating transaction ids recorded on a
+ * volume (abort-undo design §3.4). When the list is full the abort
+ * path skips the append entirely and degrades to today's leak
+ * rather than append an un-forgettable transaction. */
+#define NTFS_MAX_COMP_TIDS 16
+
 struct ntfs_volume {
 	struct super_block *sb;
 	s64 nr_blocks;
@@ -276,6 +282,25 @@ struct ntfs_volume {
 	 * path must then skip the undo. */
 	struct ntfs_alloc_ledger *alloc_ledger;
 	bool alloc_ledger_failed;
+	/* Round 200: compensating transaction ids (abort-undo design
+	 * §3.4). A compensating transaction appended at abort is
+	 * recorded here until a path that makes its allocations
+	 * durable forgets it (the EA op-end force-write,
+	 * ntfs_sync_fs). Guarded by comp_tid_lock, not
+	 * log_txn_lock: the forget sites run outside any
+	 * transaction, and a nested sync during a begin already
+	 * holds log_txn_lock, so taking it in the forget helper
+	 * would deadlock. */
+	u32 comp_tids[NTFS_MAX_COMP_TIDS];
+	u32 ncomp_tids;
+	struct mutex comp_tid_lock;
+	/* Round 200: thread that owns the open allocation ledger
+	 * (the concurrent-unjournaled-allocator hazard, round-199
+	 * follow-up (b)). Recorded at ledger begin; appends from
+	 * any other thread are ignored. (pthread_t)0 when no
+	 * ledger is open. Precedent: mrec_lock_owner in
+	 * core/vfs/inode.c. */
+	pthread_t alloc_ledger_owner;
 	struct ntfs_sd_cache_entry sd_cache[NTFS_SD_CACHE_SIZE];
 	unsigned int sd_cache_next;
 	struct mutex sd_cache_lock;

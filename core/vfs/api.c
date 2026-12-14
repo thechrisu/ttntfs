@@ -2362,6 +2362,15 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 		sync_blockdev(vol->sb->s_bdev);
 	if (err)
 		vol->mft_ext_unjournaled = true;
+	if (!err)
+		/* Round 200: the layout and both bitmap flushes are
+		 * durable now (design §3.5), so forget any
+		 * compensating transactions recorded at abort — the
+		 * next replay must not undo allocations this write
+		 * just landed. Best-effort: a forget failure leaves
+		 * the id recorded for the next forget site
+		 * (ntfs_sync_fs) to retry. */
+		ntfs_journal_forget_comp_txns(vol);
 }
 
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
