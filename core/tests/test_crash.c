@@ -9477,6 +9477,7 @@ static void test_journaled_ea_remove_root_cut_points(void)
  * run_ntfsck_allow_bitmap_lag; a follow-up, not this fix).
  * Pre-fix the replay fails -22 and the creates are gone. */
 extern unsigned long ntfs_test_s7_begin_syncs;
+extern int ntfs_test_ea_mft_ext_err;
 int ntfs_ea_strip_wsl_vfs(struct inode *vi);
 int ntfs_ea_pair_exists_vfs(struct inode *vi);
 
@@ -9558,7 +9559,30 @@ static void test_journaled_ea_mft_growth_unpoisoned(void)
 		goto out_unmount;
 	}
 	memset(ebuf, 'B', sizeof(ebuf));
+	/* Round 195: the abort site is the $MFT growth check in
+	 * stage_ea_mft_extension (-EAGAIN, flag set) — the probe
+	 * (instrumented run, tmp/r195-instr-run.log) shows the EA op
+	 * DOES grow $MFT on this fixture (alloc 45056 -> 61440,
+	 * size 45056 -> 50176, 11 -> 15 clusters), so the growth
+	 * check fires before the collect / find_attr -EAGAIN
+	 * returns are reached. Reset the hook first: a begin
+	 * failure would leave a stale value behind. The hook plus
+	 * the s7 pin below identify the growth check exactly: the
+	 * other -EAGAIN returns in the function leave the flag
+	 * clear (no begin-sync), and the had_list flag-setting
+	 * returns cannot fire (the fixture has no list at begin).
+	 * A later-stage abort would read 0 here (staging
+	 * succeeded). */
+	ntfs_test_ea_mft_ext_err = 0;
 	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want -EAGAIN (the $MFT growth check) — "
+				"the abort site moved\n",
+				ntfs_test_ea_mft_ext_err);
+	}
 	checks++;
 	if (err != 0) {
 		failures++;
@@ -9697,11 +9721,13 @@ out_unmount:
  * (round 134 (a)) — but the op-end force-write must have made the
  * EA durable at op-end: no creates follow, the crash comes
  * immediately after the ea_set returns. Measured on this fixture
- * the extent comes from the already-initialized $MFT pool, so
- * $MFT does not grow and record 0 holds no list (alloc/size/
- * list_len stay at the base values 61440/50176/0); the growing-
- * $MFT layout landing is covered by the probe instead
- * (probe_r191a.c, fixed run). Pins: the $EA value is on disk
+ * (round 195 probe) the EA op DOES grow $MFT (alloc/size
+ * 45056/45056 -> 61440/50176, 11 -> 15 clusters) and the
+ * transaction aborts at the $MFT growth check; record 0 holds no
+ * list ($MFT's own list_len stays 0). The growing-$MFT layout
+ * landing is covered by the probe (probe_r191a.c, fixed run) and
+ * by test_journaled_ea_mft_growth_unpoisoned's begin-sync pin.
+ * Pins: the $EA value is on disk
  * right after the op (the force-write flushed it, not a later
  * create's begin-sync); after crash + replay the EA reads back
  * whole (1536 bytes, all 'B' — length alone would pass with a

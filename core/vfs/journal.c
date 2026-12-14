@@ -112,6 +112,13 @@ struct mft_list_snapshot {
 unsigned long ntfs_test_s7_last_abort_nstaged = 0;
 unsigned long ntfs_test_s7_begin_syncs = 0;
 
+/* Round 195 test hook: the return value of stage_ea_mft_extension
+ * for the last EA finish (0 = staged or nothing to stage, else the
+ * abort -errno — -EAGAIN when the $MFT growth check fires). Set on
+ * every EA finish, so a test reads its own op's outcome. Test-only,
+ * no behaviour change. Defined here; declared in core/vfs/vfs.h. */
+int ntfs_test_ea_mft_ext_err = 0;
+
 /* Round 145: bounds for the generalised split staging. The
  * ancestor chain a split can cascade through is bounded by the
  * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
@@ -19490,6 +19497,7 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	 * when staging aborts — it forces the $MFT layout to disk
 	 * at the next begin. */
 	err = stage_ea_mft_extension(et, ni, mrec);
+	ntfs_test_ea_mft_ext_err = err;
 	if (err)
 		goto out_abort;
 

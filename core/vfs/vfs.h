@@ -242,6 +242,12 @@ extern unsigned long ntfs_test_s7_aborted_creates;
 extern unsigned long ntfs_test_s7_last_abort_nstaged;
 extern unsigned long ntfs_test_s7_begin_syncs;
 
+/* Round 195 test hook: stage_ea_mft_extension's return value for
+ * the last EA finish (0 = staged or nothing to stage, else the
+ * abort -errno). The EA-growth test pins -EAGAIN from the $MFT
+ * growth check. Defined in journal.c. */
+extern int ntfs_test_ea_mft_ext_err;
+
 /* ---- file.c ----------------------------------------------------------- */
 
 int ntfs_vfs_fsync(struct inode *vi, bool datasync);
