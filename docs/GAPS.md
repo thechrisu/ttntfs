@@ -1878,6 +1878,22 @@ round for the §3b core-side read-only checks; (3) Chris's decisions
 on GPLv2 bundling and on a privileged helper; (4) §1.5's real v2.0 log
 image, after which the Windows-journal clauses can be revisited.
 
+Design round 213 (15 Dec 2026, `docs/R213-VERIFY-READONLY-CHECKS-DESIGN.md`)
+pins item (2): three checks at the image level in a new
+`ntfs_volume_verify()` next to `ntfs_logfile_analyse` — (A) `$MFTMirr`
+compare on raw bytes, full record, validated on deprotected copies
+(the mount path already compares the mirror at load, boolean-only, so
+this adds diagnosis, not the comparison); (B) `$Bitmap` consistency,
+on-disk only (coverage, `$MFT:$BITMAP` vs `IN_USE`, system-cluster
+ownership — over-claim tolerated per the round-192 leak, under-claim
+is the finding, downgraded to "unverified" on a dirty volume for
+`$Bitmap` lag); (C) `$MFT` record sanity over `IN_USE` records only
+(free-record bytes are arbitrary). Failure semantics are warn-only:
+no finding changes `startCheck`'s exit status. Implementation order
+A, then C, then B, then the Swift wiring; index validation, a general
+cluster-ownership audit, repair, and any mount-path change stay out.
+§2.4 stays OPEN on (2-implementation), (3), (4).
+
 ### 2.5 `$EA` migration for pre-e6b3418 symlinks — done (2026-11-25)
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
 still rewrote their index entries. A lazy migration now repairs them: the
