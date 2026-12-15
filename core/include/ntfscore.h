@@ -366,6 +366,45 @@ struct ntfs_logfile_analysis {
 int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *out);
 
 /*
+ * The §2.4 core-side read-only checks for startCheck (docs/R213-VERIFY-
+ * READONLY-CHECKS-DESIGN.md). Round 214 wires check A ($MFTMirr compare)
+ * only; checks C ($MFT record sanity) and B ($Bitmap consistency) follow
+ * in later rounds, one per round, and fill their fields then.
+ *
+ * Result contract, mirroring struct ntfs_logfile_analysis: every check
+ * reports checked/passed/reason, every finding is countable, and the
+ * message is one line. Failure semantics are warn-only: no finding here
+ * changes startCheck's exit status or blocks a mount; a finding's action
+ * is always "run chkdsk in Windows".
+ *
+ * Check A compares $MFT records 0..mftmirr_size-1 with their $MFTMirr
+ * copies on raw bytes over the full record, validating each side on a
+ * deprotected copy (FILE magic + USA fixup + attribute walk, the
+ * heal_mirror triple). Taxonomy: A1 both valid but differ (stale mirror
+ * — routine on a dirty volume, a finding on a clean one); A2 $MFT
+ * invalid, mirror valid; A3 both invalid; A4 mirror unreadable
+ * (cannot-check). A corrupt mirror copy with a valid $MFT copy is a
+ * finding of its own (mirror_invalid_mirror): the design's taxonomy
+ * names no outcome for it, and the exact field list is the
+ * implementation round's to fix.
+ */
+struct ntfs_volume_verify {
+	/* Check A ($MFTMirr compare). */
+	bool mirror_checked;		/* false: A4, the check could not run */
+	bool mirror_passed;		/* false: a finding, or A4 */
+	char mirror_reason[64];		/* why A4, when mirror_checked is false */
+	uint32_t records_checked;	/* $MFT records compared (check A) */
+	uint32_t records_bad;		/* ... of them with a finding */
+	uint32_t mirror_mismatches;	/* A1: both valid, differ */
+	uint32_t mirror_invalid_mft;	/* A2 + A3: the $MFT copy is invalid */
+	uint32_t mirror_invalid_mirror;	/* $MFT valid, the mirror copy is invalid */
+	/* Check B ($Bitmap consistency); zero until step 3. */
+	uint32_t bitmap_underclaims, bitmap_overclaims;
+	char message[256];		/* one-line summary */
+};
+int ntfs_volume_verify(struct ntfs_bdev *dev, struct ntfs_volume_verify *out);
+
+/*
  * Replay the journal onto @dev. WRITES TO THE FILESYSTEM.
  *
  * Only for journal versions 1.0, 1.1 and 2.0, only when a dry run accounts for

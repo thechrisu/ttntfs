@@ -2816,6 +2816,349 @@ static void test_clear_dirty_write_fails(void)
 	printf("test_clear_dirty_write_fails\n");
 }
 
+/* ---- check A: the $MFTMirr compare (round 214) ----------------------- */
+
+/*
+ * Round 214 implements design R213 §7 step 1: ntfs_volume_verify()
+ * with only check A wired. The fixtures are single-byte flips on a
+ * scratch copy of basic-4k.img (cluster 4096, record 1024, mirror 4
+ * records), patched in C like the mirror-discard test above — no new
+ * patch script, because each fixture is one byte and this file already
+ * has the locate/flip precedent.
+ *
+ * Fixture map (grounded by probing the image, tmp/r214-evidence.md):
+ *   clean        no patch: the mirror agrees on all 4 records.
+ *   A1 clean     flip one byte in the mirror's copy of record 3 at
+ *                +0x100 (inside $FILE_NAME value data, bytes_in_use
+ *                472): both valid, differ, clean volume -> finding.
+ *   A1 slack     flip one byte in the mirror's copy of record 3 at
+ *                +488, past bytes_in_use (472) in the slack: the
+ *                mount-time comparison truncates to bytes_in_use and
+ *                would miss it; check A compares the full record.
+ *   A1 dirty     mark VOLUME_IS_DIRTY in both copies, then flip one
+ *                byte in the mirror's copy of record 2 at +0x100:
+ *                stale, routine, not a finding.
+ *   A2           flip the END-marker type byte of $MFT record 2 at
+ *                +0x150 (len field 0, so the attribute walk fails):
+ *                $MFT invalid, mirror valid. The design's text says
+ *                "corrupt record 2's USA", but a torn record 2 fails
+ *                ntfs_image_open_io (record 2 is read for the $LogFile
+ *                run list) before check A ever runs, so the fixture
+ *                corrupts the END marker instead — same taxonomy
+ *                outcome, same record number.
+ *   A3           the same END flip in both copies of record 2.
+ *   A4           flip the first mapping-pairs byte of record 1's
+ *                $DATA (0x21 -> 0x20): the mirror run list is
+ *                undecodable, so the check cannot run.
+ *   mirr-invalid flip the END marker in the mirror's copy of record 2
+ *                only: $MFT valid, mirror corrupt. The design's
+ *                taxonomy names no outcome for this case; it is a
+ *                finding counted on its own.
+ *
+ * Every case also pins the read-only guarantee: the image is
+ * byte-identical before and after the verify call.
+ */
+
+static char snap[1024];
+
+static bool files_equal(const char *a, const char *b)
+{
+	int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY);
+	uint8_t ba[1 << 16], bb[1 << 16];
+	ssize_t na, nb;
+	bool eq = false;
+
+	if (fa < 0 || fb < 0)
+		goto out;
+	for (;;) {
+		na = read(fa, ba, sizeof(ba));
+		nb = read(fb, bb, sizeof(bb));
+		if (na < 0 || nb < 0 || na != nb)
+			goto out;
+		if (!na) { eq = true; goto out; }
+		if (memcmp(ba, bb, (size_t)na))
+			goto out;
+	}
+out:
+	if (fa >= 0) close(fa);
+	if (fb >= 0) close(fb);
+	return eq;
+}
+
+static int flip_byte(const char *path, long long off)
+{
+	int fd = open(path, O_RDWR);
+	uint8_t b;
+
+	if (fd < 0)
+		return -1;
+	if (pread(fd, &b, 1, (off_t)off) != 1) { close(fd); return -1; }
+	b ^= 0x01;
+	if (pwrite(fd, &b, 1, (off_t)off) != 1) { close(fd); return -1; }
+	close(fd);
+	return 0;
+}
+
+/* Byte offset of $MFT record @rec in the image, or -1. */
+static long long mft_rec_off(const char *path, uint64_t rec)
+{
+	struct ntfs_image img;
+	uint64_t off = UINT64_MAX;
+
+	if (ntfs_image_open(&img, path, false, 0, 0) != 0)
+		return -1;
+	off = ntfs_image_map(img.mft_runs, img.n_mft_runs, img.cluster_size,
+			     rec * img.mft_record_size);
+	ntfs_image_close(&img);
+	return off == UINT64_MAX ? -1 : (long long)off;
+}
+
+/* Byte offset of $MFTMirr record @rec in the image, or -1. */
+static long long mirr_rec_off(const char *path, uint64_t rec)
+{
+	struct ntfs_image img;
+	uint64_t off = UINT64_MAX;
+
+	if (ntfs_image_open(&img, path, false, 0, 0) != 0)
+		return -1;
+	off = ntfs_image_map(img.mirr_runs, img.n_mirr_runs, img.cluster_size,
+			     rec * img.mft_record_size);
+	ntfs_image_close(&img);
+	return off == UINT64_MAX ? -1 : (long long)off;
+}
+
+/*
+ * Byte offset of the first mapping-pairs byte of record 1's $DATA, or
+ * -1. The record is read with its fixups undone, like attr_first_run.
+ */
+static long long rec1_data_mpo_off(const char *path)
+{
+	uint8_t bs[512], r[4096];
+	uint64_t cs, base;
+	uint32_t size, a;
+	int8_t c;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	if (pread(fd, bs, sizeof(bs), 0) != (ssize_t)sizeof(bs))
+		goto out;
+	cs = (uint64_t)get16(bs + 0x0b) * bs[0x0d];
+	c = (int8_t)bs[0x40];
+	size = c > 0 ? (uint32_t)(c * cs) : 1u << -c;
+	base = get64(bs + 0x30) * cs + 1 * size;
+	if (size > sizeof(r) ||
+	    pread(fd, r, size, (off_t)base) != (ssize_t)size ||
+	    memcmp(r, "FILE", 4))
+		goto out;
+	for (uint32_t i = 1; i < get16(r + 6) && i * 512u <= size; i++)
+		memcpy(r + i * 512u - 2, r + get16(r + 4) + 2u * i, 2);
+	for (a = get16(r + 0x14); a + 0x48 <= size; a += get32(r + a + 4)) {
+		if (get32(r + a) == 0xffffffffu || get32(r + a + 4) < 0x18)
+			break;
+		if (get32(r + a) != 0x80 || r[a + 9])
+			continue;
+		if (!r[a + 8])		/* resident: no mapping pairs */
+			break;
+		close(fd);
+		return (long long)base + a + get16(r + a + 0x20);
+	}
+out:
+	close(fd);
+	return -1;
+}
+
+static int run_verify(struct ntfs_volume_verify *out)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(scratch, true);
+	int err;
+
+	if (!dev)
+		return -ENODEV;
+	err = ntfs_volume_verify(dev, out);
+	ntfs_bdev_close(dev);
+	return err;
+}
+
+static void test_volume_verify_mirror(void)
+{
+	struct ntfs_volume_verify out;
+	struct vol_rec v;
+	long long mft2, mft3, mirr2, mirr3, mpo;
+	uint8_t hdr[4];
+	int fd, err;
+
+	printf("test_volume_verify_mirror\n");
+	if (copy_fixture("basic-4k.img") != 0) {
+		fprintf(stderr, "SKIP test_volume_verify_mirror: no fixture\n");
+		return;
+	}
+	snprintf(snap, sizeof(snap), "%s/ttntfs-test-%d-mirror-snap.img",
+		 scratch_dir(), (int)getpid());
+
+	/* (0) clean image passes, and the verify writes nothing. */
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(out.mirror_mismatches == 0);
+	CHECK(out.mirror_invalid_mft == 0);
+	CHECK(out.mirror_invalid_mirror == 0);
+	CHECK(out.records_checked == 4);
+	CHECK(out.records_bad == 0);
+	CHECK(strstr(out.message, "agrees") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (1) A1 on a clean volume: stale mirror byte, record 3. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A1\n"); return; }
+	mirr3 = mirr_rec_off(scratch, 3);
+	CHECK(mirr3 >= 0);
+	if (mirr3 < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mirr3 + 0x100) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_mismatches == 1);
+	CHECK(out.records_bad == 1);
+	CHECK(strstr(out.message, "record 3") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (2) A1 past bytes_in_use: the full-record compare catches what
+	 * the mount-time bytes_in_use truncation would miss. Record 3's
+	 * bytes_in_use is 472 on this fixture; 488 is slack. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A1 slack\n"); return; }
+	mft3 = mft_rec_off(scratch, 3);
+	mirr3 = mirr_rec_off(scratch, 3);
+	CHECK(mft3 >= 0 && mirr3 >= 0);
+	if (mft3 < 0 || mirr3 < 0) { unlink(scratch); return; }
+	fd = open(scratch, O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(pread(fd, hdr, 4, (off_t)(mft3 + 0x18)) == 4);
+		CHECK(get32(hdr) == 472);
+		close(fd);
+	}
+	CHECK(flip_byte(scratch, mirr3 + 488) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_mismatches == 1);
+	CHECK(out.records_bad == 1);
+	CHECK(strstr(out.message, "record 3") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (3) A1 on a dirty volume: stale, routine, not a finding. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A1 dirty\n"); return; }
+	CHECK(locate_vol_rec(scratch, &v) == 0);
+	CHECK(mark_dirty_on_disk(scratch, &v) == 0);
+	mirr2 = mirr_rec_off(scratch, 2);
+	CHECK(mirr2 >= 0);
+	if (mirr2 < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mirr2 + 0x100) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(out.mirror_mismatches == 1);
+	CHECK(out.records_bad == 0);
+	CHECK(strstr(out.message, "record 2") != NULL);
+	CHECK(strstr(out.message, "stale") != NULL);
+	CHECK(strstr(out.message, "corrupt") == NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (4) A2: $MFT record 2 invalid (END marker), mirror valid. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A2\n"); return; }
+	mft2 = mft_rec_off(scratch, 2);
+	CHECK(mft2 >= 0);
+	if (mft2 < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mft2 + 0x150) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_invalid_mft == 1);
+	CHECK(out.mirror_mismatches == 0);
+	CHECK(strstr(out.message, "record 2") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (5) A3: both copies of record 2 invalid. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A3\n"); return; }
+	mft2 = mft_rec_off(scratch, 2);
+	mirr2 = mirr_rec_off(scratch, 2);
+	CHECK(mft2 >= 0 && mirr2 >= 0);
+	if (mft2 < 0 || mirr2 < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mft2 + 0x150) == 0);
+	CHECK(flip_byte(scratch, mirr2 + 0x150) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_invalid_mft == 1);
+	CHECK(strstr(out.message, "record 2") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (6) A4: record 1's $DATA runs undecodable. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A4\n"); return; }
+	mpo = rec1_data_mpo_off(scratch);
+	CHECK(mpo >= 0);
+	if (mpo < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mpo) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(!out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_reason[0] != '\0');
+	CHECK(strstr(out.message, "could not run") != NULL);
+	CHECK(strstr(out.message, "clean") == NULL);
+	CHECK(strstr(out.message, "passed") == NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (7) Mirror invalid, $MFT valid: the mirror copy of record 2. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP mirr-invalid\n"); return; }
+	mirr2 = mirr_rec_off(scratch, 2);
+	CHECK(mirr2 >= 0);
+	if (mirr2 < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mirr2 + 0x150) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.mirror_checked);
+	CHECK(!out.mirror_passed);
+	CHECK(out.mirror_invalid_mirror == 1);
+	CHECK(out.mirror_invalid_mft == 0);
+	CHECK(strstr(out.message, "record 2") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+}
+
 int main(void)
 {
 	test_journal_clean_rule();
@@ -2832,6 +3175,7 @@ int main(void)
 	test_failed_discard_leaves_journal_untouched();
 	test_discard_succeeds_read_write();
 	test_discard_with_mft_mirror_mismatch_stays_read_only();
+	test_volume_verify_mirror();
 	test_clear_dirty_mounts_read_write();
 	test_dirty_volume_replay_proof();
 	test_dirty_volume_flag_survives_replay();

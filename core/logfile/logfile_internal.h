@@ -124,6 +124,16 @@ int lfs_seterr(ntfs_logfile_t *log, int err, const char *fmt, ...)
 /* logfile_pages.c */
 int lfs_fixup_post_read(uint8_t *rec, uint32_t bytes, uint32_t sector, bool *torn);
 int lfs_fixup_pre_write(uint8_t *rec, uint32_t bytes, uint32_t sector);
+
+/* $MFT record numbers the verify checks share with the replay. */
+#define MFT_REC_MIRR	1
+#define MFT_REC_VOL	3
+
+/* logfile_replay.c: validate an MFT record enough to walk its attributes
+ * safely (FILE magic, USA consistency, attribute walk). Takes the record
+ * size, not a replay: the only thing the old signature used the replay
+ * for. The verify checks reuse it verbatim on deprotected copies. */
+bool check_file_record(const uint8_t *rec, uint32_t rs);
 /* Read and deprotect the record page containing @vbo into a page_size
  * buffer (page-aligned start). *torn set on USA mismatch. */
 int lfs_read_page(ntfs_logfile_t *log, uint32_t vbo, uint8_t *page, bool *torn);

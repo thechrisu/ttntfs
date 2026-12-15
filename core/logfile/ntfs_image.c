@@ -161,7 +161,7 @@ fail:
 }
 
 /* Read MFT record @no through the $MFT run list (record 0 via mft_lcn). */
-static int read_mft_record(struct ntfs_image *img, uint64_t no, uint8_t *rec)
+int ntfs_image_read_mft_record(struct ntfs_image *img, uint64_t no, uint8_t *rec)
 {
 	uint64_t off;
 	int err;
@@ -183,6 +183,37 @@ static int read_mft_record(struct ntfs_image *img, uint64_t no, uint8_t *rec)
 	if (err || torn)
 		return -EINVAL;
 	return 0;
+}
+
+/* Read MFT record @no raw: the stored bytes, no fixup, no magic check. */
+int ntfs_image_read_mft_record_raw(struct ntfs_image *img, uint64_t no, uint8_t *rec)
+{
+	uint64_t off;
+
+	if (!img->n_mft_runs)
+		off = img->mft_lcn * img->cluster_size + no * img->mft_record_size;
+	else
+		off = ntfs_image_map(img->mft_runs, img->n_mft_runs, img->cluster_size,
+				     no * img->mft_record_size);
+	if (off == UINT64_MAX)
+		return -ENOENT;
+	return img_pread(img, off, rec, img->mft_record_size);
+}
+
+/* Read $MFTMirr record @no raw, through the mirror's own $DATA runs. */
+int ntfs_image_read_mirr_record_raw(struct ntfs_image *img, uint64_t no, uint8_t *rec)
+{
+	uint64_t off;
+
+	if (!img->n_mirr_runs)
+		return -ENOENT;
+	if (no * img->mft_record_size >= img->mirr_data_size)
+		return -ENOENT;
+	off = ntfs_image_map(img->mirr_runs, img->n_mirr_runs, img->cluster_size,
+			     no * img->mft_record_size);
+	if (off == UINT64_MAX)
+		return -ENOENT;
+	return img_pread(img, off, rec, img->mft_record_size);
 }
 
 /*
@@ -250,7 +281,7 @@ int ntfs_image_volume_info(struct ntfs_image *img, char *label, size_t label_siz
 	rec = malloc(rs);
 	if (!rec)
 		return -ENOMEM;
-	err = read_mft_record(img, NTFS_MFT_NO_VOLUME, rec);
+	err = ntfs_image_read_mft_record(img, NTFS_MFT_NO_VOLUME, rec);
 	if (err)
 		goto out;
 
@@ -384,7 +415,7 @@ static bool append_mft_segment(struct ntfs_image *img, uint64_t lvcn, uint64_t m
 	erec = malloc(img->mft_record_size);
 	if (!erec)
 		return false;
-	err = read_mft_record(img, mref, erec);
+	err = ntfs_image_read_mft_record(img, mref, erec);
 	if (err) {
 		free(erec);
 		return false;
@@ -597,7 +628,7 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 	rec = malloc(img->mft_record_size);
 	if (!rec)
 		return -ENOMEM;
-	err = read_mft_record(img, 0, rec);
+	err = ntfs_image_read_mft_record(img, 0, rec);
 	if (err) {
 		free(rec);
 		return seterr(img, err, "cannot read MFT record 0");
@@ -613,7 +644,7 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 	/* G74: follow record 0's $ATTRIBUTE_LIST for the $DATA segments
 	 * beyond segment 0 (best-effort; see load_mft_extent_runs). */
 	load_mft_extent_runs(img, rec);
-	err = read_mft_record(img, 2, rec);
+	err = ntfs_image_read_mft_record(img, 2, rec);
 	if (err) {
 		free(rec);
 		/* $MFT's run list is already decoded; the callers return
@@ -625,13 +656,43 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 		return seterr(img, err, "cannot read MFT record 2 ($LogFile)");
 	}
 	err = find_data_runs(img, rec, &img->log_runs, &img->n_log_runs, &img->log_size);
-	free(rec);
 	if (err) {
+		free(rec);
 		free(img->mft_runs);
 		img->mft_runs = NULL;
 		img->n_mft_runs = 0;
 		return seterr(img, err, "$LogFile: no usable $DATA run list");
 	}
+	/*
+	 * Step 0 (round 214): the $MFTMirr (record 1) and $Bitmap
+	 * (record 6) run lists, for the verify checks. Best-effort: a
+	 * record that cannot be read, or a $DATA that is resident or
+	 * undecodable, leaves that list empty and the check reports
+	 * cannot-check. It never fails the open: the analyse path opens
+	 * the same image and must keep working on a volume whose mirror
+	 * or bitmap is damaged.
+	 */
+	err = ntfs_image_read_mft_record(img, 1, rec);
+	if (!err)
+		err = find_data_runs(img, rec, &img->mirr_runs, &img->n_mirr_runs,
+				     &img->mirr_data_size);
+	if (err) {
+		free(img->mirr_runs);
+		img->mirr_runs = NULL;
+		img->n_mirr_runs = 0;
+		img->mirr_data_size = 0;
+	}
+	err = ntfs_image_read_mft_record(img, 6, rec);
+	if (!err)
+		err = find_data_runs(img, rec, &img->bitmap_runs, &img->n_bitmap_runs,
+				     &img->bitmap_data_size);
+	if (err) {
+		free(img->bitmap_runs);
+		img->bitmap_runs = NULL;
+		img->n_bitmap_runs = 0;
+		img->bitmap_data_size = 0;
+	}
+	free(rec);
 	return 0;
 }
 
@@ -679,7 +740,10 @@ void ntfs_image_close(struct ntfs_image *img)
 	img->fd = -1;
 	free(img->mft_runs);
 	free(img->log_runs);
+	free(img->mirr_runs);
+	free(img->bitmap_runs);
 	img->mft_runs = img->log_runs = NULL;
+	img->mirr_runs = img->bitmap_runs = NULL;
 }
 
 /* ---- ntfs_log_io ------------------------------------------------------- */

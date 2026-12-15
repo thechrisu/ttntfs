@@ -18,8 +18,6 @@
 #include "logfile_internal.h"
 
 #define SPARSE_LCN	((uint64_t)-1)
-#define MFT_REC_MIRR	1
-#define MFT_REC_VOL	3
 
 /* ---- Overlay ----------------------------------------------------------- */
 
@@ -382,12 +380,12 @@ static bool mft_ref_no(const uint8_t *ref, uint64_t *no, uint16_t *seq)
 }
 
 /* Validate an MFT record enough to walk its attributes safely. */
-static bool check_file_record(struct replay *r, const uint8_t *rec)
+bool check_file_record(const uint8_t *rec, uint32_t rs)
 {
 	uint16_t fo = lf_get16(rec + MR_USA_OFS), fn = lf_get16(rec + MR_USA_COUNT);
 	uint16_t ao = lf_get16(rec + MR_ATTRS_OFFSET);
 	uint32_t used = lf_get32(rec + MR_BYTES_IN_USE);
-	uint32_t rs = r->rs, off;
+	uint32_t off;
 
 	if (lf_get32(rec) != LFS_MAGIC_FILE)
 		return false;
@@ -872,7 +870,7 @@ static int oa_rebuild_runs(struct replay *r, struct open_attr *oa)
 
 		if (err)
 			return err;
-		if (m->bad || !check_file_record(r, m->rec))
+		if (m->bad || !check_file_record(m->rec, r->rs))
 			return -EINVAL;
 		for (eo = lf_get16(m->rec + MR_ATTRS_OFFSET);
 		     lf_get32(m->rec + eo + AT_TYPE) != ATTR_TYPE_END;
@@ -977,7 +975,7 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 		return err;
 	}
 	rec = m->rec;
-	if (m->bad || !check_file_record(r, rec)) {
+	if (m->bad || !check_file_record(rec, r->rs)) {
 		oa->failed = true;
 		return lfs_seterr(r->log, -EINVAL, "open attribute 0x%x: mft record %llu unusable", off,
 				  (unsigned long long)oa->mft_no);
@@ -1026,7 +1024,7 @@ static int oa_load(struct replay *r, uint32_t off, struct open_attr **out)
 					return lfs_seterr(r->log, -EINVAL, "open attribute 0x%x: extent record %llu unusable",
 							  off, (unsigned long long)ref_no);
 				}
-				if (em->bad || !check_file_record(r, em->rec)) {
+				if (em->bad || !check_file_record(em->rec, r->rs)) {
 					/* Round 188: the list may name an
 					 * extent whose record has not landed
 					 * on disk yet — the log carries the
@@ -1136,7 +1134,7 @@ static int mft_runs_load(struct replay *r)
 	err = ovl_get_mft(r, 0, false, &m);
 	if (err)
 		return err;
-	if (m->bad || !check_file_record(r, m->rec))
+	if (m->bad || !check_file_record(m->rec, r->rs))
 		return lfs_seterr(r->log, -EINVAL, "mft record 0 unusable");
 	memset(&r->mftdata, 0, sizeof(r->mftdata));
 	for (o = lf_get16(m->rec + MR_ATTRS_OFFSET); lf_get32(m->rec + o + AT_TYPE) != ATTR_TYPE_END;
@@ -1469,7 +1467,7 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			if (lf_get32(rec) == LFS_MAGIC_FILE &&
 			    !(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE))
 				return plan_skip(r, a->lsn, op, a->undo, "mft record already free");
-			if (!check_file_record(r, rec))
+			if (!check_file_record(rec, r->rs))
 				return INCOHERENT(r, "lsn 0x%llx: mft record %llu fails validation",
 						  (unsigned long long)a->lsn, (unsigned long long)mft_no);
 		} else if (op == LOP_DeallocateFileRecordSegment) {
@@ -2743,7 +2741,7 @@ static void heal_mirror(struct replay *r)
 		memcpy(rec, raw, r->rs);
 		if (lf_get32(rec) != LFS_MAGIC_FILE ||
 		    lfs_fixup_post_read(rec, r->rs, LFS_SECTOR_SIZE, NULL) ||
-		    !check_file_record(r, rec)) {
+		    !check_file_record(rec, r->rs)) {
 			free(rec);
 			free(raw);
 			continue;
@@ -2752,7 +2750,7 @@ static void heal_mirror(struct replay *r)
 		if (!mirr.nruns) {
 			struct ovl_mft *mir;
 			if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mir) && !mir->bad &&
-			    check_file_record(r, mir->rec)) {
+			    check_file_record(mir->rec, r->rs)) {
 				uint32_t o;
 				for (o = lf_get16(mir->rec + MR_ATTRS_OFFSET);
 				     lf_get32(mir->rec + o + AT_TYPE) != ATTR_TYPE_END;
@@ -2843,7 +2841,7 @@ static int flush_overlay(struct replay *r)
 		if (m->mft_no <= MFT_REC_VOL) {
 			if (!mirr_rec) {
 				struct ovl_mft *mm;
-				if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mm) && !mm->bad && check_file_record(r, mm->rec)) {
+				if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mm) && !mm->bad && check_file_record(mm->rec, r->rs)) {
 					uint32_t o;
 					for (o = lf_get16(mm->rec + MR_ATTRS_OFFSET);
 					     lf_get32(mm->rec + o + AT_TYPE) != ATTR_TYPE_END;

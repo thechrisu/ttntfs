@@ -1894,6 +1894,22 @@ A, then C, then B, then the Swift wiring; index validation, a general
 cluster-ownership audit, repair, and any mount-path change stay out.
 §2.4 stays OPEN on (2-implementation), (3), (4).
 
+Check A landed, round 214 (15 Dec 2026): `ntfs_volume_verify()` exists
+with only check A wired. It compares `$MFT` records 0..mftmirr_size-1
+with their `$MFTMirr` copies on raw bytes over the full record (the
+mount-time comparison truncates to `bytes_in_use`), validating each
+side on a deprotected copy (FILE magic + USA fixup + attribute walk,
+`heal_mirror`'s triple). Taxonomy: A1 both valid, differ (stale —
+routine on a dirty volume, a finding on a clean one); A2 `$MFT`
+invalid, mirror valid; A3 both invalid; A4 mirror unreadable
+(cannot-check). A corrupt mirror copy with a valid `$MFT` copy is a
+finding of its own. Failure semantics warn-only. The check runs on the
+`ntfs_image` reader (pread only, pwrite NULL), so the read-only
+guarantee is structural; the test pins the image byte-identical before
+and after every run. Dirty state comes from the `$VOLUME_INFORMATION`
+flags. §2.4 stays OPEN on (2-implementation: C, then B, then the Swift
+wiring), (3), (4).
+
 ### 2.5 `$EA` migration for pre-e6b3418 symlinks — done (2026-11-25)
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
 still rewrote their index entries. A lazy migration now repairs them: the

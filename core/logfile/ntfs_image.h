@@ -47,6 +47,16 @@ struct ntfs_image {
 	uint64_t log_size;		/* $LogFile data size */
 	uint32_t writes_mft, writes_clusters;	/* counters for reporting */
 	char err[256];
+	/* Step 0 (round 214): the $MFTMirr and $Bitmap run lists, parsed
+	 * best-effort in ntfs_image_open_io for the verify checks. A
+	 * missing list is never an open failure: the check reports
+	 * cannot-check instead. */
+	struct ntfs_img_run *mirr_runs;
+	uint32_t n_mirr_runs;
+	uint64_t mirr_data_size;	/* $MFTMirr $DATA size */
+	struct ntfs_img_run *bitmap_runs;
+	uint32_t n_bitmap_runs;
+	uint64_t bitmap_data_size;	/* $Bitmap $DATA size */
 };
 
 /* Open @path. If the first bytes are a restart page (or all 0xff) the file
@@ -75,5 +85,27 @@ void ntfs_image_apply(struct ntfs_image *img, struct ntfs_log_apply *ap);
 
 /* Byte offset of @vbo inside a run list, UINT64_MAX if unmapped/hole. */
 uint64_t ntfs_image_map(const struct ntfs_img_run *runs, uint32_t n, uint32_t cluster_size, uint64_t vbo);
+
+/*
+ * Read a raw $MFT record: the bytes as stored, no USA fixup, no magic
+ * check. The mirror compare validates on deprotected copies and compares
+ * raw bytes, so it needs the stored bytes, not the fixed-up ones.
+ * Returns 0 or -errno (-ENOENT if the record is unmapped).
+ */
+int ntfs_image_read_mft_record_raw(struct ntfs_image *img, uint64_t no, uint8_t *rec);
+
+/*
+ * Read a raw $MFTMirr record through the mirror's own $DATA runs.
+ * Returns 0 or -errno (-ENOENT if the mirror has no runs or the record
+ * is past its $DATA size).
+ */
+int ntfs_image_read_mirr_record_raw(struct ntfs_image *img, uint64_t no, uint8_t *rec);
+
+/*
+ * Read an $MFT record with the USA fixup applied (the deprotected copy).
+ * Returns 0 or -errno (-EINVAL on bad magic or a torn record). This is
+ * the record reader check C uses; exposed for the verify checks.
+ */
+int ntfs_image_read_mft_record(struct ntfs_image *img, uint64_t no, uint8_t *rec);
 
 #endif
