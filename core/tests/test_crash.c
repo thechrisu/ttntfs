@@ -5284,6 +5284,10 @@ extern int ntfs_test_truncate_mft_ext_err;
 void ntfs_test_set_disable_sparse(struct ntfs_volume *vol, int on);
 uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
+/* Round 206 test-only helper: the volume's free-cluster count, for
+ * positioning a test fixture at exactly zero free clusters. Defined
+ * in journal.c. */
+int ntfs_test_volume_free_clusters(struct ntfs_volume *vol);
 int ntfs_test_file_rec_free(struct inode *vi);
 int ntfs_test_file_has_list(struct inode *vi);
 
@@ -12611,6 +12615,446 @@ out_free:
 	free(got);
 }
 
+/* Round 206, abort-undo step 5: the create non-D7 carrier's wiring —
+ * ledger install at begin (round 199), abort-append at abort, and the
+ * op-end force-write with synchronous forget (ntfs_create_force_write).
+ * This is the last of the blocked carriers from the round-202 audit
+ * (xattr, rename, cwrite, truncate+setattr landed in rounds 202–205).
+ *
+ * Trigger: a volume-full index-add -ENOSPC. Fill all volume clusters
+ * with a truncate-extend (sparse disabled), then create the fourth
+ * file in a directory whose root holds exactly three entries: the
+ * live index add must spill to a fresh $INDEX_ALLOCATION block, which
+ * needs a cluster, and with zero free clusters it fails -ENOSPC and
+ * the create goes to err_out with its carrier still open and the new
+ * record in the ledger (probe_r206). The setup creates need records
+ * only, no clusters, so they succeed on the full volume.
+ *
+ * Two crash images are replayed. Scenario A is the pre-force-write
+ * snapshot: the abort was a plain abort, so the log holds nothing
+ * for the op — replay must see zero active transactions and undo
+ * nothing (records_undone == 0); the replayed image passes STRICT
+ * ntfsck; the trigger file is absent (the create failed). Scenario B
+ * is the work image after the force-write: the force-write flushed
+ * the freed bit clear and the layout, so replay again undoes
+ * nothing, the image passes STRICT ntfsck, and the trigger file is
+ * absent.
+ *
+ * Why plain-abort, not append+forget (round 206, err_out
+ * correction): the op FAILED and its record was freed live. A
+ * forgotten compensating transaction would make replay redo the
+ * staged Initialize/CreateAttribute records and resurrect record 36
+ * as an orphan — the directory entry never existed — which is
+ * exactly what the first version of this test caught (scenario B
+ * STRICT ntfsck failed with an orphaned file(36) plus the $Bitmap
+ * lag line). Leaving the transaction ACTIVE instead would let its
+ * undo clear the bit of a record reallocated after the failure, or
+ * of live $MFT growth clusters. Append+forget is the right shape
+ * only for ops that SUCCEED unjournaled (the D7 and -ENOENT
+ * paths); a failed op's log must stay empty and its rollback must
+ * reach disk through the force-write. The hook pins discriminate
+ * that: append_tid and forget_tid must both read 0.
+ *
+ * The -ENOENT success path has no lightweight deterministic trigger
+ * on the current tree (probe_r206: split-directory creates commit,
+ * $MFT-growing creates commit, long-target symlinks commit — the
+ * reparse goes non-resident; the s7 cut-point tests pin zero aborts
+ * for the list-conversion/growth shapes rounds 188–189 fixed), so
+ * the round-76 success-path force-write site is covered by the
+ * shared helper and this test's append/forget pins, not by a
+ * dedicated success-path trigger.
+ *
+ * The hook pins discriminate: pre-fix the abort appended a
+ * compensating transaction (append tid 24, forget tid 24) and
+ * scenario B replayed with an orphaned record 36. The trigger also
+ * remounts the volume read-only (ntfs_error in the index-add
+ * failure path, G45), so no further creates run on this mount
+ * after it, and the unmount leaves VOLUME_IS_DIRTY persisted with
+ * the log unretired — the scenario pins still require
+ * needs_chkdsk == false (the replay analysis sets it only when a
+ * record could not be applied safely, not for the dirty flag) and
+ * STRICT ntfsck (ntfsck -n does not fail on the dirty flag alone). */
+static void test_journaled_create_abort_undo(void)
+{
+	char work[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	struct ntfs_logfile_analysis an;
+	char name[32];
+	int err, err_rep, i;
+	int free_clusters;
+	u32 append_tid, forget_tid;
+	int led_present = 0, led_count = 0, led_failed = 0;
+	int led_overflow = 0, led_has_mft_rec = 0;
+
+	scratch_path(work, sizeof(work), "r206-work");
+	scratch_path(pre, sizeof(pre), "r206-pre");
+	if (make_image_mb(work, 32) != 0) {
+		fprintf(stderr, "SKIP test_journaled_create_abort_undo: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_create_abort_undo: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	/* Setup: directory big2 with exactly three files (its root
+	 * holds 3 entries), and a fill file in root. */
+	if (ntfs_mkdir(root, "big2", 0100755, &d) != 0) {
+		FAILF("mkdir big2 failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	for (i = 0; i < 3; i++) {
+		snprintf(name, sizeof(name), "f%03d", i);
+		if (ntfs_lookup(root, "big2", &d) != 0) {
+			FAILF("lookup big2 failed\n");
+			goto out_unmount;
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		if (err) {
+			failures++;
+			fprintf(stderr, "FAIL: setup create big2/%s: "
+					"err=%d, want 0\n", name, err);
+			ntfs_inode_put(d);
+			d = NULL;
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+	}
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	/* Fill every volume cluster: truncate-extend with sparse
+	 * disabled allocates real clusters. Extend in steps of at
+	 * most 1000 clusters: a single truncate to all free clusters
+	 * at once fails -ENOSPC on a fresh volume (the allocator's
+	 * one request cannot span the free runs — a follow-up, not
+	 * this round), while step-by-step extends reach exactly 0
+	 * (probe_r206_fill2). Track the size ourselves: the handle
+	 * is opaque. */
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+		int iter;
+
+		for (iter = 0; iter < 32; iter++) {
+			int step;
+
+			free_clusters = ntfs_test_volume_free_clusters(vcore);
+			if (free_clusters <= 0)
+				break;
+			step = free_clusters < 1000 ? free_clusters : 1000;
+			fill_size += (u64)step * 4096;
+			err = ntfs_truncate(fill, fill_size);
+			if (err != 0)
+				break;
+		}
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: fill truncate to %llu: "
+					"err=%d, want 0\n",
+				(unsigned long long)fill_size, err);
+			ntfs_test_set_disable_sparse(vcore, 0);
+			goto out_unmount;
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_clusters = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_clusters != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters after fill: %d, "
+				"want 0 — the trigger volume is not full\n",
+			free_clusters);
+		goto out_unmount;
+	}
+	ntfs_inode_put(fill);
+	fill = NULL;
+	if (ntfs_lookup(root, "big2", &d) != 0) {
+		FAILF("lookup big2 (trig) failed\n");
+		goto out_unmount;
+	}
+	/* Install the snapshot hook and reset the abort/forget pins
+	 * before the trigger create. */
+	snprintf(r200_work_path, sizeof(r200_work_path), "%s", work);
+	snprintf(r200_pre_path, sizeof(r200_pre_path), "%s", pre);
+	ntfs_test_alloc_ledger_reset();
+	ntfs_test_abort_undo_reset();
+	ntfs_test_pre_force_write_hook = r200_pre_force_write_hook;
+	err = ntfs_create(d, "f003", 0100644, &f);
+	ntfs_test_pre_force_write_hook = NULL;
+	if (!err) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Snapshot the ledger while the abort's snapshot is still
+	 * live: ntfs_alloc_ledger_end snapshots it to the test hook
+	 * at abort, and the hook holds it until the next op's begin
+	 * (round 199). */
+	led_present = ntfs_test_alloc_ledger_state(&led_count,
+						   &led_failed,
+						   &led_overflow);
+	for (i = 0; i < led_count; i++) {
+		int kind;
+		u64 id, len;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) == 0 &&
+		    kind == 1)
+			led_has_mft_rec = 1;
+	}
+	checks++;
+	if (err != -ENOSPC) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger create big2/f003: err=%d, "
+				"want -ENOSPC (-28) — the volume-full "
+				"index-add abort did not fire\n", err);
+	}
+	checks++;
+	if (!led_present || led_failed || led_count == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger ledger present=%d count=%d "
+				"failed=%d — the aborted create's ledger "
+				"is missing\n", led_present, led_count,
+			led_failed);
+	}
+	checks++;
+	if (!led_has_mft_rec) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger ledger holds no $MFT-record "
+				"entry — the new record was not recorded\n");
+	}
+	/* The hook pins: the failed op must append NOTHING and forget
+	 * nothing. A compensating transaction here would make replay
+	 * redo the staged Initialize/CreateAttribute records and
+	 * resurrect the freed record as an orphan (round 206, err_out
+	 * correction); the log must stay empty for the op, and the
+	 * err_out force-write flushes the freed bit clear instead. */
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (append_tid != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the failed create appended a "
+				"compensating transaction (tid %u) — the "
+				"aborted op's staged records must not "
+				"reach the log\n", append_tid);
+	}
+	checks++;
+	if (forget_tid != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: the err_out force-write forgot tid "
+				"%u, want 0 — nothing was appended to "
+				"forget\n", forget_tid);
+	}
+	/* The failed create must not leave its file behind. */
+	checks++;
+	if (ntfs_lookup(d, "f003", &f) == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: trigger file big2/f003 is present "
+				"in-session after the failed create\n");
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(vcore);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* Scenario B first (the work image, after the force-write):
+	 * replay, then the trigger file must stay absent. */
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay failed: err=%d "
+				"(want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replay undid %u records, "
+				"want 0 (the failed op's log is empty — "
+				"nothing to undo)\n",
+			an.records_undone);
+	}
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B second replay failed: "
+				"err=%d\n", err_rep);
+	}
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay root?\n");
+		} else if (ntfs_lookup(root, "big2", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"big2 failed\n");
+		} else if (ntfs_lookup(d, "f003", &f) == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario B post-replay lookup "
+					"big2/f003 succeeded — the failed "
+					"create's file survived the crash\n");
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario B replayed image does not "
+				"pass STRICT ntfsck\n");
+	}
+
+	/* Scenario A (the pre-force-write snapshot): the abort was a
+	 * plain abort, so the log holds nothing for the op — replay
+	 * must see zero active transactions and undo nothing. */
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay failed: err=%d "
+				"(%s) (want 0)\n", err_rep, an.message);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image needs "
+				"chkdsk\n");
+	}
+	checks++;
+	if (an.transactions_active != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay saw %u active "
+				"transactions, want 0 (the failed op "
+				"appended no compensating transaction)\n",
+			an.transactions_active);
+	}
+	checks++;
+	if (an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replay undid %u records, "
+				"want 0 — the failed op's log is empty\n",
+			an.records_undone);
+	}
+	err_rep = replay_image(pre, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A second replay failed: "
+				"err=%d (%s)\n", err_rep, an.message);
+	}
+	checks++;
+	if (run_ntfsck(pre, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A replayed image does not "
+				"pass STRICT ntfsck — the pre-force-write "
+				"image is not clean\n");
+	}
+	/* The trigger file must be absent here too: the create failed,
+	 * and the plain abort left nothing in the log to resurrect. */
+	checks++;
+	if (lc_mount(pre, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: scenario A post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay root?\n");
+		} else if (ntfs_lookup(root, "big2", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"big2 failed\n");
+		} else if (ntfs_lookup(d, "f003", &f) == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"big2/f003 succeeded — the failed "
+					"create's file survived the undo\n");
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	unlink(work);
+	unlink(pre);
+	printf("test_journaled_create_abort_undo\n");
+	return;
+
+out_unmount:
+	if (fill)
+		ntfs_inode_put(fill);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+	unlink(pre);
+}
+
 
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
@@ -15110,6 +15554,7 @@ int main(void)
 	test_journaled_rename_abort_undo();
 	test_journaled_cwrite_abort_undo();
 	test_journaled_truncate_abort_undo();
+	test_journaled_create_abort_undo();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();

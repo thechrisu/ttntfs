@@ -288,6 +288,10 @@ int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 			  size_t len);
 uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
+/* Round 206 test-only helper: the volume's free-cluster count, for
+ * positioning a test fixture at exactly zero free clusters. Defined
+ * in journal.c. */
+int ntfs_test_volume_free_clusters(struct ntfs_volume *vol);
 int ntfs_test_file_rec_free(struct inode *vi);
 int ntfs_test_file_has_list(struct inode *vi);
 /* Round 205 test-only helper: set/clear the volume's DisableSparse

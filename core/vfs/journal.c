@@ -1368,7 +1368,13 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	return 0;
 }
 
-void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
+/* Round 206, abort-undo step 5 (create non-D7 carrier): forward
+ * declaration — ntfs_journal_abort_append_comp is defined in the
+ * step-3 section below, after this function. */
+static bool ntfs_journal_abort_append_comp(struct ntfs_volume *vol,
+					   ntfs_log_txn_t *t);
+
+void ntfs_journal_create_abort(struct ntfs_journal_txn *t, bool append_undo)
 {
 	if (!t)
 		return;
@@ -1391,7 +1397,35 @@ void ntfs_journal_create_abort(struct ntfs_journal_txn *t)
 	 * costs no log space and follows the D7 precedent. */
 	if (t->mft_ext_nstaged)
 		t->vol->mft_ext_unjournaled = true;
-	(void)ntfs_log_txn_abort(t->t);
+	/* Round 206, abort-undo step 5 (create non-D7 carrier):
+	 * append the ledger's compensating undo as an ACTIVE
+	 * transaction, so the next replay clears the bits this aborted
+	 * op set (design §3.1; the EA abort's shape, round 200) — but
+	 * only when the op proceeds unjournaled (append_undo). The
+	 * ledger is read before it is snapshotted and cleared by
+	 * ntfs_alloc_ledger_end below. When the append is skipped (no
+	 * ledger, an incomplete or empty ledger, a staging failure, or
+	 * a full compensating-tid list) fall back to a plain abort —
+	 * today's leak, not a corruption. The compensating transaction
+	 * is forgotten by the create op-end force-write
+	 * (ntfs_create_force_write) once the layout is durable — the
+	 * D7 path's existing layout sync forgets it too (round 201);
+	 * until then it stays ACTIVE by design, and replaying it
+	 * undoes exactly the bits the aborted op set.
+	 *
+	 * Round 206, err_out correction: a FAILED create must NOT
+	 * append (append_undo == false). The op frees its record
+	 * live; appending and forgetting would make replay redo the
+	 * staged Initialize/CreateAttribute records and resurrect the
+	 * record as an orphan — the directory entry never existed —
+	 * and leaving the transaction ACTIVE would let its undo clear
+	 * the bit of a record reallocated after the failure, or of
+	 * live $MFT growth clusters. The plain abort discards the
+	 * staged prefix; the err_out force-write flushes the freed
+	 * bit clear and the $MFT layout instead, so the log holds
+	 * nothing for the op and replay is a no-op. */
+	if (!append_undo || !ntfs_journal_abort_append_comp(t->vol, t->t))
+		(void)ntfs_log_txn_abort(t->t);
 	/* Round 199: snapshot the ledger to the test hook and clear it. */
 	ntfs_alloc_ledger_end(t->vol);
 	free_mft_snapshots(t);
@@ -1933,6 +1967,39 @@ int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol)
 			  vol->mft_record_reserve_pos;
 	nfree -= (int)reserve;
 	return nfree < 0 ? 0 : nfree;
+}
+
+/* Round 206 test-only helper: the volume's free-cluster count, for
+ * positioning a test fixture at exactly zero free clusters. Counts
+ * clear bits in the live volume $Bitmap over [0, nr_clusters),
+ * mirroring ntfs_test_mft_allocatable_free. Returns -1 on error. */
+int ntfs_test_volume_free_clusters(struct ntfs_volume *vol)
+{
+	s64 total;
+	u64 nbytes, i;
+	u8 *buf;
+	int err, nfree = 0;
+
+	if (!vol || !vol->lcnbmp_ino)
+		return -1;
+	total = vol->nr_clusters;
+	if (total <= 0)
+		return -1;
+	nbytes = ((u64)total + 7) / 8;
+	buf = kmalloc(nbytes, GFP_NOFS);
+	if (!buf)
+		return -1;
+	err = ntfs_test_live_bitmap(vol, 0, buf, nbytes);
+	if (err < 0 || (u64)err < nbytes) {
+		kfree(buf);
+		return -1;
+	}
+	for (i = 0; i < (u64)total; i++) {
+		if (!(buf[i / 8] & (1u << (i % 8))))
+			nfree++;
+	}
+	kfree(buf);
+	return nfree;
 }
 
 /* Round 204 test-only helpers: a file's base-record state, for the

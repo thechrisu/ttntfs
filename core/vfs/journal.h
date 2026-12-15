@@ -241,6 +241,19 @@ void ntfs_cwrite_force_write(struct ntfs_volume *vol, struct inode *vi);
  * the setattr itself. */
 void ntfs_setattr_force_write(struct ntfs_volume *vol, struct inode *vi);
 
+/* Round 206, abort-undo step 5 (create non-D7 carrier): the create
+ * analogue of ntfs_rename_force_write — force a create's allocations
+ * to disk (the file's record first, then the parent's $I30
+ * $INDEX_ALLOCATION pages, then the $MFT layout, then the parent's
+ * record, then both bitmaps, then the block device) and forget any
+ * compensating transaction the aborted create appended. Defined in
+ * api.c. @vi is the new file's inode on the success path and NULL on
+ * the err_out path (the record was freed there); @dir_vi is the
+ * parent directory's inode. Best-effort: a failure sets
+ * mft_ext_unjournaled and never fails the create itself. */
+void ntfs_create_force_write(struct ntfs_volume *vol, struct inode *vi,
+			     struct inode *dir_vi);
+
 /* Count the file's distinct extent records (round 107, G42;
  * defined in api.c): distinct non-base mft_reference values in
  * ni->attr_list. The force-write trigger — the xattr and EA
@@ -267,8 +280,22 @@ int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 			       struct mft_record *parent_mrec);
 
 /* Abort: write nothing, lower the WAL gate, release the lock. The
- * caller rolls the in-memory mutations back as before. */
-void ntfs_journal_create_abort(struct ntfs_journal_txn *t);
+ * caller rolls the in-memory mutations back as before.
+ *
+ * Round 206: append_undo selects the abort shape. True (the op
+ * proceeds unjournaled — the D7 and -ENOENT paths): append the
+ * ledger's compensating undo as an ACTIVE transaction, forgotten by
+ * the op-end force-write once the layout is durable. False (the op
+ * fails — record-alloc failure, err_out): plain-abort, appending
+ * nothing. A failed create frees its record live, so a forgotten
+ * compensating transaction would make replay redo the staged
+ * Initialize/CreateAttribute records and resurrect the record as an
+ * orphan (no directory entry ever existed); and leaving it ACTIVE
+ * would let the undo clear a reallocated record's bit, or live $MFT
+ * growth clusters' bits. The err_out force-write flushes the freed
+ * bit clear and the layout instead, and the log stays empty for the
+ * op. */
+void ntfs_journal_create_abort(struct ntfs_journal_txn *t, bool append_undo);
 
 /* ---- Unlink (Phase 3, first class) --------------------------------------
  *

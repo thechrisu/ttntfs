@@ -2830,6 +2830,108 @@ fail:
 	vol->mft_ext_unjournaled = true;
 }
 
+/*
+ * Force a create's allocations to disk (round 206, abort-undo step 5):
+ * the create analogue of ntfs_rename_force_write. The carrier appends
+ * a compensating transaction at abort, and the allocations it covers —
+ * the new $MFT record, an $INDEX_ALLOCATION block on a directory
+ * spill, an $MFT extent record — are live-only until this write lands
+ * them and forgets the transaction, before the create returns. @vi is
+ * the new file's inode on the success path and NULL on the err_out
+ * path (the record was freed there — never rewrite it); @dir_vi is
+ * the parent directory's inode, always non-NULL.
+ *
+ * Order — deliberately NOT the rename order (IA → layout sync →
+ * records). For create the record is NEW: its on-disk bytes are
+ * stale/zero until written, so flushing the $MFT:$BITMAP bit SET
+ * under a stale record (rename's order) would leave, on a crash in
+ * the microseconds before the record write, an entry pointing at a
+ * stale record. Record-first has strictly fewer bad windows:
+ *  1. the file's record first (round-76 write, via
+ *     ntfs_rename_write_inode) — unreferenced garbage until the dir
+ *     record lands, so safe before the layout sync; this also
+ *     preserves the round-76 record-first invariant. On failure set
+ *     the flag and return WITHOUT the layout sync: the compensating
+ *     transaction stays ACTIVE, so a crash replays the undo (a clean
+ *     lost create) instead of flushing the bit SET under a stale
+ *     record. (The file-record write also syncs the filename in
+ *     memory, so it must precede the $IA flush below.)
+ *  2. the parent's $I30 $INDEX_ALLOCATION pages — unreferenced
+ *     until the dir record lands. On failure set the flag and
+ *     return, same reasoning as step 1.
+ *  3. $MFT's layout (which forgets the compensating transaction
+ *     once layout + bitmaps are durable, round 201).
+ *  4. the test hook models a record-write failure with the layout
+ *     already durable (same position as the other helpers).
+ *  5. the parent's record — now safe: the dir record names the $IA
+ *     block, so it may only land once that block's bit is durable
+ *     (rename's reasoning). On failure set the flag but continue:
+ *     the layout and bitmaps are durable and the retry forget below
+ *     still runs; the residual is an orphan record, contained.
+ *  6. both bitmaps, the block device, and a retry forget.
+ * Best-effort throughout: a failure sets mft_ext_unjournaled and
+ * never fails the create itself. The parent flush is load-bearing
+ * on the success path: __ntfs_write_inode syncs the filename in
+ * memory, but an $INDEX_ROOT entry only marks the parent record
+ * dirty and nothing flushes it (round 204) — without steps 2 and 5
+ * the new file's record could land while its directory entry never
+ * reaches disk, and the file would be unreachable after the crash.
+ * The caller holds the directory's i_rwsem and no mrec_lock, and no
+ * transaction is open; the WAL gate is down.
+ */
+void ntfs_create_force_write(struct ntfs_volume *vol, struct inode *vi,
+			     struct inode *dir_vi)
+{
+	int err = 0;
+
+	/* Step 1: the file's record first (skipped on the err_out
+	 * path, where the record was freed). */
+	if (vi) {
+		err = ntfs_rename_write_inode(vi);
+		if (err) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+	}
+	/* Step 2: the parent's $INDEX_ALLOCATION pages. A directory
+	 * that never had $IA is skipped cleanly. */
+	err = ntfs_rename_flush_index_alloc(dir_vi);
+	if (err) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
+	/* Step 3: $MFT's layout (forgets the compensating transaction
+	 * at its end, round 201). */
+	ntfs_journal_sync_mft_list_layout(vol);
+	if (ntfs_test_fail_force_write_records) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
+	/* Step 5: the parent's record. A failure is recorded but
+	 * does not stop the bitmap flushes and the forget — see
+	 * ntfs_cwrite_flush_parents. */
+	if (ntfs_rename_write_inode(dir_vi) != 0)
+		vol->mft_ext_unjournaled = true;
+	/* Step 6: both bitmaps, the block device, and a retry forget. */
+	err = write_inode_now(vol->mftbmp_ino, 1);
+	if (!err) {
+		down_write(&vol->lcnbmp_lock);
+		err = write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
+	if (!err)
+		sync_blockdev(vol->sb->s_bdev);
+	if (err)
+		vol->mft_ext_unjournaled = true;
+	/* Round 200: the layout and both bitmap flushes are durable
+	 * now (design §3.5), so forget any compensating transactions
+	 * recorded at abort — the next replay must not undo allocations
+	 * this write just landed. Best-effort: a forget failure leaves
+	 * the id recorded for the next forget site (ntfs_sync_fs) to
+	 * retry. */
+	ntfs_journal_forget_comp_txns(vol);
+}
+
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {

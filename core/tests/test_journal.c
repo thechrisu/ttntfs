@@ -29471,13 +29471,21 @@ static void test_g56_s7_abort_regression_journaled(void)
 			abmft = ntfs_inode_number(d);
 			beginsync0 = ntfs_test_s7_begin_syncs;
 			haveConj = 1;
-			/* The on-disk layout must not yet cover the
-			 * aborted record (it exists in memory only). */
+			/* Round 206: the on-disk layout MUST already
+			 * cover the aborted record. The aborted-but-
+			 * succeeded create's op-end force-write lands
+			 * the $MFT layout (with both bitmaps) before
+			 * returning -- the forget precondition (round
+			 * 201, section 3.5) -- so the record exists on
+			 * disk, not in memory only. The round-76 design
+			 * (layout deferred to the next begin-sync) is
+			 * superseded; the next create's begin still
+			 * consumes the flag (pinned below). */
 			CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
 						 &pdsize, &pplen), 0);
 			dsize_before = pdsize;
-			CHECK_MSG(dsize_before <= abmft * 1024,
-				  "on-disk $MFT $DATA already covers aborted record %llu before the next create (dsize %llu)",
+			CHECK_MSG(dsize_before > abmft * 1024,
+				  "on-disk $MFT $DATA does not yet cover aborted record %llu before the next create (dsize %llu)",
 				  (unsigned long long)abmft,
 				  (unsigned long long)dsize_before);
 			/* Checkpoint the log on the next commit, so
@@ -29581,9 +29589,15 @@ out_umount:
  * crash-cut, so the 1 s background writer cannot have flushed
  * it; the referencing create's commit journals SetBits only for
  * its own file's record, never for the aborted record's bit, and
- * does not flush bitmap folios. The begin-sync is the only
- * mechanism that can have made the bit durable before the cut —
- * CLEAR without the fix, SET with it. No timing dependence.
+ * does not flush bitmap folios. Round 206: the aborted
+ * mkdir's op-end force-write now also flushes the bit
+ * before the cut, so this pin no longer discriminates
+ * the begin-sync flush alone -- it pins the bit durable
+ * (via the force-write and/or the begin-sync). The
+ * begin-sync flush remains the fallback when the
+ * force-write fails partway; a dedicated pin for it
+ * (e.g. via force-write failure injection) is a
+ * follow-up. No timing dependence.
  *
  * The bit is also checked after replay: replay never journaled
  * the bit, so it must still be SET on the replayed image (with
@@ -29853,13 +29867,21 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 			abmft = ntfs_inode_number(d);
 			beginsync0 = ntfs_test_s7_begin_syncs;
 			haveConj = 1;
-			/* The on-disk layout must not yet cover the
-			 * aborted record (it exists in memory only). */
+			/* Round 206: the on-disk layout MUST already
+			 * cover the aborted record. The aborted-but-
+			 * succeeded create's op-end force-write lands
+			 * the $MFT layout (with both bitmaps) before
+			 * returning -- the forget precondition (round
+			 * 201, section 3.5) -- so the record exists on
+			 * disk, not in memory only. The round-76 design
+			 * (layout deferred to the next begin-sync) is
+			 * superseded; the next create's begin still
+			 * consumes the flag (pinned below). */
 			CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
 						 &pdsize, &pplen), 0);
 			dsize_before = pdsize;
-			CHECK_MSG(dsize_before <= abmft * 1024,
-				  "on-disk $MFT $DATA already covers aborted record %llu before the next create (dsize %llu)",
+			CHECK_MSG(dsize_before > abmft * 1024,
+				  "on-disk $MFT $DATA does not yet cover aborted record %llu before the next create (dsize %llu)",
 				  (unsigned long long)abmft,
 				  (unsigned long long)dsize_before);
 			/* Checkpoint the log on the next commit, so

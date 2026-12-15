@@ -264,7 +264,10 @@ static int journal_stage(int err, struct ntfs_journal_txn **jtp)
 	if (!err)
 		return 0;
 	if (err == -ENOENT && *jtp) {
-		ntfs_journal_create_abort(*jtp);
+		/* Round 206: the create proceeds unjournaled, so the
+		 * aborted op's allocations live on — append the
+		 * compensating undo (append_undo == true). */
+		ntfs_journal_create_abort(*jtp, true);
 		*jtp = NULL;
 		return 0;
 	}
@@ -440,7 +443,9 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 				    &ni_mrec, -1);
 	if (err) {
 		if (jt)
-			ntfs_journal_create_abort(jt);
+			/* Round 206: the op fails and no record was
+			 * allocated — plain-abort, appending nothing. */
+			ntfs_journal_create_abort(jt, false);
 		iput(vi);
 		return ERR_PTR(err);
 	}
@@ -468,7 +473,10 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 */
 	err = jt ? ntfs_journal_create_mft_sizes(jt) : 0;
 	if (err == -EAGAIN) {
-		ntfs_journal_create_abort(jt);
+		/* Round 206: the create proceeds unjournaled, so the
+		 * aborted op's allocations live on — append the
+		 * compensating undo (append_undo == true). */
+		ntfs_journal_create_abort(jt, true);
 		jt = NULL;
 		ntfs_journal_sync_mft_list_layout(vol);
 		err = 0;
@@ -993,10 +1001,23 @@ static struct ntfs_inode *__ntfs_create(struct mnt_idmap *idmap, struct inode *d
 	 * mrec_lock is held, and the write is best-effort: a failure
 	 * leaves the record dirty for a later writeback. One
 	 * synchronous write per unjournaled create.
+	 *
+	 * Round 206, abort-undo step 5: the aborted transaction's
+	 * compensating undo was appended at abort (create_abort),
+	 * so the record, its parent entry and the layout must all
+	 * land and the transaction must be forgotten before the
+	 * create returns — otherwise the next replay would undo
+	 * allocations this create now owns. ntfs_create_force_write
+	 * does that (record first, then the parent's $IA pages and
+	 * record, the $MFT layout, both bitmaps, and a retry forget),
+	 * including the parent-duplicate flush the round-204/205
+	 * lesson requires.
 	 */
 	if (txn_begun && !txn_committed) {
 		ntfs_test_s7_aborted_creates++;
-		__ntfs_write_inode(vi, 1, false);
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_create_force_write(vol, vi, dir);
 	}
 
 	/* Done! */
@@ -1009,12 +1030,19 @@ err_out:
 	/*
 	 * PORT: abort any open journal transaction first: the WAL gate
 	 * must be down before the rollback writes below, or they would
-	 * be deferred forever, and the log holds whatever prefix was
-	 * appended — the next replay undoes it. jt is NULL when the
-	 * create was unjournaled, and after a commit (which consumed it).
-	 */
+	 * be deferred forever. jt is NULL when the create was
+	 * unjournaled, and after a commit (which consumed it).
+	 *
+	 * Round 206: the op FAILED, so plain-abort (append_undo ==
+	 * false), appending nothing. The rollback below frees the
+	 * record live; a compensating transaction would make replay
+	 * redo the staged Initialize/CreateAttribute records and
+	 * resurrect the record as an orphan, and an ACTIVE one would
+	 * let its undo clear a reallocated record's bit. The err_out
+	 * force-write flushes the freed bit clear and the $MFT layout
+	 * instead, so the log holds nothing for this op. */
 	if (jt)
-		ntfs_journal_create_abort(jt);
+		ntfs_journal_create_abort(jt, false);
 
 	/* Round 90, G50: remove the live-added index entry (reverse
 	 * order — the add was the last live mutation). Without this
@@ -1079,6 +1107,26 @@ err_out:
 	if (dir_locked)
 		ntfs_parent_mrec_unlock(dir_ni);
 	mutex_unlock(&ni->mrec_lock);
+
+	/* Round 206, abort-undo step 5: the aborted transaction was
+	 * plain-aborted at the top of err_out (append_undo == false),
+	 * so the log holds nothing for this op — but the rollback
+	 * above freed the record live, and its bit is only clear in
+	 * memory until the bitmaps reach disk. Force the rollback to
+	 * disk (parent entry removal, layout and bitmaps with the
+	 * freed bit clear) before returning, so a crash leaves the
+	 * freed bit clear on disk and replay — a no-op for this op —
+	 * cannot resurrect the record. The file's record is passed
+	 * as NULL: it was freed, never rewrite it. No force-write
+	 * runs when the create was unjournaled from the start
+	 * (txn_begun false) or when commit consumed the transaction
+	 * (txn_committed true — create_abort never ran). The WAL gate
+	 * is down and no mrec_lock is held. */
+	if (txn_begun && !txn_committed) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_create_force_write(vol, NULL, dir);
+	}
 
 	/* PORT: discard_new_inode(): unhash, wake waiters, drop. i_nlink is
 	 * still 1 so eviction does not touch the (already freed) record. */
