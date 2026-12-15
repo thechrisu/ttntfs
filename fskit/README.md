@@ -593,7 +593,9 @@ volume by decision), `errors=continue` (data loss), `uid`/`gid`/`umask`
   mounting user (PORTING.md §6 noowners); chown/chmod are accepted or ignored,
   never failed. UF_HIDDEN ↔ FILE_ATTR_HIDDEN; `doesNotSupportImmutableFiles`.
 - **Check**: `FSManageableResourceMaintenanceOperations.startCheck` validates
-  the boot sector via `ntfs_probe` and reports dirty/hibernated/journal state;
+  the boot sector via `ntfs_probe`, reports dirty/hibernated/journal state,
+  and runs a read-only journal analysis (`ntfs_logfile_analyse`: dry-run
+  replay, `needs_chkdsk` when a record could not be applied safely);
   it cannot repair. `startFormat` returns ENOTSUP.
 - **Concurrency**: Swift language mode 5, `SWIFT_STRICT_CONCURRENCY=minimal`;
   FSKit's classes are not Sendable-annotated and FSKit calls us on its own

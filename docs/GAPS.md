@@ -1822,7 +1822,7 @@ question is narrower now:
   round (browser search failed on the VM); the 27-SDK check must
   be done on the Mac, not from a search result.
 
-### 2.4 No verify / repair in the app — open, re-examine (2026-11-26)
+### 2.4 No verify / repair in the app — open, re-examined (2026-12-15)
 Was wontfix (stance): chkdsk is the tool and the project will not
 pretend otherwise. Reopened by the owner's industry-leading bar —
 Paragon ships Disk Utility verify/repair, so re-examine whether a
@@ -1830,6 +1830,44 @@ safe subset belongs in the app after all (read-only verify first;
 repair only where the driver can prove the fix). Journal recovery
 is the safe subset and it is done; anything beyond it needs a
 design decision first, not a half-built fsck.
+
+Re-examination, round 209 (15 Dec 2026), recorded in
+`docs/R209-VERIFY-REPAIR-DESIGN.md`. What the app verifies today:
+FSKit `startCheck` (the check operation the system runs before
+mounting — what Disk Utility First Aid invokes) does `ntfs_probe`
+(boot-sector validation plus a read-only mount reporting label,
+versions, free space, hibernated / dirty / logfile-clean) and a
+read-only journal analysis (`ntfs_logfile_analyse`: dry-run replay,
+records analyzed / redone / undone, `needs_chkdsk`). No MFT walk,
+no index check, no bitmap check; `-y` cannot repair anything.
+Journal replay at mount is the safe subset, done and opt-in. No
+Verify/Repair button in the app; the mount-failure dialog directs
+the user to repair in Windows. The only real checker available is
+ntfsprogs-plus ntfsck (MFT, index B-trees, bitmap), GPLv2,
+test-only and always read-only here — and it does not catch
+everything (`docs/TESTING.md:215`, measured). Three routes to a
+fuller verify were examined: (a) porting a checker into the core
+is writing an fsck — out of scope as a half-built effort; (b)
+extending `startCheck` with core-side read-only checks ($MFTMirr
+compare, $Bitmap consistency, $MFT record sanity) is plausible
+and small but needs a design round first; (c) bundling ntfsck-plus
+for the app is blocked on three independent grounds — the
+sandboxed extension cannot exec a helper, the unsandboxed app
+does not hold the device and ntfsck needs exclusive access (a
+privileged helper the project does not have; signing blocks it),
+and GPLv2 bundling is a licence decision for Chris. Repair stays
+out: no repair primitives exist, ntfsck write mode is unproven
+against driver invariants, and chkdsk in Windows remains the
+repair path. One genuine defect found by the re-examination, filed
+not fixed: `startCheck`'s message "Replay is not enabled: the log
+layout it relies on has not yet been checked against a journal
+Windows wrote" — the first clause is false since round 53 (replay
+is enabled, opt-in); the second is still true (§1.5: no real v2.0
+log image). §2.4 stays OPEN, narrowed to: (1) fix that message
+(Swift, separate round); (2) a design round for the §3b
+core-side read-only checks; (3) Chris's decisions on GPLv2
+bundling and on a privileged helper; (4) §1.5's real v2.0 log
+image, after which the Windows-journal clauses can be revisited.
 
 ### 2.5 `$EA` migration for pre-e6b3418 symlinks — done (2026-11-25)
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
