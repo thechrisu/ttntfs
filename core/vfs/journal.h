@@ -231,6 +231,16 @@ void ntfs_rename_force_write(struct ntfs_volume *vol,
  * fails the write itself. */
 void ntfs_cwrite_force_write(struct ntfs_volume *vol, struct inode *vi);
 
+/* Round 205, abort-undo step 5 (truncate+setattr carriers): the
+ * setattr analogue of ntfs_cwrite_force_write — force a setattr's
+ * allocations to disk (the $MFT layout first, then the file's
+ * records and its parents' $FILE_NAME duplicates, then both
+ * bitmaps, then the block device) and forget any compensating
+ * transaction the aborted op appended. Defined in api.c.
+ * Best-effort: a failure sets mft_ext_unjournaled and never fails
+ * the setattr itself. */
+void ntfs_setattr_force_write(struct ntfs_volume *vol, struct inode *vi);
+
 /* Count the file's distinct extent records (round 107, G42;
  * defined in api.c): distinct non-base mft_reference values in
  * ni->attr_list. The force-write trigger — the xattr and EA
@@ -701,6 +711,14 @@ int ntfs_journal_setattr_snapshot_data(struct ntfs_journal_setattr *st,
  * aborts on this flag. */
 void ntfs_journal_setattr_mark_truncate_unjournaled(
 	struct ntfs_journal_setattr *st);
+
+/* Round 205: record on the outer transaction that the joined
+ * truncate staged an $MFT extension before its stage failed, so
+ * the outer abort can mark the extension unjournaled. Called by
+ * ntfs_truncate_vfs from out_abort, before it drops the carrier. */
+void ntfs_journal_setattr_note_truncate_ext_staged(
+	struct ntfs_journal_setattr *st,
+	struct ntfs_journal_truncate *t);
 
 /* Stage the $SI, $EA and $FILE_NAME records after ntfs_vfs_setattr
  * returned, then commit — or abort when the stage fails, when the

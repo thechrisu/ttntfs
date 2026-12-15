@@ -260,6 +260,12 @@ extern int ntfs_test_xattr_mft_ext_err;
  * $MFT growth check. Defined in journal.c. */
 extern int ntfs_test_cwrite_mft_ext_err;
 
+/* Round 205 test hook: stage_truncate_mft_extension's return value
+ * for the last truncate stage (0 = staged or nothing to stage, else
+ * the abort -errno). The truncate-growth test pins -EAGAIN from the
+ * $MFT growth check. Defined in journal.c. */
+extern int ntfs_test_truncate_mft_ext_err;
+
 /* Round 199 test hooks: the abort-undo ledger snapshot. Reset the
  * snapshot before an op; after the op's transaction ends (commit or
  * abort), state() reports whether a snapshot is present and how many
@@ -284,6 +290,10 @@ uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
 int ntfs_test_file_rec_free(struct inode *vi);
 int ntfs_test_file_has_list(struct inode *vi);
+/* Round 205 test-only helper: set/clear the volume's DisableSparse
+ * flag (the "disable_sparse" mount option), so a truncate-extend
+ * allocates real clusters instead of holes. Defined in journal.c. */
+void ntfs_test_set_disable_sparse(struct ntfs_volume *vol, int on);
 
 /* Round 200, abort-undo step 3: reset the abort/forget hook ids
  * before an op; abort_undo_tid() is the compensating transaction

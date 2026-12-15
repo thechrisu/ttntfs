@@ -138,6 +138,16 @@ int ntfs_test_xattr_mft_ext_err = 0;
  * Defined here; declared in core/vfs/vfs.h. */
 int ntfs_test_cwrite_mft_ext_err = 0;
 
+/* Round 205 test hook: the return value of
+ * stage_truncate_mft_extension for the last truncate stage (0 =
+ * staged or nothing to stage, else the abort -errno — -EAGAIN when
+ * the $MFT growth check fires). The EA/xattr/cwrite hooks' shape,
+ * rounds 195/202/204, recorded in stage_truncate_spill just after
+ * the call. Set on every truncate stage that reaches the spill
+ * path, so a test reads its own op's outcome. Test-only, no
+ * behaviour change. Defined here; declared in core/vfs/vfs.h. */
+int ntfs_test_truncate_mft_ext_err = 0;
+
 /* Round 145: bounds for the generalised split staging. The
  * ancestor chain a split can cascade through is bounded by the
  * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
@@ -1959,6 +1969,21 @@ int ntfs_test_file_has_list(struct inode *vi)
 	if (!vi)
 		return -1;
 	return NTFS_I(vi)->attr_list ? 1 : 0;
+}
+
+/* Round 205 test-only helper: set or clear the volume's
+ * DisableSparse flag (the "disable_sparse" mount option,
+ * super.c), so a test can make a truncate-extend allocate real
+ * clusters instead of holes. No behaviour change in the driver
+ * itself — the flag is what the mount option sets. */
+void ntfs_test_set_disable_sparse(struct ntfs_volume *vol, int on)
+{
+	if (!vol)
+		return;
+	if (on)
+		NVolSetDisableSparse(vol);
+	else
+		NVolClearDisableSparse(vol);
 }
 
 /* Stamp MR_LSN into $Reparse's record. A transaction that added or
@@ -14120,6 +14145,13 @@ struct ntfs_journal_setattr {
 	/* The joined truncate's begin or stage failed: the resize is
 	 * unjournaled, so this transaction must not commit either. */
 	bool truncate_failed;
+	/* Round 205: the joined truncate staged an $MFT extension and
+	 * then its stage failed — the extension is in memory only.
+	 * Set by ntfs_truncate_vfs before it drops the carrier at
+	 * join_free, so the abort can mark it unjournaled: the
+	 * carrier itself is freed there, and its ext_staged flag
+	 * dies with it. */
+	bool truncate_ext_staged;
 	/* The $Secure half (commit D, §2.2 ACL write path): set by
 	 * ntfs_journal_setattr_sd_alloc when the chmod allocated a new
 	 * SD in $Secure, staged by the finish. The snapshot and the old
@@ -14203,7 +14235,35 @@ void ntfs_journal_truncate_abort(struct ntfs_journal_truncate *t)
 	if (!t)
 		return;
 	if (!t->joined) {
-		(void)ntfs_log_txn_abort(t->t);
+		/* Round 205, abort-undo step 5: when the stage
+		 * staged an $MFT extension and then aborted (a later
+		 * stage site failed), the extension is in memory
+		 * only — neither journaled nor on disk. Mark it so
+		 * the next journaled begin forces the $MFT layout
+		 * to disk before snapshotting. The EA abort's shape
+		 * (round 115); the growth-check abort itself already
+		 * sets the flag inside stage_truncate_mft_extension,
+		 * so this is the net for the staged-then-failed
+		 * case. */
+		if (t->ext_staged)
+			t->vol->mft_ext_unjournaled = true;
+		/* Round 205, abort-undo step 5: append the ledger's
+		 * compensating undo as an ACTIVE transaction, so the
+		 * next replay clears the bits this aborted op set
+		 * (design §3.1). The ledger is read before it is
+		 * snapshotted and cleared by ntfs_alloc_ledger_end
+		 * below. When the append is skipped (no ledger, an
+		 * incomplete or empty ledger, a staging failure, or
+		 * a full compensating-tid list) fall back to a plain
+		 * abort — today's leak, not a corruption. The
+		 * compensating transaction is forgotten by the
+		 * setattr op-end force-write
+		 * (ntfs_setattr_force_write) once the layout is
+		 * durable; until then it stays ACTIVE by design, and
+		 * replaying it undoes exactly the bits the aborted
+		 * op set. */
+		if (!ntfs_journal_abort_append_comp(t->vol, t->t))
+			(void)ntfs_log_txn_abort(t->t);
 		/* Round 199: snapshot the ledger to the test hook and
 		 * clear it. A joined carrier owns no ledger: the outer
 		 * setattr transaction ends it. */
@@ -15110,6 +15170,10 @@ static int stage_truncate_spill(struct ntfs_journal_truncate *t,
 	if (err)
 		return err;
 	err = stage_truncate_mft_extension(t, ni, mrec);
+	/* Round 205 test hook: the growth check's verdict for the
+	 * last truncate stage (the EA/xattr/cwrite hooks' shape).
+	 * -EAGAIN here is the test's trigger pin. */
+	ntfs_test_truncate_mft_ext_err = err;
 	if (err)
 		return err;
 	/* The $FILE_NAME dup: $DATA sizes from wherever $DATA lives
@@ -15466,6 +15530,7 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 	st->data_old = NULL;
 	st->jt = NULL;
 	st->truncate_failed = false;
+	st->truncate_ext_staged = false;
 	st->sd_alloc_done = false;
 	st->sd_old_id = 0;
 	st->sd_new_id = 0;
@@ -15597,7 +15662,33 @@ void ntfs_journal_setattr_abort(struct ntfs_journal_setattr *st)
 {
 	if (!st)
 		return;
-	(void)ntfs_log_txn_abort(st->t);
+	/* Round 205, abort-undo step 5: when the joined truncate
+	 * staged an $MFT extension and then its stage failed, the
+	 * extension is in memory only — neither journaled nor on
+	 * disk. Mark it so the next journaled begin forces the $MFT
+	 * layout to disk before snapshotting. The EA abort's shape
+	 * (round 115); the growth-check abort itself already sets
+	 * the flag inside stage_truncate_mft_extension, so this is
+	 * the net for the staged-then-later-stage-failed case, via
+	 * truncate_ext_staged (set by ntfs_truncate_vfs before it
+	 * drops the carrier). */
+	if (st->truncate_ext_staged)
+		st->vol->mft_ext_unjournaled = true;
+	/* Round 205, abort-undo step 5: append the ledger's
+	 * compensating undo as an ACTIVE transaction, so the next
+	 * replay clears the bits this aborted op set (design §3.1).
+	 * The ledger is read before it is snapshotted and cleared
+	 * by ntfs_alloc_ledger_end below. When the append is skipped
+	 * (no ledger, an incomplete or empty ledger, a staging
+	 * failure, or a full compensating-tid list) fall back to a
+	 * plain abort — today's leak, not a corruption. The
+	 * compensating transaction is forgotten by the setattr
+	 * op-end force-write (ntfs_setattr_force_write) once the
+	 * layout is durable; until then it stays ACTIVE by design,
+	 * and replaying it undoes exactly the bits the aborted op
+	 * set. */
+	if (!ntfs_journal_abort_append_comp(st->vol, st->t))
+		(void)ntfs_log_txn_abort(st->t);
 	/* Round 199: snapshot the ledger to the test hook and clear it. */
 	ntfs_alloc_ledger_end(st->vol);
 	atomic_dec(&st->vol->log_txn_open);
@@ -15611,6 +15702,22 @@ void ntfs_journal_setattr_mark_truncate_unjournaled(
 {
 	if (st)
 		st->truncate_failed = true;
+}
+
+/* Round 205: record on the outer transaction that the joined
+ * truncate staged an $MFT extension before its stage failed.
+ * Called by ntfs_truncate_vfs from out_abort, before it drops the
+ * carrier at join_free — the carrier's own ext_staged flag dies
+ * with it, and the outer abort is the only place left that can
+ * mark the extension unjournaled. The growth-check abort already
+ * sets the flag inside stage_truncate_mft_extension, so this is
+ * the net for the staged-then-later-stage-failed case. */
+void ntfs_journal_setattr_note_truncate_ext_staged(
+	struct ntfs_journal_setattr *st,
+	struct ntfs_journal_truncate *t)
+{
+	if (st && t && t->ext_staged)
+		st->truncate_ext_staged = true;
 }
 
 int ntfs_journal_setattr_snapshot_data(struct ntfs_journal_setattr *st,

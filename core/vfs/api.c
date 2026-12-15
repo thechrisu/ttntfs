@@ -280,6 +280,11 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	struct ntfs_journal_setattr *st = NULL;
 	struct iattr ia = { 0 };
 	int err = 0;
+	int extents_before = 0;
+	/* Round 205: whether this op allocated anything ($MFT
+	 * records or clusters), read off the live ledger just
+	 * before the finish ends it (below). */
+	bool op_allocated = false;
 
 	if (!h || !attr)
 		return -EINVAL;
@@ -323,6 +328,12 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 			   err);
 		err = 0;
 	}
+	/* Round 205: the extent count before the mutation, the
+	 * force-write trigger's begin side (the xattr class's shape,
+	 * round 107). Read under the inode lock with the record
+	 * stable; a nonzero delta at finish means this op allocated
+	 * an extent. */
+	extents_before = ntfs_count_extents(ni);
 	if (valid & NTFS_SETATTR_SIZE) {
 		ia.ia_valid |= ATTR_SIZE;
 		ia.ia_size = attr->size;
@@ -399,6 +410,12 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	if (st && (ia.ia_valid & ATTR_MODE) && !err)
 		ntfs_journal_setattr_sd_alloc(st, ni, ia.ia_mode & 0777,
 					      S_ISDIR(vi->i_mode));
+	/* Round 205: read the live ledger before the finish ends it
+	 * — a nonzero count means this op allocated ($MFT records or
+	 * clusters), and the abort-appended compensating transaction
+	 * (if the finish aborts) needs the op-end force-write's
+	 * forget just as much as an extent growth does. */
+	op_allocated = st && ntfs_alloc_ledger_count(ni->vol) > 0;
 	if (st) {
 		/*
 		 * Stage the $SI/$EA/$FILE_NAME records from the live
@@ -443,6 +460,26 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 		ntfs_sd_chmod_alloc(ni->vol, ni, ia.ia_mode & 0777,
 				    S_ISDIR(vi->i_mode));
 	inode_unlock(vi);
+	/* Round 205: the op allocated an extent record or clusters —
+	 * force the extension to disk. The staging (when the
+	 * transaction committed) is the atomic mechanism; this write
+	 * is the only durability for the aborted and unjournaled
+	 * cases, where the extension exists in memory only. Runs
+	 * after the transaction closed and the locks are down (the
+	 * WAL gate is down, __ntfs_write_inode takes mrec_lock
+	 * itself), whether the op committed, aborted or ran
+	 * unjournaled and regardless of err — the extension stands
+	 * in memory either way. Harmless on the committed path
+	 * (replay skips via MR_LSN). The xattr class's shape (round
+	 * 107, widened round 202): the gate fires on extent growth
+	 * OR any ledger allocation — the abort-appended compensating
+	 * transaction needs this force-write's forget even when the
+	 * op allocated clusters without growing extents. */
+	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_setattr_force_write(ni->vol, vi);
+	}
 	return err;
 }
 
@@ -2531,6 +2568,82 @@ void ntfs_cwrite_force_write(struct ntfs_volume *vol, struct inode *vi)
 	 * exists but its inode cannot be opened or its pages
 	 * cannot be flushed, fail closed: skip the record write
 	 * entirely and let the next begin retry the sync. */
+	if (ni->attr_list) {
+		struct inode *attr_vi;
+
+		attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, NULL, 0);
+		if (IS_ERR(attr_vi)) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+		err = filemap_write_and_wait(attr_vi->i_mapping);
+		iput(attr_vi);
+		if (err) {
+			vol->mft_ext_unjournaled = true;
+			return;
+		}
+	}
+	err = __ntfs_write_inode(vi, 1, false);
+	/* Round 204: land the parent directories' $FILE_NAME dups with
+	 * the file's new sizes (their $INDEX_ROOT entry would otherwise
+	 * stay stale on disk even though the file's record landed).
+	 * A failure here is recorded but does not stop the bitmap
+	 * flushes and the forget — see ntfs_cwrite_flush_parents. */
+	if (!err && ntfs_cwrite_flush_parents(vi) != 0)
+		vol->mft_ext_unjournaled = true;
+	if (!err)
+		err = write_inode_now(vol->mftbmp_ino, 1);
+	if (!err) {
+		down_write(&vol->lcnbmp_lock);
+		err = write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
+	if (!err)
+		sync_blockdev(vol->sb->s_bdev);
+	if (err)
+		vol->mft_ext_unjournaled = true;
+	if (!err)
+		/* Round 200: the layout and both bitmap flushes are
+		 * durable now (design §3.5), so forget any
+		 * compensating transactions recorded at abort — the
+		 * next replay must not undo allocations this write
+		 * just landed. Best-effort: a forget failure leaves
+		 * the id recorded for the next forget site
+		 * (ntfs_sync_fs) to retry. */
+		ntfs_journal_forget_comp_txns(vol);
+}
+
+/*
+ * Round 205, abort-undo step 5 (truncate+setattr carriers): the
+ * setattr analogue of ntfs_cwrite_force_write. A truncate-extend
+ * that spills $DATA to an extent record and then aborts at the
+ * $MFT growth check leaves the extension in memory only; the
+ * op-end force-write lands it — the $MFT layout first (which
+ * forgets at its end, round 201), then the file's non-resident
+ * $ATTRIBUTE_LIST pages (D7 order, as in
+ * ntfs_setxattr_force_write_extent), then the file's record, then
+ * every parent directory's $FILE_NAME duplicate (round 204: a
+ * size-changing carrier must land the parent dup with the file's
+ * new sizes — __ntfs_write_inode syncs the filename in memory
+ * but an $INDEX_ROOT entry only marks the parent record dirty,
+ * and nothing flushes it), then $MFT:$BITMAP, the volume $Bitmap
+ * under lcnbmp_lock, sync_blockdev, retry forget. No data-page
+ * flush: a truncate extends by holes or by allocated-but-unwritten
+ * clusters (sparse disabled), and the layout sync's sync_blockdev
+ * orders the extend's own writes before the record lands.
+ * Best-effort, never fails the setattr. The caller holds no lock
+ * and no transaction is open (the gate runs after inode_unlock).
+ */
+void ntfs_setattr_force_write(struct ntfs_volume *vol, struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	int err = 0;
+
+	ntfs_journal_sync_mft_list_layout(vol);
+	if (ntfs_test_fail_force_write_records) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
 	if (ni->attr_list) {
 		struct inode *attr_vi;
 

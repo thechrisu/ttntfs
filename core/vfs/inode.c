@@ -2739,6 +2739,11 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size,
 out_abort:
 	if (st) {
 		ntfs_journal_setattr_mark_truncate_unjournaled(st);
+		/* Round 205: the stage failed after staging an $MFT
+		 * extension — record it on the outer transaction
+		 * before the carrier is dropped, so the outer abort
+		 * can mark the extension unjournaled. */
+		ntfs_journal_setattr_note_truncate_ext_staged(st, jt);
 		ntfs_journal_truncate_join_free(jt);
 	} else {
 		ntfs_journal_truncate_abort(jt);
