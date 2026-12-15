@@ -53,7 +53,20 @@ check "no post-15.4 FSKit symbol in fskit/ sources" '[ -z "$HITS" ]'
 [ -n "$HITS" ] && printf '%s\n' "$HITS" >&2
 
 # --- 2. deployment target >= 15.4, project.yml and pbxproj in sync ---------
-ver_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+# Pure-shell dotted-version compare: `sort -V` is a GNU extension and
+# `wc -l` pads its count on macOS (BSD wc), so neither is portable
+# here — the first version of this script failed on the macOS runner
+# on exactly the wc padding ("pbxproj has a single deployment target").
+ver_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    n = split(a, av, "."); m = split(b, bv, ".")
+    for (i = 1; i <= (n > m ? n : m); i++) {
+      x = (i <= n ? av[i] : 0) + 0; y = (i <= m ? bv[i] : 0) + 0
+      if (x > y) exit 0; if (x < y) exit 1
+    }
+    exit 0
+  }'
+}
 YML_TARGET=$(grep -A2 'deploymentTarget:' "$FSKIT/project.yml" | grep -oE 'macOS: "[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+' | head -1)
 YML_BUILD=$(grep -oE 'MACOSX_DEPLOYMENT_TARGET: "[0-9]+\.[0-9]+"' "$FSKIT/project.yml" | grep -oE '[0-9]+\.[0-9]+' | head -1)
 PBX_TARGETS=$(grep -oE 'MACOSX_DEPLOYMENT_TARGET = [0-9]+\.[0-9]+;' "$FSKIT/NTFS.xcodeproj/project.pbxproj" | grep -oE '[0-9]+\.[0-9]+' | sort -u)
@@ -61,7 +74,7 @@ check "project.yml deploymentTarget parses" '[ -n "$YML_TARGET" ]'
 check "project.yml build setting parses" '[ -n "$YML_BUILD" ]'
 check "pbxproj deployment targets parse" '[ -n "$PBX_TARGETS" ]'
 check "project.yml targets agree ($YML_TARGET vs $YML_BUILD)" '[ "$YML_TARGET" = "$YML_BUILD" ]'
-check "pbxproj has a single deployment target" '[ "$(printf "%s\n" "$PBX_TARGETS" | wc -l)" = 1 ]'
+check "pbxproj has a single deployment target" '[ "$(printf "%s" "$PBX_TARGETS" | grep -c .)" = 1 ]'
 check "pbxproj target matches project.yml ($PBX_TARGETS vs $YML_TARGET)" '[ "$PBX_TARGETS" = "$YML_TARGET" ]'
 if [ -n "$YML_TARGET" ]; then
   check "deployment target $YML_TARGET >= 15.4" "ver_ge $YML_TARGET 15.4"
