@@ -57,6 +57,12 @@ struct ntfs_image {
 	struct ntfs_img_run *bitmap_runs;
 	uint32_t n_bitmap_runs;
 	uint64_t bitmap_data_size;	/* $Bitmap $DATA size */
+	/* Round 215 (check C): $MFT $DATA size and $MFT:$BITMAP bytes,
+	 * parsed best-effort in ntfs_image_open_io. A missing bitmap is
+	 * never an open failure: the check reports cannot-check. */
+	uint64_t mft_data_size;	/* $MFT $DATA size: N = mft_data_size / mft_record_size records */
+	uint8_t *mft_bitmap;	/* $MFT:$BITMAP bytes (NULL when unreadable) */
+	uint64_t mft_bitmap_size;
 };
 
 /* Open @path. If the first bytes are a restart page (or all 0xff) the file

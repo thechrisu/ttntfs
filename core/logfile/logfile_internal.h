@@ -134,6 +134,13 @@ int lfs_fixup_pre_write(uint8_t *rec, uint32_t bytes, uint32_t sector);
  * size, not a replay: the only thing the old signature used the replay
  * for. The verify checks reuse it verbatim on deprotected copies. */
 bool check_file_record(const uint8_t *rec, uint32_t rs);
+/* Same validation as check_file_record, but without the IN_USE gate:
+ * check C (round 215) validates slots the $MFT:$BITMAP says are
+ * allocated, and a freed record with a stale bitmap bit -- the
+ * round-192 over-claim steady state -- can be structurally valid
+ * with IN_USE clear. The bit/flag disagreement is check B2's
+ * tolerated over-claim, not a check C finding. */
+bool check_file_record_struct(const uint8_t *rec, uint32_t rs);
 /* Read and deprotect the record page containing @vbo into a page_size
  * buffer (page-aligned start). *torn set on USA mismatch. */
 int lfs_read_page(ntfs_logfile_t *log, uint32_t vbo, uint8_t *page, bool *torn);

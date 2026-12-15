@@ -540,6 +540,81 @@ static int find_data_runs(struct ntfs_image *img, const uint8_t *rec, struct ntf
 }
 
 /*
+ * Round 215 (check C): read record 0's $BITMAP attribute -- the $MFT
+ * allocation bitmap -- into img->mft_bitmap. Best-effort: any failure
+ * leaves it NULL and check C reports cannot-check. It never fails the
+ * open: the analyse path opens the same image and must keep working
+ * on a volume whose $MFT:$BITMAP is damaged. The $BITMAP is
+ * non-resident on every volume Windows creates, but a small real
+ * volume could in principle hold it resident, so both forms are read.
+ * The bitmap size is capped: a claimed size far beyond what the $MFT
+ * record count could cover is a corrupt attribute, not an allocation.
+ *
+ * The attribute is identified by type alone (0xb0 in record 0): the
+ * $MFT:$BITMAP attribute is unnamed (name_length 0 on the
+ * basic-4k.img fixture and on every volume Windows/mkntfs creates),
+ * and record 0 holds exactly one $BITMAP attribute. Matching on a
+ * "$BITMAP" name would never match; the name is the attribute type's
+ * name, not a stored name field.
+ */
+#define NTFS_IMAGE_MAX_MFT_BITMAP (64u * 1024u * 1024u)
+
+static void load_mft_bitmap(struct ntfs_image *img, const uint8_t *rec0)
+{
+	uint32_t o = lf_get16(rec0 + MR_ATTRS_OFFSET), rs = img->mft_record_size;
+	const uint8_t *attr = NULL;
+	uint32_t alen = 0;
+
+	while (o + AT_RESIDENT_SIZE <= rs) {
+		uint32_t type = lf_get32(rec0 + o + AT_TYPE), len = lf_get32(rec0 + o + AT_LENGTH);
+
+		if (type == ATTR_TYPE_END)
+			break;
+		if (len < AT_RESIDENT_SIZE || (len & 7) || o + len > rs)
+			return;
+		if (type == ATTR_TYPE_BITMAP) {
+			attr = rec0 + o;
+			alen = len;
+			break;
+		}
+		o += len;
+	}
+	if (!attr)
+		return;
+	if (!attr[AT_NON_RESIDENT]) {
+		uint32_t vlen = lf_get32(attr + AT_VALUE_LENGTH);
+		uint16_t voff = lf_get16(attr + AT_VALUE_OFFSET);
+		uint8_t *buf;
+
+		if (voff > alen || vlen > alen - voff || !vlen)
+			return;
+		buf = malloc(vlen);
+		if (!buf)
+			return;
+		memcpy(buf, attr + voff, vlen);
+		img->mft_bitmap = buf;
+		img->mft_bitmap_size = vlen;
+		return;
+	}
+	{
+		uint64_t dsize = lf_get64(attr + AT_DATA_SIZE);
+		uint8_t *buf;
+
+		if (!dsize || dsize > NTFS_IMAGE_MAX_MFT_BITMAP)
+			return;
+		buf = malloc((size_t)dsize);
+		if (!buf)
+			return;
+		if (read_list_value_nonres(img, attr, alen, buf, dsize)) {
+			free(buf);
+			return;
+		}
+		img->mft_bitmap = buf;
+		img->mft_bitmap_size = dsize;
+	}
+}
+
+/*
  * Parse the volume: boot sector geometry, then the $MFT and $LogFile run lists.
  * Split out of ntfs_image_open() so a caller that already has the bytes -- the
  * driver, over its own block device -- gets the same parser rather than a
@@ -636,6 +711,8 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 	{
 		uint64_t ds;
 		err = find_data_runs(img, rec, &img->mft_runs, &img->n_mft_runs, &ds);
+		if (!err)
+			img->mft_data_size = ds;
 	}
 	if (err) {
 		free(rec);
@@ -644,6 +721,11 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 	/* G74: follow record 0's $ATTRIBUTE_LIST for the $DATA segments
 	 * beyond segment 0 (best-effort; see load_mft_extent_runs). */
 	load_mft_extent_runs(img, rec);
+	/* Round 215 (check C): $MFT:$BITMAP, the in-use signal for the
+	 * record-sanity walk. Best-effort; a NULL bitmap makes check C
+	 * cannot-check. The two failure paths below free it, like the
+	 * run lists: a failed parse leaves nothing allocated behind. */
+	load_mft_bitmap(img, rec);
 	err = ntfs_image_read_mft_record(img, 2, rec);
 	if (err) {
 		free(rec);
@@ -653,6 +735,9 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 		free(img->mft_runs);
 		img->mft_runs = NULL;
 		img->n_mft_runs = 0;
+		free(img->mft_bitmap);
+		img->mft_bitmap = NULL;
+		img->mft_bitmap_size = 0;
 		return seterr(img, err, "cannot read MFT record 2 ($LogFile)");
 	}
 	err = find_data_runs(img, rec, &img->log_runs, &img->n_log_runs, &img->log_size);
@@ -661,6 +746,9 @@ static int ntfs_image_parse(struct ntfs_image *img, uint32_t cluster_size,
 		free(img->mft_runs);
 		img->mft_runs = NULL;
 		img->n_mft_runs = 0;
+		free(img->mft_bitmap);
+		img->mft_bitmap = NULL;
+		img->mft_bitmap_size = 0;
 		return seterr(img, err, "$LogFile: no usable $DATA run list");
 	}
 	/*
@@ -744,6 +832,9 @@ void ntfs_image_close(struct ntfs_image *img)
 	free(img->bitmap_runs);
 	img->mft_runs = img->log_runs = NULL;
 	img->mirr_runs = img->bitmap_runs = NULL;
+	free(img->mft_bitmap);
+	img->mft_bitmap = NULL;
+	img->mft_bitmap_size = 0;
 }
 
 /* ---- ntfs_log_io ------------------------------------------------------- */

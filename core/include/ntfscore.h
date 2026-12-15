@@ -387,6 +387,22 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
  * finding of its own (mirror_invalid_mirror): the design's taxonomy
  * names no outcome for it, and the exact field list is the
  * implementation round's to fix.
+ *
+ * Check C ($MFT record sanity, round 215) walks every $MFT record
+ * 0..N-1, N = $MFT $DATA size / record size, and validates the slots
+ * the $MFT:$BITMAP says are allocated: FILE magic, USA fixup, and the
+ * attribute walk (check_file_record_struct). Slots the bitmap says
+ * are free are skipped entirely -- their bytes are arbitrary. The
+ * in-use signal is the bitmap bit, not the record's own IN_USE flag:
+ * a wholly zeroed record has its flags cleared, so a flag-based
+ * signal would skip exactly the record check C exists to catch
+ * (design §1.6), and a freed record with a stale bitmap bit -- the
+ * round-192 over-claim steady state -- can be structurally valid
+ * with IN_USE clear; its bit/flag disagreement is check B2's
+ * tolerated over-claim, not a check C finding. A slot inside the
+ * claimed $MFT $DATA size that cannot be read through the $MFT runs
+ * counts as bad. Only the first 8 bad record numbers are kept, plus
+ * the total count.
  */
 struct ntfs_volume_verify {
 	/* Check A ($MFTMirr compare). */
@@ -398,6 +414,13 @@ struct ntfs_volume_verify {
 	uint32_t mirror_mismatches;	/* A1: both valid, differ */
 	uint32_t mirror_invalid_mft;	/* A2 + A3: the $MFT copy is invalid */
 	uint32_t mirror_invalid_mirror;	/* $MFT valid, the mirror copy is invalid */
+	/* Check C ($MFT record sanity). */
+	bool mft_checked;		/* false: C could not run */
+	bool mft_passed;		/* false: a finding, or C could not run */
+	char mft_reason[64];		/* why C could not run, when mft_checked is false */
+	uint32_t mft_records_checked;	/* in-use $MFT slots validated (bitmap bit set) */
+	uint32_t mft_records_bad;	/* ... of them with a finding (total) */
+	uint32_t mft_first_bad[8];	/* first 8 bad record numbers, in slot order */
 	/* Check B ($Bitmap consistency); zero until step 3. */
 	uint32_t bitmap_underclaims, bitmap_overclaims;
 	char message[256];		/* one-line summary */

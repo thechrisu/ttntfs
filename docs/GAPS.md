@@ -1910,7 +1910,26 @@ and after every run. Dirty state comes from the `$VOLUME_INFORMATION`
 flags. §2.4 stays OPEN on (2-implementation: C, then B, then the Swift
 wiring), (3), (4).
 
-### 2.5 `$EA` migration for pre-e6b3418 symlinks — done (2026-11-25)
+Check C landed, round 215 (15 Dec 2026): `ntfs_volume_verify()` now
+runs check C after check A. It walks every `$MFT` record 0..N-1,
+N = `$MFT` `$DATA` size / record size, and validates the slots the
+`$MFT:$BITMAP` says are allocated: FILE magic, USA fixup, and the
+attribute walk. Free slots are skipped entirely. The in-use signal
+is the bitmap bit, not the record's own `IN_USE` flag: a wholly
+zeroed record has its flags cleared, so a flag-based signal would
+skip exactly the record check C exists to catch (design §1.6), and
+a freed record with a stale bitmap bit — the round-192 over-claim
+steady state — can be structurally valid with `IN_USE` clear, so C
+validates structure only and the bit/flag disagreement is check
+B2's tolerated over-claim, not a C finding. Only the first 8 bad
+record numbers are kept, plus the total count. The bitmap is read
+best-effort at image-open time (resident or non-resident `$BITMAP`
+attribute in record 0; a missing bitmap makes C cannot-check, never
+an open failure). Failure semantics warn-only, as for A. The
+round-214 `-ENOMEM` minor issue is fixed in the same commit: the
+allocation-failure path now sets `out->message` instead of returning
+with it empty. §2.4 stays OPEN on (2-implementation: B, then the
+Swift wiring), (3), (4).
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
 still rewrote their index entries. A lazy migration now repairs them: the
 first time such a link is loaded on a read-write mount,

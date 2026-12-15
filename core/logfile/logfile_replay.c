@@ -379,8 +379,11 @@ static bool mft_ref_no(const uint8_t *ref, uint64_t *no, uint16_t *seq)
 	return true;
 }
 
-/* Validate an MFT record enough to walk its attributes safely. */
-bool check_file_record(const uint8_t *rec, uint32_t rs)
+/* Validate an MFT record enough to walk its attributes safely.
+ * Structure only: FILE magic, USA fixup bounds, attribute offsets,
+ * bytes allocated/in use, and the attribute walk. Deliberately no
+ * IN_USE gate -- see check_file_record for the gated wrapper. */
+bool check_file_record_struct(const uint8_t *rec, uint32_t rs)
 {
 	uint16_t fo = lf_get16(rec + MR_USA_OFS), fn = lf_get16(rec + MR_USA_COUNT);
 	uint16_t ao = lf_get16(rec + MR_ATTRS_OFFSET);
@@ -393,8 +396,6 @@ bool check_file_record(const uint8_t *rec, uint32_t rs)
 	    (uint32_t)(fn - 1) * LFS_SECTOR_SIZE != rs)
 		return false;
 	if (ao < MR_FIXUP_OFFSET_1 || ao > rs - AT_RESIDENT_SIZE || (ao & 7))
-		return false;
-	if (!(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE))
 		return false;
 	if (lf_get32(rec + MR_BYTES_ALLOCATED) != rs || used > rs || used < ao)
 		return false;
@@ -431,6 +432,16 @@ bool check_file_record(const uint8_t *rec, uint32_t rs)
 		off += len;
 	}
 	return used >= off + 4;
+}
+
+/* The IN_USE-requiring wrapper: the replay and check A call sites
+ * keep exactly their old behaviour. A freed record fails here even
+ * when its bytes are still structurally valid. */
+bool check_file_record(const uint8_t *rec, uint32_t rs)
+{
+	if (!(lf_get16(rec + MR_FLAGS) & MFT_RECORD_IN_USE))
+		return false;
+	return check_file_record_struct(rec, rs);
 }
 
 /* Does record_off point exactly at an attribute boundary in @rec? */
