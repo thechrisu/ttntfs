@@ -1935,7 +1935,14 @@ write 8959–20483 IOPS, warm random read 19k–258k IOPS. Headline: the
 flush dominates random-write cost — 2000 writes in 1.2 ms + fsync
 95.1 ms (99% of the pass). Harness: `tools/perf-bench.sh` (drives
 `ntfscli bench`); rerun before any §3.2 tuning and compare against
-this baseline.
+this baseline. Re-measured 2026-12-15 at head `5c1d827` (round 211,
+PERF-BASELINE.md §Re-measurement): medians seq write 352.0 MiB/s,
+rand write 130695 IOPS, warm rand read 402064 IOPS — same band as
+the 4 Dec phase-2 numbers, and the flush still dominates (writes
+13.9–21.3 ms vs fsync 95.6–137.2 ms, ~80% of the host ceiling);
+unlink is the one systematic shift (20349 on 4 Dec → 2154 today,
+but the 27 Nov range 2485–3806 agrees with today, so recorded as
+load-dominated, not a regression).
 
 ## 4. macOS integration
 

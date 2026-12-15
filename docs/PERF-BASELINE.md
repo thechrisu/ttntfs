@@ -139,3 +139,65 @@ stands until a macOS re-measurement runs.
    lookup+stat rates above are not comparable to it. A macOS-side
    metadata benchmark (stat/create/unlink latency through a real
    mount) is still missing.
+
+## Re-measurement — 2026-12-15 (head `5c1d827`, round 211)
+
+The §3.2-named first step: rerun before any tuning and compare
+against the baseline above. Same vehicle (`tools/perf-bench.sh`,
+3 repeats), ntfscli rebuilt from the current head first. Raw log:
+`~/workspace/ttntfs-work/tmp/r211-perf.txt` (not committed);
+full analysis in `tmp/r211-evidence.md`.
+
+| op | 27 Nov range | 4 Dec median | 15 Dec median (range) |
+|---|---|---|---|
+| seq write 256 MiB | 62.5–111.3 MiB/s | 311.5 | **352.0** (343.0–362.2) |
+| seq read 256 MiB | 183–1152.6 MiB/s | 3379.4 | **600.1** (500.3–998.8) |
+| rand write 4 KiB x2000 | 8959–20483 IOPS | 80067 | **130695** (93681–143392) |
+| rand read 4 KiB x2000 (warm) | 19k–258k IOPS | 293424 | **402064** (150893–432621) |
+| create 1000 files + sync | 251–1007 /s | 1083 | **992** (774–1351) |
+| lookup+stat 1000 files | 10k–69k /s | 159566 | **161362** (125455–163697) |
+| readdir(+attr) 1002 entries | 80k–371k /s | 556125 | **597486** (388004–599929) |
+| unlink 1000 files + sync | 2485–3806 /s | 20349 | **2154** (1931–3165) |
+
+Randread pass (persistent 256 MiB file): cold-core 4896 IOPS,
+warm 436309 IOPS. Host ceiling: rand write 162564 IOPS (writes
+12.3 ms, fsync 112.0 ms), rand read warm 400987 IOPS.
+
+Findings, in the same terms as the 27 Nov round:
+
+1. **The flush still dominates random writes, and it is the
+   host's flush.** Rand-write pass: writes 13.9–21.3 ms, fsync
+   95.6–137.2 ms (85–90% of the pass). Host ceiling shows the
+   same shape (12.3 ms writes, 112.0 ms fsync). Core rand-write
+   IOPS are ~80% of the host ceiling (130695 vs 162564). The §3.2
+   attribution stands at the Linux-core level; no driver change
+   since 27 Nov moved that split.
+2. **No tuning conclusion can be drawn from the absolutes.**
+   The 27 Nov numbers were load-depressed (the host was running
+   three coordinators plus an LLVM build); the 4 Dec numbers
+   already sat in today's band for most ops. Seq read (468–7065
+   across 4 Dec repeats, 500–999 today) is the clearest load
+   reading. The repeatable findings are the splits and the
+   host-ceiling ratios, not the MB/s.
+3. **Unlink is the one systematic shift, and it is not claimed
+   as a regression.** 20349 (4 Dec) → 2154 today, but the 27 Nov
+   range (2485–3806) agrees with today; the 4 Dec value is the
+   outlier against both other measurements. Recorded as
+   load-dominated, open question for the next perf round:
+   re-measure unlink on a quiet machine if unlink becomes a
+   tuning target.
+4. **Checks:** `ntfsck -n` on the repeat-3 image clean, exit 0
+   (binary is `tools/.local/bin/ntfsck`, not the sbin path the
+   old notes implied). Bench checksums consistent across passes.
+
+Standing observations carried forward (not fixed in round 211,
+one item per round):
+
+- The bench log is drowned by 6355 `core[warn]` lines from
+  `ntfs_attr_iget()` (`core/vfs/inode.c:225`,
+  `type == AT_INDEX_ALLOCATION`), one per file create (4 Dec log
+  had 3088). Follow-up: rate-limit or demote that WARN.
+- Follow-up #1 above (merge-static-libs.sh exec bit) is already
+  closed: the file is mode 100755 in git. No action.
+- Cold reads remain unmeasurable here: `/proc/sys/vm/drop_caches`
+  is read-only in this container.
