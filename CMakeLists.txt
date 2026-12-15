@@ -401,6 +401,14 @@ if(NTFS_BUILD_TESTS)
   add_test(NAME fskit_floor_script
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-fskit-floor.sh)
 
+  # Replay wording (§2.4, round 212): journal replay is implemented and
+  # enabled opt-in since round 53, so no fskit/ Swift source may claim
+  # it is not enabled or that it stays refused; the Windows-journal
+  # clause is still true (§1.5) and must survive rewording. Same
+  # registration so a stale claim fails the gate instead of shipping.
+  add_test(NAME replay_messages_script
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-replay-messages.sh)
+
   # The $LogFile module keeps its own CMake project so it can be built alone.
   # Pull its tests in here as well: for a day they existed but were never run by
   # `ctest --test-dir build`, which is how a stale header that aborted ntfslog,

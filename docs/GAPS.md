@@ -1858,15 +1858,24 @@ privileged helper the project does not have; signing blocks it),
 and GPLv2 bundling is a licence decision for Chris. Repair stays
 out: no repair primitives exist, ntfsck write mode is unproven
 against driver invariants, and chkdsk in Windows remains the
-repair path. One genuine defect found by the re-examination, filed
-not fixed: `startCheck`'s message "Replay is not enabled: the log
+repair path. One genuine defect found by the re-examination, fixed by round 212
+(15 Dec 2026): `startCheck`'s message "Replay is not enabled: the log
 layout it relies on has not yet been checked against a journal
-Windows wrote" — the first clause is false since round 53 (replay
+Windows wrote" — the first clause was false since round 53 (replay
 is enabled, opt-in); the second is still true (§1.5: no real v2.0
-log image). §2.4 stays OPEN, narrowed to: (1) fix that message
-(Swift, separate round); (2) a design round for the §3b
-core-side read-only checks; (3) Chris's decisions on GPLv2
-bundling and on a privileged helper; (4) §1.5's real v2.0 log
+log image). Round 212 fixed the stale replay-refusal text at all four
+sites where it occurred — the named message, a second `startCheck`
+message ("journal replay is not enabled yet"), and the same claim in
+the `startCheck` comment and the `journalSummary` doc comment — now
+saying replay is available opt-in from the app, keeping the
+Windows-journal clause verbatim; a new guard
+(`fskit/scripts/tests/test-replay-messages.sh`, ctest
+`replay_messages_script`) fails the build on either stale phrase and
+pins the kept clause. `DiskInventory.swift:522` and the `confirmReplay`
+destructive message were re-verified still accurate and untouched.
+§2.4 stays OPEN, narrowed to: (1) DONE by round 212; (2) a design
+round for the §3b core-side read-only checks; (3) Chris's decisions
+on GPLv2 bundling and on a privileged helper; (4) §1.5's real v2.0 log
 image, after which the Windows-journal clauses can be revisited.
 
 ### 2.5 `$EA` migration for pre-e6b3418 symlinks — done (2026-11-25)

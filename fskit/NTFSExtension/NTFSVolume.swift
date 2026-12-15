@@ -105,8 +105,8 @@ final class NTFSVolume: FSVolume {
 
     /// A read-only look at what replaying the journal would do, run only when
     /// the journal is why the volume is read-only. Writes nothing: the replay
-    /// engine's changes go to an in-memory overlay. It is the only thing we can
-    /// honestly offer for this case -- replay itself stays refused because the
+    /// engine's changes go to an in-memory overlay. Replay itself is available
+    /// opt-in from the app (Replay Journal…); it is not automatic because the
     /// log layout it depends on has never been checked against a journal
     /// Windows wrote (docs/LOGFILE.md).
     private func journalSummary(_ info: ntfs_volume_info) -> (text: String, pending: Int) {

@@ -211,13 +211,13 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
             } else if info.dirty {
                 task.logMessage("ttntfs: volume is marked dirty; it will mount read-only until chkdsk runs in Windows")
             } else if !info.logfile_clean {
-                task.logMessage("ttntfs: $LogFile is not clean; it will mount read-only (journal replay is not enabled yet)")
+                task.logMessage("ttntfs: $LogFile is not clean; it will mount read-only (journal replay is available opt-in from the app)")
             } else {
                 task.logMessage(quick ? "ttntfs: quick check: volume appears clean" : "ttntfs: volume appears clean")
             }
             // Journal analysis: read-only, so it is safe to run on anything and
-            // is the only way to see what replay *would* do while replay itself
-            // stays refused (docs/LOGFILE.md). Skipped for a quick check.
+            // is the only way to preview what replay would do without writing
+            // anything (docs/LOGFILE.md). Skipped for a quick check.
             if !quick {
                 var analysis = ntfs_logfile_analysis()
                 let rc = ntfs_logfile_analyse(volume.device, &analysis)
@@ -234,8 +234,9 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                     task.logMessage("ttntfs: \(message)")
                     if !analysis.clean && analysis.supported && !analysis.needs_chkdsk {
                         task.logMessage("ttntfs: this is an analysis only — nothing was written. "
-                                        + "Replay is not enabled: the log layout it relies on has not "
-                                        + "yet been checked against a journal Windows wrote.")
+                                        + "Replay is available opt-in from the app; the log layout "
+                                        + "it relies on has not yet been checked against a journal "
+                                        + "Windows wrote.")
                     }
                 }
             }
