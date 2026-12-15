@@ -293,7 +293,14 @@ Two platform limits the switches cannot get past:
   against the 26.2 SDK: the only "trim" in FSKit is file-level preallocation
   trimming on close). The bridge reports `discard_granularity 0` and the core
   never asks. The switch is disabled with that reason beneath it; the setting
-  is kept so it takes effect the day the primitive exists.
+  is kept so it takes effect the day the primitive exists. Re-examined 15 Dec
+  2026 (round 208, see GAPS.md §2.3): no discard primitive has surfaced in
+  the 26.6 SDK (only observed FSKit delta: `FSVolume.MountOptions`), FITRIM
+  has no caller in the port (FSKit gives a module no ioctl passthrough), and
+  the DKIOCUNMAP side-channel is still an open Mac-side probe, not a closed
+  door — the sandboxed extension does hold a /dev/diskN descriptor while
+  serving, so whether it can open the raw device and unmap on it is
+  unanswered. The macOS 27 SDK header check is the remaining item.
 - **Read-only is enforced, not advertised.** FSKit lets the kernel tell an
   extension a mount is read-only (`--rdonly`); there is no path the other way.
   So with the switch on, every write is refused, but the VFS mount stays `rw`:

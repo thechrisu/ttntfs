@@ -1784,6 +1784,44 @@ exists now (newer SDKs, `FSDiscard` or equivalent, discard via the
 block device). If genuinely impossible, keep the reason recorded
 here and move on; do not ship a fake TRIM.
 
+Re-examined 15 Dec 2026 (round 208) — still no FSKit path, but the
+question is narrower now:
+- SDKs: the deliberate header grep was against the 26.2 SDK (the
+  only "trim" in FSKit is file-level preallocation trimming on
+  close). The project builds daily against Xcode 26.6 on the
+  macos-26 CI runner; the only FSKit delta observed in the 26.6
+  SDK is `FSVolume.MountOptions` (found via a build break,
+  TESTING.md). No discard primitive has surfaced in 26.6. A
+  deliberate header-level grep of the 26.6 SDK was never recorded,
+  and CI greenness cannot prove the absence of a new optional
+  method.
+- `FSDiscard` or equivalent: none in any SDK checked.
+- FITRIM: the core's `ntfs_trim_fs` (core/ntfs/bitmap.c) has no
+  caller in the port — upstream Linux calls it from the FITRIM
+  ioctl, and FSKit gives a module no ioctl passthrough to receive
+  one. Unreachable on macOS unless a discard primitive appears.
+- Discard via the block device (DKIOCUNMAP): NOT closed — needs a
+  Mac-side probe. The extension is sandboxed
+  (NTFSExtension.entitlements: fskit.fsmodule + app-sandbox only)
+  and FSKit hands it the device only as an FSBlockDeviceResource
+  (geometry, writability, metadataFlush — no discard op, so the
+  bridge reports discard_granularity 0 and the core never asks).
+  But the extension process does hold a descriptor on /dev/diskN
+  while serving (ModuleEnabler.swift detects a serving module
+  exactly by that descriptor), so the open questions are Mac-only:
+  can the sandboxed extension open the raw device by BSD name,
+  and does DKIOCUNMAP succeed on it while FSKit serves the volume?
+  An app-side unmap is ruled out: free ranges are only stable
+  under the allocator lock, which only the extension holds — a
+  round-trip would race allocation against the unmap.
+- What remains: (1) a header-level grep of the macOS 27 SDK
+  (Xcode 27.2, on the Mac guest VM) for a discard primitive;
+  (2) a Mac-side probe of DKIOCUNMAP from the sandboxed
+  extension. Until one of those lands, the switch stays disabled
+  and the setting stays stored. No web check was possible in this
+  round (browser search failed on the VM); the 27-SDK check must
+  be done on the Mac, not from a search result.
+
 ### 2.4 No verify / repair in the app — open, re-examine (2026-11-26)
 Was wontfix (stance): chkdsk is the tool and the project will not
 pretend otherwise. Reopened by the owner's industry-leading bar —
