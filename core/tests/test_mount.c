@@ -1131,6 +1131,30 @@ static void fsck_image(const char *path, const char *what)
 	}
 }
 
+/* ntfsck -n on @path, expecting it to find errors (exit != 0). The
+ * §1.6 oracle for the B2/B3 under-claim fixtures: ntfsck catches the
+ * $Bitmap class (both fixtures exit 4, probed 15 Dec 2026).
+ * Skipped, not failed, when $NTFSCK is unusable, like fsck_image. */
+static void fsck_image_expects_errors(const char *path, const char *what)
+{
+	const char *ck = getenv("NTFSCK");
+	char cmd[2048];
+	int rc;
+
+	if (!ck || !*ck || access(ck, X_OK) != 0) {
+		fprintf(stderr, "SKIP ntfsck after %s: $NTFSCK not usable\n", what);
+		return;
+	}
+	snprintf(cmd, sizeof(cmd), "'%s' -n '%s' >/dev/null 2>&1", ck, path);
+	rc = system(cmd);
+	checks++;
+	if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) == 0) {
+		failures++;
+		fprintf(stderr, "FAIL ntfsck -n after %s: expected errors, exit %d\n",
+			what, WIFEXITED(rc) ? WEXITSTATUS(rc) : -1);
+	}
+}
+
 static struct ntfs_bdev *open_counting_mode(const char *path, bool read_only)
 {
 	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, read_only);
@@ -2928,10 +2952,10 @@ static long long mirr_rec_off(const char *path, uint64_t rec)
 }
 
 /*
- * Byte offset of the first mapping-pairs byte of record 1's $DATA, or
+ * Byte offset of the first mapping-pairs byte of record @rec's $DATA, or
  * -1. The record is read with its fixups undone, like attr_first_run.
  */
-static long long rec1_data_mpo_off(const char *path)
+static long long rec_data_mpo_off(const char *path, uint64_t rec)
 {
 	uint8_t bs[512], r[4096];
 	uint64_t cs, base;
@@ -2946,7 +2970,7 @@ static long long rec1_data_mpo_off(const char *path)
 	cs = (uint64_t)get16(bs + 0x0b) * bs[0x0d];
 	c = (int8_t)bs[0x40];
 	size = c > 0 ? (uint32_t)(c * cs) : 1u << -c;
-	base = get64(bs + 0x30) * cs + 1 * size;
+	base = get64(bs + 0x30) * cs + rec * size;
 	if (size > sizeof(r) ||
 	    pread(fd, r, size, (off_t)base) != (ssize_t)size ||
 	    memcmp(r, "FILE", 4))
@@ -3122,7 +3146,7 @@ static void test_volume_verify_mirror(void)
 
 	/* (6) A4: record 1's $DATA runs undecodable. */
 	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP A4\n"); return; }
-	mpo = rec1_data_mpo_off(scratch);
+	mpo = rec_data_mpo_off(scratch, 1);
 	CHECK(mpo >= 0);
 	if (mpo < 0) { unlink(scratch); return; }
 	CHECK(flip_byte(scratch, mpo) == 0);
@@ -3197,6 +3221,43 @@ static int write_u32(const char *path, long long off, uint32_t val)
 	return rc;
 }
 
+/* Write a little-endian u64 at @off in @path. */
+static int write_u64(const char *path, long long off, uint64_t val)
+{
+	uint8_t buf[8];
+	int fd, rc = -1, i;
+
+	for (i = 0; i < 8; i++)
+		buf[i] = (uint8_t)(val >> (8 * i));
+	fd = open(path, O_RDWR);
+	if (fd < 0)
+		return -1;
+	if (pwrite(fd, buf, sizeof(buf), (off_t)off) == (ssize_t)sizeof(buf))
+		rc = 0;
+	close(fd);
+	return rc;
+}
+
+/* Set or clear bit @bit of the byte at @off in @path. */
+static int patch_bit(const char *path, long long off, unsigned bit, bool set)
+{
+	int fd = open(path, O_RDWR);
+	uint8_t b;
+	int rc = -1;
+
+	if (fd < 0 || off < 0)
+		return -1;
+	if (pread(fd, &b, 1, (off_t)off) != 1)
+		goto out;
+	b = set ? (uint8_t)(b | (1u << bit)) : (uint8_t)(b & ~(1u << bit));
+	if (pwrite(fd, &b, 1, (off_t)off) != 1)
+		goto out;
+	rc = 0;
+out:
+	close(fd);
+	return rc;
+}
+
 /* Write a little-endian u16 at @off in @path. */
 static int write_u16(const char *path, long long off, uint16_t val)
 {
@@ -3242,6 +3303,57 @@ static int mft_bitmap_bit(const char *path, uint64_t rec)
 		bit = (img.mft_bitmap[rec / 8] >> (rec % 8)) & 1;
 	ntfs_image_close(&img);
 	return bit;
+}
+
+/* File offset of the first attribute of @type in $MFT record @rec, or -1.
+ * Reads the record with its fixups undone, like attr_first_run. */
+static long long rec_attr_off(const char *path, uint64_t rec, uint32_t type)
+{
+	uint8_t bs[512], r[4096];
+	uint64_t cs, base;
+	uint32_t size, a;
+	int8_t c;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	if (pread(fd, bs, sizeof(bs), 0) != (ssize_t)sizeof(bs))
+		goto out;
+	cs = (uint64_t)get16(bs + 0x0b) * bs[0x0d];
+	c = (int8_t)bs[0x40];
+	size = c > 0 ? (uint32_t)(c * cs) : 1u << -c;
+	base = get64(bs + 0x30) * cs + rec * size;
+	if (size > sizeof(r) ||
+	    pread(fd, r, size, (off_t)base) != (ssize_t)size ||
+	    memcmp(r, "FILE", 4))
+		goto out;
+	for (uint32_t i = 1; i < get16(r + 6) && i * 512u <= size; i++)
+		memcpy(r + i * 512u - 2, r + get16(r + 4) + 2u * i, 2);
+	for (a = get16(r + 0x14); a + 0x48 <= size; a += get32(r + a + 4)) {
+		if (get32(r + a) == 0xffffffffu || get32(r + a + 4) < 0x18)
+			break;
+		if (get32(r + a) == type) {
+			close(fd);
+			return (long long)base + a;
+		}
+	}
+out:
+	close(fd);
+	return -1;
+}
+
+/* File offset of the $Bitmap byte holding cluster @cluster's bit, or -1. */
+static long long bitmap_byte_off(const char *path, uint64_t cluster)
+{
+	struct ntfs_image img;
+	uint64_t off = UINT64_MAX;
+
+	if (ntfs_image_open(&img, path, false, 0, 0) != 0)
+		return -1;
+	off = ntfs_image_map(img.bitmap_runs, img.n_bitmap_runs, img.cluster_size,
+			     cluster / 8);
+	ntfs_image_close(&img);
+	return off == UINT64_MAX ? -1 : (long long)off;
 }
 
 static void test_volume_verify_mft(void)
@@ -3427,6 +3539,299 @@ static void test_volume_verify_mft(void)
 	unlink(snap);
 }
 
+/*
+ * Round 216 implements design R213 §7 step 3: ntfs_volume_verify()
+ * with check B ($Bitmap consistency) wired alongside A and C.
+ * Fixture map (grounded by probing basic-4k.img, tmp/r216-evidence.md):
+ *   total clusters 65535 (total_sectors 524287), $Bitmap $DATA 8192
+ *   bytes (exactly covers 65535 bits); $MFT 295 records, $MFT:$BITMAP
+ *   40 bytes (covers 295 records); $MFT clusters 4..78, $MFTMirr
+ *   cluster 32767, $LogFile clusters 32768..33094, $Bitmap clusters
+ *   8199..8200 — 405 system clusters in all. B2 compares the
+ *   $MFT:$BITMAP bit with the record's IN_USE flag for all 295 slots;
+ *   B3 checks those 405 clusters' bits. Record 100 is live (bit set,
+ *   flags 0x1); record 27 is free (bit clear).
+ *
+ *   clean        no patch: B passes, 295 records and 405 clusters
+ *                checked, 0 under-claims, 0 over-claims.
+ *   B1 bitmap    record 6's $DATA size 8192 -> 4096: covers 32768
+ *                bits, the volume has 65535 clusters — finding.
+ *                B3 skips the clusters past the short bitmap (the
+ *                $LogFile clusters), so only 78 clusters are checked.
+ *   B1 mftbitmap record 0's $BITMAP $DATA size 40 -> 8: covers 64
+ *                bits, $MFT has 295 records — finding. The patch is
+ *                inside record 0, so check A honestly reports an A1
+ *                mismatch on record 0 too, and check C cannot-checks
+ *                (bitmap shorter than the record count); the test
+ *                asserts all three instead of pretending isolation.
+ *   B2 under     clear record 100's $MFT:$BITMAP bit (byte 12, bit 4
+ *                of the bitmap data): 1 under-claim, first_bad 100.
+ *                ntfsck -n exits 4 on the same fixture (oracle).
+ *   B3 under     clear cluster 4's $Bitmap bit (byte 0, bit 4 of the
+ *                $Bitmap data): 1 under-claim, first_bad_cluster 4.
+ *                ntfsck -n exits 4 on the same fixture (oracle).
+ *   over-claim   clear record 100's IN_USE flag (round-215 case-6
+ *                shape): bit set, flag clear, bytes valid — C passes
+ *                and B counts 1 tolerated over-claim, not a finding.
+ *   dirty B2/B3  the same under-claim fixtures on a dirty volume:
+ *                counted, reported "unverified", never "corrupt".
+ *   B cannot     flip the first mapping-pairs byte of record 6's
+ *                $DATA: the $Bitmap run list is undecodable, so B1
+ *                (bitmap half) and B3 cannot run; B1 (mft half) and
+ *                B2 still run and find nothing, so the whole check
+ *                cannot-checks.
+ *
+ * Every case also pins the read-only guarantee: the image is
+ * byte-identical before and after the verify call.
+ */
+
+static void test_volume_verify_bitmap(void)
+{
+	struct ntfs_volume_verify out;
+	struct vol_rec v;
+	long long mft100, byte_off, attr_off, mpo;
+	int err;
+
+	printf("test_volume_verify_bitmap\n");
+	if (copy_fixture("basic-4k.img") != 0) {
+		fprintf(stderr, "SKIP test_volume_verify_bitmap: no fixture\n");
+		return;
+	}
+	snprintf(snap, sizeof(snap), "%s/ttntfs-test-%d-bitmap-snap.img",
+		 scratch_dir(), (int)getpid());
+
+	/* (0) clean image: B passes, and the verify writes nothing. */
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 0);
+	CHECK(out.bitmap_overclaims == 0);
+	CHECK(out.bitmap_mft_checked == 295);
+	CHECK(out.bitmap_clusters_checked == 405);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mft_records_checked == 250);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "consistency") != NULL);
+	CHECK(strstr(out.message, "0 over-claimed") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (1) B1: $Bitmap $DATA too short for the cluster count. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B1 bitmap\n"); return; }
+	attr_off = rec_attr_off(scratch, 6, 0x80);
+	CHECK(attr_off >= 0);
+	if (attr_off < 0) { unlink(scratch); return; }
+	CHECK(write_u64(scratch, attr_off + 0x30, 4096) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 0);
+	CHECK(out.bitmap_mft_checked == 295);
+	CHECK(out.bitmap_clusters_checked == 78);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "covers") != NULL);
+	CHECK(strstr(out.message, "65535") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (2) B1: $MFT:$BITMAP $DATA too short for the record count.
+	 * The patch is inside record 0, so A1 and C cannot-check ride
+	 * along honestly; all three outcomes are asserted. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B1 mftbitmap\n"); return; }
+	attr_off = rec_attr_off(scratch, 0, 0xb0);
+	CHECK(attr_off >= 0);
+	if (attr_off < 0) { unlink(scratch); return; }
+	CHECK(write_u64(scratch, attr_off + 0x30, 8) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_mft_checked == 0);
+	CHECK(out.bitmap_clusters_checked == 405);
+	CHECK(!out.mft_checked);
+	CHECK(!out.mft_passed);
+	CHECK(out.mirror_mismatches == 1);
+	CHECK(out.records_bad == 1);
+	CHECK(strstr(out.message, "$MFT:$BITMAP") != NULL);
+	CHECK(strstr(out.message, "covers 64 bits") != NULL);
+	CHECK(strstr(out.message, "records") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (3) B2 under-claim: record 100 in use, its bit cleared. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B2 under\n"); return; }
+	CHECK(mft_bitmap_bit(scratch, 100) == 1);
+	byte_off = mft_bitmap_byte(scratch, 100);
+	CHECK(byte_off >= 0);
+	if (byte_off < 0) { unlink(scratch); return; }
+	CHECK(patch_bit(scratch, byte_off, 4, false) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 1);
+	CHECK(out.bitmap_overclaims == 0);
+	CHECK(out.bitmap_first_bad_mft == 100);
+	CHECK(out.bitmap_mft_checked == 295);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mft_records_checked == 249);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "Record 100") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	fsck_image_expects_errors(scratch, "B2 under-claim");
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (4) B3 under-claim: $MFT cluster 4, its bit cleared. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B3 under\n"); return; }
+	byte_off = bitmap_byte_off(scratch, 4);
+	CHECK(byte_off >= 0);
+	if (byte_off < 0) { unlink(scratch); return; }
+	CHECK(patch_bit(scratch, byte_off, 4, false) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 1);
+	CHECK(out.bitmap_overclaims == 0);
+	CHECK(out.bitmap_first_bad_cluster == 4);
+	CHECK(out.bitmap_clusters_checked == 405);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mft_records_checked == 250);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "Cluster 4") != NULL);
+	CHECK(strstr(out.message, "chkdsk") != NULL);
+	fsck_image_expects_errors(scratch, "B3 under-claim");
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (5) Over-claim tolerated: record 100's IN_USE flag cleared,
+	 * the bit stays set, the bytes stay a valid record. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B over-claim\n"); return; }
+	mft100 = mft_rec_off(scratch, 100);
+	CHECK(mft100 >= 0);
+	if (mft100 < 0) { unlink(scratch); return; }
+	CHECK(mft_bitmap_bit(scratch, 100) == 1);
+	CHECK(write_u16(scratch, mft100 + 0x16, 0) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 0);
+	CHECK(out.bitmap_overclaims == 1);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mft_records_bad == 0);
+	CHECK(strstr(out.message, "1 over-claimed") != NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (6) Dirty B2: the same under-claim, downgraded to unverified. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP dirty B2\n"); return; }
+	CHECK(locate_vol_rec(scratch, &v) == 0);
+	CHECK(mark_dirty_on_disk(scratch, &v) == 0);
+	CHECK(mft_bitmap_bit(scratch, 100) == 1);
+	byte_off = mft_bitmap_byte(scratch, 100);
+	CHECK(byte_off >= 0);
+	if (byte_off < 0) { unlink(scratch); return; }
+	CHECK(patch_bit(scratch, byte_off, 4, false) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 1);
+	CHECK(out.bitmap_first_bad_mft == 100);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "unverified") != NULL);
+	CHECK(strstr(out.message, "corrupt") == NULL);
+	CHECK(strstr(out.message, "run chkdsk in Windows") == NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (7) Dirty B3: the same under-claim, downgraded to unverified. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP dirty B3\n"); return; }
+	CHECK(locate_vol_rec(scratch, &v) == 0);
+	CHECK(mark_dirty_on_disk(scratch, &v) == 0);
+	byte_off = bitmap_byte_off(scratch, 4);
+	CHECK(byte_off >= 0);
+	if (byte_off < 0) { unlink(scratch); return; }
+	CHECK(patch_bit(scratch, byte_off, 4, false) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_underclaims == 1);
+	CHECK(out.bitmap_first_bad_cluster == 4);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "unverified") != NULL);
+	CHECK(strstr(out.message, "corrupt") == NULL);
+	CHECK(strstr(out.message, "run chkdsk in Windows") == NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+
+	/* (8) Cannot-check: record 6's $DATA runs undecodable, so the
+	 * $Bitmap has no run list. B1 (mft half) and B2 still run and
+	 * find nothing; the whole check cannot-checks. */
+	if (copy_fixture("basic-4k.img") != 0) { fprintf(stderr, "SKIP B cannot-check\n"); return; }
+	mpo = rec_data_mpo_off(scratch, 6);
+	CHECK(mpo >= 0);
+	if (mpo < 0) { unlink(scratch); return; }
+	CHECK(flip_byte(scratch, mpo) == 0);
+	CHECK(copy_file(scratch, snap) == 0);
+	err = run_verify(&out);
+	CHECK(err == 0);
+	CHECK(!out.bitmap_checked);
+	CHECK(!out.bitmap_passed);
+	CHECK(out.bitmap_reason[0] != '\0');
+	CHECK(out.bitmap_mft_checked == 295);
+	CHECK(out.bitmap_underclaims == 0);
+	CHECK(out.mft_checked);
+	CHECK(out.mft_passed);
+	CHECK(out.mirror_checked);
+	CHECK(out.mirror_passed);
+	CHECK(strstr(out.message, "could not run") != NULL);
+	CHECK(strstr(out.message, "clean") == NULL);
+	CHECK(strstr(out.message, "passed") == NULL);
+	CHECK(files_equal(scratch, snap));
+	unlink(scratch);
+	unlink(snap);
+}
+
 int main(void)
 {
 	test_journal_clean_rule();
@@ -3445,6 +3850,7 @@ int main(void)
 	test_discard_with_mft_mirror_mismatch_stays_read_only();
 	test_volume_verify_mirror();
 	test_volume_verify_mft();
+	test_volume_verify_bitmap();
 	test_clear_dirty_mounts_read_write();
 	test_dirty_volume_replay_proof();
 	test_dirty_volume_flag_survives_replay();

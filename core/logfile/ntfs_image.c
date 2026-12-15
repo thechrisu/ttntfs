@@ -216,6 +216,24 @@ int ntfs_image_read_mirr_record_raw(struct ntfs_image *img, uint64_t no, uint8_t
 	return img_pread(img, off, rec, img->mft_record_size);
 }
 
+/* Read one byte of the $Bitmap $DATA at byte offset @off (check B). */
+int ntfs_image_read_bitmap_byte(struct ntfs_image *img, uint64_t off, uint8_t *byte)
+{
+	uint64_t phys;
+
+	if (!img->n_bitmap_runs)
+		return -ENOENT;
+	phys = ntfs_image_map(img->bitmap_runs, img->n_bitmap_runs, img->cluster_size,
+			      off);
+	if (phys == UINT64_MAX) {
+		/* A hole has no clusters: sparse semantics, the bits
+		 * are clear. */
+		*byte = 0;
+		return 0;
+	}
+	return img_pread(img, phys, byte, 1);
+}
+
 /*
  * UTF-16LE to UTF-8, sized for a volume label. Self-contained on purpose: this
  * file is deliberately free of the kernel compat headers the rest of the core

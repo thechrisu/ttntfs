@@ -3,11 +3,11 @@
 /*
  * volume_verify.c - the §2.4 core-side read-only checks for startCheck.
  *
- * Round 214 implements check A ($MFTMirr compare) and round 215
- * check C ($MFT record sanity) per
- * docs/R213-VERIFY-READONLY-CHECKS-DESIGN.md; check B ($Bitmap
- * consistency) follows in a later round, one per round, and fills its
- * fields of struct ntfs_volume_verify then.
+ * Round 214 implements check A ($MFTMirr compare), round 215 check C
+ * ($MFT record sanity), and round 216 check B ($Bitmap consistency)
+ * per docs/R213-VERIFY-READONLY-CHECKS-DESIGN.md; the Swift wiring
+ * follows in a later round and fills no fields of
+ * struct ntfs_volume_verify.
  *
  * Read-only guarantee (design D1, §4): the checks run on the
  * ntfs_image reader with an io struct that carries pread only (pwrite
@@ -157,27 +157,119 @@ static const char *c_reason_phrase(enum c_bad_reason reason)
 	}
 }
 
+/* Check B: $Bitmap byte cache. One byte covers 8 consecutive clusters,
+ * and run clusters are consecutive, so consecutive B3 lookups usually
+ * hit the same byte. */
+struct bitmap_byte_cache {
+	uint64_t off;
+	uint8_t byte;
+	bool valid;
+};
+
+/* The $Bitmap bit for @cluster, through the $Bitmap run list. */
+static int bitmap_bit_cached(struct ntfs_image *img, uint64_t cluster,
+			     struct bitmap_byte_cache *cache, bool *set)
+{
+	uint64_t off = cluster / 8;
+	uint8_t byte;
+	int err;
+
+	if (cache->valid && cache->off == off) {
+		byte = cache->byte;
+	} else {
+		err = ntfs_image_read_bitmap_byte(img, off, &byte);
+		if (err)
+			return err;
+		cache->off = off;
+		cache->byte = byte;
+		cache->valid = true;
+	}
+	*set = ((byte >> (cluster % 8)) & 1) != 0;
+	return 0;
+}
+
+/*
+ * Check one system cluster against the $Bitmap (B3). Clusters whose
+ * bitmap byte is past $Bitmap $DATA are skipped, not counted: the
+ * short bitmap is B1's finding, not a second B3 finding. Returns
+ * false on a bitmap read error, so the caller can cannot-check B3
+ * instead of silently skipping clusters it could not read.
+ */
+static bool check_bitmap_cluster(struct ntfs_volume_verify *out, struct ntfs_image *img,
+				 uint64_t cluster, struct bitmap_byte_cache *cache)
+{
+	bool set;
+
+	if (cluster / 8 >= img->bitmap_data_size)
+		return true;
+	if (bitmap_bit_cached(img, cluster, cache, &set))
+		return false;
+	out->bitmap_clusters_checked++;
+	if (!set) {
+		out->bitmap_underclaims++;
+		if (out->bitmap_first_bad_cluster == UINT64_MAX)
+			out->bitmap_first_bad_cluster = cluster;
+	}
+	return true;
+}
+
+/*
+ * Check one run list's clusters against the $Bitmap (B3). Holes
+ * (lcn == UINT64_MAX) have no on-disk cluster and are skipped.
+ * Returns false if any bitmap byte could not be read.
+ */
+static bool check_bitmap_run_list(struct ntfs_volume_verify *out, struct ntfs_image *img,
+				  const struct ntfs_img_run *runs, uint32_t n,
+				  struct bitmap_byte_cache *cache)
+{
+	uint32_t ri;
+
+	for (ri = 0; ri < n; ri++) {
+		uint64_t j;
+
+		if (runs[ri].lcn == UINT64_MAX)
+			continue;
+		for (j = 0; j < runs[ri].len; j++) {
+			if (!check_bitmap_cluster(out, img, runs[ri].lcn + j, cache))
+				return false;
+		}
+	}
+	return true;
+}
+
 int ntfs_volume_verify(struct ntfs_bdev *dev, struct ntfs_volume_verify *out)
 {
 	struct ntfs_image_io io = { .ctx = dev, .pread = bdev_pread };
 	struct ntfs_image img;
 	uint32_t rs, nmirr, i;
+	uint64_t nrec = 0;	/* $MFT record count, set by the C walk's guard */
 	uint8_t *raw_mft = NULL, *raw_mirr = NULL, *tmp = NULL;
 	enum a_finding first_finding = A_FINDING_NONE;
 	uint32_t first_finding_rec = 0, first_stale_rec = UINT32_MAX;
 	enum c_bad_reason first_c_reason = C_BAD_NONE;
 	uint32_t first_c_rec = 0;
-	/* 120 fits every per-check line: the longest cannot-check line
+	/* Check B locals: B1 size facts, and the first cannot-run reason
+	 * (empty: every sub-check ran). Which sub-checks ran is carried
+	 * by the B1 facts and b_cannot, not by separate flags. */
+	bool b1_short_bitmap = false, b1_short_mft = false;
+	uint64_t b1_bitmap_have_bits = 0, b1_bitmap_need_bits = 0;
+	uint64_t b1_mft_have_bits = 0, b1_mft_need_bits = 0;
+	char b_cannot[64] = "";
+	/* 120 fits every A/C per-check line: the longest cannot-check line
 	 * is the 44-char prefix plus a 63-char reason plus ".", and the
-	 * longest finding line is ~105 chars. The join is then at most
-	 * 120 + 1 + 120 = 241 < 256, so no truncation. */
-	char a_msg[120], c_msg[120];
+	 * longest finding line is ~105 chars. The B line gets 160: the
+	 * pass line carries both counts plus the pinned over-claim phrase.
+	 * The join is then at most 120 + 1 + 160 + 1 + 120 = 402 < 416,
+	 * so no truncation. */
+	char a_msg[120], b_msg[160], c_msg[120];
 	bool dirty = false;
 	int err;
 
 	if (!dev || !out)
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
+	out->bitmap_first_bad_mft = UINT32_MAX;
+	out->bitmap_first_bad_cluster = UINT64_MAX;
 
 	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
 	if (err) {
@@ -315,8 +407,10 @@ check_c:
 		snprintf(out->mft_reason, sizeof(out->mft_reason),
 			 "$MFT has no $DATA size");
 	} else {
-		uint64_t nrec = img.mft_data_size / rs;
-		uint64_t need = (nrec + 7) / 8, i64;
+		uint64_t need, i64;
+
+		nrec = img.mft_data_size / rs;
+		need = (nrec + 7) / 8;
 
 		if (!nrec) {
 			out->mft_checked = false;
@@ -338,16 +432,60 @@ check_c:
 			snprintf(out->mft_reason, sizeof(out->mft_reason),
 				 "$MFT:$BITMAP is shorter than the $MFT record count");
 		} else {
+			/* The walk runs: B2 rides on it (design §2B, "one
+			 * walk serves both"). For every slot the $MFT:$BITMAP
+			 * bit is compared with the record's IN_USE flag:
+			 * bit set + flag clear is a tolerated over-claim
+			 * (round-192 steady state, counted, not a finding);
+			 * bit clear + flag set is an under-claim (a finding
+			 * on a clean volume, "unverified" on a dirty one).
+			 * The flag source differs by side, and the difference
+			 * is load-bearing. For a bit-set slot the raw flag
+			 * byte is read as-is: the worst case is a miscounted
+			 * over-claim, because an under-claim needs a clear
+			 * bit, so no false finding is possible however
+			 * corrupt the bytes are. For a bit-clear slot the
+			 * flag is trusted only with FILE magic: a free
+			 * record's bytes are arbitrary (design D6), and a
+			 * garbage flag byte must not manufacture an
+			 * under-claim. A slot whose record cannot be read
+			 * contributes nothing to B2: C already flags it when
+			 * its bit is set. */
 			for (i64 = 0; i64 < nrec; i64++) {
 				enum c_bad_reason reason;
+				bool bit = ((img.mft_bitmap[i64 / 8] >> (i64 % 8)) & 1) != 0;
+				bool have_raw = false, flag = false;
 
-				if (!((img.mft_bitmap[i64 / 8] >> (i64 % 8)) & 1))
+				if (!bit) {
+					if (ntfs_image_read_mft_record_raw(&img, i64, raw_mft) == 0 &&
+					    lf_get32(raw_mft) == LFS_MAGIC_FILE) {
+						have_raw = true;
+						flag = (lf_get16(raw_mft + MR_FLAGS) &
+							MFT_RECORD_IN_USE) != 0;
+					}
+					if (have_raw) {
+						out->bitmap_mft_checked++;
+						if (flag) {
+							out->bitmap_underclaims++;
+							if (out->bitmap_first_bad_mft == UINT32_MAX)
+								out->bitmap_first_bad_mft = (uint32_t)i64;
+						}
+					}
 					continue;
+				}
 				out->mft_records_checked++;
 				if (ntfs_image_read_mft_record_raw(&img, i64, raw_mft)) {
 					reason = C_BAD_READ;
 				} else {
+					have_raw = true;
+					flag = (lf_get16(raw_mft + MR_FLAGS) &
+						MFT_RECORD_IN_USE) != 0;
 					reason = validate_mft_record_struct(raw_mft, tmp, rs);
+				}
+				if (have_raw) {
+					out->bitmap_mft_checked++;
+					if (!flag)
+						out->bitmap_overclaims++;
 				}
 				if (reason != C_BAD_NONE) {
 					note_bad_mft_record(out, (uint32_t)i64);
@@ -361,11 +499,112 @@ check_c:
 		}
 	}
 
-	/* One line per check, joined: the struct fields are the
-	 * machine-readable outcomes; the message stays a single
-	 * one-line summary. Neither line ever says "clean" or
-	 * "passed", so a cannot-check line cannot be misread as a
-	 * pass when the other check ran. */
+	/* Check B ($Bitmap consistency, round 216): B1 coverage, B2
+	 * (computed on the C walk above), B3 system-cluster ownership.
+	 * All three share D5 (over-claim tolerated, under-claim is the
+	 * finding) and D4 (dirty-volume downgrade). The sub-checks are
+	 * computed independently: a hard finding wins over a sub-check
+	 * that could not run, and only when nothing was found does a
+	 * missing input make the whole check cannot-check. */
+	{
+		uint64_t total_clusters = 0;
+		bool tc_sane = false;
+		struct bitmap_byte_cache cache = { 0, 0, false };
+		bool b3_io_err = false;
+
+		/* B1, cluster source (design §8 Q5): the count comes from
+		 * the boot sector, and a corrupt source cannot-checks
+		 * instead of deriving a count from it. */
+		if (img.sector_size && img.cluster_size >= img.sector_size) {
+			total_clusters = img.total_sectors /
+					 (img.cluster_size / img.sector_size);
+			tc_sane = total_clusters != 0 &&
+				  total_clusters <= img.file_size / img.cluster_size;
+		}
+		if (img.n_bitmap_runs && tc_sane) {
+			b1_bitmap_need_bits = total_clusters;
+			b1_bitmap_have_bits = img.bitmap_data_size * 8;
+			if (img.bitmap_data_size < (total_clusters + 7) / 8)
+				b1_short_bitmap = true;
+		} else if (!b_cannot[0]) {
+			snprintf(b_cannot, sizeof(b_cannot), "%s",
+				 !img.n_bitmap_runs ? "$Bitmap $DATA is missing or undecodable"
+						    : "total cluster count is implausible");
+		}
+		/* B1, $MFT:$BITMAP source: the record count comes from
+		 * the $MFT $DATA size, the same guard as C. */
+		if (img.mft_bitmap && nrec > 0 && nrec <= NTFS_VERIFY_MAX_MFT_RECORDS) {
+			b1_mft_need_bits = nrec;
+			b1_mft_have_bits = img.mft_bitmap_size * 8;
+			if (img.mft_bitmap_size < (nrec + 7) / 8)
+				b1_short_mft = true;
+		} else if (!b_cannot[0]) {
+			snprintf(b_cannot, sizeof(b_cannot), "%s",
+				 !img.mft_bitmap ? "$MFT:$BITMAP is unreadable"
+						 : "$MFT record count is implausible");
+		}
+		/* B3: the clusters of the $MFT runs, the $MFTMirr
+		 * cluster(s) (single LCN from the boot sector,
+		 * mftmirr_size records), the $LogFile runs, and the
+		 * $Bitmap's own runs must be marked allocated in
+		 * $Bitmap. The MFT zone is explicitly not checked: its
+		 * clusters are free by design. */
+		if (img.n_bitmap_runs && img.bitmap_data_size) {
+			uint64_t nmirr_cl = ((uint64_t)nmirr * rs + img.cluster_size - 1) /
+					    img.cluster_size;
+			uint64_t j;
+
+			b3_io_err = !check_bitmap_run_list(out, &img, img.mft_runs,
+							   img.n_mft_runs, &cache);
+			if (!b3_io_err)
+				b3_io_err = !check_bitmap_run_list(out, &img, img.log_runs,
+								   img.n_log_runs, &cache);
+			if (!b3_io_err)
+				b3_io_err = !check_bitmap_run_list(out, &img, img.bitmap_runs,
+								   img.n_bitmap_runs, &cache);
+			for (j = 0; !b3_io_err && j < nmirr_cl; j++) {
+				if (!check_bitmap_cluster(out, &img, img.mftmirr_lcn + j, &cache))
+					b3_io_err = true;
+			}
+			if (b3_io_err && !b_cannot[0]) {
+				snprintf(b_cannot, sizeof(b_cannot), "%s",
+					 "cannot read $Bitmap");
+			}
+		} else if (!b_cannot[0]) {
+			snprintf(b_cannot, sizeof(b_cannot), "%s",
+				 "$Bitmap $DATA is missing or undecodable");
+		}
+	}
+
+	/* Aggregate B: a hard finding (B1 short on either bitmap, or a
+	 * clean-volume under-claim) wins over a sub-check that could
+	 * not run. Dirty-volume under-claims are counted and reported
+	 * as unverified, never as corrupt. Otherwise a missing input
+	 * makes the whole check cannot-check; only when every
+	 * sub-check ran and nothing was found does B pass. */
+	if (b1_short_bitmap || b1_short_mft ||
+	    (out->bitmap_underclaims > 0 && !dirty)) {
+		out->bitmap_checked = true;
+		out->bitmap_passed = false;
+	} else if (out->bitmap_underclaims > 0) {
+		out->bitmap_checked = true;
+		out->bitmap_passed = false;
+	} else if (b_cannot[0]) {
+		out->bitmap_checked = false;
+		out->bitmap_passed = false;
+		snprintf(out->bitmap_reason, sizeof(out->bitmap_reason), "%s", b_cannot);
+	} else {
+		out->bitmap_checked = true;
+		out->bitmap_passed = true;
+	}
+
+	/* One line per check, joined (A, then B, then C): the struct fields
+	 * are the machine-readable outcomes; the message stays a single
+	 * one-line summary. No line ever says "clean" or "passed", so a
+	 * cannot-check line cannot be misread as a pass when another
+	 * check ran. A dirty-volume B line never says "corrupt": its
+	 * under-claims are unverified, and B1 size findings are the only
+	 * ones exempt from that rule (size cannot lag the journal). */
 	if (!out->mirror_checked) {
 		snprintf(a_msg, sizeof(a_msg),
 			 "Check A ($MFTMirr compare) could not run: %s.",
@@ -415,6 +654,46 @@ check_c:
 			break;
 		}
 	}
+	if (!out->bitmap_checked) {
+		snprintf(b_msg, sizeof(b_msg),
+			 "Check B ($Bitmap consistency) could not run: %s.",
+			 out->bitmap_reason);
+	} else if (b1_short_bitmap) {
+		snprintf(b_msg, sizeof(b_msg),
+			 "$Bitmap $DATA covers %llu bits but the volume has %llu clusters; "
+			 "run chkdsk in Windows.",
+			 (unsigned long long)b1_bitmap_have_bits,
+			 (unsigned long long)b1_bitmap_need_bits);
+	} else if (b1_short_mft) {
+		snprintf(b_msg, sizeof(b_msg),
+			 "$MFT:$BITMAP covers %llu bits but $MFT has %llu records; "
+			 "run chkdsk in Windows.",
+			 (unsigned long long)b1_mft_have_bits,
+			 (unsigned long long)b1_mft_need_bits);
+	} else if (out->bitmap_underclaims > 0 && !dirty) {
+		if (out->bitmap_first_bad_mft != UINT32_MAX)
+			snprintf(b_msg, sizeof(b_msg),
+				 "Record %u is marked free in $MFT:$BITMAP but in use "
+				 "(%u under-claims); run chkdsk in Windows.",
+				 out->bitmap_first_bad_mft, out->bitmap_underclaims);
+		else
+			snprintf(b_msg, sizeof(b_msg),
+				 "Cluster %llu is marked free in $Bitmap but holds system "
+				 "data (%u under-claims); run chkdsk in Windows.",
+				 (unsigned long long)out->bitmap_first_bad_cluster,
+				 out->bitmap_underclaims);
+	} else if (out->bitmap_underclaims > 0) {
+		snprintf(b_msg, sizeof(b_msg),
+			 "%u under-claimed bitmap bits are unverified; the journal may "
+			 "explain this; replay or chkdsk decides.",
+			 out->bitmap_underclaims);
+	} else {
+		snprintf(b_msg, sizeof(b_msg),
+			 "$Bitmap consistency: %u records, %u clusters checked; %u "
+			 "over-claimed $MFT:$BITMAP bits (known benign leak, round 192).",
+			 out->bitmap_mft_checked, out->bitmap_clusters_checked,
+			 out->bitmap_overclaims);
+	}
 	if (!out->mft_checked) {
 		snprintf(c_msg, sizeof(c_msg),
 			 "Check C ($MFT record sanity) could not run: %s.",
@@ -434,7 +713,7 @@ check_c:
 			 out->mft_records_bad, first_c_rec,
 			 c_reason_phrase(first_c_reason));
 	}
-	snprintf(out->message, sizeof(out->message), "%s %s", a_msg, c_msg);
+	snprintf(out->message, sizeof(out->message), "%s %s %s", a_msg, b_msg, c_msg);
 
 	free(raw_mft);
 	free(raw_mirr);

@@ -1930,6 +1930,29 @@ round-214 `-ENOMEM` minor issue is fixed in the same commit: the
 allocation-failure path now sets `out->message` instead of returning
 with it empty. §2.4 stays OPEN on (2-implementation: B, then the
 Swift wiring), (3), (4).
+
+Check B landed, round 216 (15 Dec 2026): `ntfs_volume_verify()` now
+runs check B ($Bitmap consistency) between A and C, sharing C's walk
+(one walk serves both). B1 coverage: `$Bitmap` `$DATA` size must
+cover `total_clusters` bits and `$MFT:$BITMAP` `$DATA` size must
+cover the `$MFT` record count; a short bitmap is a finding on a
+clean or dirty volume alike, because size cannot lag the journal.
+B2 `$MFT:$BITMAP` vs `IN_USE`: each slot's bitmap bit is compared
+with the record's `IN_USE` flag — bit set + record free is a
+tolerated over-claim, counted and reported as the known benign
+round-192 leak; bit clear + record in use is an under-claim. B3
+system-cluster ownership: the clusters of the `$MFT` runs, the
+`$MFTMirr` cluster(s), the `$LogFile` runs, and `$Bitmap`'s own runs
+must be marked allocated in `$Bitmap`; the MFT zone is explicitly
+not checked. Under-claims are findings on a clean volume and are
+downgraded to "unverified" on a dirty volume (`$Bitmap` lag, round
+158); a hard finding wins over a sub-check that could not run, and
+a partial B reports cannot-check rather than claiming consistency.
+Failure semantics warn-only, as for A and C. The check runs on the
+`ntfs_image` reader (pread only, pwrite NULL), so the read-only
+guarantee is structural; the test pins the image byte-identical
+before and after every run. §2.4 stays OPEN on (2-implementation:
+the Swift wiring), (3), (4).
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
 still rewrote their index entries. A lazy migration now repairs them: the
 first time such a link is loaded on a read-write mount,

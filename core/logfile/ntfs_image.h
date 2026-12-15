@@ -108,6 +108,14 @@ int ntfs_image_read_mft_record_raw(struct ntfs_image *img, uint64_t no, uint8_t 
 int ntfs_image_read_mirr_record_raw(struct ntfs_image *img, uint64_t no, uint8_t *rec);
 
 /*
+ * Read one byte of the $Bitmap $DATA at byte offset @off, through the
+ * $Bitmap run list (check B). A byte in a hole reads as zero: a sparse
+ * region has no clusters, so its bits are clear. Returns 0 or -errno
+ * (-ENOENT if the $Bitmap has no runs).
+ */
+int ntfs_image_read_bitmap_byte(struct ntfs_image *img, uint64_t off, uint8_t *byte);
+
+/*
  * Read an $MFT record with the USA fixup applied (the deprotected copy).
  * Returns 0 or -errno (-EINVAL on bad magic or a torn record). This is
  * the record reader check C uses; exposed for the verify checks.

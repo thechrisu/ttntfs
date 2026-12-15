@@ -421,9 +421,19 @@ struct ntfs_volume_verify {
 	uint32_t mft_records_checked;	/* in-use $MFT slots validated (bitmap bit set) */
 	uint32_t mft_records_bad;	/* ... of them with a finding (total) */
 	uint32_t mft_first_bad[8];	/* first 8 bad record numbers, in slot order */
-	/* Check B ($Bitmap consistency); zero until step 3. */
+	/* Check B ($Bitmap consistency). */
+	bool bitmap_checked;		/* false: B could not run */
+	bool bitmap_passed;		/* false: a finding, or B could not run */
+	char bitmap_reason[64];		/* why B could not run, when bitmap_checked is false */
 	uint32_t bitmap_underclaims, bitmap_overclaims;
-	char message[256];		/* one-line summary */
+	uint32_t bitmap_mft_checked;	/* B2 slots compared (flag determinable) */
+	uint32_t bitmap_clusters_checked; /* B3 system clusters checked */
+	uint32_t bitmap_first_bad_mft;	/* first B2 under-claim record, UINT32_MAX if none */
+	uint64_t bitmap_first_bad_cluster; /* first B3 under-claim cluster, UINT64_MAX if none */
+	/* One line per check, joined (A, then B, then C): A <= 120,
+	 * B <= 160, C <= 120, plus two separators = 402 < 416, so no
+	 * truncation. */
+	char message[416];		/* one-line summary */
 };
 int ntfs_volume_verify(struct ntfs_bdev *dev, struct ntfs_volume_verify *out);
 
