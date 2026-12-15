@@ -35,7 +35,7 @@
 # still fail. `regression` runs both libFuzzer binaries.
 #
 # Corpus: tools/fuzz/corpus/, generated, not committed (.gitignore).
-# Three clean seeds from tools/fuzz/mkseeds.c (4 MiB images, dense on
+# Four clean seeds from tools/fuzz/mkseeds.c (4 MiB images, dense on
 # purpose -- see mkseeds.c), plus seed-dirty-log.img from
 # tools/fuzz/mkdirtyseed.c: five journaled creates, snapshot while
 # still mounted, so its $LogFile holds one checkpointed transaction
@@ -90,7 +90,7 @@ ensure_mkseeds() {
 
 ensure_seeds() {
 	if [ ! -f "$CORPUS/seed-basic.img" ] || [ ! -f "$CORPUS/seed-small-cluster.img" ] ||
-	   [ ! -f "$CORPUS/seed-compressed.img" ]; then
+	   [ ! -f "$CORPUS/seed-compressed.img" ] || [ ! -f "$CORPUS/seed-sd.img" ]; then
 		echo "==> generating seed corpus in $CORPUS"
 		ensure_mkseeds || return 1
 		"$FUZZ_DIR/mkseeds" -o "$CORPUS" --mkntfs "$NTFS_LOCAL/sbin/mkntfs" --force || {

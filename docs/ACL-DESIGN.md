@@ -546,8 +546,15 @@ domain SIDs; uid/gid stay the mount's under noowners).
   bounds every failure.
 - The parser is on-disk input: every length/offset is validated
   against the buffer before dereference; no `memcpy` of
-  attacker-controlled lengths. Add SD blobs to the fuzz corpus as a
-  follow-up (§5.2).
+  attacker-controlled lengths. SD blobs are in the fuzz corpus as
+  of round 207 (§5.2 done): `tools/fuzz/corpus/seed-sd.img` carries
+  one file per SD shape the parser handles (typical, Everyone,
+  NULL/empty DACL, deny ACEs, inherit-only, object/audit ACEs,
+  generic rights, group/creator, shared owner/group SID, SACL, and
+  two directories), built by `tools/fuzz/mkseeds.c` and pinned end
+  to end by `tmp/probe_r207_sd.c` (26/26 driver modes match the
+  parser's verdicts), so the fuzz walk parses every shape on every
+  run and mutations of `$SDS` bytes have coverage signal.
 - The mapping is fail-open by design (§2.1): it can only grant what
   Windows grants to a normal interactive user, never less than today
   except where the DACL clearly denies the interactive-user set.

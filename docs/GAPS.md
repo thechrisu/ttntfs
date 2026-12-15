@@ -1771,8 +1771,11 @@ crashed-then-replayed volume stays dirty-flagged, so the probe's
 read-write mount falls back to read-only on the cuts where the
 unmount's flag-clear had not landed — see `docs/ACL-DESIGN.md`
 §3.3). The §2.2 write path v2 is landed; what remains of §2.2 is
-the read-path follow-ups in `docs/ACL-DESIGN.md` §5 (SD blobs in
-the fuzz corpus) and the `CONFIG_NTFS_FS_POSIX_ACL` decision.
+the read-path follow-up in `docs/ACL-DESIGN.md` §5 (SD blobs in
+the fuzz corpus — landed round 207: `seed-sd.img`, one file per
+SD shape the parser handles, built by `tools/fuzz/mkseeds.c`,
+pinned by `tmp/probe_r207_sd.c`) and the
+`CONFIG_NTFS_FS_POSIX_ACL` decision.
 
 ### 2.3 No TRIM for SSDs — open, re-examine (2026-11-26)
 Was blocked: no FSKit path to issue discards. Reopened by the
