@@ -393,6 +393,14 @@ if(NTFS_BUILD_TESTS)
   add_test(NAME uninstall_script
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-uninstall.sh)
 
+  # fskit floor (§4.3, round 210): the API floor is macOS 15.4, so no
+  # post-15.4 FSKit symbol may appear in fskit/ and the deployment
+  # target may not drop below 15.4. Same registration so a future
+  # 26.0-only API addition or a careless target change fails the gate
+  # instead of shipping a silently raised floor.
+  add_test(NAME fskit_floor_script
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-fskit-floor.sh)
+
   # The $LogFile module keeps its own CMake project so it can be built alone.
   # Pull its tests in here as well: for a day they existed but were never run by
   # `ctest --test-dir build`, which is how a stale header that aborted ntfslog,

@@ -208,7 +208,7 @@ documentation (Russon & Fledel), and behavior observed from Windows.
 
 | Decision | Choice |
 |---|---|
-| Minimum macOS | **26**. One FSKit API generation. 15.4 support only if demand appears. |
+| Minimum macOS | **26** (deployment target; the API floor is 15.4 — every FSKit symbol used shipped in the 15.4 SDK, audited round 210, docs/R210-MACOS-FLOOR-DESIGN.md. The target stays 26.0 until a real 15.x mount test runs: third-party reports say 15.x mounting is broken in practice, unverified). |
 | Metadata write policy | **Write-back, ordered, flushed within 1 s** and on sync/unmount. Full `$LogFile` journaling (writing records, not just replay) is the later item that makes yanks safe. |
 | Filenames illegal on Windows (`: ? * < > \| "` and trailing dot/space) | **Rejected** with `EINVAL`. Everything the Mac writes must open on Windows. |
 | Test ground truth | A physical Windows PC for `format` and `chkdsk /f` round-trips on USB media; plus ntfsprogs as a read oracle and ntfsprogs-plus's `fsck.ntfs` as a structural checker on every run. What each suite covers, and what none of them cover, is `docs/TESTING.md`. |

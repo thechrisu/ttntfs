@@ -32,7 +32,9 @@ xcodebuild -project NTFS.xcodeproj -scheme NTFS -configuration Debug \
 
 Output: `build/DerivedData/Build/Products/Debug/TT NTFS Native.app` with
 `Contents/Extensions/NTFSExtension.appex` inside. Requires Xcode 26 / macOS 26 SDK
-(FSKit API as shipped in macOS 26; deployment target 26.0 per docs/PORTING.md §6).
+(the FSKit APIs this driver uses shipped in macOS 15.4 — see docs/GAPS.md §4.3;
+deployment target 26.0 per docs/PORTING.md §6, because 15.x runtime behaviour is
+still unproven).
 Debug builds put the code in `NTFSExtension.debug.dylib` next to the tiny
 launcher binary (Xcode 26 layout); look there with `nm`.
 

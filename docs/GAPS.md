@@ -1993,15 +1993,61 @@ Intel runner if one is available, otherwise record exactly what is
 needed (real Intel Mac, or a Rosetta-less x86_64 VM) and why it is
 blocked. No Intel hardware is available on this VM.
 
-### 4.3 macOS 26 only — open (2026-11-26)
+### 4.3 macOS 26 only — open, floor audited (2026-11-26; audit round 210, 2026-12-15)
 Was wontfix unless demand appears; reopened by the owner's
-industry-leading bar ("everything for all Macs"). Extend support to
-earlier macOS versions as far as FSKit allows, and record exactly
-where the floor is and why: FSKit arrived in macOS 15.4, so the
-floor is somewhere in 15.4–26 depending on which FSKit APIs the
-driver needs. Deployment target is 26.0 today, one FSKit API
-generation; every API the driver uses needs a per-version
-availability check before the target can move down.
+industry-leading bar ("everything for all Macs"). Round 210 audited
+every FSKit (and app-side) API the driver uses against Apple's SDK
+headers (dotnet/macios apidiff: Xcode 16.3 = 15.4 SDK, 16.4, 26.0,
+26.4, 27.0–27.3; `FSKIT_API_AVAILABILITY_V1` = macOS 15.4, V2 = 26.0,
+V2_4 = 26.4, V3 = 27.0). Full table in `docs/R210-MACOS-FLOOR-DESIGN.md`;
+evidence in `tmp/r210-evidence.md`.
+
+**API floor: macOS 15.4.** All 22 FSKit symbols used
+(FSUnaryFileSystem + Operations, FSManageableResourceMaintenanceOperations,
+FSBlockDeviceResource, FSClient, FSProbeResult, FSContainerIdentifier,
+FSTask/FSTaskOptions, FSVolume + Operations/XattrOperations,
+FSFileName, FSItem, FSStatFSResult, FSDeactivateOptions, FSSyncFlags,
+FSDirectoryCookie/Verifier/EntryPacker, FSMutableFileDataBuffer,
+FSError, UnaryFileSystemExtension) shipped in the 15.4 SDK. None of
+the post-15.4 additions is used: 26.0 added FSPathURLResource,
+FSGenericURLResource, FSTask.cancellationHandler,
+FSVolume.enableOpenUnlinkEmulation; 26.4 added FSMountOptions and
+requestedMountOptions; 27.0 added mountSingleVolume,
+openFileSystemExtensionsSettings, tryReclaim, the Handler protocols,
+DataCacheHandler and friends. App-side APIs are macOS 14.0 or older
+(openSettings env 14.0; MenuBarExtra, SMAppService 13.0). Guard:
+`fskit/scripts/tests/test-fskit-floor.sh` (ctest `fskit_floor_script`,
+round 210) fails the build if a post-15.4 FSKit symbol appears or the
+deployment target drops below 15.4.
+
+**Effective floor: unproven — do not claim 15.4 yet.** Two independent
+third-party reports (ntfs4mac, also an FSKit NTFS driver targeting
+15.4) say macOS 15.x is broken in practice: Disk Arbitration fails to
+probe FSKit modules on 15.4/15.5 (FB17772372; automount from 15.6),
+and on 15.7.9 the mount tool and fskitd disagree on the XPC mount
+message so third-party FSKit volumes cannot mount at all. Both are
+unverified by us. The deployment target stays 26.0 until a real 15.x
+mount test runs (no 15.x Mac here; Chris's Mac is 27.2.1; CI runners
+are macos-26 only and can build a 15.4 target but cannot run it on
+15.x). Lowering the target is a follow-up round: change
+`MACOSX_DEPLOYMENT_TARGET` in `fskit/project.yml` (source) and
+regenerate the pbxproj with xcodegen on a Mac, CI green on the new
+target, then the 15.x mount + enablement test (§4.4 matrix covers
+26.3+ only). If the 15.x reports reproduce, the floor stays 26.0 for
+read-write and the record says so.
+
+Deprecation, not a floor issue: `FSVolume.Operations` /
+`XattrOperations` are deprecated in the 27 SDK (introduced 15.4,
+deprecated 27.0), replaced by the Handler protocols. They still
+compile and run; migrating is a separate round (reply shapes change:
+`FSVolumeHandlerResult`, `FSContext`).
+
+Stale claims corrected round 210: `fskit/README.md` said "(FSKit API
+as shipped in macOS 26...)" — the APIs used shipped in 15.4; 26.0 is
+the deployment target, not the API floor. `docs/PORTING.md` §6 said
+"Minimum macOS 26... 15.4 support only if demand appears" — the
+demand question is now answered with evidence; the open question is
+15.x runtime behaviour, not API availability.
 
 ### 4.4 Enabling the extension is fragile — open, partly Apple
 The System Settings toggle is broken for third-party modules on
