@@ -175,7 +175,10 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
 
     /// The system runs a check before mounting block-device file systems. Until
     /// the core has a real fsck this validates the boot sector and reports the
-    /// journal/dirty state; `-y` cannot repair anything yet. Exit status:
+    /// journal/dirty state, then runs the read-only volume-verify checks
+    /// ($MFTMirr compare, $Bitmap consistency, $MFT record sanity) and logs
+    /// their findings; `-y` cannot repair anything yet, and a verify finding
+    /// never changes the exit status. Exit status:
     /// clean -> success; dirty/hibernated -> success with a message (the mount
     /// will be read-only); not NTFS -> error.
     func startCheck(task: FSTask, options: FSTaskOptions) throws -> Progress {
@@ -238,6 +241,22 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                                         + "it relies on has not yet been checked against a journal "
                                         + "Windows wrote.")
                     }
+                }
+                // Volume verify: read-only checks A ($MFTMirr compare), B
+                // ($Bitmap consistency), C ($MFT record sanity) — warn-only
+                // (docs/R213-VERIFY-READONLY-CHECKS-DESIGN.md §5). The
+                // findings are logged only; they never change the exit
+                // status, and the message never says the volume is
+                // verified, healthy, or safe.
+                var verify = ntfs_volume_verify()
+                let verifyRc = ntfs_volume_verify(volume.device, &verify)
+                if verifyRc < 0 {
+                    task.logMessage("ttntfs: volume verify could not be run (errno \(hostErrno(verifyRc)))")
+                } else {
+                    let verifyMessage = withUnsafeBytes(of: &verify.message) { raw in
+                        String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                    }
+                    task.logMessage("ttntfs: \(verifyMessage)")
                 }
             }
             task.didComplete(error: nil)

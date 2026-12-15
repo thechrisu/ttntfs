@@ -597,7 +597,10 @@ volume by decision), `errors=continue` (data loss), `uid`/`gid`/`umask`
 - **Check**: `FSManageableResourceMaintenanceOperations.startCheck` validates
   the boot sector via `ntfs_probe`, reports dirty/hibernated/journal state,
   and runs a read-only journal analysis (`ntfs_logfile_analyse`: dry-run
-  replay, `needs_chkdsk` when a record could not be applied safely);
+  replay, `needs_chkdsk` when a record could not be applied safely); it
+  then runs the read-only volume-verify checks (`ntfs_volume_verify`:
+  $MFTMirr compare, $Bitmap consistency, $MFT record sanity) and logs
+  their findings — warn-only, they never change the exit status;
   it cannot repair. `startFormat` returns ENOTSUP.
 - **Concurrency**: Swift language mode 5, `SWIFT_STRICT_CONCURRENCY=minimal`;
   FSKit's classes are not Sendable-annotated and FSKit calls us on its own

@@ -409,6 +409,15 @@ if(NTFS_BUILD_TESTS)
   add_test(NAME replay_messages_script
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-replay-messages.sh)
 
+  # Verify wiring (§2.4, round 217, design R213 §7 step 4): startCheck
+  # calls ntfs_volume_verify after the journal analysis unless -q, logs
+  # the C-side message verbatim, and changes no exit status. Same
+  # registration so a wiring regression (a missing call, a new
+  # completion path, a verdict of its own) fails the gate instead of
+  # shipping a check that refuses mounts or claims the volume clean.
+  add_test(NAME verify_wiring_script
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/fskit/scripts/tests/test-verify-wiring.sh)
+
   # The $LogFile module keeps its own CMake project so it can be built alone.
   # Pull its tests in here as well: for a day they existed but were never run by
   # `ctest --test-dir build`, which is how a stale header that aborted ntfslog,

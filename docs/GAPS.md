@@ -1953,6 +1953,27 @@ Failure semantics warn-only, as for A and C. The check runs on the
 guarantee is structural; the test pins the image byte-identical
 before and after every run. §2.4 stays OPEN on (2-implementation:
 the Swift wiring), (3), (4).
+
+Swift wiring landed, round 217 (15 Dec 2026): `startCheck` calls
+`ntfs_volume_verify` after the journal analysis unless `-q` and logs
+the C-side message verbatim in one `logMessage` call — one log line
+carrying all three check outcomes. The C message is a single joined
+one-line summary, so splitting it in Swift would be fragile; the
+wording pins stay in the C tests (rounds 214–216 assert the message
+substrings, including dirty-B "unverified"). Findings are warn-only:
+the wiring adds no completion path — `startCheck` still completes
+exactly three ways (no volume, probe failure, final nil) — and Swift
+adds no verdict words of its own. New guard
+(`fskit/scripts/tests/test-verify-wiring.sh`, ctest
+`verify_wiring_script`) pins the wiring structure: exactly one verify
+call site, after the journal analysis and inside the `!quick` block,
+three completions, and the verbatim log line; negative controls A/B/C
+each exit 1 on exactly the intended check. The Swift test target
+cannot drive `startCheck` (it needs a loaded volume + FSTask), so the
+guard is the pin for the Swift half; macOS CI is the authority for
+compilation. §2.4 item (2) is now DONE in full (design + A + C + B +
+wiring). §2.4 stays OPEN on (3) Chris's GPLv2 bundling /
+privileged-helper decisions and (4) §1.5's real v2.0 log image.
 Symlinks created before commit e6b3418 still carried `$EA`, and chkdsk
 still rewrote their index entries. A lazy migration now repairs them: the
 first time such a link is loaded on a read-write mount,
