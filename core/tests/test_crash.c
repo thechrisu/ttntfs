@@ -14675,6 +14675,313 @@ out_unmount:
 	unlink(work);
 }
 
+extern int ntfs_test_add_ea_info_only(struct inode *vi, u32 qlen);
+
+static void test_ea_empty_half_pair_on_disk_tolerated(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL;
+	ntfs_inode_t *f = NULL, *g = NULL, *h = NULL;
+	char rbuf[64];
+	int err;
+	int pair;
+
+	scratch_path(work, sizeof(work), "r225-work");
+	if (make_image_mb(work, 16) != 0) {
+		fprintf(stderr, "SKIP test_ea_empty_half_pair_on_disk_tolerated: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_create(d, "g.txt", 0100644, &g) != 0 ||
+	    ntfs_create(d, "h.txt", 0100644, &h) != 0) {
+		FAILF("create f/g/h.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_strip_wsl_vfs((struct inode *)g) != 0 ||
+	    ntfs_ea_strip_wsl_vfs((struct inode *)h) != 0) {
+		FAILF("strip f/g/h.txt failed\n");
+		goto out_unmount;
+	}
+	/* Fixture: a bare $EA_INFORMATION on each file, no $EA.
+	 * f/h get ea_query_length 0 — the empty half-pair a crash
+	 * in the round-224 window leaves on disk (info flushed,
+	 * $EA never added). g gets 60 — genuine corruption: the
+	 * info claims entries no $EA can hold. The records are
+	 * synced + unmounted below, so the half-pairs are on disk,
+	 * not just in memory. */
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair f before info add: %d, want 0\n",
+			pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)g);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair g before info add: %d, want 0\n",
+			pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)h);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair h before info add: %d, want 0\n",
+			pair);
+		goto out_unmount;
+	}
+	err = ntfs_test_add_ea_info_only((struct inode *)f, 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: add empty info to f.txt: err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	err = ntfs_test_add_ea_info_only((struct inode *)g, 60);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: add qlen-60 info to g.txt: err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	err = ntfs_test_add_ea_info_only((struct inode *)h, 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: add empty info to h.txt: err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair f after info add: %d, want 2 "
+				"($EA_INFORMATION without $EA)\n", pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)g);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair g after info add: %d, want 2\n",
+			pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)h);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair h after info add: %d, want 2\n",
+			pair);
+		goto out_unmount;
+	}
+	/* Remount: the on-disk records must hold the half-pairs. */
+	if (f)
+		ntfs_inode_put(f);
+	if (g)
+		ntfs_inode_put(g);
+	if (h)
+		ntfs_inode_put(h);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	f = g = h = d = root = NULL;
+	lc_umount(dev, vol);
+	dev = NULL;
+	vol = NULL;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("remount failed\n");
+		dev = NULL;
+		vol = NULL;
+		goto out_unmount;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root on remount?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "sub", &d) != 0 ||
+	    ntfs_lookup(d, "f.txt", &f) != 0 ||
+	    ntfs_lookup(d, "g.txt", &g) != 0 ||
+	    ntfs_lookup(d, "h.txt", &h) != 0) {
+		FAILF("lookup sub/f/g/h.txt on remount failed\n");
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair f on remount: %d, want 2 (the "
+				"empty half-pair must be on disk)\n", pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)g);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair g on remount: %d, want 2\n",
+			pair);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)h);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair h on remount: %d, want 2\n",
+			pair);
+		goto out_unmount;
+	}
+	/* THE pins: the pins below keep going after a failure so a
+	 * negative control fails on every discriminating pin, not
+	 * just the first. */
+	err = ea_crash_set(f, "user.probe", "ok", 2);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe on empty half-pair "
+				"f.txt: err=%d, want 0 (was -ENOENT)\n", err);
+	}
+	err = ea_crash_get(f, "user.probe", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != 2 || memcmp(rbuf, "ok", 2) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe on f.txt: err=%d, "
+				"want 2 \"ok\"\n", err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 3) {
+		failures++;
+		fprintf(stderr, "FAIL: pair f after probe set: %d, want 3\n",
+			pair);
+	}
+	/* Fail closed: a half-pair whose info claims entries must
+	 * still refuse the set, and the info must stay untouched. */
+	err = ea_crash_set(g, "user.probe", "ok", 2);
+	checks++;
+	if (err != -ENOENT) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe on qlen-60 "
+				"half-pair g.txt: err=%d, want -ENOENT (fail "
+				"closed)\n", err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)g);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair g after probe set: %d, want 2 "
+				"(the corrupt info must stay untouched)\n",
+			pair);
+	}
+	/* A removal on an empty half-pair has nothing to remove:
+	 * -ENODATA, and the stale info stays (a failed op must not
+	 * mutate). */
+	err = ea_crash_remove(h, "user.probe");
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_remove user.probe on empty "
+				"half-pair h.txt: err=%d, want -ENODATA "
+				"(-61)\n", err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)h);
+	checks++;
+	if (pair != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: pair h after remove: %d, want 2 "
+				"(the stale info must stay in place)\n", pair);
+	}
+	/* Durability: the tolerated set's pair must be whole on
+	 * disk, not just in memory. */
+	if (f)
+		ntfs_inode_put(f);
+	if (g)
+		ntfs_inode_put(g);
+	if (h)
+		ntfs_inode_put(h);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	f = g = h = d = root = NULL;
+	lc_umount(dev, vol);
+	dev = NULL;
+	vol = NULL;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("second remount failed\n");
+		dev = NULL;
+		vol = NULL;
+		goto out_unmount;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root on second remount?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "sub", &d) != 0 ||
+	    ntfs_lookup(d, "f.txt", &f) != 0) {
+		FAILF("lookup sub/f.txt on second remount failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.probe", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != 2 || memcmp(rbuf, "ok", 2) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe on f.txt after "
+				"second remount: err=%d, want 2 \"ok\"\n",
+			err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 3) {
+		failures++;
+		fprintf(stderr, "FAIL: pair f after second remount: %d, "
+				"want 3\n", pair);
+	}
+	printf("test_ea_empty_half_pair_on_disk_tolerated\n");
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (g)
+		ntfs_inode_put(g);
+	if (h)
+		ntfs_inode_put(h);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+	}
+	if (dev)
+		ntfs_bdev_close(dev);
+	unlink(work);
+}
+
 
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
@@ -17181,6 +17488,7 @@ int main(void)
 	test_journaled_create_abort_undo();
 	test_attr_add_failed_big_ea_cleanup();
 	test_ea_failed_big_set_no_half_pair();
+	test_ea_empty_half_pair_on_disk_tolerated();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();

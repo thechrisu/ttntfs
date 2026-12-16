@@ -268,6 +268,40 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 		if (IS_ERR(ea_buf)) {
 			err = PTR_ERR(ea_buf);
 			ea_buf = NULL;
+			/* Round 225 (round-224 follow-up (a)): tolerate
+			 * an empty half-pair left on disk by a crash
+			 * between the $EA_INFORMATION add being flushed
+			 * by background writeback and the round-224
+			 * cleanup removing it live (info flushed, $EA
+			 * never added, crash before the next flush
+			 * writes the cleaned record). A missing $EA
+			 * with ea_query_length 0 is "no pair": drop
+			 * the stale info and create the pair fresh in
+			 * create_ea_info below (which sets
+			 * added_ea_info, so the round-224 cleanup
+			 * still applies if this set fails). Fail
+			 * closed when ea_query_length > 0 — that is
+			 * genuine corruption (the info claims entries
+			 * no $EA can hold), not an empty half-pair —
+			 * and on any read error other than -ENOENT
+			 * (attribute absent). A removal on an empty
+			 * half-pair returns -ENODATA without touching
+			 * the stale info, the G71 shape: the name does
+			 * not exist, and a failed op must not mutate. */
+			if (err == -ENOENT &&
+			    le32_to_cpu(p_ea_info->ea_query_length) == 0) {
+				if ((flags & XATTR_REPLACE) && !val_size) {
+					err = -ENODATA;
+					goto out;
+				}
+				err = ntfs_attr_remove(ni, AT_EA_INFORMATION,
+						       AT_UNNAMED, 0);
+				if (err)
+					goto out;
+				kvfree(p_ea_info);
+				p_ea_info = NULL;
+				goto create_ea_info;
+			}
 			goto out;
 		}
 		if (!ea_buf) {
@@ -287,9 +321,13 @@ create_ea_info:
 		 * with no $EA pair cannot remove anything — fail
 		 * -ENODATA instead of creating a zero-length EA entry
 		 * for the name (the old code fell through to
-		 * alloc_new_ea). This also covers $EA_INFORMATION
-		 * without $EA (the !ea_buf path above), which used to
-		 * fail -EEXIST from the duplicate add. */
+		 * alloc_new_ea). The $EA_INFORMATION-without-$EA
+		 * shape is handled at the top, in the IS_ERR(ea_buf)
+		 * branch (round 225): the !ea_buf path below it never
+		 * fires in this port, because readall returns an error
+		 * pointer, never NULL, for the missing $EA (round
+		 * 224) — the old claim that it covered the half-pair
+		 * was wrong. */
 		if ((flags & XATTR_REPLACE) && !val_size) {
 			err = -ENODATA;
 			goto out;
@@ -1282,6 +1320,23 @@ static int ntfs_ea_flush_value(struct inode *inode)
 	err = filemap_write_and_wait(ea_vi->i_mapping);
 	iput(ea_vi);
 	return err;
+}
+
+/* Round 225 test hook: add a bare $EA_INFORMATION with the given
+ * ea_query_length and no $EA — the on-disk half-pair shape (round
+ * 224 follow-up (a)). The test builds the fixture with it, then
+ * remounts so the record on disk is the half-pair. Test-only; no
+ * production caller. */
+int ntfs_test_add_ea_info_only(struct inode *vi, u32 qlen)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	/* struct ea_information, 8 bytes: ea_length, need_ea_count,
+	 * ea_query_length (LE32 at offset 4). */
+	u8 val[8] = { 0, 0, 0, 0,
+		(u8)(qlen & 0xff), (u8)((qlen >> 8) & 0xff),
+		(u8)((qlen >> 16) & 0xff), (u8)((qlen >> 24) & 0xff) };
+
+	return ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0, val, 8);
 }
 
 static int ntfs_setxattr(const struct xattr_handler *handler,
