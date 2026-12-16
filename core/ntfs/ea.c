@@ -1526,11 +1526,32 @@ out:
 	 * without growing extents (a $EA turning non-resident) —
 	 * the abort-appended compensating transaction needs this
 	 * force-write's forget just as much, and the extent count
-	 * alone would miss it. */
-	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
+	 * alone would miss it. Round 221: the gate also fires when
+	 * the op SHRANK the extent count — a teardown that freed
+	 * an extent record. The removal is unjournaled by design
+	 * (stage_ea_listed fails a split-pair removal closed), so
+	 * without the force-write the removal lives in dirty
+	 * memory only — except ntfs_mft_record_free, which writes
+	 * the freed record synchronously: a crash then leaves the
+	 * stale base list pointing at a freed record (ntfsck
+	 * errors, extent unmappable). The force-write lands the
+	 * base record (list/info gone) and both bitmaps, so the
+	 * post-removal state is durable and consistent. There is
+	 * no $EA value left to flush after a teardown, so the
+	 * value flush is skipped when $EA is absent (it would
+	 * fail -ENOENT and skip the record write). Residual
+	 * window: a crash between the record-free write and this
+	 * force-write is still torn — microseconds inside one
+	 * setxattr call, the same class as the §3.6 forget gap.
+	 * Journaling the split removal itself is the principled
+	 * fix and a separate round. */
+	if (ntfs_count_extents(ni) != extents_before || op_allocated) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
-		if (ntfs_ea_flush_value(inode) != 0)
+		if (ntfs_count_extents(ni) < extents_before &&
+		    !ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
+			ntfs_setxattr_force_write_extent(ni->vol, inode);
+		else if (ntfs_ea_flush_value(inode) != 0)
 			ni->vol->mft_ext_unjournaled = true;
 		else
 			ntfs_setxattr_force_write_extent(ni->vol, inode);

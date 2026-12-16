@@ -5591,12 +5591,23 @@ int ntfs_attr_remove(struct ntfs_inode *ni, const __le32 type, __le16 *name,
 	}
 	attr_ni = NTFS_I(attr_vi);
 
+	/*
+	 * Round 221 (sweep G67 follow-up (a)): ntfs_attr_rm() returns
+	 * ntfs_cluster_free()'s positive freed-cluster count for a
+	 * non-resident attribute; only a negative value is an error
+	 * (removexattr already normalises this way, api.c, and the
+	 * round-128 comment in ntfs_attr_rm documents the contract).
+	 * Treating the count as failure logged a spurious error — which
+	 * remounts the volume read-only — and bailed the caller, so
+	 * removing the last EA name on a split pair left
+	 * $EA_INFORMATION behind (pair 3 -> 2, remove returned 1).
+	 */
 	err = ntfs_attr_rm(attr_ni);
-	if (err)
+	if (err < 0)
 		ntfs_error(ni->vol->sb, "Failed to remove attribute 0x%02x of inode 0x%llx",
 				type, (unsigned long long)ni->mft_no);
 	iput(attr_vi);
-	return err;
+	return err < 0 ? err : 0;
 }
 
 /*
