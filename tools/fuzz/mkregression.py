@@ -26,6 +26,13 @@ that wraps ffs(0) - 1 into a huge shift); both are fixed in the same
 commit, and the driver's copy is reachable on a read-only mount, where
 $LogFile replay does not run first.
 
+MODE "attrdef-size": sets $AttrDef's $DATA data_size to 1073744397,
+the exact value from the scheduled Fuzz run 49138553082 OOM (13 Dec
+2026). Regression for the unbounded attrdef allocation:
+load_and_init_attrdef() trusted the on-disk size up to 2 GiB - 1 and
+kvzalloc'd it at mount, so this image mounted with a ~1 GiB $AttrDef
+of zero pages instead of being refused. The fix caps $AttrDef at 1 MiB.
+
 Run the fuzzer binary (ASan+LSan) over the output with -runs=1: before
 the fix it reports a leak, after the fix it exits clean. The plain
 standalone runner cannot see the leak (no sanitizer); the CI fuzz job
@@ -100,7 +107,41 @@ def make_boot_cpr(data, mft_off, rec_size):
     return "boot sector clusters-per-MFT-record set to -56"
 
 
-MODES = {"secure": make_secure, "logfile-runs": make_logfile_runs, "boot-cpr": make_boot_cpr}
+def make_attrdef_size(data, mft_off, rec_size):
+    # $AttrDef $DATA data_size set to 1073744397, the exact value from
+    # the scheduled Fuzz run 49138553082 OOM (13 Dec 2026). Regression
+    # for the unbounded attrdef allocation: load_and_init_attrdef()
+    # used to trust the on-disk size up to 2 GiB - 1 and kvzalloc it
+    # at mount, so this image mounted with a ~1 GiB $AttrDef of zero
+    # pages (peak RSS ~1.5 GB) instead of being refused. The fix caps
+    # $AttrDef at 1 MiB, so the mount must now fail cleanly. The
+    # allocated/initialized sizes are left alone (the clusters are
+    # still allocated); only the claimed data size is absurd.
+    rec_off = mft_off + 4 * rec_size
+    rec = data[rec_off:rec_off + rec_size]
+    if rec[:4] != b"FILE":
+        raise ValueError("record 4 is not a FILE record")
+    o = struct.unpack_from("<H", rec, 0x14)[0]
+    while o + 8 <= rec_size:
+        typ, ln = struct.unpack_from("<II", rec, o)
+        if typ == 0xFFFFFFFF:
+            raise ValueError("no $DATA attribute in record 4")
+        if typ == 0x80 and rec[o + 8]:  # non-resident $DATA
+            old = struct.unpack_from("<Q", rec, o + 0x30)[0]
+            # The patched fields must not sit on a sector-boundary
+            # pair (the last 2 bytes of a 512-byte sector), where the
+            # USA fixup would overwrite them on load.
+            for f in (0x30, 0x38):
+                if (o + f) % 512 >= 504:
+                    raise ValueError("$DATA size field on a USA boundary")
+            struct.pack_into("<Q", data, rec_off + o + 0x30, 1073744397)
+            struct.pack_into("<Q", data, rec_off + o + 0x38, 1073744397)
+            return ("$AttrDef $DATA data_size %d -> 1073744397" % old)
+        o += ln
+    raise ValueError("record 4 attribute walk ran off the end")
+
+
+MODES = {"secure": make_secure, "logfile-runs": make_logfile_runs, "boot-cpr": make_boot_cpr, "attrdef-size": make_attrdef_size}
 
 
 def main():

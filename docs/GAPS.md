@@ -2258,6 +2258,16 @@ and passes on the fixed code):
   where replay does not run first, and is pinned by a new
   `test_boot_sector_geometry_refusals()` case in `test_mount.c`.
   Regression `ubsan-boot-cpr.img` (record-size byte set to -56).
+- Unbounded $AttrDef allocation (round 218): `load_and_init_attrdef()`
+  trusted the on-disk $DATA size up to 2 GiB - 1 and kvzalloc'd it at
+  mount, so a corrupt size of 1073744397 bytes allocated ~1 GiB and
+  OOMed the scheduled Fuzz run 49138553082 (13 Dec 2026,
+  `malloc(1073744397)`). Fixed with a 1 MiB cap, the same shape as the
+  upcase loader's 128 KiB cap; real tables are 2560 bytes (16 entries).
+  Pinned by `test_attrdef_too_large_refused()` in `test_mount.c` and
+  regression `attrdef-size.img` ($AttrDef $DATA data_size set to
+  1073744397; it mounted with a 1 GiB attrdef of zero pages before the
+  fix and is refused after it).
 
 Evidence: plain ctest 15/15, UBSan ctest 15/15, fixture suite 265/0/0,
 `tools/fuzz.sh check` (4 seeds mount, 3 regressions fail as expected),

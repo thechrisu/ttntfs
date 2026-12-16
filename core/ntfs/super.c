@@ -1370,9 +1370,20 @@ static bool load_and_init_attrdef(struct ntfs_volume *vol)
 	 * one entry and fit inside 31 bits. The old check (size > 0)
 	 * let a table smaller than one attr_def (160 bytes) through,
 	 * and ntfs_attr_find_in_attrdef() then read ad->type past the
-	 * kvzalloc'd buffer when a file was created. */
+	 * kvzalloc'd buffer when a file was created.
+	 *
+	 * ROUND 218: the 31-bit upper bound is not enough. $AttrDef
+	 * holds one 160-byte attr_def per attribute type and real
+	 * volumes carry ~16 entries (2.5 KiB); a corrupt $DATA size
+	 * of ~1 GiB passed the old bound and kvzalloc'd ~1 GiB at
+	 * mount, OOMing the fuzzer (scheduled Fuzz run 49138553082,
+	 * 13 Dec 2026: malloc(1073744397) here). Cap the table at
+	 * 1 MiB (6553 entries), far beyond any legitimate table and
+	 * small enough that no corrupt size can blow up a mount.
+	 * Same shape as the upcase loader's 128 KiB cap below. */
 	i_size = i_size_read(ino);
-	if (i_size < (s64)sizeof(struct attr_def) || i_size > 0x7fffffff)
+	if (i_size < (s64)sizeof(struct attr_def) ||
+			i_size > (s64)(1024 * 1024))
 		goto iput_failed;
 	vol->attrdef = kvzalloc(i_size, GFP_NOFS);
 	if (!vol->attrdef)

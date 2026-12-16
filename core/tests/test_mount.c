@@ -524,6 +524,55 @@ static void test_attrdef_too_small_refused(void)
 	unlink(scratch);
 }
 
+/*
+ * Round 218: a $AttrDef too large to be a real table must be refused
+ * at mount, before any allocation. The mount check used to allow up
+ * to 2 GiB - 1, so a corrupt $DATA size of 1073744397 bytes kvzalloc'd
+ * ~1 GiB in load_and_init_attrdef() and OOMed the fuzzer (scheduled
+ * Fuzz run 49138553082, 13 Dec 2026: malloc(1073744397)). Real tables
+ * are 2560 bytes (16 entries); the cap is 1 MiB. The patcher sets
+ * record 4's $DATA to the exact CI value; the control (unpatched)
+ * mounts fine. Before the fix the patched fixture mounts (a 1 GiB
+ * attrdef of zero pages terminates the attrdef walk at the first
+ * entry); after the fix it is refused. No fsck_clean: the image is
+ * deliberately corrupt.
+ */
+static void test_attrdef_too_large_refused(void)
+{
+	const char *py = getenv("NTFS_PATCH_ATTRDEF_SIZE");
+	char cmd[2048];
+	int err;
+
+	printf("test_attrdef_too_large_refused\n");
+	if (!py || !*py || access(py, R_OK) != 0) {
+		fprintf(stderr, "SKIP test_attrdef_too_large_refused: NTFS_PATCH_ATTRDEF_SIZE not set\n");
+		return;
+	}
+	if (copy_fixture("basic-4k.img") != 0) {
+		fprintf(stderr, "SKIP test_attrdef_too_large_refused: no fixture\n");
+		return;
+	}
+	/* Control: the clean fixture mounts. */
+	err = mount_ro(scratch);
+	CHECK(err == 0);
+	if (err) {
+		fprintf(stderr, "FAIL attrdef control: clean fixture refused (%d)\n", err);
+		unlink(scratch);
+		return;
+	}
+	snprintf(cmd, sizeof(cmd), "python3 %s %s 1073744397 >/dev/null 2>&1", py, scratch);
+	if (system(cmd) != 0) {
+		fprintf(stderr, "SKIP test_attrdef_too_large_refused: patcher failed\n");
+		unlink(scratch);
+		return;
+	}
+	err = mount_ro(scratch);
+	CHECK(err != 0);
+	if (!err)
+		fprintf(stderr, "FAIL attrdef 1073744397 bytes: oversized $AttrDef mounted\n");
+	unlink(scratch);
+}
+
 /* ---- 1. the clean rule, and the two implementations agreeing ---------- */
 
 /*
@@ -3863,6 +3912,7 @@ int main(void)
 	test_boot_sector_geometry_refusals();
 	test_boot_sector_spc_refused_early();
 	test_attrdef_too_small_refused();
+	test_attrdef_too_large_refused();
 	test_quota_removal_remount_rw();
 	test_sd_lookup();
 	printf("%d checks, %d failures\n", checks, failures);
