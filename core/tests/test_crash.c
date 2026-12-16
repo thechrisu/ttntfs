@@ -14266,6 +14266,195 @@ out_unmount:
 }
 
 
+/* ---- round 223: failed big-EA add cleanup pin ------------------------- */
+
+/*
+ * Round 223 (round-221 follow-up (b)): the ntfs_attr_rm() positive-count
+ * confusion at attrib.c:2885 (ntfs_attr_add error path) is CLOSED AS NO
+ * LIVE DEFECT. This test pins the measured evidence for the truncate
+ * half, so a future change to the expand/rollback shape cannot silently
+ * leak the failed add's clusters.
+ *
+ * Shape (probe_r223a fixture A): 16 MiB image, sub/f.txt stripped
+ * pair-less, $MFT pre-grown with 60 create+delete dummies (a freed
+ * record is available, so the EA record add needs no $MFT-growth
+ * clusters), volume filled to 4 free clusters. ea_set user.big 48 KiB
+ * needs 12 clusters for the non-resident $EA, so ntfs_attr_truncate
+ * fails -ENOSPC and ntfs_attr_add's error path removes the just-added
+ * attribute.
+ *
+ * Measured on the unfixed tree (probe_r223a, log r223-probe-a4.log):
+ * the set fails -EIO, free clusters are unchanged (4 -> 4: the failed
+ * truncate left no clusters for ntfs_attr_rm to free, so the
+ * positive-count return cannot fire here), and ea_get user.big is
+ * -ENODATA (the $EA is really gone). The pwrite half needs a folio
+ * allocation failure or a bdev read error after a successful truncate
+ * — no deterministic trigger — and even then the spurious error would
+ * be log-line-only: the "Failed to initialize" error in the same
+ * branch already remounted the volume read-only (__ntfs_error is
+ * print + ntfs_handle_error, which no-ops once read-only), so no
+ * volume state distinguishes the fixed from the unfixed tree and no
+ * discriminating pin exists for it.
+ *
+ * Deliberately NOT asserted: the live pair (it reads 2 — $EA_INFORMATION
+ * without $EA — after the failed set, and a later set in the same
+ * mount fails -ENOENT; filed for triage) and the volume read-only
+ * state (the "Failed to initialize" ntfs_error remounts read-only on
+ * a plain ENOSPC; filed for triage). No ntfsck: the image is left
+ * dirty-by-design (error-flagged volume).
+ */
+static void test_attr_add_failed_big_ea_cleanup(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	static char bigval[49152];
+	char rbuf[64];
+	char name[32];
+	int err, i;
+	int free_before, free_after;
+
+	scratch_path(work, sizeof(work), "r223-work");
+	if (make_image_mb(work, 16) != 0) {
+		fprintf(stderr, "SKIP test_attr_add_failed_big_ea_cleanup: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	/* Pre-grow $MFT and leave freed records (round-219 B2 shape). */
+	for (i = 0; i < 60; i++) {
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_create(d, name, 0100644, &c);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow create %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+	}
+	for (i = 0; i < 60; i++) {
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_unlink(d, name);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow unlink %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	/* Fill to 4 free clusters, step-by-step (round-206 pattern:
+	 * a single truncate to all free clusters at once fails -ENOSPC
+	 * because the allocator's one request cannot span the free
+	 * runs). */
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+
+		for (i = 0; i < 64; i++) {
+			int free_c, step;
+
+			free_c = ntfs_test_volume_free_clusters(vcore);
+			if (free_c <= 4)
+				break;
+			step = free_c - 4 < 1000 ? free_c - 4 : 1000;
+			fill_size += (u64)step * 4096;
+			err = ntfs_truncate(fill, fill_size);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: fill truncate to %llu: "
+						"err=%d, want 0\n",
+					(unsigned long long)fill_size, err);
+				ntfs_test_set_disable_sparse(vcore, 0);
+				goto out_unmount;
+			}
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_before = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_before > 4) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters before big set: %d, "
+				"want <= 4\n", free_before);
+		goto out_unmount;
+	}
+	memset(bigval, 'B', sizeof(bigval));
+	/* 48 KiB value needs 12 clusters; at most 4 are free. */
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
+				"want -EIO\n", err);
+		goto out_unmount;
+	}
+	free_after = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_after != free_before) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters after failed big set: "
+				"%d, want %d (the failed truncate must leave "
+				"no clusters for the cleanup to free)\n",
+			free_after, free_before);
+	}
+	err = ea_crash_get(f, "user.big", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big after failed set: "
+				"err=%d, want -ENODATA (-61)\n", err);
+	}
+	printf("test_attr_add_failed_big_ea_cleanup\n");
+	return;
+
+out_unmount:
+	if (fill)
+		ntfs_inode_put(fill);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
+
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
 /* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
@@ -16769,6 +16958,7 @@ int main(void)
 	test_journaled_cwrite_abort_undo();
 	test_journaled_truncate_abort_undo();
 	test_journaled_create_abort_undo();
+	test_attr_add_failed_big_ea_cleanup();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
