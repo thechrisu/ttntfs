@@ -20724,7 +20724,8 @@ static int stage_ea_filename(struct ntfs_journal_ea *et,
  * list at begin. Resolves the pair's live record through the list:
  * both halves in one record (base or an extent) stage against it;
  * a split pair's update stages each half against its own record
- * (round 220, 134(c)); a split create, removal or half-pair
+ * (round 220, 134(c)), and so does a split pair's create
+ * (round 222, 126(c)); a split removal or a mixed begin state
  * aborts; a removal stages against the begin-time record, or
  * aborts when the pair was split at begin (round 220); a half-pair
  * stages against the present half's record so stage_ea sees it
@@ -20744,18 +20745,36 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 	if (find_list_mft(ni, AT_EA, NULL, 0, 0, &ea_mref))
 		ea_mref = 0;
 	if (ei_mref && ea_mref && ei_mref != ea_mref) {
-		/* Round 220, 134(c): a split pair. Only the update
-		 * case stages (both halves present at begin and now,
-		 * each against its own record); a split create,
-		 * removal or half-pair fails closed, as before
-		 * (round-126(c) stays a separate item). */
+		/* Round 220, 134(c): a split pair. The update case
+		 * stages (both halves present at begin and now, each
+		 * against its own record); round 222, 126(c): the
+		 * create case stages too (both halves absent at
+		 * begin, both present now — the branch condition
+		 * guarantees the stage side — each half's
+		 * CreateAttribute against its own record, via the
+		 * same per-half helpers as the single-record
+		 * create). A split removal or a mixed begin state
+		 * (one half present at begin, the other created by
+		 * this op) still fails closed: removal journaling
+		 * is a separate design round (round 221
+		 * follow-up (a)), and the mixed shape is
+		 * unmeasured. */
 		struct ntfs_inode *info_ni = NULL, *ea_ni = NULL;
 		const struct mft_record *info_m, *ea_m;
 		u64 info_vcn, info_page_lcn, ea_vcn, ea_page_lcn;
 		u16 info_cluster_off, ea_cluster_off;
 
-		if (!et->ea_info_present || !et->ea_present)
+		if (et->ea_info_present && et->ea_present) {
+			/* Update case: both halves present at begin
+			 * and now. Fall through to stage_ea_split. */
+		} else if (!et->ea_info_present && !et->ea_present) {
+			/* Create case: both halves absent at begin,
+			 * both present now. Fall through to
+			 * stage_ea_split, whose per-half helpers
+			 * stage each CreateAttribute. */
+		} else {
 			return -ENOENT;
+		}
 		if (MREF(ei_mref) == ni->mft_no) {
 			info_m = mrec;
 			info_vcn = vcn;

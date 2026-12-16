@@ -10910,6 +10910,300 @@ out_unmount:
 
 
 
+/* ---- round 222: 126(c) — listed-file split-pair CREATE ------------------ */
+
+/*
+ * Round 222, 126(c): a pair CREATE on a listed file with a short
+ * name must journal. Fixture: the round-126 listed-file shape —
+ * $MFT pre-grown with 20 held dummies, then 25 named ADS xattrs
+ * of 16 bytes (first extension at a9, base full by a24 with the
+ * extent holding ~120 bytes free). A short-name EA pair CREATE
+ * (user.big, 16 bytes) splits: $EA_INFORMATION lands in the base
+ * record (32 bytes free) and $EA in the extent — measured by the
+ * round-222 probe (live list [0xd0 -> 32] [0xe0 -> 33]). Pre-fix,
+ * stage_ea_listed aborted -ENOENT on the split pair, the
+ * transaction never committed (committed-txn delta 0), and a
+ * crash lost the EA (replayed ea_get -61, ntfsck silent). The
+ * fix stages each half's CreateAttribute against its own record
+ * (stage_ea_split, create case).
+ *
+ * Pins: ea_set err 0, pair 3, hook 0 (no $MFT growth — the
+ * pre-grow covers the ADS spill); live ea_get 16 'B'; crash +
+ * replay err 0 / no chkdsk; second replay redoes 0; post-replay
+ * ea_get 16 'B' and pair 3; ntfsck clean apart from the excused
+ * $Bitmap lag. The redone >= 1 pin is replay health only here,
+ * not the commit discriminator — the ADS transactions redo
+ * either way (probe: 74 unfixed, 80 fixed); the post-replay
+ * EA survival is the discriminator.
+ */
+static void test_journaled_ea_listed_split_pair_create_commits(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char aval[16], gbuf[64];
+	int err, i;
+	int err_rep;
+
+	scratch_path(work, sizeof(work), "r222-work");
+	if (make_image(work) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_listed_split_pair_create_commits: "
+				"mkntfs unavailable\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_listed_split_pair_create_commits: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave f.txt pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	/* Pre-grow $MFT past the extent records (round-126
+	 * pattern): create 20 dummy files and HOLD them all
+	 * simultaneously, then sync, delete them all, and sync
+	 * again so the grown $MFT is on disk. Without it an $MFT
+	 * growth mid-op would abort the transaction on the
+	 * growth check instead. */
+	{
+		ntfs_inode_t *gs[20];
+
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			err = ntfs_create(d, gname, 0100644, &gs[i]);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: pregrow create %s: "
+						"err=%d\n", gname, err);
+				goto out_unmount;
+			}
+		}
+		err = ntfs_volume_sync(vol);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow sync: err=%d\n", err);
+			goto out_unmount;
+		}
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			err = ntfs_unlink(d, gname);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: pregrow unlink %s: "
+						"err=%d\n", gname, err);
+				goto out_unmount;
+			}
+		}
+	}
+	err = ntfs_volume_sync(vol);
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-pregrow sync: err=%d\n", err);
+		goto out_unmount;
+	}
+	/* Fill the file with 25 named ADS xattrs of 16 bytes: the
+	 * first extension lands at a9 (the list is created), and
+	 * by a24 the base record is full with the extent holding
+	 * ~120 bytes free — room for a short-named pair. */
+	memset(aval, 'A', sizeof(aval));
+	for (i = 0; i < 25; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: ADS %s: err=%d\n", aname, err);
+			goto out_unmount;
+		}
+	}
+	memset(aval, 'B', sizeof(aval));
+	/* The short-name pair CREATE on the listed file. The hook
+	 * must read 0: no new extent is allocated (the pair fits
+	 * the existing records), $MFT did not grow. */
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big", aval, sizeof(aval));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want 0 (no $MFT growth — the pair "
+				"must fit the existing records)\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 16 on f.txt: "
+				"err=%d, want 0\n", err);
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 3) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after ea_set is %d, want 3 "
+				"($EA + $EA_INFORMATION)\n",
+			ntfs_ea_pair_exists_vfs((struct inode *)f));
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 16 || memcmp(gbuf, aval, 16) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on "
+				"f.txt: %d, want 16 'B' (the op must "
+				"apply in memory)\n", err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	checks++;
+	if (an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: replay redid %u records, want >= 1\n",
+			an.records_redone);
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an2);
+	checks++;
+	if (err_rep != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed or redid %u "
+				"records: err=%d (want 0/0)\n",
+			an2.records_redone, err_rep);
+	}
+	/* The EA must survive the crash whole — pre-fix it was
+	 * lost (replayed ea_get -61) because the split-pair
+	 * CREATE aborted journaling. */
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else if (ntfs_lookup(root, "sub", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup sub "
+					"failed\n");
+		} else if (ntfs_lookup(d, "f.txt", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup f.txt "
+					"failed\n");
+		} else {
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 16 || memcmp(gbuf, aval, 16) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big on f.txt: %d, want "
+						"16 'B' (the split-pair "
+						"CREATE was lost on crash "
+						"— round 126(c))\n",
+					err);
+			}
+			checks++;
+			if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 3) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay pair on "
+						"f.txt is %d, want 3 (the "
+						"pair must survive the "
+						"crash whole)\n",
+					ntfs_ea_pair_exists_vfs((struct inode *)f));
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass ntfsck "
+				"(apart from the excused $Bitmap lag)\n");
+	}
+	unlink(work);
+	printf("test_journaled_ea_listed_split_pair_create_commits\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
+
+
 /* ---- round 200: abort-undo step 3 -------------------------------------- */
 
 /* Round 200: the pre-force-write hook snapshots the work image at
@@ -16467,6 +16761,7 @@ int main(void)
 	test_journaled_ea_split_pair_freed_pool_commits();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
+	test_journaled_ea_listed_split_pair_create_commits();
 	test_journaled_alloc_ledger();
 	test_journaled_ea_abort_undo();
 	test_journaled_xattr_abort_undo();
