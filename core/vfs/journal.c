@@ -19337,14 +19337,28 @@ struct ntfs_journal_ea {
 	u16 ea_attr_off;
 	u8 *ea_old;		/* kmalloc'd copy of the attribute record */
 	u32 ea_old_len;
+	/* Round 220, 134(c): the begin-time snapshot of an
+	 * already-non-resident $EA. ea_snap: its sizes and mapping
+	 * pairs (snapshot_mft_attr). ea_old_rl/ea_old_count: its
+	 * decompressed begin-time runlist (ntfs_mapping_pairs_
+	 * decompress, kvfree'd — the xattr class's shape).
+	 * ea_info_mft: the record holding $EA_INFORMATION at begin
+	 * (full mref), or 0 when the pair was absent — the pair
+	 * may be split, so ea_mft alone no longer names both
+	 * halves. All zeroed by the begin's explicit init. */
+	struct mft_attr_snapshot ea_snap;
+	struct runlist_element *ea_old_rl;
+	size_t ea_old_count;
+	u64 ea_info_mft;
 	/* Round 111, G58: the file already had a list at begin.
 	 * had_list: ni->attr_list was non-NULL at begin.
 	 * list_old/list_old_len: a copy of the begin-time list
-	 * bytes. ea_mft: the single record holding the pair at
-	 * begin (base or an extent, full mref), or 0 when the pair
-	 * was absent — a half-pair or split pair at begin means no
-	 * transaction, so the pair is always in one record here.
-	 * All zeroed by the begin's explicit init. */
+	 * bytes. ea_mft: the record holding the $EA at begin (base
+	 * or an extent, full mref), or 0 when the pair was absent
+	 * — a half-pair at begin means no transaction; a split
+	 * pair is now describable (round 220), with the other
+	 * half in ea_info_mft. All zeroed by the begin's explicit
+	 * init. */
 	bool had_list;
 	u8 *list_old;
 	u32 list_old_len;
@@ -19376,6 +19390,12 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	et->ea_info_old = NULL;
 	kfree(et->ea_old);
 	et->ea_old = NULL;
+	/* Round 220, 134(c): the non-resident $EA begin snapshot. */
+	kfree(et->ea_snap.pairs);
+	et->ea_snap.pairs = NULL;
+	kvfree(et->ea_old_rl);
+	et->ea_old_rl = NULL;
+	et->ea_old_count = 0;
 	kfree(et->list_old);
 	et->list_old = NULL;
 	et->list_old_len = 0;
@@ -19385,15 +19405,52 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 }
 
 /*
+ * Round 220, 134(c): snapshot an already-non-resident $EA at begin —
+ * its sizes and mapping pairs (snapshot_mft_attr) plus its
+ * decompressed begin-time runlist. @rec is the record holding the
+ * $EA, mapped by the caller; this only reads it. The runlist is the
+ * bitmap-delta / removal-ClearBits undo side; the xattr class's
+ * shape (xattr_snapshot_ads). Returns 0 or -errno (a begin
+ * failure — the op then proceeds unjournaled).
+ */
+static int snapshot_nonres_ea(struct ntfs_journal_ea *et,
+			      const struct mft_record *rec,
+			      const struct attr_record *a)
+{
+	struct runlist_element *rl;
+	size_t count;
+	int err;
+
+	err = snapshot_mft_attr(rec, AT_EA, NULL, 0, (u64)-1,
+				&et->ea_snap);
+	if (err)
+		return err;
+	rl = ntfs_mapping_pairs_decompress(et->vol, a, NULL, &count);
+	if (IS_ERR(rl)) {
+		kfree(et->ea_snap.pairs);
+		et->ea_snap.pairs = NULL;
+		return PTR_ERR(rl);
+	}
+	et->ea_old_rl = rl;
+	et->ea_old_count = count;
+	return 0;
+}
+
+/*
  * Round 111, G58: snapshot one $EA-pair attribute at begin,
  * wherever it lives. Resolves it through the live $ATTRIBUTE_LIST
  * when the file has one (base record or an extent mapped with
  * map_extent_mft_record), else from the base record. Fills
  * *present_out / *attr_off_out / *old_out / *old_len_out and
  * *mref_out (the record holding it, full mref, or 0 when absent).
- * Absent is not an error. Returns 0 (ok), 1 (cannot describe — a
- * non-resident attribute or a wrong-length $EA_INFORMATION; the
- * caller proceeds unjournaled), or -errno (a real begin failure).
+ * Round 220, 134(c): an already-non-resident $EA is snapshotted
+ * (header bytes plus sizes/pairs/runlist in et) instead of
+ * returning 1 — the update is journalable. A non-resident
+ * $EA_INFORMATION still returns 1: it is always an 8-byte resident
+ * value in valid shapes. Absent is not an error. Returns 0 (ok),
+ * 1 (cannot describe — a non-resident $EA_INFORMATION or a
+ * wrong-length one; the caller proceeds unjournaled), or -errno
+ * (a real begin failure).
  */
 static int ea_snapshot_attr(struct ntfs_journal_ea *et,
 			    struct ntfs_inode *ni,
@@ -19426,12 +19483,17 @@ static int ea_snapshot_attr(struct ntfs_journal_ea *et,
 			a = find_attr(em, type, NULL, 0, &off);
 			if (a) {
 				u32 alen = le32_to_cpu(a->length);
+				int r;
 
-				if (a->non_resident ||
-				    (type == AT_EA_INFORMATION &&
-				     le16_to_cpu(
+				if (a->non_resident &&
+				    type != AT_EA) {
+					unmap_extent_mft_record(ext_ni);
+					return 1;
+				}
+				if (type == AT_EA_INFORMATION &&
+				    le16_to_cpu(
 					a->data.resident.value_length) !=
-					    sizeof(struct ea_information))) {
+					    sizeof(struct ea_information)) {
 					unmap_extent_mft_record(ext_ni);
 					return 1;
 				}
@@ -19439,6 +19501,20 @@ static int ea_snapshot_attr(struct ntfs_journal_ea *et,
 				if (!*old_out) {
 					unmap_extent_mft_record(ext_ni);
 					return -ENOMEM;
+				}
+				/* Round 220, 134(c): snapshot the
+				 * already-non-resident $EA's sizes,
+				 * pairs and runlist while the record
+				 * is still mapped. */
+				if (type == AT_EA && a->non_resident) {
+					r = snapshot_nonres_ea(et, em, a);
+					if (r) {
+						kfree(*old_out);
+						*old_out = NULL;
+						unmap_extent_mft_record(
+							ext_ni);
+						return r;
+					}
 				}
 				*present_out = true;
 				*attr_off_out = off;
@@ -19454,15 +19530,27 @@ static int ea_snapshot_attr(struct ntfs_journal_ea *et,
 		return 0;	/* absent */
 	{
 		u32 alen = le32_to_cpu(a->length);
+		int r;
 
-		if (a->non_resident ||
-		    (type == AT_EA_INFORMATION &&
-		     le16_to_cpu(a->data.resident.value_length) !=
-			    sizeof(struct ea_information)))
+		if (a->non_resident && type != AT_EA)
+			return 1;
+		if (type == AT_EA_INFORMATION &&
+		    le16_to_cpu(a->data.resident.value_length) !=
+			    sizeof(struct ea_information))
 			return 1;
 		*old_out = kmemdup(a, alen, GFP_NOFS);
 		if (!*old_out)
 			return -ENOMEM;
+		/* Round 220, 134(c): snapshot the already-non-resident
+		 * $EA's sizes, pairs and runlist. */
+		if (type == AT_EA && a->non_resident) {
+			r = snapshot_nonres_ea(et, mrec, a);
+			if (r) {
+				kfree(*old_out);
+				*old_out = NULL;
+				return r;
+			}
+		}
 		*present_out = true;
 		*attr_off_out = off;
 		*old_len_out = alen;
@@ -19510,6 +19598,11 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->ea_attr_off = 0;
 	et->ea_old = NULL;
 	et->ea_old_len = 0;
+	/* Round 220, 134(c): the non-resident $EA begin snapshot. */
+	memset(&et->ea_snap, 0, sizeof(et->ea_snap));
+	et->ea_old_rl = NULL;
+	et->ea_old_count = 0;
+	et->ea_info_mft = 0;
 	et->had_list = false;
 	et->list_old = NULL;
 	et->list_old_len = 0;
@@ -19539,9 +19632,11 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	si_build(vi, ni, et->si_old);
 	/* The $SI offsets and the $EA pair, from the mapped record.
 	 * A missing or too-short $SI is a begin failure (the op
-	 * then proceeds unjournaled); a non-resident $EA pair, a
-	 * wrong-length $EA_INFORMATION, or a half-pair means the
-	 * file never begins — this class cannot describe it. */
+	 * then proceeds unjournaled); a non-resident
+	 * $EA_INFORMATION, a wrong-length one, or a half-pair
+	 * means the file never begins — this class cannot describe
+	 * it. An already-non-resident $EA now begins (round 220,
+	 * 134(c)): the snapshot helper describes it. */
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
 		err = PTR_ERR(m);
@@ -19564,8 +19659,11 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	}
 	/* Round 111, G58: snapshot the pair wherever it lives
 	 * (base record or an extent, resolved through the list).
-	 * A half-pair or a split pair at begin means no
-	 * transaction. */
+	 * A half-pair at begin means no transaction. Round 220,
+	 * 134(c): a split pair may begin — both halves are
+	 * describable (a resident $EA_INFORMATION and a resident
+	 * or snapshotted non-resident $EA), and the stage splits
+	 * them across their records. */
 	{
 		u64 ei_mref = 0, ea_mref = 0;
 		int r;
@@ -19593,10 +19691,8 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		}
 		if (!!et->ea_info_present != !!et->ea_present)
 			goto out_nonresident;
-		if (et->ea_info_present &&
-		    ei_mref != ea_mref)
-			goto out_nonresident;
-		et->ea_mft = et->ea_info_present ? ei_mref : 0;
+		et->ea_info_mft = et->ea_info_present ? ei_mref : 0;
+		et->ea_mft = et->ea_present ? ea_mref : 0;
 	}
 	/* Round 115, G61: copy the base record's used bytes, before
 	 * the mutation. The record is already mapped for the $SI/pair
@@ -20071,77 +20167,49 @@ static int flush_ea_value(struct ntfs_journal_ea *et,
 }
 
 /*
- * Stage the $EA_INFORMATION + $EA pair, net effect. The values are
- * re-read from the mapped record at stage time — resident $EA
- * writes land straight in the mapped record, so the stage sees the
- * final bytes. Cases:
+ * Round 220, 134(c): stage only the $EA_INFORMATION half of the
+ * pair, against the record supplied. The orchestrators (stage_ea
+ * for one record, stage_ea_split for a split pair) validate the
+ * cross-half shape first; this helper only ever sees its own
+ * half's cases:
  *
- *   - absent at begin, present at stage: CreateAttribute for the
- *     pair (the create_ea pattern), $EA_INFORMATION first;
- *   - present at begin, absent at stage: DeleteAttribute for the
- *     pair, $EA first (the live removal order), from the
- *     begin-time bytes;
- *   - present both times: UpdateResidentValue for each value that
- *     changed, whole value, any length (the xattr-proven
- *     length-change path). The attributes must still sit where
- *     begin found them and keep their value offsets; a move
- *     aborts.
- *   - a half-pair at either end: -ENOENT (refusing to guess).
- *   - a non-resident $EA at stage that was resident at begin: the
- *     conversion is staged as Delete+Create plus the $Bitmap
- *     SetBits for its clusters and a value flush (round 134, G76).
- *     An already non-resident $EA never begins, so this is a
- *     conversion, not a steady state.
+ *   - absent at begin, absent at stage: nothing;
+ *   - absent at begin, present at stage: CreateAttribute;
+ *   - present at begin, absent at stage: DeleteAttribute from
+ *     the begin-time bytes;
+ *   - present both times: UpdateResidentValue when the 8-byte
+ *     value changed. A non-resident $EA_INFORMATION, a wrong
+ *     length, a moved offset or a moved record aborts — this
+ *     class cannot describe it.
  */
-/* @ea_mft is the record holding the pair at stage (base record
- * or an extent, full mref): the CreateAttribute stages use it for
- * their coordinates (round 111, G58). @mrec is that record's
+/* @info_mft is the record holding $EA_INFORMATION at stage (base
+ * record or an extent, full mref): the CreateAttribute stage uses
+ * it for its coordinates (round 111, G58). @mrec is that record's
  * bytes; @vcn/@cluster_off/@page_lcn are its coordinates. */
-static int stage_ea(struct ntfs_journal_ea *et,
-		    struct ntfs_inode *ni,
-		    const struct mft_record *mrec,
-		    u64 ea_mft,
-		    u64 vcn, u16 cluster_off, u64 page_lcn)
+static int stage_ea_info(struct ntfs_journal_ea *et,
+			 const struct mft_record *mrec,
+			 u64 info_mft,
+			 u64 vcn, u16 cluster_off, u64 page_lcn)
 {
-	const struct attr_record *ei, *ea;
-	u16 ei_off = 0, ea_off = 0;
+	const struct attr_record *ei;
+	u16 ei_off = 0;
 	int err;
 
 	ei = find_attr(mrec, AT_EA_INFORMATION, NULL, 0, &ei_off);
-	ea = find_attr(mrec, AT_EA, NULL, 0, &ea_off);
-	if (!et->ea_info_present && !et->ea_present) {
-		if (!ei && !ea)
+	if (!et->ea_info_present) {
+		if (!ei)
 			return 0;
-		if (!ei || !ea)
-			return -ENOENT;
-		/* The pair was created by this op: stage both as
-		 * CreateAttributes, $EA_INFORMATION first. */
-		err = stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
-					   mrec, AT_EA_INFORMATION, NULL, 0,
-					   false);
-		if (err)
-			return err;
-		return stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
-					    mrec, AT_EA, NULL, 0, false);
+		return stage_create_attr_at(et->t, et->vol,
+					    MREF(info_mft), mrec,
+					    AT_EA_INFORMATION, NULL, 0,
+					    false);
 	}
-	if (!ei && !ea) {
-		/* The pair was removed by this op: stage both as
-		 * DeleteAttributes, $EA first (the live removal
-		 * order), from the begin-time bytes. */
-		err = ntfs_log_txn_delete_attr(
-			et->t, et->vol->log_mft_data_attr,
-			vcn, cluster_off, page_lcn,
-			et->ea_attr_off, et->ea_old, et->ea_old_len);
-		if (err)
-			return err;
+	if (!ei)
 		return ntfs_log_txn_delete_attr(
 			et->t, et->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			et->ea_info_attr_off, et->ea_info_old,
 			et->ea_info_old_len);
-	}
-	if (!ei || !ea)
-		return -ENOENT;
 	if (ei->non_resident)
 		return -ENOENT;
 	/* $EA_INFORMATION's value is always 8 bytes; anything else
@@ -20149,13 +20217,13 @@ static int stage_ea(struct ntfs_journal_ea *et,
 	if (le16_to_cpu(ei->data.resident.value_length) !=
 	    sizeof(struct ea_information))
 		return -ENOENT;
-	if (ei_off != et->ea_info_attr_off || ea_off != et->ea_attr_off)
+	if (ei_off != et->ea_info_attr_off)
 		return -ENOENT;
-	/* Round 126, G67: the pair must still sit in the record
+	/* Round 126, G67: the half must still sit in the record
 	 * begin found it in — the offset check above is not enough
 	 * on its own (an extent move can land at the same offset
 	 * by coincidence). A move aborts, the xattr class's rule. */
-	if (MREF(ea_mft) != MREF(et->ea_mft))
+	if (MREF(info_mft) != MREF(et->ea_info_mft))
 		return -ENOENT;
 	{
 		const struct attr_record *old_ei =
@@ -20181,38 +20249,260 @@ static int stage_ea(struct ntfs_journal_ea *et,
 				return err;
 		}
 	}
-	if (ea->non_resident) {
-		/* Round 134, G76: the $EA converted resident ->
-		 * non-resident in this op (the begin snapshot holds
-		 * it resident — an already non-resident $EA never
-		 * begins, so this is a conversion, not a steady
-		 * state). Stage it as Delete+Create (the G75 shape):
-		 * DeleteAttribute with the begin-time bytes as undo,
-		 * CreateAttribute with the live header. The
-		 * $EA_INFORMATION record above is unaffected — it
-		 * sits before the $EA, and the conversion does not
-		 * move it. Then the $Bitmap SetBits for the clusters
-		 * the converted $EA gained, and the value flush
-		 * (flush_ea_value) before the commit. A resident
-		 * $EA value update keeps the old path below. */
+	return 0;
+}
+
+/*
+ * Round 220, 134(c): stage only the $EA half of the pair, against
+ * the record supplied. Same case split as stage_ea_info, plus the
+ * non-resident shapes:
+ *
+ *   - present at begin, absent at stage: DeleteAttribute from the
+ *     begin-time bytes, plus the $Bitmap ClearBits for every real
+ *     old run when begin was non-resident (the xattr removal
+ *     branch's shape) — without them replay would leave the freed
+ *     $EA clusters marked allocated;
+ *   - present both times, live non-resident, begin resident: the
+ *     conversion, Delete+Create plus the $Bitmap SetBits for its
+ *     clusters and a value flush (round 134, G76);
+ *   - present both times, live non-resident, begin non-resident:
+ *     the already-non-resident update — mapping-pairs and size
+ *     updates plus the bitmap delta and a value flush, the
+ *     truncate/xattr machinery, named (stage_xattr_ads);
+ *   - present both times, live resident, begin non-resident: a
+ *     flip back, which ntfs_write_ea never produces (it only
+ *     converts resident -> non-resident, no make-resident call
+ *     in ea.c) — abort, fail closed.
+ */
+static int stage_ea_value(struct ntfs_journal_ea *et,
+			  struct ntfs_inode *ni,
+			  const struct mft_record *mrec,
+			  u64 ea_mft,
+			  u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	const struct attr_record *ea;
+	u16 ea_off = 0;
+	size_t i;
+	int err;
+
+	ea = find_attr(mrec, AT_EA, NULL, 0, &ea_off);
+	if (!et->ea_present) {
+		if (!ea)
+			return 0;
+		return stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
+					    mrec, AT_EA, NULL, 0, false);
+	}
+	if (!ea) {
+		/* The $EA was removed by this op: DeleteAttribute
+		 * from the begin-time bytes, then the $Bitmap
+		 * ClearBits for its clusters when begin was
+		 * non-resident (round 220). */
 		err = ntfs_log_txn_delete_attr(
 			et->t, et->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			et->ea_attr_off, et->ea_old, et->ea_old_len);
 		if (err)
 			return err;
-		err = stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
-					   mrec, AT_EA, NULL, 0, false);
-		if (err)
-			return err;
-		err = stage_ea_converted_bitmap(et, ea);
-		if (err)
-			return err;
-		err = flush_ea_value(et, ni);
-		if (err)
-			return err;
+		if (!((const struct attr_record *)et->ea_old)->non_resident)
+			return 0;
+		for (i = 0; et->ea_old_rl[i].length; i++) {
+			if (et->ea_old_rl[i].lcn < 0)
+				continue;
+			err = stage_bitmap_range_txn(
+				et->vol, et->t, (u64)et->ea_old_rl[i].lcn,
+				et->ea_old_rl[i].length, false);
+			if (err)
+				return err;
+		}
 		return 0;
 	}
+	if (ea_off != et->ea_attr_off)
+		return -ENOENT;
+	/* Round 126, G67: the half must still sit in the record
+	 * begin found it in (see stage_ea_info). */
+	if (MREF(ea_mft) != MREF(et->ea_mft))
+		return -ENOENT;
+	if (ea->non_resident) {
+		if (!((const struct attr_record *)et->ea_old)->non_resident) {
+			/* Round 134, G76: the $EA converted resident
+			 * -> non-resident in this op (the begin
+			 * snapshot holds it resident). Stage it as
+			 * Delete+Create (the G75 shape):
+			 * DeleteAttribute with the begin-time bytes as
+			 * undo, CreateAttribute with the live header.
+			 * The $EA_INFORMATION record above is
+			 * unaffected — it sits before the $EA, and the
+			 * conversion does not move it. Then the $Bitmap
+			 * SetBits for the clusters the converted $EA
+			 * gained, and the value flush (flush_ea_value)
+			 * before the commit. A resident $EA value
+			 * update keeps the old path below. */
+			err = ntfs_log_txn_delete_attr(
+				et->t, et->vol->log_mft_data_attr,
+				vcn, cluster_off, page_lcn,
+				et->ea_attr_off, et->ea_old, et->ea_old_len);
+			if (err)
+				return err;
+			err = stage_create_attr_at(et->t, et->vol,
+						   MREF(ea_mft), mrec, AT_EA,
+						   NULL, 0, false);
+			if (err)
+				return err;
+			err = stage_ea_converted_bitmap(et, ea);
+			if (err)
+				return err;
+			err = flush_ea_value(et, ni);
+			if (err)
+				return err;
+			return 0;
+		}
+		/* Round 220, 134(c): the $EA was already
+		 * non-resident at begin and still is — an update,
+		 * not a conversion. Sizes + mapping pairs + bitmap
+		 * delta, the truncate machinery, named
+		 * (stage_xattr_ads). */
+		{
+			struct ntfs_volume *vol = et->vol;
+			struct mft_attr_snapshot new_snap;
+			struct runlist_element *new_rl = NULL;
+			struct lcn_range *freed = NULL, *allocd = NULL;
+			size_t new_count = 0;
+			int err2;
+
+			err2 = snapshot_mft_attr(mrec, AT_EA, NULL, 0,
+						 (u64)-1, &new_snap);
+			if (err2)
+				return err2;
+			new_rl = ntfs_mapping_pairs_decompress(vol, ea,
+							       NULL,
+							       &new_count);
+			if (IS_ERR(new_rl)) {
+				err2 = PTR_ERR(new_rl);
+				new_rl = NULL;
+				goto out_free;
+			}
+			/* The mapping pairs first (redo order is
+			 * extend the runs, then the sizes that name
+			 * them), then the sizes — the truncate class
+			 * stages the same way, through the dedicated
+			 * mapping-pairs op, not a raw
+			 * UpdateResidentValue on the pairs bytes: the
+			 * replay validates the pairs against the sizes,
+			 * and a raw value update leaves them
+			 * disagreeing. A header change (flags, name or
+			 * pairs offset moved) is not describable here;
+			 * abort to unjournaled rather than log a
+			 * half-described attribute. */
+			if (new_snap.flags != et->ea_snap.flags ||
+			    new_snap.name_off != et->ea_snap.name_off ||
+			    new_snap.pairs_off != et->ea_snap.pairs_off) {
+				err2 = -ENOENT;
+				goto out_free;
+			}
+			if (new_snap.pairs_len != et->ea_snap.pairs_len ||
+			    memcmp(new_snap.pairs, et->ea_snap.pairs,
+				   new_snap.pairs_len)) {
+				err2 = ntfs_log_txn_update_mapping_pairs(
+					et->t, vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					ea_off, new_snap.pairs_off,
+					new_snap.flags, new_snap.name_off,
+					new_snap.pairs, new_snap.pairs_len,
+					et->ea_snap.flags,
+					et->ea_snap.name_off,
+					et->ea_snap.pairs_off,
+					et->ea_snap.pairs,
+					et->ea_snap.pairs_len);
+				if (err2)
+					goto out_free;
+			}
+			if (new_snap.alloc != et->ea_snap.alloc ||
+			    new_snap.valid != et->ea_snap.valid ||
+			    new_snap.data != et->ea_snap.data ||
+			    new_snap.total != et->ea_snap.total) {
+				err2 = ntfs_log_txn_set_attr_sizes(
+					et->t, vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					ea_off, new_snap.alloc,
+					new_snap.valid, new_snap.data,
+					new_snap.total,
+					et->ea_snap.alloc,
+					et->ea_snap.valid,
+					et->ea_snap.data,
+					et->ea_snap.total);
+				if (err2)
+					goto out_free;
+			}
+			/* Round 153: the first decompress above (same
+			 * call, same attribute) is only a validity
+			 * probe — its runlist is never used — so free
+			 * it before re-decompressing, or the first 4
+			 * KiB runlist leaks on every call. */
+			kvfree(new_rl);
+			new_rl = ntfs_mapping_pairs_decompress(vol, ea,
+							       NULL,
+							       &new_count);
+			if (IS_ERR(new_rl)) {
+				err2 = PTR_ERR(new_rl);
+				new_rl = NULL;
+				goto out_free;
+			}
+			freed = kmalloc_array(et->ea_old_count + new_count,
+					      sizeof(*freed), GFP_KERNEL);
+			allocd = kmalloc_array(et->ea_old_count + new_count,
+					       sizeof(*allocd), GFP_KERNEL);
+			if (!freed || !allocd) {
+				err2 = -ENOMEM;
+				goto out_free;
+			}
+			/* lcn_ranges_sub returns the range COUNT
+			 * (>= 0) or -ENOSPC: a positive count is
+			 * success, not an error (the truncate class
+			 * stages the same way). */
+			{
+				int n_freed, n_allocd;
+
+				n_freed = lcn_ranges_sub(et->ea_old_rl,
+							 new_rl, freed,
+							 et->ea_old_count +
+							 new_count);
+				n_allocd = lcn_ranges_sub(new_rl,
+							  et->ea_old_rl,
+							  allocd,
+							  et->ea_old_count +
+							  new_count);
+				if (n_freed < 0 || n_allocd < 0) {
+					err2 = -ENOSPC;
+					goto out_free;
+				}
+				for (i = 0; i < (size_t)n_freed && !err2; i++)
+					err2 = stage_bitmap_range_txn(
+						vol, et->t, freed[i].lcn,
+						freed[i].len, false);
+				for (i = 0; i < (size_t)n_allocd && !err2; i++)
+					err2 = stage_bitmap_range_txn(
+						vol, et->t, allocd[i].lcn,
+						allocd[i].len, true);
+				if (err2)
+					goto out_free;
+			}
+			/* The value bytes land before the commit
+			 * append (flush_ea_value), the conversion
+			 * branch's rule. */
+			err2 = flush_ea_value(et, ni);
+		out_free:
+			kfree(new_snap.pairs);
+			kvfree(new_rl);
+			kfree(freed);
+			kfree(allocd);
+			return err2;
+		}
+	}
+	/* Live resident: a non-resident -> resident flip is not a
+	 * live shape (ntfs_write_ea only converts resident ->
+	 * non-resident) — abort, fail closed. */
+	if (((const struct attr_record *)et->ea_old)->non_resident)
+		return -ENOENT;
 	{
 		const struct attr_record *old_ea =
 			(const struct attr_record *)et->ea_old;
@@ -20242,6 +20532,114 @@ static int stage_ea(struct ntfs_journal_ea *et,
 		}
 	}
 	return 0;
+}
+
+/*
+ * Stage the $EA_INFORMATION + $EA pair, net effect. The values are
+ * re-read from the mapped record at stage time — resident $EA
+ * writes land straight in the mapped record, so the stage sees the
+ * final bytes. Cases:
+ *
+ *   - absent at begin, present at stage: CreateAttribute for the
+ *     pair (the create_ea pattern), $EA_INFORMATION first;
+ *   - present at begin, absent at stage: DeleteAttribute for the
+ *     pair, $EA first (the live removal order), from the
+ *     begin-time bytes;
+ *   - present both times: UpdateResidentValue for each value that
+ *     changed, whole value, any length (the xattr-proven
+ *     length-change path). The attributes must still sit where
+ *     begin found them and keep their value offsets; a move
+ *     aborts.
+ *   - a half-pair at either end: -ENOENT (refusing to guess).
+ *   - a non-resident $EA at stage that was resident at begin: the
+ *     conversion is staged as Delete+Create plus the $Bitmap
+ *     SetBits for its clusters and a value flush (round 134, G76).
+ *   - a non-resident $EA at stage that was already non-resident
+ *     at begin: the update is staged as mapping-pairs / size
+ *     updates plus the bitmap delta and a value flush (round 220,
+ *     134(c)).
+ * The per-half staging lives in stage_ea_info / stage_ea_value;
+ * this orchestrator keeps the cross-half decision tree and the
+ * record order. A split pair stages through stage_ea_split.
+ */
+/* @ea_mft is the record holding the pair at stage (base record
+ * or an extent, full mref): the CreateAttribute stages use it for
+ * their coordinates (round 111, G58). @mrec is that record's
+ * bytes; @vcn/@cluster_off/@page_lcn are its coordinates. */
+static int stage_ea(struct ntfs_journal_ea *et,
+		    struct ntfs_inode *ni,
+		    const struct mft_record *mrec,
+		    u64 ea_mft,
+		    u64 vcn, u16 cluster_off, u64 page_lcn)
+{
+	const struct attr_record *ei, *ea;
+	u16 ei_off = 0, ea_off = 0;
+	int err;
+
+	ei = find_attr(mrec, AT_EA_INFORMATION, NULL, 0, &ei_off);
+	ea = find_attr(mrec, AT_EA, NULL, 0, &ea_off);
+	if (!et->ea_info_present && !et->ea_present) {
+		if (!ei && !ea)
+			return 0;
+		if (!ei || !ea)
+			return -ENOENT;
+		/* The pair was created by this op: stage both as
+		 * CreateAttributes, $EA_INFORMATION first. */
+		err = stage_ea_info(et, mrec, ea_mft,
+				    vcn, cluster_off, page_lcn);
+		if (err)
+			return err;
+		return stage_ea_value(et, ni, mrec, ea_mft,
+				      vcn, cluster_off, page_lcn);
+	}
+	if (!ei && !ea) {
+		/* The pair was removed by this op: stage both as
+		 * DeleteAttributes, $EA first (the live removal
+		 * order), from the begin-time bytes. */
+		err = stage_ea_value(et, ni, mrec, ea_mft,
+				     vcn, cluster_off, page_lcn);
+		if (err)
+			return err;
+		return stage_ea_info(et, mrec, ea_mft,
+				     vcn, cluster_off, page_lcn);
+	}
+	if (!ei || !ea)
+		return -ENOENT;
+	/* Present both times: $EA_INFORMATION first, then $EA. */
+	err = stage_ea_info(et, mrec, ea_mft,
+			    vcn, cluster_off, page_lcn);
+	if (err)
+		return err;
+	return stage_ea_value(et, ni, mrec, ea_mft,
+			      vcn, cluster_off, page_lcn);
+}
+
+/*
+ * Round 220, 134(c): stage a split pair's update, each half
+ * against its own record. Only the update case reaches here: both
+ * halves present at begin and present now (checked by
+ * stage_ea_listed). Record order matches the single-record
+ * update: $EA_INFORMATION first, then $EA.
+ */
+static int stage_ea_split(struct ntfs_journal_ea *et,
+			  struct ntfs_inode *ni,
+			  const struct mft_record *mrec_info,
+			  u64 info_mft,
+			  u64 info_vcn, u16 info_cluster_off,
+			  u64 info_page_lcn,
+			  const struct mft_record *mrec_ea,
+			  u64 ea_mft,
+			  u64 ea_vcn, u16 ea_cluster_off,
+			  u64 ea_page_lcn)
+{
+	int err;
+
+	err = stage_ea_info(et, mrec_info, info_mft,
+			    info_vcn, info_cluster_off, info_page_lcn);
+	if (err)
+		return err;
+	return stage_ea_value(et, ni, mrec_ea, ea_mft,
+			      ea_vcn, ea_cluster_off, ea_page_lcn);
 }
 
 /*
@@ -20325,9 +20723,12 @@ static int stage_ea_filename(struct ntfs_journal_ea *et,
  * Round 111, G58: stage the $EA pair for a file that already had a
  * list at begin. Resolves the pair's live record through the list:
  * both halves in one record (base or an extent) stage against it;
- * a split pair aborts; a removal stages against the begin-time
- * record; a half-pair stages against the present half's record so
- * stage_ea sees it and aborts. Returns 0 or -errno (abort).
+ * a split pair's update stages each half against its own record
+ * (round 220, 134(c)); a split create, removal or half-pair
+ * aborts; a removal stages against the begin-time record, or
+ * aborts when the pair was split at begin (round 220); a half-pair
+ * stages against the present half's record so stage_ea sees it
+ * and aborts. Returns 0 or -errno (abort).
  */
 static int stage_ea_listed(struct ntfs_journal_ea *et,
 			   struct ntfs_inode *ni,
@@ -20342,8 +20743,64 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 		ei_mref = 0;
 	if (find_list_mft(ni, AT_EA, NULL, 0, 0, &ea_mref))
 		ea_mref = 0;
-	if (ei_mref && ea_mref && ei_mref != ea_mref)
-		return -ENOENT;	/* split pair */
+	if (ei_mref && ea_mref && ei_mref != ea_mref) {
+		/* Round 220, 134(c): a split pair. Only the update
+		 * case stages (both halves present at begin and now,
+		 * each against its own record); a split create,
+		 * removal or half-pair fails closed, as before
+		 * (round-126(c) stays a separate item). */
+		struct ntfs_inode *info_ni = NULL, *ea_ni = NULL;
+		const struct mft_record *info_m, *ea_m;
+		u64 info_vcn, info_page_lcn, ea_vcn, ea_page_lcn;
+		u16 info_cluster_off, ea_cluster_off;
+
+		if (!et->ea_info_present || !et->ea_present)
+			return -ENOENT;
+		if (MREF(ei_mref) == ni->mft_no) {
+			info_m = mrec;
+			info_vcn = vcn;
+			info_cluster_off = cluster_off;
+			info_page_lcn = page_lcn;
+		} else {
+			info_m = map_extent_mft_record(ni, ei_mref,
+						       &info_ni);
+			if (IS_ERR(info_m))
+				return PTR_ERR(info_m);
+			err = mft_coords(vol, MREF(ei_mref), &info_vcn,
+					 &info_cluster_off, &info_page_lcn);
+			if (err) {
+				unmap_extent_mft_record(info_ni);
+				return err;
+			}
+		}
+		if (MREF(ea_mref) == ni->mft_no) {
+			ea_m = mrec;
+			ea_vcn = vcn;
+			ea_cluster_off = cluster_off;
+			ea_page_lcn = page_lcn;
+		} else {
+			ea_m = map_extent_mft_record(ni, ea_mref, &ea_ni);
+			if (IS_ERR(ea_m)) {
+				err = PTR_ERR(ea_m);
+				goto out_unmap_info;
+			}
+			err = mft_coords(vol, MREF(ea_mref), &ea_vcn,
+					 &ea_cluster_off, &ea_page_lcn);
+			if (err)
+				goto out_unmap_both;
+		}
+		err = stage_ea_split(et, ni, info_m, ei_mref,
+				     info_vcn, info_cluster_off,
+				     info_page_lcn, ea_m, ea_mref,
+				     ea_vcn, ea_cluster_off, ea_page_lcn);
+	out_unmap_both:
+		if (ea_ni)
+			unmap_extent_mft_record(ea_ni);
+	out_unmap_info:
+		if (info_ni)
+			unmap_extent_mft_record(info_ni);
+		return err;
+	}
 	if (ei_mref || ea_mref) {
 		u64 mref = ei_mref ? ei_mref : ea_mref;
 
@@ -20374,10 +20831,15 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 	/* Both absent: a removal. Stage against the begin-time
 	 * record (et->ea_mft), or the base record when the pair was
 	 * absent at begin too (stage_ea then returns 0 — the pair
-	 * was never there). */
+	 * was never there). Round 220, 134(c): a pair split at
+	 * begin was removed — fail closed (the $EA Delete would
+	 * otherwise land against the info record's coordinates).
+	 * Only a single-record begin pair stages its removal. */
 	if (!et->ea_mft)
 		return stage_ea(et, ni, mrec, (u64)ni->mft_no,
 				vcn, cluster_off, page_lcn);
+	if (et->ea_info_mft != et->ea_mft)
+		return -ENOENT;
 	if (MREF(et->ea_mft) == ni->mft_no) {
 		return stage_ea(et, ni, mrec, et->ea_mft,
 				vcn, cluster_off, page_lcn);
@@ -20465,8 +20927,9 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	 * (a CreateAttribute here would duplicate the base half).
 	 * An update that also extended is unreachable ($EA growth
 	 * converts to non-resident first), but if it ever happened
-	 * the normal pair stage runs and aborts on the
-	 * moved/non-resident pair, the safe fallback. */
+	 * the normal pair stage runs: it now stages an
+	 * already-non-resident $EA (round 220, 134(c)) and aborts
+	 * only on a moved pair, the safe fallback. */
 	if (et->ext_staged && !et->ea_info_present && !et->ea_present) {
 		err = 0;
 	} else if (et->had_list) {

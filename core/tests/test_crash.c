@@ -10286,6 +10286,320 @@ out_unmount:
 
 
 
+/* ---- round 220: round-134(c) ------------------------------------------- */
+
+/* Round 220, 134(c): a second EA name set on a file whose $EA is
+ * already non-resident must survive a crash. Round 219 fixture C
+ * measured the loss: the first ea_set user.big 1536 creates the
+ * $EA non-resident in an extent record (split pair: $EA_INFORMATION
+ * in the base, $EA in the extent); the second ea_set user.big2
+ * 1536 succeeded live but began no transaction (ea_snapshot_attr
+ * refused the non-resident $EA), so after crash+replay ea_get
+ * user.big2 returned -61 ENODATA. The fix journals the
+ * already-non-resident $EA update (begin snapshot + split-pair
+ * stage). Same freed-pool fixture as the round-219 pin, extended
+ * with the second name. The discriminating pin is user.big2 after
+ * replay: -61 before the fix, 1536 'C' after it. */
+static void test_journaled_ea_nonresident_second_name_commits(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *c = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], ebuf2[1536], gbuf[1600];
+	int growth = -1, err;
+	int err_rep;
+
+	scratch_path(base, sizeof(base), "r220-base");
+	scratch_path(work, sizeof(work), "r220-work");
+	scratch_path(prebatch, sizeof(prebatch), "r220-prebatch");
+	if (make_base_mft_fresh_growth(base, prebatch, &growth) != 0) {
+		fprintf(stderr, "SKIP test_journaled_ea_nonresident_second_name_commits: "
+				"base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_nonresident_second_name_commits: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != -1) {
+		failures++;
+		fprintf(stderr, "FAIL: fresh-growth base already holds a list "
+				"(state %d) — the base is not positioned "
+				"before the plain growth create\n",
+			r185_list_state(base));
+	}
+	checks++;
+	if (run_ntfsck(base, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: the driver's own clean unmount of the "
+				"fresh-growth base does not pass ntfsck\n");
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	/* Free one $MFT record below the high-water: the scratch create
+	 * is the positioned growth create (it takes the first record
+	 * past the high-water and grows $MFT); deleting it frees that
+	 * record, and the unmount+remount below makes the freed record
+	 * visible to the allocator again. */
+	err = ntfs_create(root, "r220scratch", 0100644, &c);
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: create r220scratch: err=%d\n", err);
+		goto out_unmount;
+	}
+	ntfs_inode_put(c);
+	c = NULL;
+	err = ntfs_unlink(root, "r220scratch");
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: unlink r220scratch: err=%d\n", err);
+		goto out_unmount;
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	vol = NULL;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("remount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root after remount?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		ntfs_inode_put(f);
+		goto out_unmount;
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	memset(ebuf2, 'C', sizeof(ebuf2));
+	/* First name: creates the $EA non-resident in an extent record
+	 * (split pair). The hook must read 0: the extent allocation
+	 * reused the freed record, $MFT did not grow, extension
+	 * staging ran. -EAGAIN here would mean the fixture did not
+	 * free the record (the abort path, already pinned by round
+	 * 195) — not the commit path this test pins. */
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want 0 (no $MFT growth — the extent "
+				"must reuse the freed record)\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on e00000: "
+				"%d, want 1536 (the op must apply in memory)\n",
+			err);
+	}
+	/* Second name: the $EA is already non-resident and split.
+	 * The value grows 1536 -> 3072 inside the existing cluster
+	 * allocation, so no $MFT growth and no new clusters — the
+	 * hook must read 0 again. A distinct 'C' fill proves
+	 * content, not just length, survives. */
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big2", ebuf2, sizeof(ebuf2));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second EA $MFT-extension staging "
+				"returned %d, want 0 (no $MFT growth — the "
+				"second name must not grow $MFT)\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big2 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	err = ea_crash_get(f, "user.big2", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big2 in-session on e00000: "
+				"%d, want 1536 (the op must apply in memory)\n",
+			err);
+	} else if (memcmp(gbuf, ebuf2, sizeof(ebuf2)) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big2 in-session value is "
+				"not all 'C'\n");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	checks++;
+	if (an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: replay redid %u records, want >= 1 — "
+				"the second EA transaction did not commit (an "
+				"aborted transaction is forgotten and redoes "
+				"0)\n",
+			an.records_redone);
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an2);
+	checks++;
+	if (err_rep != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed or redid %u "
+				"records: err=%d (want 0/0)\n",
+			an2.records_redone, err_rep);
+	}
+	/* Both names must read back whole — length AND content. A
+	 * stale value cluster (0xab fill) still returns length 1536. */
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup e00000 "
+					"failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big on e00000: %d, want "
+						"1536 (the first EA was lost "
+						"on crash)\n", err);
+			} else if (memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay user.big "
+						"value is not all 'B' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big2", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big2 on e00000: %d, want "
+						"1536 (the second EA was lost "
+						"on crash — round 134(c))\n", err);
+			} else if (memcmp(gbuf, ebuf2, sizeof(ebuf2)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay user.big2 "
+						"value is not all 'C' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass ntfsck "
+				"(apart from the excused $Bitmap lag)\n");
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	printf("test_journaled_ea_nonresident_second_name_commits\n");
+	return;
+
+out_unmount:
+	if (c)
+		ntfs_inode_put(c);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
+
+
+
 /* ---- round 200: abort-undo step 3 -------------------------------------- */
 
 /* Round 200: the pre-force-write hook snapshots the work image at
@@ -15841,6 +16155,7 @@ int main(void)
 	test_journaled_ea_mft_growth_unpoisoned();
 	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_ea_split_pair_freed_pool_commits();
+	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_alloc_ledger();
 	test_journaled_ea_abort_undo();
 	test_journaled_xattr_abort_undo();
