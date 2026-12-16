@@ -14455,6 +14455,227 @@ out_unmount:
 }
 
 
+/* ---- round 224: failed big EA set must not leave a half-pair -------- */
+
+/* Round 224 (round-223 follow-up (a)): a failed big EA set on a
+ * pair-less file left $EA_INFORMATION without $EA live (pair 2),
+ * and the next EA set in the same mount failed -ENOENT — the $EA
+ * read at the top of ntfs_set_ea returns ERR_PTR(-ENOENT) for the
+ * missing $EA, and the !ea_buf branch never fires because readall
+ * returns an error pointer, never NULL. The fix removes the
+ * $EA_INFORMATION this call added when the $EA never lands, so the
+ * pair is 0 again and the next set succeeds. Same fixture as round
+ * 223 (16 MiB, 60 dummies, fill to 4 free clusters, f.txt stripped
+ * pair-less). Live-only, no crash/replay: the defect is in-memory
+ * state, and the on-disk record stays the stale creation-time pair
+ * (the strip + failed set never flush; the read-only unmount
+ * discards the dirty record — measured by the round-224 probe), so
+ * a remount would read the old $LX* pair, not the live one. The
+ * handler-level calls below bypass the VFS read-only gate, as the
+ * probe does: the volume goes read-only after the failed big set
+ * (the ntfs_error in ntfs_attr_add's error path — round-223
+ * follow-up (b), a separate question), so this pins handler-level
+ * behaviour, not VFS behaviour. */
+static void test_ea_failed_big_set_no_half_pair(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	static char bigval[49152];
+	char rbuf[64];
+	char name[32];
+	int err, i;
+	int free_before, free_after;
+	int pair;
+
+	scratch_path(work, sizeof(work), "r224-work");
+	if (make_image_mb(work, 16) != 0) {
+		fprintf(stderr, "SKIP test_ea_failed_big_set_no_half_pair: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	/* Pre-grow $MFT and leave freed records (round-219 B2 shape). */
+	for (i = 0; i < 60; i++) {
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_create(d, name, 0100644, &c);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow create %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+	}
+	for (i = 0; i < 60; i++) {
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_unlink(d, name);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow unlink %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	/* Fill to 4 free clusters, step-by-step (round-206 pattern). */
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+
+		for (i = 0; i < 64; i++) {
+			int free_c, step;
+
+			free_c = ntfs_test_volume_free_clusters(vcore);
+			if (free_c <= 4)
+				break;
+			step = free_c - 4 < 1000 ? free_c - 4 : 1000;
+			fill_size += (u64)step * 4096;
+			err = ntfs_truncate(fill, fill_size);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: fill truncate to %llu: "
+						"err=%d, want 0\n",
+					(unsigned long long)fill_size, err);
+				ntfs_test_set_disable_sparse(vcore, 0);
+				goto out_unmount;
+			}
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_before = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_before > 4) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters before big set: %d, "
+				"want <= 4\n", free_before);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair before big set: %d, want 0 "
+				"(stripped file must start pair-less)\n",
+			pair);
+		goto out_unmount;
+	}
+	memset(bigval, 'B', sizeof(bigval));
+	/* 48 KiB value needs 12 clusters; at most 4 are free. */
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
+				"want -EIO\n", err);
+		goto out_unmount;
+	}
+	/* THE pin: the failed create must not leave a half-created
+	 * pair live. Without the fix this reads 2 ($EA_INFORMATION
+	 * without $EA); with it, 0. */
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after failed big set: %d, "
+				"want 0 (the $EA_INFORMATION this call "
+				"added must go with the failed $EA)\n",
+			pair);
+	}
+	free_after = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_after != free_before) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters after failed big set: "
+				"%d, want %d (the failed truncate must leave "
+				"no clusters for the cleanup to free)\n",
+			free_after, free_before);
+	}
+	err = ea_crash_get(f, "user.big", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big after failed set: "
+				"err=%d, want -ENODATA (-61)\n", err);
+	}
+	/* The user-visible pin: the next set in the same mount must
+	 * succeed. Without the fix it fails -ENOENT on the half-pair;
+	 * with it, the pair is created fresh. */
+	err = ea_crash_set(f, "user.probe", "ok", 2);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe after failed big "
+				"set: err=%d, want 0\n", err);
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.probe", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe after failed big "
+				"set: err=%d, want 2\n", err);
+	} else if (memcmp(rbuf, "ok", 2) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe value is not "
+				"\"ok\"\n");
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 3) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after probe set: %d, want 3\n",
+			pair);
+	}
+	printf("test_ea_failed_big_set_no_half_pair\n");
+	goto out_unmount;
+
+out_unmount:
+	if (fill)
+		ntfs_inode_put(fill);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
+
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
 /* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
@@ -16959,6 +17180,7 @@ int main(void)
 	test_journaled_truncate_abort_undo();
 	test_journaled_create_abort_undo();
 	test_attr_add_failed_big_ea_cleanup();
+	test_ea_failed_big_set_no_half_pair();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();

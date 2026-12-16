@@ -232,6 +232,11 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 	char *new_ea_buf;
 	char *old_ea_buf = NULL;
 	struct ea_information old_ea_info;
+	/* Round 224: true only when this call added $EA_INFORMATION
+	 * in create_ea_info below. The out: cleanup uses it to tell
+	 * a just-added info (remove it if the $EA never landed) from
+	 * a pre-existing one (leave it alone). */
+	bool added_ea_info = false;
 	size_t new_ea_size = ALIGN(struct_size(p_ea, ea_name, 1 + name_len + val_size), 4);
 	s64 ea_off, ea_info_size, all_ea_size, ea_size;
 
@@ -295,6 +300,7 @@ create_ea_info:
 				(char *)p_ea_info, sizeof(struct ea_information));
 		if (err)
 			goto out;
+		added_ea_info = true;
 
 		if (ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0)) {
 			err = ntfs_attr_remove(ni, AT_EA, AT_UNNAMED, 0);
@@ -505,6 +511,24 @@ alloc_new_ea:
 		*packed_ea_size = p_ea_info->ea_length;
 	mark_mft_record_dirty(ni);
 out:
+	/* Round 224 (round-223 follow-up (a)): a failed create must
+	 * not leave a half-created pair behind. create_ea_info adds
+	 * $EA_INFORMATION before alloc_new_ea adds $EA; when the $EA
+	 * never lands (truncate -ENOSPC on a full volume, -EFBIG from
+	 * the packed-size check, -ENOMEM building the new stream) the
+	 * info stays and the next set fails -ENOENT — the $EA read at
+	 * the top returns ERR_PTR(-ENOENT) for the missing $EA, and
+	 * the !ea_buf branch below it never fires because readall
+	 * returns an error pointer, never NULL. Remove the info this
+	 * call added, but only when the $EA is really absent: if the
+	 * $EA survived (its own cleanup failed) the pair is whole
+	 * and must stay that way, and after the $EA landed (the final
+	 * info-write failure) removing the info would leave the $EA
+	 * without it. Never fires on the update/remove paths, where
+	 * the info pre-existed, or on success. */
+	if (err && added_ea_info &&
+	    !ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
+		ntfs_attr_remove(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
 	/* PORT: upstream ac727d86fb84: only update the HasEA flag
 	 * on success. The exit path used to update it
 	 * unconditionally, so an error before ea_info_qsize was
