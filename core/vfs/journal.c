@@ -19435,6 +19435,21 @@ struct ntfs_journal_ea {
 	struct mft_attr_snapshot mft_snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
 	int mft_n_bmp;
 	bool mft_sizes_staged;
+	/* Round 230, 134(a) phase 3 (S3): the begin-time snapshot of
+	 * $MFT's $ATTRIBUTE_LIST (snapshot_mft_list) plus record 0's
+	 * $FILE_NAME/$BITMAP bytes (snapshot_mft_rec0_attr) — the
+	 * list conversion/growth and repack eviction staging's begin
+	 * side, mirroring the create class's begin (which snapshots
+	 * the same three). The repack eviction's Delete undo payloads
+	 * need the pre-move bytes (instance included); the list
+	 * staging needs the begin list bytes, sizes/pairs and
+	 * conversion undo. All zeroed by the begin's explicit init;
+	 * freed in ea_free_snapshot. */
+	struct mft_list_snapshot mft_snap_list;
+	u8 *mft_snap_fn_attr;
+	u32 mft_snap_fn_attr_len;
+	u8 *mft_snap_bmp_attr;
+	u32 mft_snap_bmp_attr_len;
 };
 
 static void ea_free_snapshot(struct ntfs_journal_ea *et)
@@ -19465,6 +19480,35 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 			free_snapshot(&et->mft_snap_bmp[i]);
 		}
 	}
+	/* Round 230, 134(a) phase 3 (S3): the $MFT $ATTRIBUTE_LIST
+	 * begin snapshot (mirror free_mft_snapshots for the list
+	 * parts) plus record 0's $FILE_NAME/$BITMAP bytes. Safe on
+	 * a zeroed/partial snapshot: snapshot_mft_list memsets the
+	 * struct itself and frees val/attr on its own error paths,
+	 * and snapshot_mft_rec0_attr leaves the pointer NULL when
+	 * the attribute is absent. */
+	{
+		int i;
+
+		for (i = 0; i < et->mft_snap_list.n_segs; i++)
+			free_snapshot(&et->mft_snap_list.segs[i]);
+		et->mft_snap_list.n_segs = 0;
+		kfree(et->mft_snap_list.val);
+		et->mft_snap_list.val = NULL;
+		et->mft_snap_list.val_len = 0;
+		kfree(et->mft_snap_list.attr);
+		et->mft_snap_list.attr = NULL;
+		kfree(et->mft_snap_list.grown_attr);
+		et->mft_snap_list.grown_attr = NULL;
+		et->mft_snap_list.grown_attr_len = 0;
+		et->mft_snap_list.present = false;
+	}
+	kfree(et->mft_snap_fn_attr);
+	et->mft_snap_fn_attr = NULL;
+	et->mft_snap_fn_attr_len = 0;
+	kfree(et->mft_snap_bmp_attr);
+	et->mft_snap_bmp_attr = NULL;
+	et->mft_snap_bmp_attr_len = 0;
 }
 
 /*
@@ -19686,6 +19730,14 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	memset(&et->mft_snap_bmp, 0, sizeof(et->mft_snap_bmp));
 	et->mft_n_bmp = 0;
 	et->mft_sizes_staged = false;
+	/* Round 230, 134(a) phase 3 (S3): the $MFT $ATTRIBUTE_LIST
+	 * begin snapshot plus record 0's $FILE_NAME/$BITMAP bytes.
+	 * snapshot_mft_list memsets the struct itself. */
+	memset(&et->mft_snap_list, 0, sizeof(et->mft_snap_list));
+	et->mft_snap_fn_attr = NULL;
+	et->mft_snap_fn_attr_len = 0;
+	et->mft_snap_bmp_attr = NULL;
+	et->mft_snap_bmp_attr_len = 0;
 	if (ni->attr_list) {
 		et->had_list = true;
 		et->list_old = kmemdup(ni->attr_list,
@@ -19844,6 +19896,28 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 			et->mft_n_bmp = nb;
 		}
 	}
+	/* Round 230, 134(a) phase 3 (S3): snapshot $MFT's
+	 * $ATTRIBUTE_LIST and record 0's $FILE_NAME/$BITMAP bytes,
+	 * the list conversion/growth and repack eviction staging's
+	 * begin side — the create class's begin snapshots the same
+	 * three (snapshot_mft_list, snapshot_mft_rec0_attr x2).
+	 * Same position as the segment snapshots: no file record
+	 * mapped, no transaction open, before mutex_lock. A
+	 * snapshot failure is a begin failure — the op then
+	 * proceeds unjournaled, as for any snapshot failure. */
+	err = snapshot_mft_list(vol, &et->mft_snap_list);
+	if (err)
+		goto out_free;
+	err = snapshot_mft_rec0_attr(vol, AT_FILE_NAME,
+				     &et->mft_snap_fn_attr,
+				     &et->mft_snap_fn_attr_len);
+	if (err)
+		goto out_free;
+	err = snapshot_mft_rec0_attr(vol, AT_BITMAP,
+				     &et->mft_snap_bmp_attr,
+				     &et->mft_snap_bmp_attr_len);
+	if (err)
+		goto out_free;
 	mutex_lock(&vol->log_txn_lock);
 	/* Round 115, G61: a previous op aborted after staging an
 	 * $MFT extension (or its force-write failed), so the
@@ -20099,6 +20173,96 @@ out:
 }
 
 /*
+ * Round 230, 134(a) phase 3 (S3): stage a list conversion/growth
+ * of $MFT during an EA op — $MFT's $ATTRIBUTE_LIST changed (the
+ * caller classifies). Reuses the create class's helpers on a zeroed
+ * transaction populated from this carrier's begin snapshots, as the
+ * S1/S2 helpers do — in the create class's order
+ * (ntfs_journal_create_mft_sizes): repack eviction -> new $DATA
+ * segment -> list -> $DATA pairs/sizes -> $BITMAP pairs/sizes ->
+ * volume-$Bitmap SetBits for $DATA's new clusters, plus the
+ * volume-$Bitmap SetBits for $BITMAP's own new clusters (design
+ * §10, round 229 — the create class stages $DATA only).
+ *
+ * The shared jt matters: stage_mft_attr_list sets list_len_delta
+ * (which stage_mft_attr_seg reads for its D5 roff allowance),
+ * stage_mft_attr_seg sets data_len_delta while staging $DATA
+ * (which the $BITMAP staging reads), and stage_mft_repack_eviction
+ * sets mft_repack_extent/n_mft_evict (which stage_mft_attr_seg
+ * reads for a moved segment) — exactly the create class's flow.
+ * jt->snap_list is a struct copy of the EA carrier's snapshot:
+ * stage_mft_attr_list may kfree+realloc its grown_attr on the
+ * copy, so the copy's grown_attr is freed here before jt is
+ * freed (the carrier's own grown_attr stays NULL and is freed
+ * separately in ea_free_snapshot — no double free).
+ *
+ * The $BITMAP extension bitmap is staged only when the bitmap's
+ * own scalars moved: when they did not, there are no new bitmap
+ * clusters to stage, and calling it anyway would fail closed
+ * spuriously on a repack-evicted $BITMAP (its mref check compares
+ * against the begin record, which the eviction moved — the create
+ * class never calls the $BITMAP form, so it never hits this). When
+ * the bitmap did grow, its pairs changed, so a repack-evicted
+ * $BITMAP with changed pairs would already have failed in
+ * stage_mft_attr (the round-189 limitation) — the call here can
+ * only run when the bitmap grew without eviction, where it is
+ * correct. Any shape the snapshots cannot describe fails closed
+ * (-ENOENT/-EAGAIN), and the caller aborts to unjournaled.
+ * Returns 0 or -errno.
+ */
+static int stage_ea_mft_growth_s3(struct ntfs_journal_ea *et)
+{
+	struct ntfs_journal_txn *jt;
+	struct ntfs_volume *vol = et->vol;
+	struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+	bool bmp_grew = bmp_ni->allocated_size != et->mft_bmp_alloc ||
+		i_size_read(vol->mftbmp_ino) != et->mft_bmp_size;
+	int err = 0;
+
+	jt = kmalloc(sizeof(*jt), GFP_NOFS);
+	if (!jt)
+		return -ENOMEM;
+	memset(jt, 0, sizeof(*jt));
+	jt->vol = et->vol;
+	jt->t = et->t;
+	memcpy(jt->snap_data, et->mft_snap_data,
+	       sizeof(jt->snap_data));
+	jt->n_data = et->mft_n_data;
+	memcpy(jt->snap_bmp, et->mft_snap_bmp, sizeof(jt->snap_bmp));
+	jt->n_bmp = et->mft_n_bmp;
+	jt->snap_list = et->mft_snap_list;
+	jt->snap_fn_attr = et->mft_snap_fn_attr;
+	jt->snap_fn_attr_len = et->mft_snap_fn_attr_len;
+	jt->snap_bmp_attr = et->mft_snap_bmp_attr;
+	jt->snap_bmp_attr_len = et->mft_snap_bmp_attr_len;
+	err = stage_mft_repack_eviction(jt);
+	if (!err)
+		err = stage_mft_new_data_segment(jt);
+	if (!err)
+		err = stage_mft_attr_list(jt);
+	if (!err)
+		err = stage_mft_attr(jt, AT_DATA, jt->snap_data,
+				     jt->n_data, jt->list_len_delta);
+	if (!err)
+		err = stage_mft_attr(jt, AT_BITMAP, jt->snap_bmp,
+				     jt->n_bmp, jt->list_len_delta);
+	if (!err)
+		err = stage_mft_extension_bitmap_for(jt, AT_DATA,
+						     jt->snap_data,
+						     jt->n_data);
+	if (!err && bmp_grew)
+		err = stage_mft_extension_bitmap_for(jt, AT_BITMAP,
+						     jt->snap_bmp,
+						     jt->n_bmp);
+	/* The list staging may have allocated a grown_attr on the
+	 * jt copy (see above): free the copy's, not the carrier's. */
+	kfree(jt->snap_list.grown_attr);
+	jt->snap_list.grown_attr = NULL;
+	kfree(jt);
+	return err;
+}
+
+/*
  * Round 115, G61: stage the $MFT extension for an EA-handler op,
  * mirroring stage_xattr_mft_extension (round 107, G42) except for
  * the base record, which is replaced wholesale (the G40a pattern,
@@ -20135,26 +20299,29 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 
 	if (!ni->attr_list)
 		return 0;
-	/* $MFT growth check, round 229, 134(a) phase 2 (S2): the
+	/* $MFT growth check, round 230, 134(a) phase 3 (S3): the
 	 * check is now a classifier over the five begin scalars.
 	 * No growth: continue. S1 (round 228: only mft_data_size
 	 * grew) stages just the $MFT $DATA SetNewAttributeSizes.
-	 * S2 (this round: the list is unchanged and $MFT grew past
+	 * S2 (round 229: the list is unchanged and $MFT grew past
 	 * data_size-only — $DATA alloc grew, or the $BITMAP scalars
 	 * moved) stages the $MFT pairs/sizes plus the volume-$Bitmap
-	 * SetBits for $DATA's and $BITMAP's new clusters. A pure
-	 * $BITMAP-only growth (no $DATA change at all) is phase 4's
-	 * S5 shape and still aborts: in the EA class the bitmap
-	 * only grows when a record is allocated, which always grows
-	 * $DATA data_size, so S5 cannot occur here — but the
-	 * classifier does not assume that, it fails it closed.
-	 * Anything else (a list change — phase 3's S3 — or an
-	 * undescribable shape) returns -EAGAIN as today. The $MFT
-	 * scalars are the begin snapshot; any other difference is
-	 * a growth the class cannot describe (a concurrent
-	 * unjournaled growth fails closed the same way). The
-	 * data_size is i_size_read(), not ni->data_size (see the
-	 * begin snapshot: the allocator never updates
+	 * SetBits for $DATA's and $BITMAP's new clusters. S3 (this
+	 * round: the $ATTRIBUTE_LIST changed — created, converted
+	 * resident -> non-resident, or grown) stages the repack
+	 * eviction, a new $DATA segment, the list, the $DATA/$BITMAP
+	 * pairs/sizes and the volume-$Bitmap SetBits, in the create
+	 * class's order. A pure $BITMAP-only growth (no $DATA change
+	 * at all) is phase 4's S5 shape and still aborts: in the EA
+	 * class the bitmap only grows when a record is allocated,
+	 * which always grows $DATA data_size, so S5 cannot occur
+	 * here — but the classifier does not assume that, it fails
+	 * it closed. Anything else (an undescribable shape) returns
+	 * -EAGAIN as today. The $MFT scalars are the begin snapshot;
+	 * any other difference is a growth the class cannot describe
+	 * (a concurrent unjournaled growth fails closed the same
+	 * way). The data_size is i_size_read(), not ni->data_size
+	 * (see the begin snapshot: the allocator never updates
 	 * ni->data_size). */
 	nstaged_before = ntfs_log_txn_nstaged(t);
 	{
@@ -20177,6 +20344,7 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			(mft_ni->allocated_size > et->mft_data_alloc ||
 			 bmp_ni->allocated_size != et->mft_bmp_alloc ||
 			 i_size_read(vol->mftbmp_ino) != et->mft_bmp_size);
+		bool s3 = mft_ni->attr_list_size != et->mft_list_len;
 
 		if (unchanged) {
 			/* No growth at all: continue as today. */
@@ -20212,11 +20380,29 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			et->mft_sizes_staged = true;
 			et->mft_ext_nstaged =
 				ntfs_log_txn_nstaged(t) - nstaged_before;
+		} else if (s3) {
+			err = stage_ea_mft_growth_s3(et);
+			if (err) {
+				/* The growth records could not be
+				 * staged: fail closed as today. */
+				vol->mft_ext_unjournaled = true;
+				return -EAGAIN;
+			}
+			/* The list conversion/growth records touch
+			 * record 0 (and the $DATA sizes record is
+			 * among the staged records whenever data_size
+			 * grew), so the commit stamps its MR_LSN.
+			 * Count toward mft_ext_nstaged now, as for
+			 * S1/S2. */
+			et->mft_sizes_staged = true;
+			et->mft_ext_nstaged =
+				ntfs_log_txn_nstaged(t) - nstaged_before;
 		} else {
-			/* Round 191, sub-case (B): the op grew $MFT
-			 * (a new $DATA segment, and a resident -> non-
-			 * resident $ATTRIBUTE_LIST conversion when the
-			 * resident list was full), so the transaction
+			/* Round 191, sub-case (B): the op grew $MFT in
+			 * a shape no landed phase stages (a list change
+			 * stage_ea_mft_growth_s3 could not describe, a
+			 * pure $BITMAP-only growth, or any other
+			 * undescribable shape), so the transaction
 			 * aborts unjournaled — but the new layout is in
 			 * memory only, and the abort below marks it only
 			 * when something was staged (mft_ext_nstaged is
