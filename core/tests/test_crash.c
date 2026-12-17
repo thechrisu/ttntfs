@@ -14930,6 +14930,391 @@ out_unmount:
 	unlink(work);
 }
 
+/*
+ * Round 227 — round-226 follow-up (ii): the "Failed to add resident
+ * attribute" ntfs_error at attrib.c:2851 — CLOSED AS NO LIVE DEFECT.
+ *
+ * The question, answered with probe tmp/probe_r227a.c (log
+ * tmp/r227-probe-a2.log, stderr tmp/r227-probe-a2.err): does that
+ * ntfs_error fire on plain -ENOSPC, as the "Failed to initialize
+ * just added attribute" site did before round 226 fixed it? It does
+ * not. The resident add only returns -ENOSPC when the target MFT
+ * record has no room (ntfs_make_room_for_attr: biu + size >
+ * bytes_allocated); it never allocates clusters, so a full disk
+ * cannot cause its -ENOSPC. And ntfs_attr_add only calls it on a
+ * record it already checked has room (bytes_allocated -
+ * bytes_in_use >= attr_rec_size, the same size on both sides:
+ * offsetof + 1 + name + value, sizeof(reserved) == 1), or on a
+ * fresh extent record. The function-level -ENOSPC is real — the
+ * existing test_attr_add_enospc_fallback pins it (an 8 KiB $EA
+ * fails the resident add and falls through to non-resident) — but
+ * at this site, for a can_be_non_resident == false type, the
+ * caller guarantees room before calling, so the ntfs_error is
+ * unreachable on plain ENOSPC. No driver code changed in this round.
+ *
+ * Probe evidence (round-223 fixture: 16 MiB, 60 dummies, fill to 4
+ * free clusters; f.txt stripped pair-less; g.txt stripped):
+ * S1 big EA set 48K: -EIO, RO 0, free 4 -> 4. S2 probe EA set on
+ * f.txt: 0, pair 3, RO 0. S3 40 hard links on g.txt (each adds a
+ * $FILE_NAME, always-resident, ~100 bytes, via ntfs_attr_add):
+ * 40/40 ok, i_nlink 41 — 41 names cannot fit in one 1024-byte
+ * record, so the record filled and spilled to extents on the full
+ * disk — free 4 -> 3 (one cluster for the $INDEX_ALLOCATION
+ * split), RO 0. S4 probe EA set on g.txt: 0, RO 0. S5 fresh create:
+ * 0, RO 0. Zero ntfs_error lines in stderr across all shapes
+ * (only the known benign ntfs_attr_iget WARN at inode.c:225).
+ *
+ * This test replays S1–S5 in the suite and pins the combined
+ * behaviour: always-resident adds on a full record and a full disk
+ * do not remount the volume. It does NOT discriminate the
+ * ntfs_error line itself — there is no stderr assertion in the
+ * suite — so the comment records honestly that the pin is the RO
+ * state plus the succeeding operations, exactly as round 223's
+ * pin guarded the combined behaviour without discriminating the
+ * rm call. The S1/S2/S4 steps likewise do not bail out on failure,
+ * so that in the negative control (non-resident fallback disabled)
+ * the link loop, the RO-after-loop pin and the create still run and
+ * fail. No ntfsck: the image is left dirty-by-design, as in
+ * rounds 223/224/226.
+ */
+static void test_ea_resident_add_no_remount_on_full_disk(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	static char bigval[49152];
+	char rbuf[64];
+	char name[32];
+	int err, i;
+	int free_before, free_after;
+	int pair;
+	int readonly;
+	int n_ok = 0, first_fail = 0, first_fail_i = -1;
+
+	printf("test_ea_resident_add_no_remount_on_full_disk\n");
+	scratch_path(work, sizeof(work), "r227-work");
+	if (make_image_mb(work, 16) != 0) {
+		fprintf(stderr, "SKIP test_ea_resident_add_no_remount_on_full_disk: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	/* Pre-grow $MFT and leave freed records (round-219 B2 shape). */
+	for (i = 0; i < 60; i++) {
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_create(d, name, 0100644, &c);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow create %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+	}
+	for (i = 0; i < 60; i++) {
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_unlink(d, name);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow unlink %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip f.txt failed\n");
+		goto out_unmount;
+	}
+	/* Second file for the record-fill shapes: also stripped, so it
+	 * carries no $EA pair and its record holds only the standard
+	 * attributes. */
+	if (ntfs_create(d, "g.txt", 0100644, &g) != 0) {
+		FAILF("create g.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)g) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip g.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	/* Fill to <= 4 free clusters, step-by-step (round-206 pattern). */
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+
+		for (i = 0; i < 64; i++) {
+			int free_c, step;
+
+			free_c = ntfs_test_volume_free_clusters(vcore);
+			if (free_c <= 4)
+				break;
+			step = free_c - 4 < 1000 ? free_c - 4 : 1000;
+			fill_size += (u64)step * 4096;
+			err = ntfs_truncate(fill, fill_size);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: fill truncate to %llu: "
+						"err=%d, want 0\n",
+					(unsigned long long)fill_size, err);
+				ntfs_test_set_disable_sparse(vcore, 0);
+				goto out_unmount;
+			}
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_before = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_before > 4) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters before big set: %d, "
+				"want <= 4\n", free_before);
+		goto out_unmount;
+	}
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only before big set: "
+				"%d, want 0 (fixture must start read-write)\n",
+			readonly);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair before big set: %d, want 0 "
+				"(stripped file must start pair-less)\n",
+			pair);
+		goto out_unmount;
+	}
+	memset(bigval, 'B', sizeof(bigval));
+	/* S1: 48 KiB value needs 12 clusters; at most 4 are free.
+	 * Kept round-226 pin: the big set fails -EIO and the volume
+	 * stays read-write. Deliberately no bail-out on a wrong return
+	 * code: the pins below must still run in the negative control
+	 * (where the set fails -ENOSPC at the resident-add site and the
+	 * volume is already read-only). */
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
+				"want -EIO\n", err);
+	}
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only after failed big "
+				"set: %d, want 0 (plain ENOSPC must not "
+				"remount the volume read-only)\n",
+			readonly);
+	}
+	free_after = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_after != free_before) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters after failed big set: "
+				"%d, want %d (the failed truncate must leave "
+				"no clusters for the cleanup to free)\n",
+			free_after, free_before);
+	}
+	err = ea_crash_get(f, "user.big", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big after failed set: "
+				"err=%d, want -ENODATA (-61)\n", err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after failed big set: %d, "
+				"want 0 (round-224 pin, kept)\n",
+			pair);
+	}
+	/* S2: probe EA set on f.txt (kept round-224 pin). Adds
+	 * $EA_INFORMATION, an always-resident type, to a record with
+	 * room. No bail-out on failure: the link loop below does not
+	 * depend on f.txt's EA (the get/pair checks are skipped when
+	 * the set itself failed). */
+	err = ea_crash_set(f, "user.probe", "ok", 2);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe after failed big "
+				"set: err=%d, want 0\n", err);
+	} else {
+		err = ea_crash_get(f, "user.probe", rbuf, sizeof(rbuf));
+		checks++;
+		if (err != 2) {
+			failures++;
+			fprintf(stderr, "FAIL: ea_get user.probe after failed big "
+					"set: err=%d, want 2\n", err);
+		} else if (memcmp(rbuf, "ok", 2) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: ea_get user.probe value is not "
+					"\"ok\"\n");
+		}
+		pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+		checks++;
+		if (pair != 3) {
+			failures++;
+			fprintf(stderr, "FAIL: pair after probe set: %d, want 3\n",
+				pair);
+		}
+	}
+	/* S3: hard-link loop on g.txt. Each ntfs_link adds a $FILE_NAME
+	 * (always-resident, ~100 bytes) to g.txt's record via
+	 * ntfs_attr_add. The record holds ~7 of them; past that the add
+	 * must spill to extents — on a volume with <= 4 free clusters.
+	 * 40 links at ~100 bytes each cannot fit in one 1024-byte
+	 * record, so 40 successes prove the record filled and spilled.
+	 * Stop at the first failure; the aggregate check below reports
+	 * it. */
+	for (i = 0; i < 40; i++) {
+		snprintf(name, sizeof(name), "l%02d", i);
+		err = ntfs_link(g, d, name);
+		if (err != 0) {
+			first_fail = err;
+			first_fail_i = i;
+			break;
+		}
+		n_ok++;
+	}
+	checks++;
+	if (n_ok != 40) {
+		failures++;
+		fprintf(stderr, "FAIL: links ok=%d, want 40 "
+				"(first failure i=%d err=%d)\n",
+			n_ok, first_fail_i, first_fail);
+	}
+	/* THE pin for this round: 40 always-resident $FILE_NAME adds
+	 * on a full record and a full disk did not remount the volume.
+	 * If the "Failed to add resident attribute" ntfs_error fired
+	 * on any of them, this reads 1. Deliberately no bail-out: the
+	 * pins below must still run in the negative control. */
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only after link loop: "
+				"%d, want 0 (always-resident adds on a full "
+				"record and a full disk must not remount the "
+				"volume read-only)\n",
+			readonly);
+	}
+	/* The link names really landed. */
+	{
+		ntfs_inode_t *lk = NULL;
+
+		err = ntfs_lookup(d, "l00", &lk);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: lookup l00 err=%d, want 0\n",
+				err);
+		} else {
+			ntfs_inode_put(lk);
+			lk = NULL;
+		}
+		err = ntfs_lookup(d, "l39", &lk);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: lookup l39 err=%d, want 0\n",
+				err);
+		} else {
+			ntfs_inode_put(lk);
+			lk = NULL;
+		}
+	}
+	/* S4: probe EA set on g.txt after the loop ($EA_INFORMATION
+	 * add on a record that has spilled to extents). No bail-out on
+	 * failure: the create below does not depend on g.txt's EA (the
+	 * get check is skipped when the set itself failed). */
+	err = ea_crash_set(g, "user.probe", "ok", 2);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe on g.txt after "
+				"link loop: err=%d, want 0\n", err);
+	} else {
+		err = ea_crash_get(g, "user.probe", rbuf, sizeof(rbuf));
+		checks++;
+		if (err != 2) {
+			failures++;
+			fprintf(stderr, "FAIL: ea_get user.probe on g.txt after "
+					"link loop: err=%d, want 2\n", err);
+		} else if (memcmp(rbuf, "ok", 2) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: ea_get user.probe on g.txt value "
+					"is not \"ok\"\n");
+		}
+	}
+	/* S5: fresh create in sub/ — the VFS-level read-write proof
+	 * (a create checks IS_RDONLY; the handler sets above do not). */
+	{
+		ntfs_inode_t *after = NULL;
+
+		err = ntfs_create(d, "after.txt", 0100644, &after);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: create after.txt err=%d, "
+					"want 0 (still read-write)\n", err);
+		} else {
+			ntfs_inode_put(after);
+		}
+	}
+	goto out_unmount;
+
+out_unmount:
+	if (fill)
+		ntfs_inode_put(fill);
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
 extern int ntfs_test_add_ea_info_only(struct inode *vi, u32 qlen);
 
 static void test_ea_empty_half_pair_on_disk_tolerated(void)
@@ -17744,6 +18129,7 @@ int main(void)
 	test_attr_add_failed_big_ea_cleanup();
 	test_ea_failed_big_set_no_half_pair();
 	test_ea_failed_big_set_stays_read_write();
+	test_ea_resident_add_no_remount_on_full_disk();
 	test_ea_empty_half_pair_on_disk_tolerated();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
