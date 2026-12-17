@@ -287,6 +287,11 @@ int ntfs_test_alloc_ledger_entry(int idx, int *kind_out, u64 *id_out,
 int ntfs_test_live_bitmap(struct ntfs_volume *vol, int which, u8 *out,
 			  size_t len);
 uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
+/* Round 228 test-only helper: $MFT $DATA's data_size (the VFS
+ * i_size), for positioning a test fixture at the 8-record bitmap
+ * boundary and pinning the S1 data_size growth. Defined in
+ * journal.c. */
+uint64_t ntfs_test_mft_data_size(struct ntfs_volume *vol);
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
 /* Round 206 test-only helper: the volume's free-cluster count, for
  * positioning a test fixture at exactly zero free clusters. Defined

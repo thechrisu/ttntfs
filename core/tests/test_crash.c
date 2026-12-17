@@ -5283,6 +5283,7 @@ extern int ntfs_test_cwrite_mft_ext_err;
 extern int ntfs_test_truncate_mft_ext_err;
 void ntfs_test_set_disable_sparse(struct ntfs_volume *vol, int on);
 uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol);
+uint64_t ntfs_test_mft_data_size(struct ntfs_volume *vol);
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
 /* Round 206 test-only helper: the volume's free-cluster count, for
  * positioning a test fixture at exactly zero free clusters. Defined
@@ -10286,6 +10287,402 @@ out_unmount:
 	unlink(base);
 	unlink(work);
 	unlink(prebatch);
+}
+
+
+
+/* ---- round 228: round-134(a) phase 1 (S1) ------------------------------- */
+
+/* Round 228, 134(a) phase 1 (S1): an EA op that grows $MFT by
+ * data_size only (only mft_data_size grew; alloc, both $MFT:$BITMAP
+ * scalars and the list unchanged — the round-219 fixture A shape:
+ * fresh 16 MiB image, sub/g.txt, user.big 1536, $MFT data_size
+ * 33792 -> 34816 for record 33) now stages just the $MFT $DATA
+ * SetNewAttributeSizes and commits, instead of aborting the whole
+ * EA transaction to unjournaled (D7). A crash after commit replays
+ * the sizes + extension + pair records and the EA survives — before
+ * this round the transaction aborted, replay redid 0 and the EA
+ * was lost on crash (kept alive only by the round-194 op-end
+ * force-write when the crash came after the op). The test pins the
+ * hook value, the data_size growth, records_redone >= 1, the
+ * second replay as a no-op, the post-replay read-back (length AND
+ * content) and ntfsck. */
+static void test_journaled_ea_mft_growth_sizes_journaled(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600];
+	uint64_t size_before, size_after;
+	int err;
+	int err_rep;
+
+	scratch_path(work, sizeof(work), "r228-work");
+	if (make_image(work) != 0) {
+		FAILF("make_image failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_sizes_journaled: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(d, "g.txt", 0100644, &f) != 0) {
+		FAILF("create g.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave g.txt pair-less\n");
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	size_before = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (size_before != 33792) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT data_size before ea_set is %llu, "
+				"want 33792 (33 records) — the fixture is not "
+				"the round-219 shape\n",
+			(unsigned long long)size_before);
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want 0 (S1 data_size-only growth must "
+				"stage the sizes record, not abort D7)\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on g.txt: err=%d, "
+				"want 0\n", err);
+	}
+	size_after = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (size_after != 34816) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT data_size after ea_set is %llu, "
+				"want 34816 (34 records) — the extent did not "
+				"land past the high-water\n",
+			(unsigned long long)size_after);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on g.txt: "
+				"%d, want 1536 (the op must apply in memory)\n",
+			err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	checks++;
+	if (an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: replay redid %u records, want >= 1 — "
+				"the EA transaction did not commit (an aborted "
+				"transaction is forgotten and redoes 0)\n",
+			an.records_redone);
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an2);
+	checks++;
+	if (err_rep != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed or redid %u "
+				"records: err=%d (want 0/0)\n",
+			an2.records_redone, err_rep);
+	}
+	/* The EA must read back whole — length AND content. A stale
+	 * value cluster (0xab fill) still returns length 1536. */
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else if (ntfs_lookup(root, "sub", &d) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup sub "
+					"failed\n");
+		} else if (ntfs_lookup(d, "g.txt", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup g.txt "
+					"failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big on g.txt: %d, want "
+						"1536 (the EA was lost on "
+						"crash)\n", err);
+			} else if (memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay EA "
+						"value is not all 'B' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (d)
+			ntfs_inode_put(d);
+		d = NULL;
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass ntfsck "
+				"(apart from the excused $Bitmap lag)\n");
+	}
+	unlink(work);
+	printf("test_journaled_ea_mft_growth_sizes_journaled\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
+/* Round 228, 134(a) phase 1 (S1), bitmap-boundary pin: position $MFT
+ * data_size at exactly 64 records (65536 bytes) with filler creates,
+ * then the target file's ea_set allocates record 65, so bmp_size
+ * grows 8 -> 9 — the classifier must exclude it (hook -EAGAIN),
+ * because the $MFT:$BITMAP growth is not staged. The test is
+ * self-checking: a mis-positioned fixture (data_size not 65536
+ * before the ea_set) fails loudly with hook == 0 on the boundary
+ * op, since the op would then be S1 and commit. */
+static void test_journaled_ea_mft_growth_bmp_boundary_aborts(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *c = NULL;
+	char ebuf[1536], gbuf[1600];
+	uint64_t size_now;
+	int i, err;
+
+	scratch_path(work, sizeof(work), "r228-bmp");
+	if (make_image(work) != 0) {
+		FAILF("make_image failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_bmp_boundary_aborts: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(d, "g.txt", 0100644, &f) != 0) {
+		FAILF("create g.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave g.txt pair-less\n");
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	/* Position $MFT data_size at exactly 64 records (65536
+	 * bytes): each filler create takes one record past the
+	 * high-water (+1024). The target file already exists, so
+	 * the ea_set below — not a create — allocates record 65. */
+	for (i = 0; i < 40; i++) {
+		char name[16];
+
+		size_now = ntfs_test_mft_data_size(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		if (size_now == 65536)
+			break;
+		if (size_now > 65536) {
+			failures++;
+			fprintf(stderr, "FAIL: $MFT data_size overshot the "
+					"bitmap boundary: %llu after %d "
+					"fillers, want exactly 65536\n",
+				(unsigned long long)size_now, i);
+			goto out_unmount;
+		}
+		snprintf(name, sizeof(name), "f%02d", i);
+		err = ntfs_create(root, name, 0100644, &c);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: filler create %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+		c = NULL;
+	}
+	size_now = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (size_now != 65536) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT data_size is %llu after %d "
+				"fillers, want exactly 65536 (64 records) — "
+				"the fixture did not reach the bitmap "
+				"boundary\n",
+			(unsigned long long)size_now, i);
+		goto out_unmount;
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != -EAGAIN) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want -EAGAIN (-11) — the 8-record bitmap "
+				"boundary growth (bmp_size 8 -> 9) must abort "
+				"D7, not stage as S1\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on g.txt: err=%d, "
+				"want 0 (the op still applies, unjournaled)\n",
+			err);
+	}
+	size_now = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (size_now != 66560) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT data_size after ea_set is %llu, "
+				"want 66560 (65 records) — the extent did not "
+				"take record 65\n",
+			(unsigned long long)size_now);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on g.txt: "
+				"%d, want 1536 (the op must apply in memory "
+				"despite the abort)\n",
+			err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(work) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: cleanly unmounted image does not pass "
+				"ntfsck (apart from the excused $Bitmap lag)\n");
+	}
+	unlink(work);
+	printf("test_journaled_ea_mft_growth_bmp_boundary_aborts\n");
+	return;
+
+out_unmount:
+	if (c)
+		ntfs_inode_put(c);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
 }
 
 
@@ -18116,6 +18513,8 @@ int main(void)
 	test_journaled_ea_mft_growth_unpoisoned();
 	test_journaled_ea_mft_growth_ea_survives();
 	test_journaled_ea_split_pair_freed_pool_commits();
+	test_journaled_ea_mft_growth_sizes_journaled();
+	test_journaled_ea_mft_growth_bmp_boundary_aborts();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();

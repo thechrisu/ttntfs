@@ -1929,6 +1929,13 @@ uint64_t ntfs_test_mft_data_alloc(struct ntfs_volume *vol)
 	return NTFS_I(vol->mft_ino)->allocated_size;
 }
 
+uint64_t ntfs_test_mft_data_size(struct ntfs_volume *vol)
+{
+	if (!vol || !vol->mft_ino)
+		return (uint64_t)-1;
+	return (uint64_t)i_size_read(vol->mft_ino);
+}
+
 int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol)
 {
 	s64 mft_recs, bmp_bits, pass_end;
@@ -19394,6 +19401,13 @@ struct ntfs_journal_ea {
 	u32 mft_list_len;
 	u32 mft_ext_nstaged;
 	bool ext_staged;
+	/* Round 228, 134(a) phase 1 (S1): the begin-time snapshot
+	 * of $MFT $DATA segment 0 (snapshot_mft_attr), the sizes
+	 * staging's begin side; and whether this transaction staged
+	 * the $MFT $DATA sizes record, so the commit stamps record
+	 * 0's MR_LSN. Both zeroed by the begin's explicit init. */
+	struct mft_attr_snapshot mft_data_snap;
+	bool mft_sizes_staged;
 };
 
 static void ea_free_snapshot(struct ntfs_journal_ea *et)
@@ -19414,6 +19428,9 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	kfree(et->rec_old);
 	et->rec_old = NULL;
 	et->rec_old_len = 0;
+	/* Round 228, 134(a) phase 1 (S1): the $MFT $DATA segment-0
+	 * begin snapshot. */
+	free_snapshot(&et->mft_data_snap);
 }
 
 /*
@@ -19628,6 +19645,10 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->mft_list_len = 0;
 	et->mft_ext_nstaged = 0;
 	et->ext_staged = false;
+	/* Round 228, 134(a) phase 1 (S1): the $MFT $DATA segment-0
+	 * begin snapshot. */
+	memset(&et->mft_data_snap, 0, sizeof(et->mft_data_snap));
+	et->mft_sizes_staged = false;
 	if (ni->attr_list) {
 		et->had_list = true;
 		et->list_old = kmemdup(ni->attr_list,
@@ -19754,6 +19775,33 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		et->mft_list_len = mft_ni->attr_list_size;
 	}
 	unmap_mft_record(ni);
+	/* Round 228, 134(a) phase 1 (S1): snapshot $MFT $DATA
+	 * segment 0, the sizes staging's begin side (the design's
+	 * refinement (b) — the EA carrier previously snapshotted
+	 * only scalars). Sequential maps, never nested: the file's
+	 * record is unmapped above, and no transaction is open yet
+	 * (the mutex below is not held). A snapshot failure is a
+	 * begin failure — the op then proceeds unjournaled, as for
+	 * any snapshot failure. snapshot_mft_attr does not set
+	 * mft_no/lowest_vcn, so set them here, as
+	 * snapshot_mft_attr_segs does. */
+	{
+		struct ntfs_inode *mft0_ni = NULL;
+		struct mft_record *m0;
+
+		m0 = map_mft_seg_record(vol, 0, &mft0_ni);
+		if (IS_ERR(m0)) {
+			err = PTR_ERR(m0);
+			goto out_free;
+		}
+		err = snapshot_mft_attr(m0, AT_DATA, NULL, 0, 0,
+					&et->mft_data_snap);
+		unmap_mft_seg_record(vol, 0, mft0_ni);
+		if (err)
+			goto out_free;
+		et->mft_data_snap.mft_no = 0;
+		et->mft_data_snap.lowest_vcn = 0;
+	}
 	mutex_lock(&vol->log_txn_lock);
 	/* Round 115, G61: a previous op aborted after staging an
 	 * $MFT extension (or its force-write failed), so the
@@ -19865,6 +19913,15 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
 		 * (the pair may live in one). */
 		if (!err)
 			stamp_mr_lsn_extents(ni, last_lsn);
+		/* Round 228, 134(a) phase 1 (S1): the sizes record
+		 * touches record 0, so stamp its MR_LSN too — only
+		 * when the sizes record was staged (the design's
+		 * refinement (c); the create class's shape, which
+		 * stamps record 0 unconditionally). Lock order
+		 * log_txn_lock -> mrec_lock matches the create
+		 * commit. */
+		if (!err && et->mft_sizes_staged)
+			stamp_mft0_mft_lsn(et->vol, last_lsn);
 	}
 	/* Round 199: snapshot the ledger to the test hook and clear it. */
 	ntfs_alloc_ledger_end(et->vol);
@@ -19872,6 +19929,38 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
 	mutex_unlock(&et->vol->log_txn_lock);
 	ea_free_snapshot(et);
 	kfree(et);
+	return err;
+}
+
+/*
+ * Round 228, 134(a) phase 1 (S1): stage just the $MFT $DATA
+ * SetNewAttributeSizes for a data_size-only $MFT growth during an
+ * EA op — only mft_data_size grew; alloc, both $MFT:$BITMAP
+ * scalars and the list are unchanged (the caller classifies).
+ * Reuses stage_mft_attr with the begin snapshot of $MFT $DATA
+ * segment 0 (et->mft_data_snap), so no staging logic is
+ * duplicated. stage_mft_attr_seg reads only vol, t,
+ * list_len_delta (0 here), data_len_delta (0 here — the attribute
+ * record's length did not change, only its sizes) and the
+ * repack/evict fields (all zero here) of its transaction argument,
+ * so a zeroed transaction carrying just vol and this
+ * transaction's log txn is exactly the S1 values. Any shape the
+ * snapshot cannot describe fails closed (-ENOENT/-EAGAIN), and
+ * the caller aborts to unjournaled. Returns 0 or -errno.
+ */
+static int stage_ea_mft_data_sizes(struct ntfs_journal_ea *et)
+{
+	struct ntfs_journal_txn *jt;
+	int err;
+
+	jt = kmalloc(sizeof(*jt), GFP_NOFS);
+	if (!jt)
+		return -ENOMEM;
+	memset(jt, 0, sizeof(*jt));
+	jt->vol = et->vol;
+	jt->t = et->t;
+	err = stage_mft_attr(jt, AT_DATA, &et->mft_data_snap, 1, 0);
+	kfree(jt);
 	return err;
 }
 
@@ -19907,25 +19996,56 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 
 	if (!ni->attr_list)
 		return 0;
-	/* $MFT growth check: the class stages no $MFT sizes/pairs,
-	 * so a grown $MFT aborts (D7) instead of staging an
-	 * Initialize the replay cannot apply (its $MFT vcn is
-	 * described nowhere, and the replayed $MFT would not even
-	 * cover the new record). The $MFT scalars are the begin
-	 * snapshot; any difference is a growth (a concurrent
-	 * unjournaled growth fails closed the same way). The
-	 * data_size is i_size_read(), not ni->data_size (see the
-	 * begin snapshot: the allocator never updates
+	/* $MFT growth check, round 228, 134(a) phase 1 (S1): the
+	 * class still stages no $MFT pairs or $MFT:$BITMAP bits,
+	 * but a data_size-only growth — only mft_data_size grew,
+	 * alloc, both $MFT:$BITMAP scalars and the list unchanged
+	 * (the literal five-scalar comparison; the 8-record bitmap
+	 * boundary changes bmp_size, so it is excluded by
+	 * construction) — stages just the $MFT $DATA
+	 * SetNewAttributeSizes below and continues, instead of
+	 * aborting the whole EA transaction to unjournaled (D7).
+	 * The $MFT scalars are the begin snapshot; any other
+	 * difference is a growth the class cannot describe (a
+	 * concurrent unjournaled growth fails closed the same
+	 * way). The data_size is i_size_read(), not ni->data_size
+	 * (see the begin snapshot: the allocator never updates
 	 * ni->data_size). */
+	nstaged_before = ntfs_log_txn_nstaged(t);
 	{
 		struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
 		struct ntfs_inode *bmp_ni = NTFS_I(vol->mftbmp_ino);
+		s64 data_size_now = i_size_read(vol->mft_ino);
+		bool unchanged = data_size_now == et->mft_data_size &&
+			mft_ni->allocated_size == et->mft_data_alloc &&
+			bmp_ni->allocated_size == et->mft_bmp_alloc &&
+			i_size_read(vol->mftbmp_ino) == et->mft_bmp_size &&
+			mft_ni->attr_list_size == et->mft_list_len;
+		bool s1 = data_size_now > et->mft_data_size &&
+			mft_ni->allocated_size == et->mft_data_alloc &&
+			bmp_ni->allocated_size == et->mft_bmp_alloc &&
+			i_size_read(vol->mftbmp_ino) == et->mft_bmp_size &&
+			mft_ni->attr_list_size == et->mft_list_len;
 
-		if (mft_ni->allocated_size != et->mft_data_alloc ||
-		    i_size_read(vol->mft_ino) != et->mft_data_size ||
-		    bmp_ni->allocated_size != et->mft_bmp_alloc ||
-		    i_size_read(vol->mftbmp_ino) != et->mft_bmp_size ||
-		    mft_ni->attr_list_size != et->mft_list_len) {
+		if (unchanged) {
+			/* No growth at all: continue as today. */
+		} else if (s1) {
+			err = stage_ea_mft_data_sizes(et);
+			if (err) {
+				/* The sizes record could not be
+				 * staged: fail closed as today. */
+				vol->mft_ext_unjournaled = true;
+				return -EAGAIN;
+			}
+			et->mft_sizes_staged = true;
+			/* Count the sizes record toward
+			 * mft_ext_nstaged now, so a later stage
+			 * failure still sets the flag via the abort
+			 * (the final assignment below recomputes it
+			 * including the extension records). */
+			et->mft_ext_nstaged =
+				ntfs_log_txn_nstaged(t) - nstaged_before;
+		} else {
 			/* Round 191, sub-case (B): the op grew $MFT
 			 * (a new $DATA segment, and a resident -> non-
 			 * resident $ATTRIBUTE_LIST conversion when the
@@ -19958,7 +20078,6 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 	 * An extent-to-extent move aborts (D7) — the base
 	 * replacement covers only the base record. No new extent
 	 * means the list grew no record: nothing to stage here. */
-	nstaged_before = ntfs_log_txn_nstaged(t);
 	if (et->had_list) {
 		if (list_has_extent_move(ni, et->list_old,
 					 et->list_old_len, base_mft)) {
