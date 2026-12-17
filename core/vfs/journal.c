@@ -10083,32 +10083,44 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 
 
 /*
- * Stage $Bitmap SetBits for the clusters $MFT:$DATA gained since the
- * snapshot. The $MFT extension allocates clusters — the allocator
- * marks them in $Bitmap, in the page cache — but the journal records
- * only the $MFT:$DATA pairs/sizes, so a crash before $Bitmap is
- * flushed replays an extended $MFT onto a $Bitmap that still marks
- * those clusters free, and ntfsck flags the mismatch (round 53,
+ * Stage $Bitmap SetBits for the clusters one $MFT attribute
+ * (@type, $DATA or $BITMAP) gained since the snapshot. The $MFT
+ * extension allocates clusters — the allocator marks them in
+ * $Bitmap, in the page cache — but the journal records only the
+ * attribute's pairs/sizes, so a crash before $Bitmap is flushed
+ * replays an extended $MFT onto a $Bitmap that still marks those
+ * clusters free, and ntfsck flags the mismatch (round 53,
  * leg C). Staging the SetBits here makes the replay apply it with
  * the transaction, so $MFT and $Bitmap agree whatever instant the
- * crash hits. A no-op when $MFT did not extend (no run reaches
- * past the snapshot's cluster count). The extension is an append
- * by allocation, never a hole, so the new clusters are exactly
- * the runs at or past the snapshot's cluster count. Every live
- * $DATA segment is scanned (round 55): past the first $MFT extent
- * the new clusters may be in a later segment's pairs. The run
- * VCNs decompress to absolute values (each segment's pairs start
- * at its lowest_vcn), so the comparison against the snapshot's
- * cluster count is unchanged per segment.
+ * crash hits. A no-op when the attribute did not extend (no run
+ * reaches past the snapshot's cluster count). The extension is an
+ * append by allocation, never a hole, so the new clusters are
+ * exactly the runs at or past the snapshot's cluster count.
+ * Every live segment is scanned (round 55): past the first $MFT
+ * extent the new clusters may be in a later segment's pairs. The
+ * run VCNs decompress to absolute values (each segment's pairs
+ * start at its lowest_vcn), so the comparison against the
+ * snapshot's cluster count is unchanged per segment.
+ * Round 229, design §10: the $DATA form is the original (the
+ * create class's call); the $BITMAP form stages the volume-
+ * $Bitmap bits for $MFT:$BITMAP's own new clusters, which the
+ * pairs staging alone does not cover — without it, a crash after
+ * commit replays the bitmap's new pairs onto $Bitmap bits still
+ * clear (the same leg-C class for the bitmap's own clusters).
  */
-static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
+static int stage_mft_extension_bitmap_for(struct ntfs_journal_txn *t,
+					  __le32 type,
+					  const struct mft_attr_snapshot *snaps,
+					  int n_snaps)
 {
 	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
 	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
 	u64 old_clusters;
 	int n_live, i, err = 0;
 
-	n_live = resolve_mft_attr_segs(t->vol, AT_DATA, NULL, 0, mrefs,
+	if (n_snaps < 1)
+		return -ENOENT;
+	n_live = resolve_mft_attr_segs(t->vol, type, NULL, 0, mrefs,
 				       lowest_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
 	if (n_live <= 0)
 		return n_live ? n_live : -ENOENT;
@@ -10118,9 +10130,9 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 	 * (stage_mft_new_data_segment), so the shape is already
 	 * pinned — the extra segment has no snapshot, and all of
 	 * its runs are new (its lowest VCN is the old end VCN). */
-	if (n_live != t->n_data && n_live != t->n_data + 1)
+	if (n_live != n_snaps && n_live != n_snaps + 1)
 		return -ENOENT;
-	old_clusters = t->snap_data[0].alloc >> t->vol->cluster_size_bits;
+	old_clusters = snaps[0].alloc >> t->vol->cluster_size_bits;
 	for (i = 0; i < n_live && !err; i++) {
 		struct ntfs_inode *ni = NULL;
 		struct mft_record *m;
@@ -10129,14 +10141,14 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 		size_t count = 0, j;
 		u16 off = 0;
 
-		if (i < t->n_data &&
-		    (MREF(mrefs[i]) != t->snap_data[i].mft_no ||
-		     lowest_vcns[i] != t->snap_data[i].lowest_vcn))
+		if (i < n_snaps &&
+		    (MREF(mrefs[i]) != snaps[i].mft_no ||
+		     lowest_vcns[i] != snaps[i].lowest_vcn))
 			return -ENOENT;
 		m = map_mft_seg_record(t->vol, mrefs[i], &ni);
 		if (IS_ERR(m))
 			return PTR_ERR(m);
-		a = find_attr(m, AT_DATA, NULL, 0, &off);
+		a = find_attr(m, type, NULL, 0, &off);
 		if (!a || !a->non_resident) {
 			unmap_mft_seg_record(t->vol, mrefs[i], ni);
 			return -ENOENT;
@@ -10162,6 +10174,15 @@ static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
 		kfree(rl);
 	}
 	return err;
+}
+
+/* The $DATA form (the create class's call): the volume-$Bitmap
+ * SetBits for $MFT:$DATA's new clusters, against the
+ * transaction's own $DATA snapshot. */
+static int stage_mft_extension_bitmap(struct ntfs_journal_txn *t)
+{
+	return stage_mft_extension_bitmap_for(t, AT_DATA, t->snap_data,
+					      t->n_data);
 }
 
 /*
@@ -19401,12 +19422,18 @@ struct ntfs_journal_ea {
 	u32 mft_list_len;
 	u32 mft_ext_nstaged;
 	bool ext_staged;
-	/* Round 228, 134(a) phase 1 (S1): the begin-time snapshot
-	 * of $MFT $DATA segment 0 (snapshot_mft_attr), the sizes
-	 * staging's begin side; and whether this transaction staged
-	 * the $MFT $DATA sizes record, so the commit stamps record
-	 * 0's MR_LSN. Both zeroed by the begin's explicit init. */
-	struct mft_attr_snapshot mft_data_snap;
+	/* Round 229, 134(a) phase 2 (S2): the begin-time snapshots of
+	 * all $MFT $DATA and $BITMAP segments
+	 * (snapshot_mft_attr_segs), the pairs staging's begin side —
+	 * phase 1's segment-0 snapshot generalized to every
+	 * segment. mft_sizes_staged as before (the commit stamps
+	 * record 0's MR_LSN when the $DATA sizes record was staged,
+	 * which S2 also does). All zeroed by the begin's explicit
+	 * init. */
+	struct mft_attr_snapshot mft_snap_data[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int mft_n_data;
+	struct mft_attr_snapshot mft_snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int mft_n_bmp;
 	bool mft_sizes_staged;
 };
 
@@ -19428,9 +19455,16 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	kfree(et->rec_old);
 	et->rec_old = NULL;
 	et->rec_old_len = 0;
-	/* Round 228, 134(a) phase 1 (S1): the $MFT $DATA segment-0
-	 * begin snapshot. */
-	free_snapshot(&et->mft_data_snap);
+	/* Round 229, 134(a) phase 2 (S2): the $MFT $DATA/$BITMAP
+	 * segment begin snapshots. */
+	{
+		int i;
+
+		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++) {
+			free_snapshot(&et->mft_snap_data[i]);
+			free_snapshot(&et->mft_snap_bmp[i]);
+		}
+	}
 }
 
 /*
@@ -19645,9 +19679,12 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->mft_list_len = 0;
 	et->mft_ext_nstaged = 0;
 	et->ext_staged = false;
-	/* Round 228, 134(a) phase 1 (S1): the $MFT $DATA segment-0
-	 * begin snapshot. */
-	memset(&et->mft_data_snap, 0, sizeof(et->mft_data_snap));
+	/* Round 229, 134(a) phase 2 (S2): the $MFT $DATA/$BITMAP
+	 * segment begin snapshots. */
+	memset(&et->mft_snap_data, 0, sizeof(et->mft_snap_data));
+	et->mft_n_data = 0;
+	memset(&et->mft_snap_bmp, 0, sizeof(et->mft_snap_bmp));
+	et->mft_n_bmp = 0;
 	et->mft_sizes_staged = false;
 	if (ni->attr_list) {
 		et->had_list = true;
@@ -19775,32 +19812,37 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		et->mft_list_len = mft_ni->attr_list_size;
 	}
 	unmap_mft_record(ni);
-	/* Round 228, 134(a) phase 1 (S1): snapshot $MFT $DATA
-	 * segment 0, the sizes staging's begin side (the design's
-	 * refinement (b) — the EA carrier previously snapshotted
-	 * only scalars). Sequential maps, never nested: the file's
-	 * record is unmapped above, and no transaction is open yet
-	 * (the mutex below is not held). A snapshot failure is a
-	 * begin failure — the op then proceeds unjournaled, as for
-	 * any snapshot failure. snapshot_mft_attr does not set
-	 * mft_no/lowest_vcn, so set them here, as
-	 * snapshot_mft_attr_segs does. */
+	/* Round 229, 134(a) phase 2 (S2): snapshot every $MFT $DATA
+	 * and $BITMAP segment, the pairs staging's begin side (the
+	 * design's phase-2 snapshot — phase 1's segment-0 snapshot
+	 * generalized, reusing snapshot_mft_attr_segs as the create
+	 * class's begin does). No file record is mapped here (the
+	 * file's record was unmapped above) and no transaction is
+	 * open yet (the mutex below is not held). A snapshot
+	 * failure is a begin failure — the op then proceeds
+	 * unjournaled, as for any snapshot failure. */
 	{
-		struct ntfs_inode *mft0_ni = NULL;
-		struct mft_record *m0;
+		int nd = snapshot_mft_attr_segs(vol, AT_DATA, NULL, 0,
+						et->mft_snap_data,
+						NTFS_JOURNAL_MAX_MFT_SEGS);
 
-		m0 = map_mft_seg_record(vol, 0, &mft0_ni);
-		if (IS_ERR(m0)) {
-			err = PTR_ERR(m0);
+		if (nd < 0) {
+			err = nd;
 			goto out_free;
 		}
-		err = snapshot_mft_attr(m0, AT_DATA, NULL, 0, 0,
-					&et->mft_data_snap);
-		unmap_mft_seg_record(vol, 0, mft0_ni);
-		if (err)
-			goto out_free;
-		et->mft_data_snap.mft_no = 0;
-		et->mft_data_snap.lowest_vcn = 0;
+		et->mft_n_data = nd;
+		{
+			int nb = snapshot_mft_attr_segs(vol, AT_BITMAP,
+							NULL, 0,
+							et->mft_snap_bmp,
+							NTFS_JOURNAL_MAX_MFT_SEGS);
+
+			if (nb < 0) {
+				err = nb;
+				goto out_free;
+			}
+			et->mft_n_bmp = nb;
+		}
 	}
 	mutex_lock(&vol->log_txn_lock);
 	/* Round 115, G61: a previous op aborted after staging an
@@ -19938,7 +19980,7 @@ static int ntfs_journal_ea_commit(struct ntfs_journal_ea *et,
  * EA op — only mft_data_size grew; alloc, both $MFT:$BITMAP
  * scalars and the list are unchanged (the caller classifies).
  * Reuses stage_mft_attr with the begin snapshot of $MFT $DATA
- * segment 0 (et->mft_data_snap), so no staging logic is
+ * segment 0 (et->mft_snap_data[0]), so no staging logic is
  * duplicated. stage_mft_attr_seg reads only vol, t,
  * list_len_delta (0 here), data_len_delta (0 here — the attribute
  * record's length did not change, only its sizes) and the
@@ -19959,7 +20001,99 @@ static int stage_ea_mft_data_sizes(struct ntfs_journal_ea *et)
 	memset(jt, 0, sizeof(*jt));
 	jt->vol = et->vol;
 	jt->t = et->t;
-	err = stage_mft_attr(jt, AT_DATA, &et->mft_data_snap, 1, 0);
+	err = stage_mft_attr(jt, AT_DATA, &et->mft_snap_data[0], 1, 0);
+	kfree(jt);
+	return err;
+}
+
+/*
+ * Round 229, 134(a) phase 2 (S2): stage an allocation growth of
+ * $MFT during an EA op — $MFT $DATA alloc grew, the
+ * $ATTRIBUTE_LIST is unchanged (the caller classifies). Reuses
+ * the create class's helpers on a zeroed transaction carrying
+ * just vol and this transaction's log txn, as the S1 helper
+ * does; the shared jt matters: stage_mft_attr_seg sets
+ * data_len_delta while staging $DATA, and the $BITMAP staging
+ * reads it for its roff allowance — exactly the create class's
+ * flow. Order (design §8 phase 2, the create class's order
+ * minus the repack/list steps, which cannot fire when the list
+ * is unchanged): a trailing new $DATA segment's Initialize
+ * first (defensive — a new segment implies a list entry, so in
+ * S2 the count is unchanged; any other mismatch fails closed),
+ * then $DATA pairs/sizes, then $BITMAP pairs/sizes, then the
+ * volume-$Bitmap SetBits for $DATA's new clusters, then the
+ * volume-$Bitmap SetBits for $BITMAP's own new clusters
+ * (design §10 — stage_mft_extension_bitmap covers $DATA only).
+ * A $BITMAP segment-count change fails closed: a new bitmap
+ * segment is undescribable here (its Initialize is never
+ * staged by this helper). list_len_delta is 0 throughout — the
+ * list did not change. Any shape the snapshots cannot describe
+ * fails closed (-ENOENT/-EAGAIN), and the caller aborts to
+ * unjournaled. Returns 0 or -errno.
+ */
+static int stage_ea_mft_growth_s2(struct ntfs_journal_ea *et)
+{
+	struct ntfs_journal_txn *jt;
+	u64 mrefs[NTFS_JOURNAL_MAX_MFT_SEGS];
+	u64 lowest_vcns[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_live, err = 0;
+
+	jt = kmalloc(sizeof(*jt), GFP_NOFS);
+	if (!jt)
+		return -ENOMEM;
+	memset(jt, 0, sizeof(*jt));
+	jt->vol = et->vol;
+	jt->t = et->t;
+	/* A trailing $DATA segment appended since begin stages its
+	 * Initialize before the pairs staging (round 188). */
+	n_live = resolve_mft_attr_segs(et->vol, AT_DATA, NULL, 0, mrefs,
+				       lowest_vcns,
+				       NTFS_JOURNAL_MAX_MFT_SEGS);
+	if (n_live <= 0) {
+		err = n_live ? n_live : -ENOENT;
+		goto out;
+	}
+	if (n_live == et->mft_n_data + 1) {
+		err = stage_mft_new_segment(jt, AT_DATA,
+					    mrefs[et->mft_n_data],
+					    lowest_vcns[et->mft_n_data],
+					    et->mft_snap_data,
+					    et->mft_n_data);
+		if (err)
+			goto out;
+	} else if (n_live != et->mft_n_data) {
+		err = -ENOENT;
+		goto out;
+	}
+	/* A $BITMAP segment-count change is undescribable here. */
+	n_live = resolve_mft_attr_segs(et->vol, AT_BITMAP, NULL, 0, mrefs,
+				       lowest_vcns,
+				       NTFS_JOURNAL_MAX_MFT_SEGS);
+	if (n_live <= 0) {
+		err = n_live ? n_live : -ENOENT;
+		goto out;
+	}
+	if (n_live != et->mft_n_bmp) {
+		err = -ENOENT;
+		goto out;
+	}
+	err = stage_mft_attr(jt, AT_DATA, et->mft_snap_data,
+			     et->mft_n_data, 0);
+	if (err)
+		goto out;
+	err = stage_mft_attr(jt, AT_BITMAP, et->mft_snap_bmp,
+			     et->mft_n_bmp, 0);
+	if (err)
+		goto out;
+	err = stage_mft_extension_bitmap_for(jt, AT_DATA,
+					     et->mft_snap_data,
+					     et->mft_n_data);
+	if (err)
+		goto out;
+	err = stage_mft_extension_bitmap_for(jt, AT_BITMAP,
+					     et->mft_snap_bmp,
+					     et->mft_n_bmp);
+out:
 	kfree(jt);
 	return err;
 }
@@ -19979,7 +20113,12 @@ static int stage_ea_mft_data_sizes(struct ntfs_journal_ea *et)
  * second extension (a list at begin plus a new extent) aborts D7
  * with the flag set (G67, not staged here). No extension stages
  * nothing. Returns 0 or -errno.
- */
+ *
+ * Round 229: forward declaration — this function stages a created
+ * $EA's value-cluster bits through stage_ea_converted_bitmap
+ * (defined below, with stage_ea_value). */
+static int stage_ea_converted_bitmap(struct ntfs_journal_ea *et,
+				     const struct attr_record *ea);
 static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 				  struct ntfs_inode *ni,
 				  const struct mft_record *mrec)
@@ -19996,20 +20135,26 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 
 	if (!ni->attr_list)
 		return 0;
-	/* $MFT growth check, round 228, 134(a) phase 1 (S1): the
-	 * class still stages no $MFT pairs or $MFT:$BITMAP bits,
-	 * but a data_size-only growth — only mft_data_size grew,
-	 * alloc, both $MFT:$BITMAP scalars and the list unchanged
-	 * (the literal five-scalar comparison; the 8-record bitmap
-	 * boundary changes bmp_size, so it is excluded by
-	 * construction) — stages just the $MFT $DATA
-	 * SetNewAttributeSizes below and continues, instead of
-	 * aborting the whole EA transaction to unjournaled (D7).
-	 * The $MFT scalars are the begin snapshot; any other
-	 * difference is a growth the class cannot describe (a
-	 * concurrent unjournaled growth fails closed the same
-	 * way). The data_size is i_size_read(), not ni->data_size
-	 * (see the begin snapshot: the allocator never updates
+	/* $MFT growth check, round 229, 134(a) phase 2 (S2): the
+	 * check is now a classifier over the five begin scalars.
+	 * No growth: continue. S1 (round 228: only mft_data_size
+	 * grew) stages just the $MFT $DATA SetNewAttributeSizes.
+	 * S2 (this round: the list is unchanged and $MFT grew past
+	 * data_size-only — $DATA alloc grew, or the $BITMAP scalars
+	 * moved) stages the $MFT pairs/sizes plus the volume-$Bitmap
+	 * SetBits for $DATA's and $BITMAP's new clusters. A pure
+	 * $BITMAP-only growth (no $DATA change at all) is phase 4's
+	 * S5 shape and still aborts: in the EA class the bitmap
+	 * only grows when a record is allocated, which always grows
+	 * $DATA data_size, so S5 cannot occur here — but the
+	 * classifier does not assume that, it fails it closed.
+	 * Anything else (a list change — phase 3's S3 — or an
+	 * undescribable shape) returns -EAGAIN as today. The $MFT
+	 * scalars are the begin snapshot; any other difference is
+	 * a growth the class cannot describe (a concurrent
+	 * unjournaled growth fails closed the same way). The
+	 * data_size is i_size_read(), not ni->data_size (see the
+	 * begin snapshot: the allocator never updates
 	 * ni->data_size). */
 	nstaged_before = ntfs_log_txn_nstaged(t);
 	{
@@ -20026,6 +20171,12 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			bmp_ni->allocated_size == et->mft_bmp_alloc &&
 			i_size_read(vol->mftbmp_ino) == et->mft_bmp_size &&
 			mft_ni->attr_list_size == et->mft_list_len;
+		bool s2 = mft_ni->attr_list_size == et->mft_list_len &&
+			(data_size_now > et->mft_data_size ||
+			 mft_ni->allocated_size > et->mft_data_alloc) &&
+			(mft_ni->allocated_size > et->mft_data_alloc ||
+			 bmp_ni->allocated_size != et->mft_bmp_alloc ||
+			 i_size_read(vol->mftbmp_ino) != et->mft_bmp_size);
 
 		if (unchanged) {
 			/* No growth at all: continue as today. */
@@ -20043,6 +20194,22 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			 * failure still sets the flag via the abort
 			 * (the final assignment below recomputes it
 			 * including the extension records). */
+			et->mft_ext_nstaged =
+				ntfs_log_txn_nstaged(t) - nstaged_before;
+		} else if (s2) {
+			err = stage_ea_mft_growth_s2(et);
+			if (err) {
+				/* The growth records could not be
+				 * staged: fail closed as today. */
+				vol->mft_ext_unjournaled = true;
+				return -EAGAIN;
+			}
+			/* The $DATA sizes record is among the staged
+			 * records (data_size grew), so record 0 is
+			 * touched and the commit stamps its MR_LSN.
+			 * Count toward mft_ext_nstaged now, as for
+			 * S1. */
+			et->mft_sizes_staged = true;
 			et->mft_ext_nstaged =
 				ntfs_log_txn_nstaged(t) - nstaged_before;
 		} else {
@@ -20146,6 +20313,29 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			err = ntfs_log_txn_init_record(
 				t, vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn, copy, len);
+		/* Round 229: a $EA created by this op and landed in
+		 * this extent (the pair was absent at begin, so
+		 * every run is new) needs its value clusters'
+		 * $Bitmap SetBits staged with the Initialize —
+		 * stage_ea is skipped for a created pair when an
+		 * extension staged, so the create branch's call
+		 * never runs for this shape. Without the bits a
+		 * crash between the commit and the op-end
+		 * force-write replays the $EA reference onto a
+		 * $Bitmap bit still clear. A $EA that existed at
+		 * begin and merely moved here keeps its old runs,
+		 * so no bits are staged for it (staging SetBits
+		 * for pre-existing clusters would free them on
+		 * undo). */
+		if (!err && !et->ea_present) {
+			const struct attr_record *ea;
+			u16 ea_off = 0;
+
+			ea = find_attr((const struct mft_record *)copy,
+				       AT_EA, NULL, 0, &ea_off);
+			if (ea && ea->non_resident)
+				err = stage_ea_converted_bitmap(et, ea);
+		}
 		kfree(copy);
 	}
 	if (err) {
@@ -20192,6 +20382,25 @@ static int stage_ea_mft_extension(struct ntfs_journal_ea *et,
 			t, vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			(const u8 *)mrec, live_len);
+		if (err)
+			return err;
+		/* Round 229: as for the extent loop above, a $EA
+		 * created by this op that landed in the BASE record
+		 * (rather than an extent) needs its value clusters'
+		 * $Bitmap SetBits staged with the Initialize — the
+		 * same skip of stage_ea applies. Guarded to n_ext >
+		 * 0: with no new extent the finish calls stage_ea
+		 * and the create branch stages these bits instead,
+		 * so staging them here too would duplicate the
+		 * record. */
+		if (n_ext > 0 && !et->ea_present) {
+			const struct attr_record *ea;
+			u16 ea_off = 0;
+
+			ea = find_attr(mrec, AT_EA, NULL, 0, &ea_off);
+			if (ea && ea->non_resident)
+				err = stage_ea_converted_bitmap(et, ea);
+		}
 		if (err)
 			return err;
 	}
@@ -20420,8 +20629,26 @@ static int stage_ea_value(struct ntfs_journal_ea *et,
 	if (!et->ea_present) {
 		if (!ea)
 			return 0;
-		return stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
-					    mrec, AT_EA, NULL, 0, false);
+		/* The pair was created by this op: stage it as a
+		 * CreateAttribute. Round 229: when the created $EA
+		 * is non-resident, stage the $Bitmap SetBits for
+		 * its value clusters too (stage_ea_converted_bitmap,
+		 * the conversion path's call) — without them a
+		 * crash between the commit and the op-end
+		 * force-write replays the $EA reference onto a
+		 * $Bitmap bit still clear (ntfsck flags the
+		 * mismatch, and the cluster could double-allocate).
+		 * The value BYTES are data, never journaled: such
+		 * a crash still loses the value itself, only the
+		 * volume stays consistent. A resident created $EA
+		 * has no clusters, so nothing to stage. */
+		err = stage_create_attr_at(et->t, et->vol, MREF(ea_mft),
+					   mrec, AT_EA, NULL, 0, false);
+		if (err)
+			return err;
+		if (ea->non_resident)
+			return stage_ea_converted_bitmap(et, ea);
+		return 0;
 	}
 	if (!ea) {
 		/* The $EA was removed by this op: DeleteAttribute
