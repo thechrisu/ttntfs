@@ -2002,6 +2002,18 @@ int ntfs_test_volume_free_clusters(struct ntfs_volume *vol)
 	return nfree;
 }
 
+/* Round 226 test-only helper: whether the volume has been remounted
+ * read-only (ntfs_handle_error on an ntfs_error). Returns 1 when
+ * read-only, 0 when still read-write, -1 on a null volume or
+ * superblock. Single-threaded test reads only: the caller calls it
+ * between ops, never during one. */
+int ntfs_test_volume_is_readonly(struct ntfs_volume *vol)
+{
+	if (!vol || !vol->sb)
+		return -1;
+	return sb_rdonly(vol->sb) ? 1 : 0;
+}
+
 /* Round 204 test-only helpers: a file's base-record state, for the
  * cwrite test's fixture pins. ntfs_test_file_rec_free returns the
  * free bytes in the file's base $MFT record (record size minus

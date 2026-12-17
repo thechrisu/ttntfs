@@ -292,6 +292,10 @@ int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
  * positioning a test fixture at exactly zero free clusters. Defined
  * in journal.c. */
 int ntfs_test_volume_free_clusters(struct ntfs_volume *vol);
+/* Round 226 test-only helper: 1 when the volume's superblock is
+ * flagged read-only (ntfs_handle_error remounted it), 0 when still
+ * read-write, -1 on a null volume/superblock. Defined in journal.c. */
+int ntfs_test_volume_is_readonly(struct ntfs_volume *vol);
 int ntfs_test_file_rec_free(struct inode *vi);
 int ntfs_test_file_has_list(struct inode *vi);
 /* Round 205 test-only helper: set/clear the volume's DisableSparse

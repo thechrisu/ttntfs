@@ -2878,14 +2878,36 @@ add_non_resident:
 	attr_ni = NTFS_I(attr_vi);
 
 	/* Resize and set attribute value. */
-	if (ntfs_attr_truncate(attr_ni, size) ||
-		(val && (ntfs_inode_attr_pwrite(attr_vi, 0, size, val, false) != size))) {
-		err = -EIO;
-		ntfs_error(sb, "Failed to initialize just added attribute");
-		if (ntfs_attr_rm(attr_ni))
-			ntfs_error(sb, "Failed to remove just added attribute");
-		iput(attr_vi);
-		goto err_out;
+	{
+		int init_err = ntfs_attr_truncate(attr_ni, size);
+
+		if (!init_err && val &&
+		    ntfs_inode_attr_pwrite(attr_vi, 0, size, val,
+					   false) != size)
+			init_err = -EIO;
+		if (init_err) {
+			/*
+			 * Round 226: a plain -ENOSPC from the truncate is
+			 * not a corruption signal — the volume is just
+			 * full. ntfs_error() remounts the whole volume
+			 * read-only (ntfs_handle_error), so a full disk
+			 * must not trip it; fail this operation only. Any
+			 * other failure (truncate -EIO, short pwrite) is
+			 * a genuine I/O error and keeps the ntfs_error.
+			 * The returned error stays -EIO, the value the
+			 * round-223/224 pins assert. Precedent: the
+			 * expand path below guards its own ntfs_error
+			 * with err != -ENOSPC for the same reason.
+			 */
+			err = -EIO;
+			if (init_err != -ENOSPC)
+				ntfs_error(sb,
+					   "Failed to initialize just added attribute");
+			if (ntfs_attr_rm(attr_ni))
+				ntfs_error(sb, "Failed to remove just added attribute");
+			iput(attr_vi);
+			goto err_out;
+		}
 	}
 	iput(attr_vi);
 	return 0;

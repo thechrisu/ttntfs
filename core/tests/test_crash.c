@@ -5288,6 +5288,10 @@ int ntfs_test_mft_allocatable_free(struct ntfs_volume *vol);
  * positioning a test fixture at exactly zero free clusters. Defined
  * in journal.c. */
 int ntfs_test_volume_free_clusters(struct ntfs_volume *vol);
+/* Round 226 test-only helper: 1 when the volume has been remounted
+ * read-only by ntfs_handle_error, 0 when still read-write. Defined
+ * in journal.c. */
+int ntfs_test_volume_is_readonly(struct ntfs_volume *vol);
 int ntfs_test_file_rec_free(struct inode *vi);
 int ntfs_test_file_has_list(struct inode *vi);
 
@@ -14675,6 +14679,257 @@ out_unmount:
 	unlink(work);
 }
 
+/* ---- round 226: failed big EA set on a full volume must not take
+ * the volume read-only ------------------------------------------- */
+
+/* Round 226 (round-223 follow-up (b)): the "Failed to initialize
+ * just added attribute" ntfs_error in ntfs_attr_add's error path
+ * remounted the whole volume read-only on a plain ENOSPC. A full
+ * disk is not corruption: ntfs_attr_truncate fails -ENOSPC from the
+ * cluster allocator's up-front free-clusters check (no partial
+ * allocation, no clusters to clean up), every other ENOSPC return
+ * in the driver reaches its caller without an ntfs_error, and the
+ * expand path below guards its own ntfs_error with err != -ENOSPC
+ * for the same reason. The fix gates this site's ntfs_error on the
+ * init failure not being -ENOSPC; a genuine I/O failure (truncate
+ * -EIO, short pwrite) keeps the ntfs_error and the remount.
+ *
+ * Same fixture as rounds 223/224 (16 MiB, 60 dummies, fill to 4
+ * free clusters, f.txt stripped pair-less). Live-only, no
+ * crash/replay: the defect is the live remount-ro, and the
+ * round-223/224 pins already cover the pair and the probe set.
+ * The discriminating pin is the read-only state itself, read
+ * through the ntfs_test_volume_is_readonly hook: the handler-level
+ * probe set below succeeds even on the unfixed tree (handler calls
+ * bypass the VFS read-only gate, round-224 comment), so it cannot
+ * discriminate the remount — only the state pin can. The RO pin
+ * deliberately does not bail out, so the negative control fails on
+ * it and the run continues to the kept pins. No ntfsck: as in
+ * rounds 223/224 the image is left dirty-by-design.
+ *
+ * Kept pins from rounds 223/224, unchanged: the big set still
+ * fails -EIO (the fix does not change the returned error), free
+ * clusters are unchanged, ea_get user.big is -ENODATA, the pair
+ * after the failed set is 0, and the probe set succeeds. */
+static void test_ea_failed_big_set_stays_read_write(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	static char bigval[49152];
+	char rbuf[64];
+	char name[32];
+	int err, i;
+	int free_before, free_after;
+	int pair;
+	int readonly;
+
+	scratch_path(work, sizeof(work), "r226-work");
+	if (make_image_mb(work, 16) != 0) {
+		fprintf(stderr, "SKIP test_ea_failed_big_set_stays_read_write: "
+				"make_image_mb failed\n");
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("mkdir sub failed\n");
+		goto out_unmount;
+	}
+	/* Pre-grow $MFT and leave freed records (round-219 B2 shape). */
+	for (i = 0; i < 60; i++) {
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_create(d, name, 0100644, &c);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow create %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+	}
+	for (i = 0; i < 60; i++) {
+		snprintf(name, sizeof(name), "pg%02d", i);
+		err = ntfs_unlink(d, name);
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: pregrow unlink %s: err=%d\n",
+				name, err);
+			goto out_unmount;
+		}
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip f.txt failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	/* Fill to <= 4 free clusters, step-by-step (round-206 pattern). */
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+
+		for (i = 0; i < 64; i++) {
+			int free_c, step;
+
+			free_c = ntfs_test_volume_free_clusters(vcore);
+			if (free_c <= 4)
+				break;
+			step = free_c - 4 < 1000 ? free_c - 4 : 1000;
+			fill_size += (u64)step * 4096;
+			err = ntfs_truncate(fill, fill_size);
+			if (err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: fill truncate to %llu: "
+						"err=%d, want 0\n",
+					(unsigned long long)fill_size, err);
+				ntfs_test_set_disable_sparse(vcore, 0);
+				goto out_unmount;
+			}
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_before = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_before > 4) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters before big set: %d, "
+				"want <= 4\n", free_before);
+		goto out_unmount;
+	}
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only before big set: "
+				"%d, want 0 (fixture must start read-write)\n",
+			readonly);
+		goto out_unmount;
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair before big set: %d, want 0 "
+				"(stripped file must start pair-less)\n",
+			pair);
+		goto out_unmount;
+	}
+	memset(bigval, 'B', sizeof(bigval));
+	/* 48 KiB value needs 12 clusters; at most 4 are free. */
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
+				"want -EIO\n", err);
+		goto out_unmount;
+	}
+	/* THE pin: a plain ENOSPC must fail this operation only, not
+	 * remount the volume read-only. Without the fix this reads 1
+	 * (the "Failed to initialize" ntfs_error fired); with it, 0.
+	 * Deliberately no bail-out: the kept pins below must still run
+	 * in the negative control. */
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only after failed big "
+				"set: %d, want 0 (plain ENOSPC must not "
+				"remount the volume read-only)\n",
+			readonly);
+	}
+	free_after = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_after != free_before) {
+		failures++;
+		fprintf(stderr, "FAIL: free clusters after failed big set: "
+				"%d, want %d (the failed truncate must leave "
+				"no clusters for the cleanup to free)\n",
+			free_after, free_before);
+	}
+	err = ea_crash_get(f, "user.big", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big after failed set: "
+				"err=%d, want -ENODATA (-61)\n", err);
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after failed big set: %d, "
+				"want 0 (round-224 pin, kept)\n",
+			pair);
+	}
+	/* The probe set succeeds at handler level even on the unfixed
+	 * tree (handler calls bypass the VFS read-only gate), so this
+	 * is a kept round-224 pin, not the discriminator. */
+	err = ea_crash_set(f, "user.probe", "ok", 2);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.probe after failed big "
+				"set: err=%d, want 0\n", err);
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.probe", rbuf, sizeof(rbuf));
+	checks++;
+	if (err != 2) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe after failed big "
+				"set: err=%d, want 2\n", err);
+	} else if (memcmp(rbuf, "ok", 2) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.probe value is not "
+				"\"ok\"\n");
+	}
+	pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+	checks++;
+	if (pair != 3) {
+		failures++;
+		fprintf(stderr, "FAIL: pair after probe set: %d, want 3\n",
+			pair);
+	}
+	printf("test_ea_failed_big_set_stays_read_write\n");
+	goto out_unmount;
+
+out_unmount:
+	if (fill)
+		ntfs_inode_put(fill);
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+}
+
 extern int ntfs_test_add_ea_info_only(struct inode *vi, u32 qlen);
 
 static void test_ea_empty_half_pair_on_disk_tolerated(void)
@@ -17488,6 +17743,7 @@ int main(void)
 	test_journaled_create_abort_undo();
 	test_attr_add_failed_big_ea_cleanup();
 	test_ea_failed_big_set_no_half_pair();
+	test_ea_failed_big_set_stays_read_write();
 	test_ea_empty_half_pair_on_disk_tolerated();
 	test_journaled_ea_abort_forget_begin();
 	test_journaled_cwrite_overwrite_cut_points();
