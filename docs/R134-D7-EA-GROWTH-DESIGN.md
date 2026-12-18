@@ -242,17 +242,22 @@ already stages the file's extents — the shapes below are about
 | **S2b** allocation growth + `$MFT:$BITMAP` growth | S2 + `mft_bmp_alloc`/`mft_bmp_size` | as S2, plus the `$BITMAP` attribute's pairs/sizes changed | **yes — phase 2**, folded in |
 | **S3** list change | `mft_list_len` (+ any of the above) | `$ATTRIBUTE_LIST` converted resident→non-resident, or grew; `$DATA`/`$BITMAP` roffs shifted (D5); possibly repack eviction of `$FILE_NAME`/`$BITMAP` out of record 0 | **yes — phase 3**, hardest |
 | **S4** new `$MFT` `$DATA` segment | segment count +1 (accompanies S2/S3) | the runlist no longer fits record 0; a new segment lives in a fresh `$MFT` extent record | **yes — with phase 2/3**, via `stage_mft_new_data_segment`, staged **before** any list conversion (round-188 ordering) |
-| **S5** `$MFT:$BITMAP` growth alone | `mft_bmp_alloc`/`mft_bmp_size` only | the bitmap attribute grew (record count crossed a byte boundary with no `$DATA` alloc change) | **in principle — phase 4**, see §6.4 |
+| **S5** `$MFT:$BITMAP` growth alone | `mft_bmp_alloc`/`mft_bmp_size` only | the bitmap attribute grew (record count crossed a byte boundary with no `$DATA` alloc change) | **closed — phase 4, round 231: NOT NEEDED** (0/1912 EA ops measured; bitmap growth always accompanies `$DATA` growth, §8 phase 4) |
 
 Boundary cases that are **not** S1, by construction of the
 classifier:
 
 - **The 8-record bitmap boundary.** `$MFT:$BITMAP` data_size is
-  `ceil(record_count / 8)` bytes. When data_size growth crosses a
-  multiple of 8 records (e.g. 64→65 records: bmp_size 8→9),
-  `mft_bmp_size` changes too. The phase-1 classifier requires
-  bmp scalars unchanged, so this shape fails phase 1 and aborts
-  `-EAGAIN` exactly as today. It is an S5 shape, not a missed S1.
+  `ceil(record_count / 8)` bytes, but the bitmap grows in 8-byte
+  steps (`ntfs_mft_bitmap_extend_initialized_nolock` adds 8, so
+  64→65 records moves bmp_size 8→16, not 8→9 as first written
+  here — corrected round 231). When data_size growth crosses a
+  multiple of 8 records, `mft_bmp_size` changes too. The phase-1
+  classifier requires bmp scalars unchanged, so this shape fails
+  phase 1 and aborts `-EAGAIN` exactly as today. It is an S5
+  shape, not a missed S1. (After phase 2 landed it commits as
+  S2 instead — measured round 231: every bmp-moved op was S2,
+  hook 0.)
 - **Combinations.** S2+S3 is the round-187 conversion case
   (alloc + list + segment, all in one op); it is phase 3, not
   phase 1 or 2. The classifier must test the shapes in order
@@ -544,7 +549,11 @@ phase re-runs the full pre-push gate (8/8) and the crash suite.
   ntfsck clean. Negative control: sizes staging reverted → hook
   `-EAGAIN`, EA lost on crash (`ea_get` −61), replay redone 0.
   Plus a bmp-boundary pin: data_size 64→65 records (bmp_size
-  8→9) still aborts `-EAGAIN` — the classifier excludes it.
+  8→16, not 8→9 — the bitmap grows in 8-byte steps, corrected
+  round 231) still aborts `-EAGAIN` under the phase-1
+  classifier — the classifier excludes it. (After phase 2 it
+  commits as S2; round 231 measured every bmp-moved op as S2,
+  hook 0.)
 - **Expected outcome:** the common case commits; the EA survives
   a crash during the op for the first time.
 
@@ -615,6 +624,35 @@ phase re-runs the full pre-push gate (8/8) and the crash suite.
   close as no-defect with the measurement, no code.
 - Do not start phase 4 before phases 1–3 land; it is the rarest
   shape and the least valuable.
+
+**Closed — round 231: NOT NEEDED, no code, no test pin.**
+Code reading + probe on the live head (`27dde7b7`, round-230
+tree): the bitmap has exactly two growth mechanisms, both
+inside `ntfs_mft_record_alloc` (`core/ntfs/mft.c:2712`) —
+bitmap extension (path #3, +8 bytes `initialized_size`) and
+bit-set writes past the current data_size — and both imply
+`$MFT` `data_size` growth in the same op, because the coverage
+≥ initialized-records invariant holds (path #3 extends the
+bitmap before taking the record; a bit-set past data_size is
+at/past the high-water). The phase-2 classifier already fails
+a pure-S5 snapshot closed (`-EAGAIN`, `mft_ext_unjournaled`),
+so a hypothetical S5 shape is safe behaviour, not a defect.
+Probe (`tmp/probe_r231a.c`, logs `tmp/r231-probe-a4.log`):
+1912 EA ops across 55 bitmap moves — phase A 1200 ops
+(S1 1012, S2 188), phase B 700 freed-slot ops (none 200,
+S1 422, S2 78), phase C 12 ops across the 32768-record
+boundary (bmp_alloc 4096→8192, bmp_size 4096→4104, S2) —
+**0 S5, 0 MIXED, 0 hook errors**. The S5-predicate (bmp
+changed with data_size, data_alloc and list all unchanged)
+hit 0 times. No fixture can pin a shape that cannot occur;
+a suite test at 32k records would also be too slow (~80 s
+of creates). Residual, theoretical only: a torn/crashed
+volume could present bitmap coverage < `$MFT` initialized
+records, in which case a later allocation extending the
+bitmap without data_size growth is failed closed by the
+classifier — safe, not a defect, and not a live-healthy-volume
+EA-op shape. Phase 4 is closed; the D7 design is complete
+(phases 1–3 landed rounds 228–230, phase 4 measured shut).
 
 ### Cross-cutting notes
 
