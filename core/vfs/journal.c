@@ -10786,6 +10786,32 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 				     t->list_len_delta);
 	if (!err)
 		err = stage_mft_extension_bitmap(t);
+	/* Round 233 (round-229 follow-up (b)): the volume-$Bitmap
+	 * SetBits for $MFT:$BITMAP's own new clusters, mirroring
+	 * the EA class (stage_ea_mft_growth_s2/s3). Without this, a
+	 * create that grows the bitmap past its allocation commits
+	 * the bitmap's new pairs/sizes with the new cluster's
+	 * volume-$Bitmap bit unjournaled — a crash before writeback
+	 * replays onto a clear bit (ntfsck: cluster bitmap
+	 * mismatch; the cluster can be reallocated). Staged only
+	 * when the bitmap's own scalars moved, as in S3: when they
+	 * did not there are no new bitmap clusters, and calling it
+	 * anyway would fail closed spuriously on a repack-evicted
+	 * $BITMAP (its mref check compares against the begin
+	 * record, which the eviction moved). When the bitmap did
+	 * grow, its pairs changed, so a repack-evicted $BITMAP
+	 * with changed pairs would already have failed in
+	 * stage_mft_attr (the round-189 limitation) — this call
+	 * can only run when the bitmap grew without eviction,
+	 * where it is correct. */
+	if (!err && t->n_bmp >= 1 &&
+	    (NTFS_I(t->vol->mftbmp_ino)->allocated_size !=
+	     (s64)t->snap_bmp[0].alloc ||
+	     i_size_read(t->vol->mftbmp_ino) !=
+	     (loff_t)t->snap_bmp[0].data))
+		err = stage_mft_extension_bitmap_for(t, AT_BITMAP,
+						     t->snap_bmp,
+						     t->n_bmp);
 out:
 	/* Round 76: remember how many records the $MFT extension
 	 * staged (the prefix of this transaction's staged
@@ -20182,7 +20208,8 @@ out:
  * segment -> list -> $DATA pairs/sizes -> $BITMAP pairs/sizes ->
  * volume-$Bitmap SetBits for $DATA's new clusters, plus the
  * volume-$Bitmap SetBits for $BITMAP's own new clusters (design
- * §10, round 229 — the create class stages $DATA only).
+ * §10, round 229; the create class gained the same call in
+ * round 233).
  *
  * The shared jt matters: stage_mft_attr_list sets list_len_delta
  * (which stage_mft_attr_seg reads for its D5 roff allowance),
@@ -20201,7 +20228,8 @@ out:
  * clusters to stage, and calling it anyway would fail closed
  * spuriously on a repack-evicted $BITMAP (its mref check compares
  * against the begin record, which the eviction moved — the create
- * class never calls the $BITMAP form, so it never hits this). When
+ * class guards its $BITMAP-form call the same way since round
+ * 233). When
  * the bitmap did grow, its pairs changed, so a repack-evicted
  * $BITMAP with changed pairs would already have failed in
  * stage_mft_attr (the round-189 limitation) — the call here can
