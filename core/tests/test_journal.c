@@ -10456,6 +10456,100 @@ out:
 	unlink(snap1);
 }
 
+/* Round 232 ($LogFile-full stall): a fast burst of journaled
+ * create+EA ops on a 64 MiB image (2 MiB $LogFile) wedged the
+ * volume at op ~356 with -ENOSPC and 93% of clusters free, and
+ * sync+checkpoint freed nothing. Diagnosis: $MFT folio writeback
+ * skips records whose inodes are still dirty, so the cluster's
+ * flush notification is blocked — but writeback still cleared
+ * the folio's dirty flag, and nothing revisited the page (the
+ * records were force-written at op end, so a later sync's
+ * __ntfs_write_inode skipped the base write and its
+ * notification). The dirty-page entry pinned first_lsn forever.
+ * The fix re-dirties a folio whose cluster was blocked, so a
+ * later flush retries once the blocking inodes are clean; the
+ * flush-on-pressure sync then retires the entries and the
+ * checkpoint frees the log. Fixture mirrors the round-231
+ * probe: 32 directories, 500 create + strip-$LX* + 1536-byte
+ * $EA ops round-robin, NO sync during the burst. Pre-fix:
+ * create fails -ENOSPC at op 356. Phase B: sync succeeds,
+ * crash snapshot replays clean, ntfsck clean. */
+static void test_r232_logfile_burst_ea_journaled(void)
+{
+	char orig[1024], snap[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *dirs[32] = { NULL }, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	static char val[1536];
+	int err, di, k;
+
+	printf("test_r232_logfile_burst_ea_journaled\n");
+	scratch_path(orig, sizeof(orig), "r232orig");
+	scratch_path(snap, sizeof(snap), "r232snap");
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_r232_logfile_burst_ea_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	for (di = 0; di < 32; di++) {
+		char name[8];
+
+		snprintf(name, sizeof(name), "d%02d", di);
+		err = ntfs_mkdir(root, name, 0100755, &dirs[di]);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+	}
+	memset(val, 'B', sizeof(val));
+	/* Phase A: the burst, no sync. Pre-fix this wedges at
+	 * op 356 (create -ENOSPC, log full, clusters free). */
+	for (k = 0; k < 500; k++) {
+		char name[16];
+
+		snprintf(name, sizeof(name), "f%06d", k);
+		err = ntfs_create(dirs[k % 32], name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = ntfs_ea_strip_wsl_vfs((struct inode *)f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = ea_set(f, "user.big", val, sizeof(val));
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Phase B: sync, crash snapshot, replay, ntfsck. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	for (di = 0; di < 32; di++)
+		if (dirs[di]) { ntfs_inode_put(dirs[di]); dirs[di] = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(orig), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap, "d00", "f000000"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap, "d19", "f000499"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+}
+
 /* Round 140 (second split / 3+-level cascade): unlinking a
  * separator whose promoted successor is longer than the separator
  * AND whose parent is still too full after the first median split
@@ -30912,6 +31006,7 @@ static void run_journal_part2(void)
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
 	test_g144_log_space_burst_journaled();
+	test_r232_logfile_burst_ea_journaled();
 }
 
 static void run_journal_part3(void)

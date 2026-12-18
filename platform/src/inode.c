@@ -596,8 +596,20 @@ static void evict(struct inode *inode)
  * evict it; the caller must try the next victim, not assume the
  * eviction happened. A real I/O error (write_inode_now != 0) still
  * evicts: the bytes are already lost, and keeping the inode would pin
- * a dead device's cache forever. */
-static bool evict_unreferenced_locked(struct inode *inode, bool write)
+ * a dead device's cache forever.
+ *
+ * Round 232: @force (evict_inodes at unmount) never defers. The
+ * deferral is a live-volume protection; at unmount there is no later
+ * shrink, and a revived inode outlives put_super — sb_free then
+ * evicts it again and its writeback runs through the freed volume
+ * (crash suite ea-create-root cut points: an $MFT folio re-dirtied
+ * for a blocked DPT notify, shutdown writeback refusing, segfault).
+ * Teardown has already synced (clean path) or deliberately discarded
+ * dirty state (read-only/error path, finding 33), so truncating the
+ * leftover dirty folios here loses nothing the teardown meant to
+ * keep. */
+static bool evict_unreferenced_locked(struct inode *inode, bool write,
+				      bool force)
 {
 	struct super_block *sb = inode->i_sb;
 	unsigned long state;
@@ -608,7 +620,8 @@ static bool evict_unreferenced_locked(struct inode *inode, bool write)
 		sb_unlock(sb);
 		werr = write_inode_now(inode, 1);
 		sb_lock(sb);
-		if (!werr && inode->i_mapping && inode->i_mapping->nrdirty) {
+		if (!force && !werr && inode->i_mapping &&
+		    inode->i_mapping->nrdirty) {
 			spin_lock(&inode->i_lock);
 			inode->i_state &= ~I_WILL_FREE;
 			spin_unlock(&inode->i_lock);
@@ -643,7 +656,8 @@ static void shrink_lru(struct super_block *sb)
 			sb_unlock(sb);
 			continue;
 		}
-		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0))
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0,
+					       false))
 			/* Writeback deferred the victim's dirty folios (WAL
 			 * gate, round 159); it is revived on the LRU tail.
 			 * End this pass — the next iput retries — rather
@@ -690,7 +704,8 @@ int ntfs_test_evict_oldest(struct super_block *sb)
 			sb_unlock(sb);
 			continue;
 		}
-		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0)) {
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0,
+					       false)) {
 			/* Deferred (round 159): revived on the LRU tail.
 			 * Bound the retries to one pass over the LRU, then
 			 * report nothing evictable. */
@@ -731,10 +746,14 @@ void iput(struct inode *inode)
 	/* Evicting: from here on igrab() fails (it checks under i_lock),
 	 * unless the eviction is deferred (round 159: writeback left
 	 * dirty folios behind, so the inode is revived on the LRU and a
-	 * later shrink retries it). */
+	 * later shrink retries it). Round 232: never defer once
+	 * SB_ACTIVE is clear — teardown is running, there is no later
+	 * shrink, and a revived system inode outlives put_super, so
+	 * sb_free's eviction writes through the freed volume. */
 	inode->i_state |= I_WILL_FREE;
 	spin_unlock(&inode->i_lock);
-	(void)evict_unreferenced_locked(inode, !drop);
+	(void)evict_unreferenced_locked(inode, !drop,
+					!(sb->s_flags & SB_ACTIVE));
 }
 
 /* ------------------------------------------------------------------ */
@@ -977,7 +996,8 @@ void evict_inodes(struct super_block *sb)
 			break;
 		}
 		lru_remove(victim);
-		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0))
+		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0,
+					       true))
 			/* Deferred (round 159): the inode is revived and
 			 * stays for sb_free() to report. End the pass
 			 * rather than re-claiming it in a loop; a deferral

@@ -3561,6 +3561,11 @@ int ntfs_write_mft_block(struct folio *folio, struct writeback_control *wbc)
 	uint32_t nvcns = folio_size(folio) >> vol->cluster_size_bits;
 	bool vcn_written[8] = { false };
 	bool vcn_blocked[8] = { false };
+	/* Round 232: a record skipped by ntfs_may_write_mft_record
+	 * (dirty/locked/being-created inode), as opposed to the $MFT
+	 * extent carve-out above, which is permanent for this folio
+	 * and must not keep it dirty forever. */
+	bool any_dirty_blocked = false;
 
 	ntfs_debug("Entering for inode 0x%llx, attribute type 0x%x, folio index 0x%lx.",
 			ni->mft_no, ni->type, folio->index);
@@ -3738,6 +3743,7 @@ flush_bio:
 			/* Not written here: the record's inode is dirty
 			 * (or its lock is held), so it blocks its clusters
 			 * for the flush notification (Phase 4 step 2). */
+			any_dirty_blocked = true;
 			mft_block_mark(vol, folio_first_vcn, nvcns,
 				       vcn_written, vcn_blocked, mft_no, false);
 			if (ref_inos[nr_ref_inos])
@@ -3790,6 +3796,38 @@ unm_done:
 				((folio_first_vcn + nvcns) - run_start) <<
 					vol->cluster_size_bits);
 		}
+		/*
+		 * Round 232: a blocked cluster was not notified, so its
+		 * dirty-page entry still pins first_lsn — but writeback
+		 * has already cleared this folio's dirty flag, and
+		 * nothing else revisits the page: the skipped records'
+		 * inodes were force-written at op end (NInoDirty clear),
+		 * so a later sync's __ntfs_write_inode skips the base
+		 * write and its notification, and the clean folio is
+		 * never flushed again. The entry pinned the log
+		 * forever: a burst of ~355 journaled create+EA ops on
+		 * a 2 MiB log wedged the volume -ENOSPC with clusters
+		 * free, and sync+checkpoint freed nothing (the oldest
+		 * entry never retired). Re-dirty the folio so a later
+		 * flush retries once the blocking inodes are clean —
+		 * the same deferral the WAL gate above uses. The sync
+		 * path retries a bounded number of times and then
+		 * leaves the folio dirty for the background writer;
+		 * retirement is still best-effort and no entry is
+		 * retired before its bytes reach the volume. Skip on
+		 * shutdown / read-only, where the notification is
+		 * suppressed by design and a retry could never retire
+		 * anything. Only a dirty/locked-inode skip re-dirties:
+		 * the $MFT extent carve-out blocks its cluster on every
+		 * pass by design (the extent record is written by its
+		 * own writeback), so re-dirtying for it would keep the
+		 * folio dirty forever — unmount eviction then defers
+		 * the $MFT inode past put_super and sb_free writes
+		 * through the freed volume (g48 fixture, round 232).
+		 */
+		if (any_dirty_blocked && !NVolShutdown(vol) &&
+		    !(vol->sb && sb_rdonly(vol->sb)))
+			folio_redirty_for_writepage(wbc, folio);
 	}
 	folio_mark_uptodate(folio);
 	kunmap_local(kaddr);

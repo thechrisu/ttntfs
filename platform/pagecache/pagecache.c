@@ -705,13 +705,25 @@ static int write_range(struct address_space *m, pgoff_t first, pgoff_t last,
  * (the backend's trylock target is normally released within microseconds).
  * If the caller itself holds that lock the retries just cost
  * WB_REDIRTY_RETRIES * WB_REDIRTY_BACKOFF_US and the folio stays dirty for
- * the background writer, exactly as in the kernel. */
+ * the background writer, exactly as in the kernel.
+ *
+ * Round 232: stop retrying when a large re-dirtied set makes no
+ * progress (the count does not fall).  A folio can now be re-dirtied
+ * for a reason that only a later inode sync clears (a dirty sibling
+ * $MFT record in the same cluster, ntfs_write_mft_block); retrying
+ * it in a tight loop cannot succeed, and with ~100 such folios
+ * resident every per-operation force-write sync paid the full retry
+ * budget in backoff sleeps (~125 ms/op measured).  A small set keeps
+ * the old behaviour — the trylock case a synchronous flush must not
+ * report success over (test_sync_retries_redirty) — and the blocked
+ * folios stay dirty for the sync/background paths that can actually
+ * retire them. */
 #define WB_REDIRTY_RETRIES	16
 #define WB_REDIRTY_BACKOFF_US	1000
 
 static int write_range_sync(struct address_space *m, pgoff_t first, pgoff_t last)
 {
-	int attempt, err;
+	int attempt, err, prev_redirtied = -1;
 
 	for (attempt = 0; ; attempt++) {
 		int redirtied = 0;
@@ -719,6 +731,9 @@ static int write_range_sync(struct address_space *m, pgoff_t first, pgoff_t last
 		err = write_range(m, first, last, 0, &redirtied);
 		if (err || !redirtied || attempt >= WB_REDIRTY_RETRIES)
 			return err;
+		if (prev_redirtied >= 8 && redirtied >= prev_redirtied)
+			return err;
+		prev_redirtied = redirtied;
 		usleep(WB_REDIRTY_BACKOFF_US);
 	}
 }
