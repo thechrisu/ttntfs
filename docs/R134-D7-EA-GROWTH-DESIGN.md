@@ -709,3 +709,23 @@ made here — a minimal, honest non-change, per the brief.
    If a later round shows it is redundant for fully-journaled
    ops, removing it is a separate decision, not part of any
    phase here.
+   **Value-cluster bits audit — closed round 234, no defect.**
+   Round 229 fixed the create paths (direct non-resident create
+   left the value clusters' volume-`$Bitmap` bits unstaged) and
+   left follow-up (d): audit the other EA paths that allocate
+   value clusters. Round 234 probed each path at the
+   pre-force-write crash point (log walk of the committing
+   transaction, replay, strict ntfsck, read-back): update-grow
+   and split-pair grow stage SetBits for the allocated ranges,
+   update-shrink and single-record removal stage ClearBits for
+   the freed ranges, conversion and split-pair create stage
+   SetBits, shrink-to-resident-size stays non-resident with the
+   allocation retained (no lag), resident removal has no
+   clusters, and a failed op aborts without committing. Every
+   path stages its bits; no code change. The one unjournaled
+   shape remains split-pair removal (fail-closed by design,
+   round 221): a crash during that op, before the op-end
+   force-write, leaves the volume inconsistent (ntfsck error,
+   nothing to redo) — journaling it properly is the separate
+   round-221 follow-up (a) design round, not a bits-staging
+   hole.
