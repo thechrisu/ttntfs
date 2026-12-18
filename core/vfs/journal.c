@@ -4930,9 +4930,18 @@ out:
 
 /*
  * Stage a new trailing $MFT-attribute segment (round 188, phase 1):
- * the attribute gained exactly one segment since begin — a pure
- * append whose lowest VCN is the old end VCN and whose record is a
- * fresh extent of record 0. The segment's record is initialised
+ * the attribute gained exactly one segment since begin — an append
+ * whose lowest VCN is at or past the old end VCN and whose record
+ * is a fresh extent of record 0. Round 235: the lowest VCN can be
+ * past the old end, not just at it — when the last snapshot
+ * segment's runlist still has room for some of the growth runs,
+ * those append there first and the new segment starts at the first
+ * run that did not fit (measured on a fragmented volume: old end
+ * VCN 3326, new segment lowest VCN 3328, the intervening runs
+ * staged as the last snapshot segment's pairs update). A lowest
+ * VCN below the old end would mean existing runs moved into the
+ * new segment (a rebalance); that shape is unmeasured and still
+ * fails closed. The segment's record is initialised
  * wholesale with its live bytes (InitializeFileRecordSegment): a
  * CreateAttribute cannot apply here, because the replay's
  * CreateAttribute needs an attribute boundary at the target offset
@@ -4969,7 +4978,7 @@ static int stage_mft_new_segment(struct ntfs_journal_txn *t, __le32 type,
 	 * round 55 — the same arithmetic
 	 * stage_mft_extension_bitmap uses for old_clusters). */
 	old_end_vcn = snaps[0].alloc >> vol->cluster_size_bits;
-	if (lowest_vcn != old_end_vcn)
+	if (lowest_vcn < old_end_vcn)
 		return -ENOENT;
 	/* The new segment must live in a record no snapshot segment
 	 * uses: a segment appearing in an already-referenced record
@@ -10676,10 +10685,12 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 
 /*
  * Stage a new trailing $MFT $DATA segment (round 188, phase 1):
- * $DATA gained exactly one segment since begin — a pure append
- * whose lowest VCN is the old end VCN and whose record is a fresh
- * extent of record 0. It is staged as a whole-record Initialize
- * of that extent record (stage_mft_new_segment).
+ * $DATA gained exactly one segment since begin — an append whose
+ * lowest VCN is at or past the old end VCN (round 235: growth
+ * runs that still fit the last snapshot segment append there
+ * first) and whose record is a fresh extent of record 0. It is
+ * staged as a whole-record Initialize of that extent record
+ * (stage_mft_new_segment).
  *
  * This runs FIRST in ntfs_journal_create_mft_sizes, before the
  * list conversion, and only once per transaction

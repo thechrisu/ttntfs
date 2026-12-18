@@ -1999,6 +1999,34 @@ static int r185_list_state(const char *path)
 }
 
 /*
+ * $MFT's $ATTRIBUTE_LIST data_size on the unmounted image (round
+ * 235): the value length for a resident list, data_size for a
+ * non-resident one, 0 when absent, (uint64_t)-1 unreadable.
+ */
+static uint64_t r235_list_len(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+
+	if (r185_read_record0(path, rec, &rec_size))
+		return (uint64_t)-1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20 && !rec[off + 9]) {
+			if (rec[off + 8])
+				return r185_le(rec + off + 0x30, 8);
+			return r185_le(rec + off + 0x10, 4);
+		}
+	}
+	return 0;
+}
+
+/*
  * Does the image at @path contain a run of @len bytes all equal to
  * @byte? Round 194: the op-end force-write pin for a $EA value —
  * the value lives in dirty folios only until ntfs_ea_flush_value
@@ -2248,6 +2276,148 @@ static int make_base_list_conversion(const char *base, const char *prebatch,
 	if (copy_file(prebatch, base) != 0)
 		return -1;
 	if (r185_list_state(base) != 0)
+		return -1;
+	*flip_out = flip;
+	return 0;
+}
+
+/*
+ * Base image for the round-235 list-growth test: a 32 MiB volume
+ * filled with 4 KiB files, evens deleted (1-cluster holes
+ * everywhere), then grown with empty e-files until the
+ * non-resident $MFT $ATTRIBUTE_LIST first grows longer
+ * (list_len 160 -> 192, a new $DATA segment entry); the flipping
+ * batch is replayed one create at a time so the base stops one
+ * create before the growth. The 1-cluster holes make $MFT's
+ * runlist grow by several runs per growth step, so the last
+ * segment's runlist fills and splits regularly (probe_r235a
+ * measured the first 160 -> 192 growth at e-create 4621 on this
+ * shape; the builder re-derives it and fails loudly if the
+ * growth is not found). Returns 0 with *flip_out set to the
+ * flipping e-file index, or -1.
+ */
+static int make_base_list_growth(const char *base, const char *prebatch,
+				 int *flip_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	uint8_t *wbuf;
+	char name[32];
+	int err, i, nd = 0, nfiles = 0, batch_start = 0, flip = -1;
+
+	if (make_image_mb(base, 32) != 0)
+		return -1;
+	if (lc_mount(base, &dev, &vol) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		lc_umount(dev, vol);
+		return -1;
+	}
+	/* The empty directory "d" is part of the measured shape
+	 * (probe_r235b): it shifts the $MFT scalars the test pins. */
+	err = ntfs_mkdir(root, "d", 0100755, &d);
+	if (err) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	ntfs_inode_put(d);
+	d = NULL;
+	wbuf = malloc(4096);
+	if (!wbuf) {
+		ntfs_inode_put(root);
+		lc_umount(dev, vol);
+		return -1;
+	}
+	memset(wbuf, 0xAB, 4096);
+	for (i = 0; i < 20000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &f) != 0)
+			break;
+		if (ntfs_write(f, wbuf, 4096, 0) != 4096) {
+			ntfs_inode_put(f);
+			f = NULL;
+			break;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		nd++;
+	}
+	printf("  (list-growth base: phase A created %d d-files)\n", nd);
+	free(wbuf);
+	for (i = 0; i < nd; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	/* Grow $MFT with empty files until list_len passes 160. */
+	while (nfiles < 30000) {
+		batch_start = nfiles;
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		err = 0;
+		for (i = 0; i < 100 && nfiles < 30000; i++) {
+			snprintf(name, sizeof(name), "e%05d", nfiles);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err != 0)
+				break;
+			ntfs_inode_put(f);
+			f = NULL;
+			nfiles++;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		if (r235_list_len(base) > 160)
+			break;
+		if (err != 0)
+			return -1;
+	}
+	if (r235_list_len(base) <= 160)
+		return -1;
+	/* Single-step the flipping batch from its pre-batch copy. */
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	for (i = batch_start; i < batch_start + 100; i++) {
+		if (copy_file(base, prebatch) != 0)
+			return -1;
+		if (lc_mount(base, &dev, &vol) != 0)
+			return -1;
+		if (ntfs_volume_root(vol, &root) != 0) {
+			lc_umount(dev, vol);
+			return -1;
+		}
+		snprintf(name, sizeof(name), "e%05d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		if (err != 0) {
+			ntfs_inode_put(root);
+			lc_umount(dev, vol);
+			return -1;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		lc_umount(dev, vol);
+		if (r235_list_len(base) > 160) {
+			flip = i;
+			break;
+		}
+	}
+	if (flip < 0)
+		return -1;
+	if (copy_file(prebatch, base) != 0)
+		return -1;
+	if (r185_list_state(base) != 1 || r235_list_len(base) != 160)
 		return -1;
 	*flip_out = flip;
 	return 0;
@@ -11442,6 +11612,275 @@ out_unmount:
 
 
 
+/* ---- round 235: S3 list growth -------------------------------------- */
+
+/* Round 235: an EA op that grows $MFT's already-non-resident
+ * $ATTRIBUTE_LIST longer (list_len 160 -> 192, a new $DATA
+ * segment entry) must commit, not abort D7. Fixture:
+ * make_base_list_growth — 32 MiB volume, 4 KiB files, evens
+ * deleted (1-cluster holes), e-file growth to one create before
+ * the first 160 -> 192 list growth — then a stripped-file
+ * ea_set user.big 1536 on e00000. The op allocates the file's
+ * extent record, grows $MFT $DATA alloc by 4 clusters
+ * (7733248 -> 7749632) and adds a third $DATA segment: the
+ * growth runs first append to the second segment (its runlist
+ * still has room for three more runs) and only the remainder
+ * lands in the new segment, whose lowest VCN (1891) is past the
+ * old end VCN (1888). Pre-fix stage_mft_new_segment required a
+ * pure append (lowest VCN == old end VCN) and aborted -ENOENT,
+ * so the EA transaction aborted -EAGAIN (hook -11), replay
+ * redid 0, and the EA survived a post-op crash only via the
+ * round-194 force-write. The probe (probe_r235b.c, logs
+ * tmp/r235-probe-b32-fixed.log / -negctl.log) measured the
+ * scalars and the committed log walk (Initialize SetBits
+ * SetSizes UpdNonresVal SetSizes UpdMapPairs SetBits x7).
+ * Post-fix the transaction commits (new-segment Initialize +
+ * list sizes/value + $DATA pairs/sizes + SetBits), replay
+ * redoes >= 1, and the EA reads back whole after replay.
+ * Pins: hook 0, replay redone >= 1, second replay 0/0,
+ * post-replay ea_get 1536 all 'B', STRICT ntfsck clean, list
+ * state 1 before/after, list_len 160 before / 192 after. The
+ * post-replay read-back passes on the control tree too (the
+ * force-write saves the EA when the crash comes after the op)
+ * — the journal proof is the hook + redone pins, as in
+ * round 230. */
+static void test_journaled_ea_mft_growth_list_growth_journaled(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600];
+	uint64_t alloc_before, size_before, alloc_after, size_after;
+	int flip = -1, err;
+	int err_rep;
+
+	scratch_path(base, sizeof(base), "r235-lgrow-base");
+	scratch_path(work, sizeof(work), "r235-lgrow-work");
+	scratch_path(prebatch, sizeof(prebatch), "r235-lgrow-prebatch");
+	if (make_base_list_growth(base, prebatch, &flip) != 0) {
+		FAILF("base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_mft_growth_list_growth_journaled: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	checks++;
+	if (r185_list_state(base) != 1 || r235_list_len(base) != 160) {
+		failures++;
+		fprintf(stderr, "FAIL: list-growth base list is not "
+				"non-resident len 160 (state %d len %llu) "
+				"— the base is not one create before "
+				"the growth\n", r185_list_state(base),
+			(unsigned long long)r235_list_len(base));
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		unlink(prebatch);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "e00000", &f) != 0) {
+		FAILF("lookup e00000 failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: strip did not leave e00000 pair-less\n");
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	alloc_before = ntfs_test_mft_data_alloc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	size_before = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (alloc_before != 7733248 || size_before != 7732224) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT alloc/size before ea_set are "
+				"%llu/%llu, want 7733248/7732224 — the "
+				"fixture is not the round-235 list-growth "
+				"shape\n",
+			(unsigned long long)alloc_before,
+			(unsigned long long)size_before);
+	}
+	memset(ebuf, 'B', sizeof(ebuf));
+	ntfs_test_ea_mft_ext_err = 0;
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (ntfs_test_ea_mft_ext_err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: EA $MFT-extension staging returned "
+				"%d, want 0 (S3 list growth must stage "
+				"the new segment + list + pairs/sizes "
+				"records, not abort D7)\n",
+			ntfs_test_ea_mft_ext_err);
+	}
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 1536 on e00000: "
+				"err=%d, want 0\n", err);
+	}
+	alloc_after = ntfs_test_mft_data_alloc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	size_after = ntfs_test_mft_data_size(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	checks++;
+	if (alloc_after != 7749632 || size_after != 7733248) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT alloc/size after ea_set are "
+				"%llu/%llu, want 7749632/7733248 — the op "
+				"did not grow $MFT the list-growth way "
+				"(not S3)\n",
+			(unsigned long long)alloc_after,
+			(unsigned long long)size_after);
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_get user.big in-session on "
+				"e00000: %d, want 1536 (the op must apply "
+				"in memory)\n", err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount (unmount syncs). The
+	 * barrier-run shape: cancel precalc, close the device, then
+	 * discard the abandoned mount write-free. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image failed: "
+				"err=%d (want 0)\n", err_rep);
+	}
+	checks++;
+	if (an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image needs chkdsk\n");
+	}
+	checks++;
+	if (an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: replay redid %u records, want >= 1 — "
+				"the EA transaction did not commit (an aborted "
+				"transaction is forgotten and redoes 0)\n",
+			an.records_redone);
+	}
+	/* Second replay must be a no-op (the first marked the log
+	 * clean), the cut-point tests' shape. */
+	err_rep = replay_image(work, &an2);
+	checks++;
+	if (err_rep != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed or redid %u "
+				"records: err=%d (want 0/0)\n",
+			an2.records_redone, err_rep);
+	}
+	/* The EA must read back whole — length AND content. A stale
+	 * value cluster (0xab fill) still returns length 1536. */
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else if (ntfs_lookup(root, "e00000", &f) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay lookup e00000 "
+					"failed\n");
+		} else {
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay ea_get "
+						"user.big on e00000: %d, want "
+						"1536 (the EA was lost on "
+						"crash)\n", err);
+			} else if (memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay EA "
+						"value is not all 'B' — the "
+						"value clusters never reached "
+						"disk\n");
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (r185_list_state(work) != 1 || r235_list_len(work) != 192) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image list is not "
+				"non-resident len 192 (state %d len %llu) "
+				"— the EA op did not grow the list\n",
+			r185_list_state(work),
+			(unsigned long long)r235_list_len(work));
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass STRICT "
+				"ntfsck — a leaked or missing bit remains\n");
+	}
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+	printf("test_journaled_ea_mft_growth_list_growth_journaled\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -18609,6 +19048,7 @@ int main(void)
 	test_journaled_ea_mft_growth_alloc_journaled();
 	test_journaled_ea_mft_growth_list_conversion_journaled();
 	test_journaled_ea_mft_growth_list_creation_journaled();
+	test_journaled_ea_mft_growth_list_growth_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();
