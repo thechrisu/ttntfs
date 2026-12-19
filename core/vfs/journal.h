@@ -839,8 +839,8 @@ void ntfs_journal_xattr_abort(struct ntfs_journal_xattr *xt);
  * 0 when the transaction was committed or aborted unjournaled.
  * When @aborted_out is non-NULL it reports whether the finish
  * aborted (the op stands unjournaled), the setattr class's shape
- * (round 236); the removexattr carrier's op-end force-write gate
- * reads it (round 237). */
+ * (round 236); the removexattr (round 237) and setxattr
+ * (round 238) carriers' op-end force-write gates read it. */
 int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 			      struct ntfs_inode *ni,
 			      const struct mft_record *mrec,

@@ -12288,6 +12288,199 @@ out_free:
 	free(wbuf);
 }
 
+/* ---- round 238: setxattr force-write gate audit -------------------- */
+
+/* Round-237 follow-up (h). ntfs_setxattr's op-end force-write
+ * gate fired only on extent growth or a ledger allocation
+ * (op_allocated is xt-gated), so an unjournaled shrink-replace
+ * — begin NULL (symlink, special file, no writer) or a stage
+ * abort — freed clusters behind dirty $Bitmap clears and a
+ * dirty record: a crash lost the replace, and once the freed
+ * clusters were reallocated durably the ADS resurrected at its
+ * old size over the new owner's data (silent cross-file
+ * exposure, ntfsck clean). The gate now also fires when the
+ * op mutated the ADS and the mutation stands unjournaled
+ * (the round-236/237 shape).
+ *
+ * Fixture (probe_r238 shape E): symlink with a non-resident
+ * ADS (begin NULL, unjournaled), sync, shrink-replace it to
+ * 16 bytes, create g.txt and write 8192 bytes to reallocate
+ * the freed clusters, crash without sync. Pins: force-write
+ * hook fired exactly once; replay clean; STRICT ntfsck
+ * clean; post-replay the ADS is the new 16-byte value and
+ * g.txt holds its own bytes. Pre-fix: hook 0 and the ADS
+ * reads back len 8192 of g.txt's 'C' bytes. */
+static int r238_fw_fired;
+static void r238_fw_hook(void)
+{
+	r238_fw_fired++;
+}
+
+static void test_setxattr_unjournaled_shrink_force_write(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL;
+	struct ntfs_logfile_analysis an;
+	unsigned char *wbuf = NULL;
+	char rbuf[8192];
+	size_t len = 0;
+	int err;
+
+	scratch_path(work, sizeof(work), "r238-set-unjournaled");
+	wbuf = malloc(8192);
+	if (!wbuf) {
+		fprintf(stderr, "SKIP test_setxattr_unjournaled_shrink_"
+				"force_write: out of memory\n");
+		return;
+	}
+	if (make_image_mb(work, 16) != 0) {
+		FAILF("make_image_mb failed\n");
+		goto out_free;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_setxattr_unjournaled_shrink_"
+				"force_write: ntfsck unavailable at '%s'\n",
+			ntfsck_path);
+		unlink(work);
+		goto out_free;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		goto out_free;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_symlink(root, "link", "target.txt", &f) != 0) {
+		FAILF("symlink failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(wbuf, 'B', 8192);
+	err = ntfs_setxattr(f, "user.big", wbuf, 8192, 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: setup setxattr user.big err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	memset(wbuf, 'D', 8192);
+	r238_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r238_fw_hook;
+	err = ntfs_setxattr(f, "user.big", wbuf, 16, 0);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: unjournaled shrink-replace "
+				"setxattr err=%d, want 0\n", err);
+	}
+	checks++;
+	if (r238_fw_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: op-end force-write fired %d times, "
+				"want 1 — the unjournaled-set gate "
+				"did not fire\n", r238_fw_fired);
+	}
+	memset(wbuf, 'C', 8192);
+	if (ntfs_create(root, "g.txt", 0100644, &g) != 0 ||
+	    ntfs_write(g, wbuf, 8192, 0) != 8192 ||
+	    ntfs_fsync(g, false) != 0) {
+		FAILF("realloc create/write failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(g);
+	g = NULL;
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash: no sync, no unmount. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err = replay_image(work, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replay err=%d needs_chkdsk=%d, "
+				"want 0/0\n", err, an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass STRICT "
+				"ntfsck\n");
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("post-replay mount failed\n");
+		unlink(work);
+		goto out_free;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "link", &f) != 0) {
+		FAILF("post-replay lookup link failed\n");
+		goto out_unmount;
+	}
+	err = ntfs_getxattr(f, "user.big", rbuf, sizeof(rbuf), &len);
+	checks++;
+	if (err != 0 || len != 16 || rbuf[0] != 'D') {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay getxattr user.big "
+				"err=%d len=%zu first=%c, want 0/16/'D' — "
+				"the unjournaled shrink-replace was lost "
+				"and the ADS resurrected over reallocated "
+				"clusters\n", err, len,
+			(err == 0 && len) ? rbuf[0] : '?');
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	if (ntfs_lookup(root, "g.txt", &g) != 0) {
+		FAILF("post-replay lookup g.txt failed\n");
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_read(g, rbuf, sizeof(rbuf), 0) != 8192 ||
+	    rbuf[0] != 'C' || rbuf[8191] != 'C') {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay g.txt content is not "
+				"the setup 'C' block\n");
+	}
+	ntfs_inode_put(g);
+	g = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+	printf("test_setxattr_unjournaled_shrink_force_write\n");
+	goto out_free;
+
+out_unmount:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+out_free:
+	free(wbuf);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -19458,6 +19651,7 @@ int main(void)
 	test_journaled_ea_mft_growth_list_growth_journaled();
 	test_setattr_listed_shrink_force_write();
 	test_removexattr_unjournaled_force_write();
+	test_setxattr_unjournaled_shrink_force_write();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();

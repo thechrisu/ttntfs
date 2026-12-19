@@ -2977,6 +2977,13 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 * records or clusters), read off the live ledger just
 	 * before the finish ends it (below). */
 	bool op_allocated = false;
+	/* Round 238: the op-end force-write gate's inputs —
+	 * whether this op actually mutated the ADS (a replace
+	 * that reached the truncate, or a create that added the
+	 * stream) and whether the mutation stands unjournaled
+	 * (no transaction, or the finish aborted). */
+	bool ads_changed = false;
+	bool set_unjournaled = true;
 
 	if (!h || (!buf && size))
 		return -EINVAL;
@@ -3032,6 +3039,7 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 			err = -EEXIST;
 		} else {
 			/* Replace the value in place: truncate, then write. */
+			ads_changed = true;
 			inode_lock(avi);
 			truncate_inode_pages(avi->i_mapping, 0);
 			mutex_lock(&ani->mrec_lock);
@@ -3066,6 +3074,8 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		mutex_lock(&ni->mrec_lock);
 		err = ntfs_attr_add(ni, AT_DATA, uname, ulen, NULL, 0);
 		mutex_unlock(&ni->mrec_lock);
+		if (!err)
+			ads_changed = true;
 		if (!err && size) {
 			avi = ntfs_attr_iget(vi, AT_DATA, uname, ulen);
 			if (IS_ERR(avi)) {
@@ -3127,8 +3137,11 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 			if (IS_ERR(mrec)) {
 				ntfs_journal_xattr_abort(xt);
 			} else {
+				bool aborted = true;
+
 				err = ntfs_journal_xattr_finish(xt, ni, mrec,
-								NULL);
+								&aborted);
+				set_unjournaled = aborted;
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);
@@ -3151,10 +3164,44 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 	 * allocated clusters without growing extents (an ADS
 	 * turning non-resident) — the abort-appended compensating
 	 * transaction needs this force-write's forget just as much,
-	 * and the extent count alone would miss it. */
-	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
+	 * and the extent count alone would miss it. Round 238
+	 * (round-237 follow-up (h)): the gate also fires when the
+	 * op mutated the ADS and the mutation stands unjournaled
+	 * — begin NULL (symlink, special file, no writer, begin
+	 * failure) or a stage abort. A shrink-replace frees
+	 * clusters, allocates nothing and grows no extent, so
+	 * neither old condition fired (op_allocated is xt-gated
+	 * too): the freed clusters sat behind dirty $Bitmap
+	 * clears and a dirty record, and once reallocated
+	 * durably a crash resurrected the ADS at its old size
+	 * over the new owner's data — silent cross-file
+	 * exposure, ntfsck clean (probe shapes E/F/J/K:
+	 * post-replay ADS len 8192 reading the reallocating
+	 * file's bytes). The round-236/237 shape: land the
+	 * layout, list pages, record and both bitmaps now,
+	 * before the freed clusters can be reused; the ADS data
+	 * pages flush first (the EA carrier's value-flush order)
+	 * so a non-resident new value is durable with its
+	 * record, best-effort — landing the record is what
+	 * closes the exposure. A committed journaled set is not
+	 * force-written by this condition: it is already atomic,
+	 * and the write would forget the transaction the journal
+	 * tests pin. An op that moved nothing (XATTR_CREATE on
+	 * an existing ADS, XATTR_REPLACE on a missing one) does
+	 * not fire. */
+	if (ntfs_count_extents(ni) > extents_before || op_allocated ||
+	    (ads_changed && set_unjournaled)) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
+		if (ads_changed && set_unjournaled) {
+			struct inode *davi;
+
+			davi = ntfs_attr_iget(vi, AT_DATA, uname, ulen);
+			if (!IS_ERR(davi)) {
+				filemap_write_and_wait(davi->i_mapping);
+				iput(davi);
+			}
+		}
 		ntfs_setxattr_force_write_extent(vol, vi);
 	}
 free:
