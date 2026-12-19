@@ -107,7 +107,13 @@ stage_ci_quick() {
 	for stage in "toolchain (ntfsprogs + ntfsprogs-plus)" \
 		"ctest (platform, mount decisions, logfile, scripts)" \
 		"ctest under UBSan"; do
-		printf '%s\n' "$out" | grep -Fq "  PASS  $stage (" || return 1
+		# No grep -q here: it exits on the first match, printf then
+		# takes SIGPIPE on the rest of the huge captured output, and
+		# pipefail fails the stage even though the PASS line is
+		# present (rounds 67/239). grep without -q drains its input,
+		# so the producer can never be SIGPIPEd; exit status is the
+		# same match/no-match verdict.
+		printf '%s\n' "$out" | grep -F "  PASS  $stage (" >/dev/null || return 1
 	done
 	return 0
 }

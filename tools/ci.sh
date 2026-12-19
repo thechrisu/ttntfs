@@ -178,11 +178,16 @@ stage_asan() {
 	rc=$?
 	printf '%s\n' "$out"
 	[ $rc -eq 0 ] || return 1
-	printf '%s\n' "$out" | grep -Eq '100% tests passed(, 0 tests failed)? out of [1-9][0-9]*' || {
+	# No grep -q on these summary checks: it exits on the first match,
+	# printf then takes SIGPIPE on the rest of the huge captured
+	# output, and pipefail fails the stage even though the summary
+	# line is present (the pre-push.sh stage_ci_quick race, rounds
+	# 67/239). grep without -q drains its input; same verdict.
+	printf '%s\n' "$out" | grep -E '100% tests passed(, 0 tests failed)? out of [1-9][0-9]*' >/dev/null || {
 		echo "ASan stage: ctest exited 0 but the suite did not execute its tests -- failing loudly (see the 2026-09-14 note above)."
 		return 1
 	}
-	printf '%s\n' "$out" | grep -Eq ' +Passed +[0-9]+\.[0-9]+ sec' || {
+	printf '%s\n' "$out" | grep -E ' +Passed +[0-9]+\.[0-9]+ sec' >/dev/null || {
 		echo "ASan stage: ctest reported 100% passed but no test has a Passed line -- failing loudly (see the 2026-09-14 note above)."
 		return 1
 	}
