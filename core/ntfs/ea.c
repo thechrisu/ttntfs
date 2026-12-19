@@ -1570,7 +1570,7 @@ out:
 			if (IS_ERR(mrec)) {
 				ntfs_journal_setattr_abort(st);
 			} else {
-				err = ntfs_journal_setattr_finish(st, ni, mrec);
+				err = ntfs_journal_setattr_finish(st, ni, mrec, NULL);
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);

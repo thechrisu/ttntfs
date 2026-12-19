@@ -281,6 +281,12 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	struct iattr ia = { 0 };
 	int err = 0;
 	int extents_before = 0;
+	/* Round 236: i_size before the mutation, the force-write
+	 * trigger's size side (below). */
+	loff_t size_before = 0;
+	/* Round 236: the setattr transaction aborted (or never
+	 * began), so a size change stands unjournaled. */
+	bool resize_unjournaled = false;
 	/* Round 205: whether this op allocated anything ($MFT
 	 * records or clusters), read off the live ledger just
 	 * before the finish ends it (below). */
@@ -334,6 +340,7 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	 * stable; a nonzero delta at finish means this op allocated
 	 * an extent. */
 	extents_before = ntfs_count_extents(ni);
+	size_before = i_size_read(vi);
 	if (valid & NTFS_SETATTR_SIZE) {
 		ia.ia_valid |= ATTR_SIZE;
 		ia.ia_size = attr->size;
@@ -431,13 +438,16 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 
 		mutex_lock(&ni->mrec_lock);
 		if (err) {
+			resize_unjournaled = true;
 			ntfs_journal_setattr_abort(st);
 		} else {
 			mrec = map_mft_record(ni);
 			if (IS_ERR(mrec)) {
+				resize_unjournaled = true;
 				ntfs_journal_setattr_abort(st);
 			} else {
-				err = ntfs_journal_setattr_finish(st, ni, mrec);
+				err = ntfs_journal_setattr_finish(st, ni, mrec,
+						&resize_unjournaled);
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);
@@ -474,8 +484,29 @@ int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 	 * 107, widened round 202): the gate fires on extent growth
 	 * OR any ledger allocation — the abort-appended compensating
 	 * transaction needs this force-write's forget even when the
-	 * op allocated clusters without growing extents. */
-	if (ntfs_count_extents(ni) > extents_before || op_allocated) {
+	 * op allocated clusters without growing extents. Round 236
+	 * widened it again to any i_size change: a listed file's
+	 * shrink resize is unjournaled (the truncate join refuses
+	 * attribute lists, the finish aborts), allocates nothing
+	 * and shrinks no extent count, so neither old condition
+	 * fired — yet eviction writeback then flushed the $Bitmap
+	 * cluster clears while the record's old sizes stayed on
+	 * disk, tearing the volume (ntfsck bitmap diff, the freed
+	 * clusters reallocatable under a live runlist). The same
+	 * hole covered an unjournaled extend (non-resident $EA:
+	 * st NULL, no ledger). A size change is exactly this
+	 * carrier's allocation-moving shape; landing the record,
+	 * parents and both bitmaps makes it durable and
+	 * consistent. Only when the resize stands unjournaled
+	 * (no transaction, or the finish aborted): a committed
+	 * journaled resize is already atomic, and force-writing
+	 * it would forget the transaction the journal tests pin
+	 * and land the parent dup ahead of replay. Mode/times-
+	 * only setattrs change no size and stay on the
+	 * journaled/dirty-only paths, as before. */
+	if (ntfs_count_extents(ni) > extents_before || op_allocated ||
+	    (i_size_read(vi) != size_before &&
+	     (!st || resize_unjournaled))) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		ntfs_setattr_force_write(ni->vol, vi);

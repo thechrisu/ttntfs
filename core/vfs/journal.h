@@ -752,10 +752,14 @@ void ntfs_journal_setattr_note_truncate_ext_staged(
  * truncate was marked unjournaled, or when nothing was staged.
  * @mrec is the file's mapped record. Returns the commit error (the
  * caller must set the volume error flag), or 0 when the transaction
- * was committed or aborted unjournaled. */
+ * was committed or aborted unjournaled. When @aborted_out is
+ * non-NULL it is set true iff the transaction aborted (round
+ * 236: the setattr op-end force-write gate needs to know the
+ * resize stands unjournaled). */
 int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 				struct ntfs_inode *ni,
-				const struct mft_record *mrec);
+				const struct mft_record *mrec,
+				bool *aborted_out);
 
 /* The $Secure half of a journaled chmod (Phase 3, §2.2 commit D):
  * allocate the rewritten SD in $Secure and point the file's $SI at

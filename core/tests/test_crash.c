@@ -11881,6 +11881,224 @@ out_unmount:
 	unlink(prebatch);
 }
 
+/* ---- round 236: setattr '>' force-write gate audit ------------------ */
+
+/* Round 221 follow-up (c), setattr half. The op-end force-write
+ * gate fired only on extent growth or a ledger allocation. A
+ * listed file's shrink resize is unjournaled (the truncate join
+ * refuses attribute lists, the finish aborts), allocates nothing
+ * and shrinks no extent count, so the gate never fired — yet
+ * eviction writeback flushed the $Bitmap cluster clears while
+ * the record's old sizes stayed on disk: crash after iput
+ * replays to the old size over freed clusters (ntfsck bitmap
+ * diff, clusters reallocatable under a live runlist). The gate
+ * now also fires on any i_size change.
+ *
+ * Fixture (probe_r236 shape A): 32 MiB fragmented with 1-cluster
+ * holes, f.txt written in 64 KiB blocks until $DATA splits into
+ * an extent record (attribute list), sync, setattr shrink to
+ * 4096, iput (eviction writeback is the tear), crash without
+ * sync. Pins: force-write hook fired; replay clean; STRICT
+ * ntfsck clean; post-replay size 4096 with content intact.
+ * Pre-fix: hook 0, size reverts to the pre-shrink value and
+ * ntfsck reports the bitmap diff. */
+static int r236_fw_fired;
+static void r236_fw_hook(void)
+{
+	r236_fw_fired++;
+}
+
+static void test_setattr_listed_shrink_force_write(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *e = NULL;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr sa, at;
+	unsigned char *wbuf = NULL;
+	char name[32], rbuf[4096];
+	int err, i, nd = 0;
+
+	scratch_path(work, sizeof(work), "r236-listed-shrink");
+	wbuf = malloc(65536);
+	if (!wbuf) {
+		fprintf(stderr, "SKIP test_setattr_listed_shrink_force_write: "
+				"out of memory\n");
+		return;
+	}
+	if (make_image_mb(work, 32) != 0) {
+		FAILF("make_image_mb failed\n");
+		goto out_free;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_setattr_listed_shrink_force_write: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		unlink(work);
+		goto out_free;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		goto out_free;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	memset(wbuf, 0xAB, 4096);
+	for (i = 0; i < 20000; i++) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		if (ntfs_create(root, name, 0100644, &e) != 0)
+			break;
+		if (ntfs_write(e, wbuf, 4096, 0) != 4096) {
+			ntfs_inode_put(e);
+			e = NULL;
+			ntfs_unlink(root, name);
+			break;
+		}
+		ntfs_inode_put(e);
+		e = NULL;
+	}
+	nd = i;
+	checks++;
+	if (nd < 4000) {
+		failures++;
+		fprintf(stderr, "FAIL: fragmentation made %d fillers, "
+				"want >4000\n", nd);
+		goto out_unmount;
+	}
+	for (i = 0; i < nd; i += 2) {
+		snprintf(name, sizeof(name), "d%05d", i);
+		ntfs_unlink(root, name);
+	}
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(wbuf, 'W', 65536);
+	for (i = 0; i < 40; i++) {
+		if (ntfs_write(f, wbuf, 65536, i * 65536) != 65536)
+			break;
+		if (ntfs_test_file_has_list((struct inode *)f) == 1)
+			break;
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: f.txt has no attribute list after "
+				"%d setup writes — $DATA did not split\n", i);
+		goto out_unmount;
+	}
+	ntfs_write(f, wbuf, 65536, (i + 1) * 65536);
+	ntfs_volume_sync(vol);
+	memset(&at, 0, sizeof(at));
+	ntfs_getattr(f, &at);
+	checks++;
+	if (at.size <= 4096) {
+		failures++;
+		fprintf(stderr, "FAIL: pre-shrink size %llu, want >4096\n",
+			(unsigned long long)at.size);
+		goto out_unmount;
+	}
+	r236_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r236_fw_hook;
+	memset(&sa, 0, sizeof(sa));
+	sa.size = 4096;
+	err = ntfs_setattr(f, &sa, NTFS_SETATTR_SIZE);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: listed shrink setattr err=%d, want 0\n",
+			err);
+	}
+	checks++;
+	if (r236_fw_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: op-end force-write fired %d times, "
+				"want 1 — the size-change gate did not "
+				"fire for an unjournaled listed shrink\n",
+			r236_fw_fired);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash: no sync, no unmount. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err = replay_image(work, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replay err=%d needs_chkdsk=%d, "
+				"want 0/0\n", err, an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass STRICT "
+				"ntfsck — the shrink tore $Bitmap against "
+				"the record's old sizes\n");
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("post-replay mount failed\n");
+		unlink(work);
+		goto out_free;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("post-replay lookup f.txt failed\n");
+		goto out_unmount;
+	}
+	memset(&at, 0, sizeof(at));
+	ntfs_getattr(f, &at);
+	checks++;
+	if (at.size != 4096) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay size %llu, want 4096 — "
+				"the shrink was lost on crash\n",
+			(unsigned long long)at.size);
+	}
+	checks++;
+	if (ntfs_read(f, rbuf, sizeof(rbuf), 0) != 4096 ||
+	    rbuf[0] != 'W' || rbuf[4095] != 'W') {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay content is not the "
+				"setup 'W' block\n");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+	printf("test_setattr_listed_shrink_force_write\n");
+	goto out_free;
+
+out_unmount:
+	if (e)
+		ntfs_inode_put(e);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(work);
+out_free:
+	free(wbuf);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -19049,6 +19267,7 @@ int main(void)
 	test_journaled_ea_mft_growth_list_conversion_journaled();
 	test_journaled_ea_mft_growth_list_creation_journaled();
 	test_journaled_ea_mft_growth_list_growth_journaled();
+	test_setattr_listed_shrink_force_write();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();

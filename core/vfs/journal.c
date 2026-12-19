@@ -16628,10 +16628,13 @@ static int ntfs_journal_setattr_commit(struct ntfs_journal_setattr *st,
 
 int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 				struct ntfs_inode *ni,
-				const struct mft_record *mrec)
+				const struct mft_record *mrec,
+				bool *aborted_out)
 {
 	int err;
 
+	if (aborted_out)
+		*aborted_out = false;
 	if (!st)
 		return -EINVAL;
 	/* The resize is unjournaled: the $DATA part cannot be
@@ -16654,6 +16657,8 @@ int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 	return ntfs_journal_setattr_commit(st, ni);
 
 out_abort:
+	if (aborted_out)
+		*aborted_out = true;
 	ntfs_journal_setattr_abort(st);
 	return 0;
 }
