@@ -538,6 +538,55 @@ allowance only where the test comment proves lag, per round
   phase 3. If multi-segment cannot be positioned, phase 3
   closes fixture-infeasible with evidence, fail-closed stands.
 
+### Phase 0 results (round 243, live head cd96d53b2bbd)
+
+Probe-only, no driver change. Evidence: REPORT.md round 243.
+
+- Tear confirmed exactly as §1: split+collapse fixture (info base
+  27, $EA extent 32 sole, list 192) hook copy replays redone 0,
+  ntfsck 4, ea_get -5; after-op/iput copies consistent (force-write).
+  Freed record's $MFT:$BITMAP bit is still 1 post-replay on the hook
+  copy, 0 after the op.
+- Phase-1 fixture is constructible and is R2, not R1: 20-dummy
+  pregrow + 25 resident ADS + EA 1536 puts $EA sole in extent 33
+  with the list surviving via extent 32 (1312 -> 1248); hook copy
+  tears the same way (redone 26 setup txns, ntfsck 4, ea_get -5),
+  bit 33 leaked on the hook copy only.
+- List collapse in isolation: only the split shape (above) was
+  positioned. Single-record listed EA collapse and ADS-only
+  collapse were not positioned despite placement sweeps (ADS-count,
+  resident-$DATA size, small-EA-first): extension evacuates
+  $FN/$SD/$DATA to the extent and the new attribute header stays or
+  lands in the base, so removal never leaves all remaining
+  attributes in the base. The round-237 "listed-collapse" shape is
+  explained: big ADS header in base, $FN etc. in extent, list
+  survives (176 -> 128), no extent freed, journaled removal sound.
+  The NULL-list abort in stage_xattr_list_update still stands in
+  code and foreign volumes may present the shape; phase 2's fixture
+  is the split+collapse shape, shared staging covers the rest.
+- ADS extent-sole bit leak: no leak measured on journaled ADS
+  removals that free no extent (none positioned freeing one except
+  multi-segment, below). The xattr extent-free mirror stays
+  unproven either way; phase 1 decides with its R2 staging in hand.
+- Multi-segment: ADS fixture feasible (fragmented 64 MiB, ADS
+  2 MiB, continuation segment vcn 236 in its own record); its
+  removal leaks both bitmaps (ntfsck 4 before-iput and after-iput,
+  $Bitmap and $MFT:$BITMAP both differ). $EA multi-segment is
+  fixture-infeasible by size cap: EA grow to 65536 fails -EFBIG,
+  so $EA holds at most 16 clusters and its runlist cannot overflow
+  its record; phase 3 is ADS-only unless a foreign volume proves
+  otherwise.
+- New symptom for follow-up, not this design: sequential
+  extent-sole ADS removals (each filler sole in its own extent)
+  succeed once, then fail -EROFS on a stale extent reference and
+  set the filesystem read-only.
+- Citation drift from the round-225 tree is line numbers only:
+  stage_one_free journal.c:13544, stage_xattr_list_update 18997,
+  ntfs_journal_ea_begin 19717, stage_ea_info 20765,
+  stage_ea_value 20853, stage_ea_split 21218, stage_ea_listed
+  21328 (split-removal -ENOENT ~21466), ntfs_journal_ea_finish
+  21481. Branch shapes and finish order unchanged.
+
 ### Phase 1 — Split EA removal, list survives (R1+R2)
 
 - Begin record snapshots (§4.1); both-absent split branch
