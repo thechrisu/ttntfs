@@ -3127,7 +3127,8 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 			if (IS_ERR(mrec)) {
 				ntfs_journal_xattr_abort(xt);
 			} else {
-				err = ntfs_journal_xattr_finish(xt, ni, mrec);
+				err = ntfs_journal_xattr_finish(xt, ni, mrec,
+								NULL);
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);
@@ -3169,6 +3170,12 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 	__le16 *uname;
 	struct ntfs_journal_xattr *xt = NULL;
 	int ulen, err;
+	/* Round 237: the op-end force-write gate's inputs — whether
+	 * the ADS existed (the removal moved state) and whether it
+	 * stands unjournaled (no transaction, or the finish
+	 * aborted). */
+	bool ads_existed = false;
+	bool removal_unjournaled = true;
 
 	if (!h)
 		return -EINVAL;
@@ -3203,6 +3210,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 	if (IS_ERR(avi)) {
 		err = PTR_ERR(avi) == -ENOENT ? -ENOATTR : PTR_ERR(avi);
 	} else {
+		ads_existed = true;
 		truncate_inode_pages(avi->i_mapping, 0);
 		mutex_lock(&ni->mrec_lock);
 		err = ntfs_attr_rm(NTFS_I(avi));
@@ -3242,7 +3250,11 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 			if (IS_ERR(mrec)) {
 				ntfs_journal_xattr_abort(xt);
 			} else {
-				err = ntfs_journal_xattr_finish(xt, ni, mrec);
+				bool aborted = true;
+
+				err = ntfs_journal_xattr_finish(xt, ni, mrec,
+								&aborted);
+				removal_unjournaled = aborted;
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);
@@ -3251,6 +3263,34 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 		mutex_unlock(&ni->mrec_lock);
 	}
 	inode_unlock(vi);
+	/* Round 237 (round-221 follow-up (c), removexattr half):
+	 * this carrier had no op-end force-write gate at all —
+	 * ntfs_setxattr's '>' extent-growth gate was never mirrored
+	 * here. A journaled removal commits atomically (Delete +
+	 * ClearBits + list update) and needs nothing. But an
+	 * unjournaled removal — begin NULL (symlink, special file,
+	 * no writer, begin failure) or a stage abort (compressed /
+	 * encrypted ADS, conversion, list/filename stage failure)
+	 * — frees clusters with only dirty $Bitmap clears and a
+	 * dirty record behind it: a crash loses the removal
+	 * (consistent while the clusters stay free), but once the
+	 * freed clusters are reallocated and that allocation is
+	 * durable, a crash resurrects the ADS over the new owner's
+	 * data — silent cross-file exposure, ntfsck clean (probe
+	 * shape L: post-replay ADS reads the reallocating file's
+	 * bytes). The setattr carrier's round-236 shape: when the
+	 * ADS existed and the removal stands unjournaled, land the
+	 * layout, list pages, record and both bitmaps now, before
+	 * the freed clusters can be reused. A committed journaled
+	 * removal is not force-written: it is already atomic, and
+	 * the write would forget the transaction the journal tests
+	 * pin. Removing a nonexistent ADS moved nothing and stays
+	 * on the dirty-only path. */
+	if (ads_existed && removal_unjournaled) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_setxattr_force_write_extent(vol, vi);
+	}
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
 }

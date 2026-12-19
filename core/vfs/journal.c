@@ -19274,7 +19274,8 @@ static int stage_xattr_ads_listed(struct ntfs_journal_xattr *xt,
 
 int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 			      struct ntfs_inode *ni,
-			      const struct mft_record *mrec)
+			      const struct mft_record *mrec,
+			      bool *aborted_out)
 {
 	struct ntfs_volume *vol = xt->vol;
 	ntfs_log_txn_t *t = xt->t;
@@ -19283,6 +19284,9 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	const struct attr_record *a;
 	u16 ads_off = 0;
 	int err;
+
+	if (aborted_out)
+		*aborted_out = false;
 
 	err = mft_coords(vol, ni->mft_no, &vcn, &cluster_off,
 			 &page_lcn);
@@ -19385,7 +19389,9 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	return ntfs_journal_xattr_commit(xt, ni);
 
 out_abort:
-		ntfs_journal_xattr_abort(xt);
+	if (aborted_out)
+		*aborted_out = true;
+	ntfs_journal_xattr_abort(xt);
 	return 0;
 }
 

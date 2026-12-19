@@ -836,10 +836,15 @@ void ntfs_journal_xattr_abort(struct ntfs_journal_xattr *xt);
  * returned, then commit — or abort when the stage fails or when
  * nothing was staged. @mrec is the file's mapped record. Returns
  * the commit error (the caller must set the volume error flag), or
- * 0 when the transaction was committed or aborted unjournaled. */
+ * 0 when the transaction was committed or aborted unjournaled.
+ * When @aborted_out is non-NULL it reports whether the finish
+ * aborted (the op stands unjournaled), the setattr class's shape
+ * (round 236); the removexattr carrier's op-end force-write gate
+ * reads it (round 237). */
 int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 			      struct ntfs_inode *ni,
-			      const struct mft_record *mrec);
+			      const struct mft_record *mrec,
+			      bool *aborted_out);
 
 /* ---- EA (Phase 3, eighth class) -----------------------------------------
  *
