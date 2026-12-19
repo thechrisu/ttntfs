@@ -1297,9 +1297,9 @@ extern void (*ntfs_test_pre_force_write_hook)(void);
  * must land BEFORE the records that reference it (the extent
  * record's $EA runs), so the caller runs this before
  * ntfs_setxattr_force_write_extent. A resident $EA has no pages
- * (no-op); no $EA at all (a removal that allocated nothing)
- * fails closed — the caller then sets mft_ext_unjournaled and
- * skips the record write, leaving the old state on disk.
+ * (no-op); no $EA at all fails closed here, and the caller
+ * skips the flush in that case (round 221 teardown, round 239
+ * single-record removal) so the removal still lands.
  */
 /* Round 201 test hook: when set, ntfs_ea_flush_value fails closed,
  * modelling a value-flush failure — the op-end force-write is
@@ -1352,6 +1352,14 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	 * records or clusters), read off the live ledger just
 	 * before the finish ends it (below). */
 	bool op_allocated = false;
+	/* Round 239: the op-end force-write gate's inputs —
+	 * whether this op successfully mutated the $EA pair on
+	 * the $EA path (the flags path never sets it) and
+	 * whether the mutation stands unjournaled (no
+	 * transaction, an err-path/map abort, or the finish
+	 * aborted). */
+	bool ea_changed = false;
+	bool ea_unjournaled = true;
 	int err;
 	__le32 fattr;
 
@@ -1492,6 +1500,14 @@ set_fattr:
 	mutex_lock(&ni->mrec_lock);
 	err = ntfs_set_ea(inode, name, strlen(name), value, size, flags, NULL, true);
 	mutex_unlock(&ni->mrec_lock);
+	/* Round 239: a successful $EA-path set mutated the pair
+	 * (a same-value set may have moved nothing — landing it
+	 * anyway is harmless). A failed set does not count: its
+	 * partial state, if any, is better reverted by a crash
+	 * than landed. No-op errors (XATTR_CREATE on an existing
+	 * name, removing a missing one) do not fire the gate. */
+	if (!err)
+		ea_changed = true;
 
 out:
 	/* PORT: upstream 60038154b40e: only update ctime on
@@ -1542,7 +1558,11 @@ out:
 			if (IS_ERR(mrec)) {
 				ntfs_journal_ea_abort(et);
 			} else {
-				err = ntfs_journal_ea_finish(et, ni, mrec);
+				bool aborted = true;
+
+				err = ntfs_journal_ea_finish(et, ni, mrec,
+							     &aborted);
+				ea_unjournaled = aborted;
 				unmap_mft_record(ni);
 				if (err)
 					NVolSetErrors(ni->vol);
@@ -1623,12 +1643,37 @@ out:
 	 * force-write is still torn — microseconds inside one
 	 * setxattr call, the same class as the §3.6 forget gap.
 	 * Journaling the split removal itself is the principled
-	 * fix and a separate round. */
-	if (ntfs_count_extents(ni) != extents_before || op_allocated) {
+	 * fix and a separate round. Round 239 (round-238
+	 * follow-up (h)): the gate also fires when the op
+	 * successfully mutated the $EA pair and the mutation
+	 * stands unjournaled — begin NULL (symlink, special
+	 * file, no writer, begin failure, a pair begin cannot
+	 * describe) or a stage abort. A shrink-replace frees
+	 * clusters, allocates nothing and changes no extent
+	 * count, so neither old condition fired (op_allocated
+	 * is et-gated too): the freed clusters sat behind dirty
+	 * $Bitmap clears and a dirty record, and once a
+	 * reallocating file's fsync landed part of the state a
+	 * crash left the pair torn — post-replay ea_get -EIO,
+	 * ntfsck clean (probe shapes E/F/J/K). The
+	 * round-236/237/238 shape: land the layout, list pages,
+	 * record and both bitmaps now, before the freed
+	 * clusters can be reused; the $EA value flush above
+	 * runs first so a non-resident new value is durable
+	 * with its record. A committed journaled set is not
+	 * force-written by this condition: it is already
+	 * atomic, and the write would forget the transaction
+	 * the journal tests pin. The value flush is skipped
+	 * whenever $EA no longer exists, not only on an extent
+	 * shrink: a single-record resident pair removed
+	 * unjournaled (probe shape T) changes no extent count,
+	 * and the flush's -ENOENT would skip landing the
+	 * removal entirely. */
+	if (ntfs_count_extents(ni) != extents_before || op_allocated ||
+	    (ea_changed && ea_unjournaled)) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
-		if (ntfs_count_extents(ni) < extents_before &&
-		    !ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
+		if (!ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
 			ntfs_setxattr_force_write_extent(ni->vol, inode);
 		else if (ntfs_ea_flush_value(inode) != 0)
 			ni->vol->mft_ext_unjournaled = true;

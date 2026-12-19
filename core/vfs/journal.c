@@ -21480,13 +21480,17 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 
 int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 			   struct ntfs_inode *ni,
-			   const struct mft_record *mrec)
+			   const struct mft_record *mrec,
+			   bool *aborted_out)
 {
 	struct ntfs_volume *vol = et->vol;
 	ntfs_log_txn_t *t = et->t;
 	u64 vcn, page_lcn;
 	u16 cluster_off;
 	int err;
+
+	if (aborted_out)
+		*aborted_out = false;
 
 	/* Round 115, G61: the $MFT-extension staging first (the
 	 * xattr class's order, round 107, G42). A first extension
@@ -21581,6 +21585,8 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	return ntfs_journal_ea_commit(et, ni);
 
 out_abort:
+	if (aborted_out)
+		*aborted_out = true;
 	ntfs_journal_ea_abort(et);
 	return 0;
 }
