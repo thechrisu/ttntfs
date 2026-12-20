@@ -666,3 +666,76 @@ assert here.
    phases 1–3 (same class as §3.6), phase 4 design note decides
    whether deferring the record-free write is worth its
    allocator/rollback risk.
+
+### Phase 4 results (round 247, live head b899322ee395)
+
+Evaluate-only; no driver change landed. Probe `tmp/probe_r247.c`
+(shapes A/B/D/E + timing, evidence REPORT.md round 247) plus a
+local naive-deferral experiment, reverted byte-identical
+(SHA-256 verified).
+
+**Window characterisation.** Split-collapse removal (fixture A):
+total op 0.40–0.50 ms, pre-force-write-hook segment (mutation +
+staging + commit append/sync) 0.31–0.36 ms, force-write segment
+0.05–0.14 ms (5 runs, VM image; one 3.5 ms pre-hook outlier).
+The [record-free … commit append] tear window is a subset of the
+pre-hook segment. Hook copies (post-commit, pre-force-write) for
+split-survives (B) and split-collapse (A) replay clean
+(redone 97/11, ntfsck 0, `ea_get` −61): phases 1–2 close the
+post-commit window as designed. The pre-commit window remains
+exactly as §5.1 states.
+
+**(1) Defer `ntfs_mft_record_free`'s write under an open
+transaction — DEFER to its own design round; do not fold in,
+do not close as accepted.** The naive form (skip
+`write_mft_record` when `log_txn_open > 0`) was measured: hook
+and after-op copies still replay clean (redone 13/10 vs 11/2 —
+replay's Deallocate does the work), but the freed record's bytes
+never land: after op + iput + unmount, record 32 is still
+in-use on disk (flags 1, sequence 1, used 136) with its
+`$MFT:$BITMAP` bit clear. ntfsck tolerates the orphan, but the
+sequence bump is lost, so allocator reuse of the record can
+preserve sequence 1 and alias a stale mft reference — a new
+hazard traded for the tear. The mrec is a private buffer, not
+the folio slot, so skipping the write orphans the freed bytes
+with no owner to flush them. A correct deferral must instead
+copy the freed bytes into the $MFT folio slot and mark the
+folio dirty (the $MFT writeback path already defers while a
+transaction is open, and the coalescer is skipped then), so the
+bytes land after commit/abort and survive clean unmount. That
+design must audit, per caller class: extent free in
+`ntfs_attr_record_rm` (EA/ADS/list collapse), alloc-rollback
+frees in `ntfs_attr_add`/`ntfs_attr_extend`/record-move (record
+allocated in the same op, compensating-transaction interplay),
+base-record free at evict/create-rollback (usually no open
+transaction; BeingDeleted writeback blocking), the
+keep-reserved $MFT records 12–15, bitmap-clear rollback inside
+`ntfs_mft_record_free` (folio slot must be restored too),
+sibling direct writes whose bio chunk spans the freed slot, and
+allocator reuse before the folio flushes (single folio, latest
+bytes win — to be pinned). Blast radius is every carrier that
+frees a record under an open transaction, not just EA removal.
+That is a design + implementation round of its own; the window
+it closes is real (torn list, ntfsck 4, `ea_get` −5 on a crash
+inside ~0.3 ms of one syscall), so it stays open as a follow-up
+rather than closing as §3.6-accepted.
+
+**(2) Narrow the EA force-write gate to unjournaled-only —
+KEEP the gate; close as not-needed.** What narrowing would
+save is measured above: ~0.05–0.14 ms of a ~0.4 ms op on this
+VM. What it would cost, measured: a created non-resident $EA
+(8192 bytes, and the split 1536 shape) at the hook snapshot —
+the exact crash state under a narrowed gate — replays
+consistent (ntfsck 0) but the acknowledged value is gone
+(`ea_get` −61, pair present): the created branch stages
+SetBits but never flushes value bytes (conversion/update
+branches flush before commit; resident values ride the log).
+Narrowing also defers compensating-transaction forget from
+every allocated EA op to sync/next force-write, re-opening the
+round-192 forget ordering the gate exists to close, and stops
+landing the $MFT layout/bitmaps the D7 and abort-undo designs
+rely on the force-write for. A removal-only narrowing
+(journaled shrink, no allocation, no unforgotten compensating
+transaction) is the only shape the hook evidence supports, and
+its benefit does not justify the extra gate state. Default
+keep (§6/§10 Q5) stands, now with measurements.
