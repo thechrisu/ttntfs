@@ -1698,7 +1698,23 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 			CASE_SENSITIVE, 0, NULL, 0, ctx);
 	if (unlikely(err)) {
 		if (err == -ENOENT) {
-			/* No index allocation. */
+			/*
+			 * No index allocation.  The type must still be
+			 * AT_INDEX_ALLOCATION: ntfs_init_locked_inode()
+			 * leaves it unset for index inodes, and with it
+			 * unset a corrupt index root whose entries claim
+			 * a child node sends the lookup's
+			 * read_mapping_folio() into the resident folio
+			 * fill, which takes base_ni->mrec_lock -- already
+			 * held by the lookup -- and deadlocks (scheduled
+			 * Fuzz run 50605354235, 20 Dec 2026).  With the
+			 * type set, aops.c zero-fills the folio ("small
+			 * index without an allocation") and the lookup
+			 * fails cleanly on the zeroed index block.  It
+			 * also lets ntfs_test_inode() match this inode in
+			 * the cache, which type 0 never did.
+			 */
+			ni->type = AT_INDEX_ALLOCATION;
 			vi->i_size = ni->initialized_size = ni->allocated_size = 0;
 			/* We are done with the mft record, so we release it. */
 			ntfs_attr_put_search_ctx(ctx);
@@ -4266,6 +4282,15 @@ static s64 __ntfs_inode_attr_pread(struct inode *vi, s64 pos, s64 count,
 		return -EINVAL;
 	if (pos + count > isize)
 		count = isize - pos;
+	/*
+	 * Nothing to read: return before the resident branch takes
+	 * the base lock.  A zero-size resident attribute (the
+	 * no-$INDEX_ALLOCATION index inode is the case that bit:
+	 * scheduled Fuzz run 50605354235) pread under a held base
+	 * lock deadlocked on that lock for a zero-byte copy.
+	 */
+	if (!count)
+		return 0;
 
 	if (!NInoNonResident(ni)) {
 		struct ntfs_inode *base_ni;

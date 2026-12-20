@@ -786,6 +786,23 @@ static int ntfs_ib_read(struct ntfs_index_context *icx, s64 vcn, struct index_bl
 
 	ntfs_debug("vcn: %lld\n", vcn);
 
+	/*
+	 * A resident index inode means the index has no
+	 * $INDEX_ALLOCATION (ntfs_read_locked_index_inode() only sets
+	 * NInoNonResident when the attribute exists), yet the caller
+	 * is descending into a child node -- a corrupt index root.
+	 * Refuse here: ntfs_inode_attr_pread() on a resident attribute
+	 * takes the base mrec_lock, which descent callers (readdir,
+	 * lookup) already hold, so the pread deadlocked the mount
+	 * walk (scheduled Fuzz run 50605354235, 20 Dec 2026).
+	 */
+	if (!NInoNonResident(icx->ia_ni)) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index of inode %llu claims a child node but has no $INDEX_ALLOCATION",
+			   (unsigned long long)icx->idx_ni->mft_no);
+		return -1;
+	}
+
 	pos = ntfs_ib_vcn_to_pos(icx, vcn);
 
 	ret = ntfs_inode_attr_pread(VFS_I(icx->ia_ni), pos, icx->block_size, (u8 *)dst);

@@ -33,10 +33,22 @@ load_and_init_attrdef() trusted the on-disk size up to 2 GiB - 1 and
 kvzalloc'd it at mount, so this image mounted with a ~1 GiB $AttrDef
 of zero pages instead of being refused. The fix caps $AttrDef at 1 MiB.
 
+MODE "index-noalloc": retypes the root directory's $INDEX_ALLOCATION
+attribute as $BITMAP, leaving a large index (child-node entry in the
+$INDEX_ROOT) with no allocation attribute. Regression for the mount
+deadlock from the scheduled Fuzz run 50605354235 timeout (20 Dec
+2026): ntfs_read_locked_index_inode()'s no-allocation path never set
+ni->type, so the hibernation lookup's descent read the index folio
+through the resident fill, which re-took the base mrec_lock the
+lookup already held. Before the fix this image hangs the mount;
+after it, the lookup fails cleanly on a zero-filled index block and
+the mount is refused.
+
 Run the fuzzer binary (ASan+LSan) over the output with -runs=1: before
 the fix it reports a leak, after the fix it exits clean. The plain
 standalone runner cannot see the leak (no sanitizer); the CI fuzz job
-runs these.
+runs these. (index-noalloc is the exception: the standalone runner
+sees the hang directly, as a timeout.)
 """
 import struct
 import sys
@@ -141,7 +153,32 @@ def make_attrdef_size(data, mft_off, rec_size):
     raise ValueError("record 4 attribute walk ran off the end")
 
 
-MODES = {"secure": make_secure, "logfile-runs": make_logfile_runs, "boot-cpr": make_boot_cpr, "attrdef-size": make_attrdef_size}
+def make_index_noalloc(data, mft_off, rec_size):
+    # Root directory (record 5): retype $INDEX_ALLOCATION (0xa0) as
+    # $BITMAP (0xb0). The seed's $INDEX_ROOT already carries the
+    # large-index flag and a child-node END entry, so a lookup
+    # descends into an allocation that no longer exists -- the exact
+    # layout of the run 50605354235 timeout input, whose root record
+    # held two $BITMAP attributes and no $INDEX_ALLOCATION.
+    rec_off = mft_off + 5 * rec_size
+    rec = data[rec_off:rec_off + rec_size]
+    if rec[:4] != b"FILE":
+        raise ValueError("record 5 is not a FILE record")
+    o = struct.unpack_from("<H", rec, 0x14)[0]
+    while o + 8 <= rec_size:
+        typ, ln = struct.unpack_from("<II", rec, o)
+        if typ == 0xFFFFFFFF:
+            raise ValueError("no $INDEX_ALLOCATION attribute in record 5")
+        if typ == 0xA0:
+            if o % 512 >= 508:
+                raise ValueError("$INDEX_ALLOCATION type on a USA boundary")
+            struct.pack_into("<I", data, rec_off + o, 0xB0)
+            return "root $INDEX_ALLOCATION retyped as $BITMAP"
+        o += ln
+    raise ValueError("record 5 attribute walk ran off the end")
+
+
+MODES = {"secure": make_secure, "logfile-runs": make_logfile_runs, "boot-cpr": make_boot_cpr, "attrdef-size": make_attrdef_size, "index-noalloc": make_index_noalloc}
 
 
 def main():
