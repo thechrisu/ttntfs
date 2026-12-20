@@ -612,12 +612,65 @@ suite, negative control reverting only the phase's change.
 - Confirm same-transaction free-then-reuse is positionable
   (§2.4) or record fixture infeasibility.
 
+**Phase 0 results (round 253, head `4e08565bb7af`, probe-only;
+temporary instrumentation reverted byte-identical).**
+
+1. **Tear confirmed.** No in-mutation crash point existed in
+   the harness; a temporary hook at the end of
+   `ntfs_mft_record_free` (after bitmap clear, before
+   finish/commit) snapshot the work image. Fixture A
+   (split-collapse, extent 32): pre-replay ntfsck 4, replay
+   redone 0, ntfsck 4, `ea_get` −5. Fixture B
+   (split-survives, extent 33): ntfsck 4, redone 26 (earlier
+   ADS transactions only), `ea_get` −5. Post-commit hook
+   copies replay clean (redone 11/97, ntfsck 0). Phase 1's
+   pin needs the in-mutation hook as test-only scaffolding.
+   With the §2.1 deferral simulated (slot copy + fixup +
+   mark-dirty + clear `NInoDirty`, §4.1 predicate), both
+   in-mutation copies are the clean pre-op state (ntfsck 0,
+   `ea_get` 1536) and hook copies replay clean with redone
+   13/99 (+2: Deallocate/ClearBits now redo the freed bytes).
+2. **Liveness strands; allowance required.** EA removal
+   cannot strand this way (op-end force-write flushes the
+   folio while the base is held; slot landed post-remove
+   even under a held WAL gate + 4300-lookup LRU flood,
+   cache at the 4096 cap). Journaled removexattr of an
+   extent-sole ADS (no force-write) strands exactly as
+   §2.3 feared: base evicted before flush, freed record
+   still in-use on disk (seq unbumped) after sync + clean
+   unmount, `$MFT:$BITMAP` bit clear, ntfsck 0 (orphan
+   tolerated). The IN_USE-clear may-write allowance
+   simulated in the probe lands the slot at sync
+   (flags 0, seq bumped). **Phase 1 must include the
+   allowance** (§9, §10.3 resolved: measured, not
+   speculative).
+3. **No carrier nesting.** 7 ledger begin sites; call sites
+   audited (EA setattr/EA begins are separate branches;
+   truncate-in joins the setattr transaction, no new
+   ledger). A temporary counter in
+   `ntfs_alloc_ledger_begin` recorded 0 nested begins
+   across the probe shapes and a full `test_crash` run
+   (13825 checks, 0 failures, with deferral + allowance
+   simulated; 28 deferred frees). Own-transaction
+   predicate stands.
+4. **Same-transaction free-then-reuse not positionable**
+   via EA replace (1536/8192/16, in-place, no free), ADS
+   replace extent-sole 256→8192 (no free), or rename
+   overwrite of a listed file (extent freed in-mutation —
+   another tear shape, ntfsck 4 — but no record allocated
+   in the same op; rename unjournaled in the walk).
+   Fixture infeasibility recorded for phase 2. Next-op
+   reuse measured instead: flood creates reused the freed
+   record with the bumped sequence preserved from the slot
+   (no alias), ntfsck 0.
+
 ### Phase 1 — Extent-free deferral (the mechanism)
 
 - Predicate (§4.1) + slot copy/fixup/mark-dirty/clear-dirty
   (§2.1) + rollback slot restore (§3.5), all inside
-  `ntfs_mft_record_free` plus a small helper. No carrier
-  changes; no staging changes.
+  `ntfs_mft_record_free` plus a small helper, **plus the
+  may-write IN_USE-clear allowance** (§8 phase 0 result 2).
+  No carrier changes; no staging changes.
 - Tests: in-mutation crash copy on fixture A (split-collapse)
   and B (split-survives): post-replay pair present-or-gone
   consistently, ntfsck 0 STRICT, `ea_get` matches list state,
@@ -658,10 +711,10 @@ suite, negative control reverting only the phase's change.
   removals still tear pre-force-write exactly as today
   (rounds 237–239 gates bound it to the syscall). Deferral
   does not claim otherwise.
-- **Folio liveness dependency** (§2.3): if may-write can strand
-  a freed slot past clean unmount when the base is evicted,
-  phase 1 must include the may-write IN_USE-clear allowance or
-  not land. This is the design's main unknown.
+- **Folio liveness dependency** (§2.3): phase 0 measured the
+  strand (journaled removexattr + base eviction, §8); phase 1
+  must include the may-write IN_USE-clear allowance. No
+  longer an unknown.
 - **Global-counter flush delay**: a long open transaction
   delays the slot flush (and every dirty $MFT folio) — existing
   WAL behaviour, not new, but deferral adds one more folio
@@ -703,8 +756,8 @@ suite, negative control reverting only the phase's change.
 2. **Extent-only phase 1, or include base frees?** Recommend
    extent-only (§3.3); base is phase 3 evaluate.
 3. **may-write IN_USE-clear allowance in phase 1 or only if
-   phase 0 strands?** Recommend only if measured; do not
-   widen may-write speculatively.
+   phase 0 strands?** Phase 0 stranded (§8); include the
+   allowance in phase 1.
 4. **Clear `NInoDirty` on defer, or leave for write_inode?**
    Recommend clear (§2.1 step 4): folio is owner; a dirty
    extent inode blocks may-write and invites stale-mrec
