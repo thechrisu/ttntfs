@@ -17043,6 +17043,33 @@ static int stage_list_collapse(struct ntfs_volume *vol,
  * stamps MR_LSN into the file's record only.
  */
 
+/* Round 246, split-pair removal phase 3: one segment of a
+ * multi-segment ADS at begin (design §4.3). The begin snapshot
+ * previously described only the first segment (lowest_vcn 0):
+ * a removal staged that segment's Delete and the ClearBits for
+ * its clusters only, committed, and so never force-wrote — the
+ * continuation segment's header, its clusters and its emptied
+ * extent record leaked in both bitmaps even after iput
+ * (round-243 fixture G: ntfsck exit 4 before and after iput).
+ * Each segment now snapshots its header bytes, offset, record
+ * and decompressed runlist; a non-base segment record also
+ * snapshots its whole used bytes, the Deallocate undo when the
+ * removal empties it. Cap 8 segments (design §10 Q4); beyond
+ * that, or on any snapshot failure, the removal/update aborts
+ * staging and the op-end force-write is the net. */
+#define NTFS_JOURNAL_ADS_MAX_SEGS 8
+struct ntfs_journal_ads_seg {
+	u64 mref;		/* record holding the segment */
+	u64 lowest_vcn;
+	u16 attr_off;
+	u8 *attr;		/* kmalloc'd segment header bytes */
+	u32 attr_len;
+	struct runlist_element *rl;
+	size_t rl_count;
+	u8 *rec;		/* whole record bytes, non-base only */
+	u32 rec_len;
+};
+
 struct ntfs_journal_xattr {
 	struct ntfs_volume *vol;
 	ntfs_log_txn_t *t;
@@ -17127,6 +17154,16 @@ struct ntfs_journal_xattr {
 	 * NULL) when the snapshot could not be taken — a
 	 * collapse then aborts as before. Zeroed by kzalloc. */
 	struct ntfs_journal_list_snap list_snap;
+	/* Round 246, phase 3: the ADS's segments at begin.
+	 * ads_seg_count: segments the begin list named (0 when
+	 * absent or unlisted). ads_segs/ads_n_segs: the
+	 * snapshots taken. ads_segs_failed: count over cap or a
+	 * snapshot failed — a multi-segment removal/update then
+	 * aborts staging (fail closed). Zeroed by kzalloc. */
+	struct ntfs_journal_ads_seg *ads_segs;
+	int ads_n_segs;
+	int ads_seg_count;
+	bool ads_segs_failed;
 };
 
 static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
@@ -17146,6 +17183,18 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 	xt->list_old = NULL;
 	xt->list_old_len = 0;
 	free_list_snap(&xt->list_snap);
+	if (xt->ads_segs) {
+		int i;
+
+		for (i = 0; i < xt->ads_n_segs; i++) {
+			kfree(xt->ads_segs[i].attr);
+			kvfree(xt->ads_segs[i].rl);
+			kfree(xt->ads_segs[i].rec);
+		}
+		kfree(xt->ads_segs);
+		xt->ads_segs = NULL;
+		xt->ads_n_segs = 0;
+	}
 }
 
 /* find_list_mft is defined later in the file (round 107, G42);
@@ -17153,6 +17202,182 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 static int find_list_mft(struct ntfs_inode *ni, __le32 type,
 			 const __le16 *name, u8 name_len, u64 lowest_vcn,
 			 u64 *mref_out);
+
+/* Find one segment (type, name, lowest_vcn) in record @m. */
+static const struct attr_record *
+find_attr_vcn(const struct mft_record *m, __le32 type,
+	      const __le16 *name, u8 name_len, u64 lowest_vcn,
+	      u16 *off_out)
+{
+	u16 off = le16_to_cpu(m->attrs_offset);
+	u32 used = le32_to_cpu(m->bytes_in_use);
+
+	while (off + 8 <= used) {
+		const struct attr_record *a =
+			(const struct attr_record *)((const u8 *)m + off);
+		u32 len;
+
+		if (a->type == AT_END)
+			break;
+		len = le32_to_cpu(a->length);
+		if (len < 8 || off + len > used)
+			return NULL;
+		if (a->type == type && a->name_length == name_len &&
+		    a->non_resident &&
+		    le64_to_cpu(a->data.non_resident.lowest_vcn) ==
+			    lowest_vcn) {
+			const __le16 *an =
+				(const __le16 *)((const u8 *)a +
+					le16_to_cpu(a->name_offset));
+
+			if (!name_len ||
+			    !memcmp(an, name,
+				    name_len * sizeof(__le16))) {
+				if (off_out)
+					*off_out = off;
+				return a;
+			}
+		}
+		off += (u16)len;
+	}
+	return NULL;
+}
+
+/*
+ * Round 246, phase 3: snapshot every segment of a multi-segment
+ * ADS at begin, enumerated from the begin $ATTRIBUTE_LIST
+ * (design §4.3). Best-effort like the list snapshot: a failure
+ * (over the 8-segment cap, a segment not in its named record,
+ * undecodable pairs, allocation failure) sets ads_segs_failed
+ * and the finish aborts a multi-segment removal/update rather
+ * than staging a partial description — the op-end force-write
+ * then lands it. A single-segment ADS needs nothing here; the
+ * existing snapshot describes it whole. @mrec is the mapped
+ * base record.
+ */
+static void snapshot_ads_segments(struct ntfs_journal_xattr *xt,
+				  struct ntfs_inode *ni,
+				  const struct mft_record *mrec)
+{
+	size_t off;
+	int count = 0, idx = 0;
+
+	if (!xt->had_list || !xt->ads_present || !ni->attr_list ||
+	    !((const struct attr_record *)xt->ads_old)->non_resident)
+		return;
+	/* Count the segments the begin list names. */
+	for (off = 0; off + 26 <= ni->attr_list_size; ) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)
+				(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26)
+			break;
+		if (e->type == AT_DATA &&
+		    e->name_length == xt->ulen &&
+		    (!xt->ulen ||
+		     !memcmp(ni->attr_list + off + e->name_offset,
+			     xt->uname,
+			     xt->ulen * sizeof(__le16))))
+			count++;
+		off += elen;
+	}
+	xt->ads_seg_count = count;
+	if (count <= 1)
+		return;
+	if (count > NTFS_JOURNAL_ADS_MAX_SEGS) {
+		xt->ads_segs_failed = true;
+		return;
+	}
+	xt->ads_segs = kcalloc(count, sizeof(*xt->ads_segs),
+			       GFP_KERNEL);
+	if (!xt->ads_segs) {
+		xt->ads_segs_failed = true;
+		return;
+	}
+	for (off = 0; off + 26 <= ni->attr_list_size; ) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)
+				(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+		struct ntfs_journal_ads_seg *seg;
+		struct ntfs_inode *ext_ni = NULL;
+		const struct mft_record *rm;
+		const struct attr_record *a;
+		u16 aoff = 0;
+		u32 alen, used;
+
+		if (elen < 26)
+			break;
+		off += elen;
+		if (e->type != AT_DATA ||
+		    e->name_length != xt->ulen ||
+		    (xt->ulen &&
+		     memcmp((const u8 *)e + e->name_offset, xt->uname,
+			    xt->ulen * sizeof(__le16))))
+			continue;
+		seg = &xt->ads_segs[idx];
+		xt->ads_n_segs = idx + 1;
+		seg->mref = le64_to_cpu(e->mft_reference);
+		seg->lowest_vcn = le64_to_cpu(e->lowest_vcn);
+		/* Segments must arrive vcn-ascending with the
+		 * first at 0, or the description is not trusted. */
+		if ((idx == 0 && seg->lowest_vcn != 0) ||
+		    (idx > 0 && seg->lowest_vcn <=
+			    xt->ads_segs[idx - 1].lowest_vcn)) {
+			xt->ads_segs_failed = true;
+			return;
+		}
+		if (MREF(seg->mref) == ni->mft_no) {
+			rm = mrec;
+		} else {
+			struct mft_record *em;
+
+			em = map_extent_mft_record(ni, seg->mref,
+						   &ext_ni);
+			if (IS_ERR(em)) {
+				xt->ads_segs_failed = true;
+				return;
+			}
+			rm = em;
+		}
+		a = find_attr_vcn(rm, AT_DATA, xt->uname, xt->ulen,
+				  seg->lowest_vcn, &aoff);
+		alen = a ? le32_to_cpu(a->length) : 0;
+		used = le32_to_cpu(rm->bytes_in_use);
+		if (!a || alen < sizeof(*a) ||
+		    (u32)aoff + alen > used ||
+		    used > xt->vol->mft_record_size) {
+			if (ext_ni)
+				unmap_extent_mft_record(ext_ni);
+			xt->ads_segs_failed = true;
+			return;
+		}
+		seg->attr_off = aoff;
+		seg->attr = kmemdup(a, alen, GFP_KERNEL);
+		if (seg->attr) {
+			seg->attr_len = alen;
+			seg->rl = ntfs_mapping_pairs_decompress(
+				xt->vol, a, NULL, &seg->rl_count);
+			if (IS_ERR(seg->rl))
+				seg->rl = NULL;
+		}
+		if (MREF(seg->mref) != ni->mft_no)
+			seg->rec = kmemdup(rm, used, GFP_KERNEL);
+		if (ext_ni)
+			unmap_extent_mft_record(ext_ni);
+		if (!seg->attr || !seg->rl ||
+		    (MREF(seg->mref) != ni->mft_no && !seg->rec)) {
+			xt->ads_segs_failed = true;
+			return;
+		}
+		seg->rec_len = seg->rec ? used : 0;
+		idx++;
+	}
+	if (idx != count)
+		xt->ads_segs_failed = true;
+}
 
 /*
  * Round 111, G58: snapshot the ADS at begin, wherever it lives.
@@ -17333,6 +17558,11 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 	err = xattr_snapshot_ads(xt, ni, m);
 	if (err)
 		goto out_unmap;
+	/* Round 246, phase 3: snapshot every segment of a
+	 * multi-segment ADS while the base record is mapped.
+	 * Best-effort: a failure aborts only a multi-segment
+	 * removal/update at staging. */
+	snapshot_ads_segments(xt, ni, m);
 	(void)ads_off;
 	(void)a;
 	/* Round 107, G42: copy the base record's used bytes, before
@@ -18787,6 +19017,85 @@ static bool xattr_ads_in_new_extent(struct ntfs_journal_xattr *xt,
 			return true;
 	return false;
 }
+
+/* Defined with the EA split-removal staging (round 244). */
+static bool ea_list_names_record(struct ntfs_inode *ni, u64 mft_no);
+
+/*
+ * Round 246, split-pair removal phase 3 (design §4.3): stage a
+ * multi-segment ADS removal from the begin segment snapshots.
+ * One DeleteAttribute per segment against its begin record,
+ * highest lowest_vcn first (offset-safe if two segments share
+ * a record), each followed by the volume-$Bitmap ClearBits for
+ * that segment's clusters — together the whole runlist, where
+ * the old staging cleared only the first segment's. Then
+ * Deallocate + $MFT:$BITMAP ClearBits for each non-base
+ * segment record the live list no longer names (emptied by the
+ * removal; undo is the begin whole-record snapshot). Deletes
+ * before Deallocate is load-bearing (round 244): replay skips
+ * a Delete targeting the already-free record, and undo runs
+ * the Deallocate's Initialize first. The list shrink/collapse
+ * stages after this in the finish. Nothing here maps a segment
+ * record — the live extent may already be freed. Returns 0 or
+ * -errno (abort; the force-write is the net).
+ */
+static int stage_xattr_ads_remove_segs(struct ntfs_journal_xattr *xt,
+				       struct ntfs_inode *ni)
+{
+	struct ntfs_volume *vol = xt->vol;
+	int i, j, err;
+
+	if (xt->ads_segs_failed ||
+	    xt->ads_n_segs != xt->ads_seg_count)
+		return -ENOENT;
+	for (i = xt->ads_n_segs - 1; i >= 0; i--) {
+		struct ntfs_journal_ads_seg *seg = &xt->ads_segs[i];
+		u64 vcn, page_lcn;
+		u16 cluster_off;
+		size_t k;
+
+		err = mft_coords(vol, MREF(seg->mref), &vcn,
+				 &cluster_off, &page_lcn);
+		if (err)
+			return err;
+		err = ntfs_log_txn_delete_attr(
+			xt->t, vol->log_mft_data_attr,
+			vcn, cluster_off, page_lcn,
+			seg->attr_off, seg->attr, seg->attr_len);
+		if (err)
+			return err;
+		for (k = 0; seg->rl[k].length; k++) {
+			if (seg->rl[k].lcn < 0)
+				continue;
+			err = stage_bitmap_range_txn(
+				vol, xt->t, (u64)seg->rl[k].lcn,
+				seg->rl[k].length, false);
+			if (err)
+				return err;
+		}
+	}
+	for (i = 0; i < xt->ads_n_segs; i++) {
+		struct ntfs_journal_ads_seg *seg = &xt->ads_segs[i];
+		bool dup = false;
+
+		if (MREF(seg->mref) == ni->mft_no ||
+		    ea_list_names_record(ni, MREF(seg->mref)))
+			continue;
+		for (j = 0; j < i; j++)
+			if (MREF(xt->ads_segs[j].mref) ==
+			    MREF(seg->mref))
+				dup = true;
+		if (dup)
+			continue;
+		if (!seg->rec)
+			return -ENOENT;
+		err = stage_one_free_txn(xt->t, vol, MREF(seg->mref),
+					 seg->rec, seg->rec_len);
+		if (err)
+			return err;
+	}
+	return 0;
+}
 static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			   struct ntfs_inode *ni,
 			   const struct mft_record *mrec,
@@ -18920,6 +19229,12 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 		 * begin-time offset the conversion shifted. */
 		if (xt->conv_staged)
 			return -ENOENT;
+		/* Round 246, phase 3: a multi-segment ADS stages
+		 * every segment's Delete + ClearBits and the
+		 * emptied records' Deallocate, from the begin
+		 * segment snapshots. */
+		if (xt->ads_seg_count > 1)
+			return stage_xattr_ads_remove_segs(xt, ni);
 		err = ntfs_log_txn_delete_attr(
 			t, vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
@@ -18949,6 +19264,13 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 	 * create case above stages nothing for a moved ADS; a
 	 * replace that moved one aborts here, fail closed. */
 	if (MREF(ads_mft) != MREF(xt->ads_mft))
+		return -ENOENT;
+	/* Round 246, phase 3: a multi-segment ADS update is not
+	 * describable from the first segment's snapshot (a resize
+	 * can rewrite continuation segments and the list) — fail
+	 * closed to the op-end force-write rather than commit a
+	 * partial description, the removal leak's sibling. */
+	if (xt->ads_seg_count > 1)
 		return -ENOENT;
 	if (!((const struct attr_record *)xt->ads_old)->non_resident &&
 	    !a->non_resident) {
@@ -19472,8 +19794,13 @@ static int stage_xattr_ads_listed(struct ntfs_journal_xattr *xt,
 	/* ADS absent from the live list. */
 	if (!xt->ads_present)
 		return -ENOENT;
-	/* A removal: stage against the begin-time record. */
-	if (MREF(xt->ads_mft) == ni->mft_no) {
+	/* A removal: stage against the begin-time record.
+	 * Round 246, phase 3: a multi-segment removal stages
+	 * from begin snapshots and maps nothing — the begin
+	 * extent may already be freed live, and mapping it is
+	 * the round-221 dead-extent shape. */
+	if (xt->ads_seg_count > 1 ||
+	    MREF(xt->ads_mft) == ni->mft_no) {
 		return stage_xattr_ads(xt, ni, mrec, NULL, 0,
 				       xt->ads_mft, vcn, cluster_off,
 				       page_lcn);

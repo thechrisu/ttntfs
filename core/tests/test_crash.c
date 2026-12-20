@@ -13342,6 +13342,293 @@ out_unlink:
 	unlink(pre);
 }
 
+/* ---- round 246: split-pair removal phase 3 -------------------------- */
+
+/* The record holding a named $DATA continuation segment
+ * (lowest_vcn > 0), scanning the first 128 records of the
+ * synced fixture image, or -1. */
+static int r246_find_continuation_record(const char *path)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+	uint64_t no;
+
+	for (no = 0; no < 128; no++) {
+		if (r244_read_record(path, no, rec, &rec_size))
+			continue;
+		if (!(r185_le(rec + 0x16, 2) & 1))
+			continue;
+		for (off = (uint32_t)r185_le(rec + 0x14, 2);
+		     off + 0x18 <= rec_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+			len = (uint32_t)r185_le(rec + off + 4, 4);
+			if (t == 0xffffffff || len < 0x18 ||
+			    off + len > rec_size)
+				break;
+			if (t == 0x80 && rec[off + 9] && rec[off + 8] &&
+			    r185_le(rec + off + 0x10, 8) > 0)
+				return (int)no;
+		}
+	}
+	return -1;
+}
+
+/* Round 246, split-pair removal phase 3 (design
+ * docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.3): removing a
+ * multi-segment ADS must journal every segment's Delete, the
+ * ClearBits for every segment's clusters, and the emptied
+ * continuation record's Deallocate + $MFT:$BITMAP ClearBits.
+ * Fixture is round-243 shape G at 32 MiB: fill with 4 KiB
+ * files, delete the evens, then a 1.25 MiB ADS on f.txt —
+ * its runlist fragments into 1-cluster runs, the first
+ * segment's mapping pairs fill the base record at vcn 236,
+ * and a continuation segment lands sole in its own extent
+ * record. Pre-fix the removal staged only the first
+ * segment's Delete + ClearBits and committed, so no
+ * force-write ran: the continuation header, its clusters and
+ * its record bit leaked in both bitmaps, ntfsck exit 4 on
+ * the crash copy before iput and after iput alike. A
+ * journaled removal is not force-written, so the crash copy
+ * taken immediately after removexattr (before iput) is the
+ * discriminating image; the after-iput copy pins the leak
+ * half. Pins: continuation record present at setup; removal
+ * err 0; before-copy replay redone >= 1, second replay 0,
+ * STRICT ntfsck clean, continuation record's $MFT:$BITMAP
+ * bit clear post-replay, post-replay getxattr -ENOATTR,
+ * list still present; after-iput copy STRICT ntfsck clean
+ * after replay. */
+static void test_journaled_ads_multiseg_remove_journaled(void)
+{
+	char work[1024], before[1024], iputc[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	static char big[1310720];
+	char buf[4096], rbuf[64];
+	size_t len = 0;
+	int err, i, n = 0, cont_rec;
+
+	scratch_path(work, sizeof(work), "r246-work");
+	scratch_path(before, sizeof(before), "r246-before");
+	scratch_path(iputc, sizeof(iputc), "r246-iput");
+	scratch_path(pre, sizeof(pre), "r246-pre");
+	if (make_image_mb(work, 32) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ads_multiseg_"
+				"remove_journaled: ntfsck unavailable "
+				"at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	memset(buf, 'F', sizeof(buf));
+	for (i = 0; i < 7000; i++) {
+		char name[32];
+		ntfs_inode_t *g = NULL;
+
+		snprintf(name, sizeof(name), "g%05d", i);
+		if (ntfs_create(root, name, 0100644, &g) != 0)
+			break;
+		if (ntfs_write(g, buf, sizeof(buf), 0) !=
+		    (ssize_t)sizeof(buf)) {
+			ntfs_inode_put(g);
+			break;
+		}
+		ntfs_inode_put(g);
+		n++;
+	}
+	ntfs_volume_sync(vol);
+	for (i = 0; i < n; i += 2) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "g%05d", i);
+		ntfs_unlink(root, name);
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(big, 'B', sizeof(big));
+	err = ntfs_setxattr(f, "user.big", big, sizeof(big), 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: setup setxattr user.big "
+				"1.25 MiB err=%d, want 0\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: setup f.txt has no "
+				"$ATTRIBUTE_LIST, want a listed "
+				"multi-segment ADS\n");
+		goto out_unmount;
+	}
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	cont_rec = r246_find_continuation_record(pre);
+	checks++;
+	if (cont_rec < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: no continuation segment "
+				"(lowest_vcn > 0) in the synced "
+				"fixture image — fixture did not "
+				"position\n");
+		goto out_unmount;
+	}
+	err = ntfs_removexattr(f, "user.big");
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: removexattr user.big err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	/* Crash copies: immediately after the op (journaled, so
+	 * no force-write lands it) and after iput. */
+	if (copy_file(work, before) != 0) {
+		FAILF("copy before failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	if (copy_file(work, iputc) != 0) {
+		FAILF("copy iput failed\n");
+		goto out_unmount;
+	}
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err = replay_image(before, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk || an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: before-copy replay err=%d "
+				"needs_chkdsk=%d redone=%u, want "
+				"0/0/>=1\n",
+			err, an.needs_chkdsk, an.records_redone);
+	}
+	err = replay_image(before, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: before-copy second replay "
+				"err=%d redone=%u, want 0/0\n",
+			err, an2.records_redone);
+	}
+	checks++;
+	if (run_ntfsck(before, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: before copy does not pass "
+				"STRICT ntfsck after replay — the "
+				"multi-segment removal leaked "
+				"(round 243 fixture G)\n");
+	}
+	checks++;
+	if (r244_mft_bitmap_bit(before, (uint64_t)cont_rec) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT:$BITMAP bit %d is %d "
+				"post-replay, want 0 — the emptied "
+				"continuation record's bit leaked\n",
+			cont_rec,
+			r244_mft_bitmap_bit(before,
+					    (uint64_t)cont_rec));
+	}
+	if (lc_mount(before, &dev, &vol) != 0) {
+		FAILF("before-copy post-replay mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("before-copy post-replay lookup f.txt failed\n");
+		goto out_unmount;
+	}
+	err = ntfs_getxattr(f, "user.big", rbuf, sizeof(rbuf), &len);
+	checks++;
+	if (err != -ENOATTR) {
+		failures++;
+		fprintf(stderr, "FAIL: before-copy post-replay "
+				"getxattr user.big err=%d, want "
+				"-ENOATTR — the removal did not "
+				"replay whole\n", err);
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: before-copy post-replay "
+				"f.txt list is gone, want it "
+				"surviving via the $FN/$SD extent\n");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	/* After-iput copy: pre-fix this leaked too (the dirty
+	 * bitmap clears never landed); post-fix replay of the
+	 * committed removal converges it. */
+	err = replay_image(iputc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: after-iput replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+			err, an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(iputc, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: after-iput copy does not "
+				"pass STRICT ntfsck after replay — "
+				"both bitmaps leaked (round 243 "
+				"fixture G)\n");
+	}
+	printf("test_journaled_ads_multiseg_remove_journaled\n");
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(before);
+	unlink(iputc);
+	unlink(pre);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -20520,6 +20807,7 @@ int main(void)
 	test_ea_unjournaled_shrink_force_write();
 	test_journaled_ea_split_pair_remove_journaled();
 	test_journaled_ea_list_collapse_remove_journaled();
+	test_journaled_ads_multiseg_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();
