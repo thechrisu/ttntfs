@@ -12676,6 +12676,423 @@ out_free:
 	free(wbuf);
 }
 
+/* ---- round 244: split-pair removal phase 1 ----------------------- */
+
+/* Round 244 (design docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.1,
+ * phase 1): removing the last EA name on a split pair with the
+ * $ATTRIBUTE_LIST surviving must journal the removal. Before
+ * this round stage_ea_listed failed the split removal closed
+ * (-ENOENT), so durability rested on the op-end force-write: a
+ * crash after the commit point but before the force-write (the
+ * pre-force-write hook snapshot) replayed to a torn volume —
+ * the live path had synchronously written the freed extent
+ * record while the base list/info removals were memory-only
+ * (round 243 fixture B: hook copy redone 26 setup txns only,
+ * ntfsck exit 4, ea_get -5, freed record's $MFT:$BITMAP bit
+ * leaked post-replay). The fix stages both Deletes from the
+ * begin bytes against their begin records, the volume-$Bitmap
+ * ClearBits, and Deallocate + $MFT:$BITMAP ClearBits for the
+ * emptied extent (undo = begin whole-record snapshot); the
+ * list shrink stages after, in the finish.
+ *
+ * Fixture (round-243 shape B, R2): 64 MiB image, 20-dummy
+ * pregrow, f.txt with 25 resident ADS, EA user.big 1536 —
+ * $EA_INFORMATION in the base, $EA sole in an extent record,
+ * list survives the removal via the ADS extent. Pins: hook
+ * fired exactly once; hook copy replays clean, second replay
+ * redoes 0, STRICT ntfsck clean, freed record's $MFT:$BITMAP
+ * bit clear post-replay, post-replay ea_get -ENODATA, pair 0,
+ * list still present, an ADS still readable; after-op image
+ * likewise consistent. Pre-fix the hook-copy pins fail
+ * (ea_get -5, ntfsck 4, bit set, pair 2) while the after-op
+ * pins pass (force-write), proving the pins discriminate the
+ * in-syscall window. */
+static char r244_hook_work[1024], r244_hook_crash[1024];
+static int r244_hook_fired;
+static void r244_snap_hook(void)
+{
+	if (r244_hook_work[0] && r244_hook_crash[0] &&
+	    copy_file(r244_hook_work, r244_hook_crash) == 0)
+		r244_hook_fired++;
+}
+
+/* Raw geometry from the boot sector, r185 style: cluster size,
+ * record size, $MFT start LCN. Returns 0 or -1. */
+static int r244_geometry(const char *path, uint32_t *cluster_out,
+			 uint32_t *rec_out, uint64_t *mft_lcn_out)
+{
+	uint8_t bs[512];
+	int8_t cpr;
+
+	if (r185_img_pread(path, bs, sizeof(bs), 0))
+		return -1;
+	*cluster_out = (uint32_t)r185_le(bs + 0x0b, 2) * bs[0x0d];
+	*mft_lcn_out = r185_le(bs + 0x30, 8);
+	cpr = (int8_t)bs[0x40];
+	*rec_out = cpr > 0 ? (uint32_t)cpr * *cluster_out : 1u << -cpr;
+	if (*rec_out > 1024 || *rec_out < 512 || *cluster_out == 0)
+		return -1;
+	return 0;
+}
+
+/* Record @no raw (fixups undone) from the $MFT's first run —
+ * the fixture's records sit in it. Returns 0 or -1. */
+static int r244_read_record(const char *path, uint64_t no, uint8_t *rec,
+			    uint32_t *rec_size_out)
+{
+	uint32_t cluster, rec_size, usa, n, i;
+	uint64_t mft_lcn;
+
+	if (r244_geometry(path, &cluster, &rec_size, &mft_lcn))
+		return -1;
+	if (r185_img_pread(path, rec, rec_size,
+			   mft_lcn * cluster + no * rec_size))
+		return -1;
+	if (memcmp(rec, "FILE", 4))
+		return -1;
+	usa = (uint32_t)r185_le(rec + 4, 2);
+	n = (uint32_t)r185_le(rec + 6, 2);
+	for (i = 1; i < n && i * 512 <= rec_size; i++)
+		memcpy(rec + i * 512 - 2, rec + usa + 2 * i, 2);
+	*rec_size_out = rec_size;
+	return 0;
+}
+
+/* The record holding an unnamed attribute of @type, scanning
+ * the first 128 records of the synced fixture image, or -1. */
+static int r244_find_attr_record(const char *path, uint32_t type)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+	uint64_t no;
+
+	for (no = 0; no < 128; no++) {
+		if (r244_read_record(path, no, rec, &rec_size))
+			continue;
+		if (!(r185_le(rec + 0x16, 2) & 1))
+			continue;
+		for (off = (uint32_t)r185_le(rec + 0x14, 2);
+		     off + 0x18 <= rec_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+			len = (uint32_t)r185_le(rec + off + 4, 4);
+			if (t == 0xffffffff || len < 0x18 ||
+			    off + len > rec_size)
+				break;
+			if (t == type && !rec[off + 9])
+				return (int)no;
+		}
+	}
+	return -1;
+}
+
+/* $MFT:$BITMAP bit @bit on the unmounted image: 1 set, 0
+ * clear, -1 unreadable. Record 0's unnamed $BITMAP, first run
+ * (the fixture's bit sits in it). */
+static int r244_mft_bitmap_bit(const char *path, uint64_t bit)
+{
+	uint8_t rec[1024], byte;
+	uint32_t cluster, rec_size, off, len;
+	uint64_t mft_lcn;
+	struct ntfs_img_run *runs = NULL;
+	uint32_t n_runs = 0;
+	int ret = -1;
+
+	if (r244_geometry(path, &cluster, &rec_size, &mft_lcn) ||
+	    r244_read_record(path, 0, rec, &rec_size))
+		return -1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t != 0xb0 || rec[off + 9] || !rec[off + 8])
+			continue;
+		if (decode_runs(rec + off + r185_le(rec + off + 0x20, 2),
+				len - (uint32_t)r185_le(rec + off + 0x20, 2),
+				0, &runs, &n_runs) == 0 && n_runs &&
+		    runs[0].lcn != UINT64_MAX &&
+		    r185_img_pread(path, &byte, 1,
+				   runs[0].lcn * cluster + bit / 8) == 0)
+			ret = (byte >> (bit % 8)) & 1;
+		break;
+	}
+	free(runs);
+	return ret;
+}
+
+static void test_journaled_ea_split_pair_remove_journaled(void)
+{
+	char work[1024], hookc[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600], aval[16];
+	int err, i, ea_rec;
+
+	scratch_path(work, sizeof(work), "r244-work");
+	scratch_path(hookc, sizeof(hookc), "r244-hook");
+	scratch_path(pre, sizeof(pre), "r244-pre");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_split_pair_"
+				"remove_journaled: ntfsck unavailable "
+				"at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	/* Pregrow $MFT with 20 held dummies, then delete them:
+	 * the freed records below the high-water are where the
+	 * ADS/EA extents land (round-243 fixture B). */
+	{
+		ntfs_inode_t *gs[20];
+
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			if (ntfs_create(root, gname, 0100644, &gs[i]) != 0) {
+				FAILF("pregrow create failed\n");
+				goto out_unmount;
+			}
+		}
+		ntfs_volume_sync(vol);
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname), "grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			if (ntfs_unlink(root, gname) != 0) {
+				FAILF("pregrow unlink failed\n");
+				goto out_unmount;
+			}
+		}
+		ntfs_volume_sync(vol);
+	}
+	memset(aval, 'A', sizeof(aval));
+	for (i = 0; i < 25; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%d", i);
+		err = ntfs_setxattr(f, aname, aval, sizeof(aval), 0);
+		if (err != 0) {
+			FAILF("setup ADS %s err=%d\n", aname, err);
+			goto out_unmount;
+		}
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: setup ea_set user.big err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 3 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: setup pair/list is %d/%d, want "
+				"3/1 (split pair on a listed file)\n",
+			ntfs_ea_pair_exists_vfs((struct inode *)f),
+			ntfs_test_file_has_list((struct inode *)f));
+		goto out_unmount;
+	}
+	/* The $EA extent record, from the synced image: the
+	 * record the removal empties and frees. */
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	ea_rec = r244_find_attr_record(pre, 0xe0);
+	checks++;
+	if (ea_rec < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: no record holds $EA in the "
+				"synced fixture image\n");
+		goto out_unmount;
+	}
+	/* Remove the last EA name, snapshotting the image at
+	 * the pre-force-write hook: post-commit, pre-force-write
+	 * is exactly the window phase 1 closes. */
+	snprintf(r244_hook_work, sizeof(r244_hook_work), "%s", work);
+	snprintf(r244_hook_crash, sizeof(r244_hook_crash), "%s", hookc);
+	r244_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r244_snap_hook;
+	err = ea_crash_remove(f, "user.big");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_remove user.big err=%d, "
+				"want 0\n", err);
+	}
+	checks++;
+	if (r244_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: pre-force-write hook fired %d "
+				"times, want 1 (extent shrink)\n",
+			r244_hook_fired);
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 0 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: live pair/list after remove "
+				"is %d/%d, want 0/1 (pair gone, list "
+				"survives)\n",
+			ntfs_ea_pair_exists_vfs((struct inode *)f),
+			ntfs_test_file_has_list((struct inode *)f));
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* Crash: no sync, no unmount. The work image is the
+	 * after-op state (force-write landed); the hook copy is
+	 * the discriminating one. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err = replay_image(hookc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk || an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: hook-copy replay err=%d "
+				"needs_chkdsk=%d redone=%u, want 0/0/>=1\n",
+			err, an.needs_chkdsk, an.records_redone);
+	}
+	err = replay_image(hookc, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: hook-copy second replay err=%d "
+				"redone=%u, want 0/0\n",
+			err, an2.records_redone);
+	}
+	checks++;
+	if (run_ntfsck(hookc, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: hook copy does not pass STRICT "
+				"ntfsck after replay — the split "
+				"removal tore (round 243 fixture B)\n");
+	}
+	checks++;
+	if (r244_mft_bitmap_bit(hookc, (uint64_t)ea_rec) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT:$BITMAP bit %d is %d "
+				"post-replay, want 0 — the freed "
+				"extent's bit leaked\n", ea_rec,
+			r244_mft_bitmap_bit(hookc, (uint64_t)ea_rec));
+	}
+	if (lc_mount(hookc, &dev, &vol) != 0) {
+		FAILF("hook-copy post-replay mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("hook-copy post-replay lookup f.txt failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: hook-copy post-replay ea_get "
+				"user.big err=%d, want -61 — the "
+				"removal did not replay whole\n", err);
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 0 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: hook-copy post-replay pair/list "
+				"is %d/%d, want 0/1\n",
+			ntfs_ea_pair_exists_vfs((struct inode *)f),
+			ntfs_test_file_has_list((struct inode *)f));
+	}
+	{
+		size_t len = 0;
+
+		err = ntfs_getxattr(f, "user.a0", gbuf, sizeof(gbuf),
+				    &len);
+		checks++;
+		if (err != 0 || len != sizeof(aval) || gbuf[0] != 'A') {
+			failures++;
+			fprintf(stderr, "FAIL: hook-copy post-replay "
+					"ADS user.a0 err=%d len=%zu, "
+					"want 0/16 'A' (list survives)\n",
+				err, len);
+		}
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	/* After-op image: consistent with or without the fix
+	 * (the force-write lands it) — health pins only. */
+	err = replay_image(work, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: after-op replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+			err, an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: after-op image does not pass "
+				"STRICT ntfsck\n");
+	}
+	printf("test_journaled_ea_split_pair_remove_journaled\n");
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(hookc);
+	unlink(pre);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -19848,6 +20265,7 @@ int main(void)
 	test_removexattr_unjournaled_force_write();
 	test_setxattr_unjournaled_shrink_force_write();
 	test_ea_unjournaled_shrink_force_write();
+	test_journaled_ea_split_pair_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();

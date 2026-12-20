@@ -13541,9 +13541,9 @@ int ntfs_journal_unlink_stage_attr(struct ntfs_journal_unlink *u,
  * sets). @rec is the record bytes as they stand now; @rec_len is
  * their used length.
  */
-static int stage_one_free(struct ntfs_journal_unlink *u,
-			  struct ntfs_volume *vol, u64 mft_no,
-			  const void *rec, u32 rec_len)
+static int stage_one_free_txn(ntfs_log_txn_t *t,
+			      struct ntfs_volume *vol, u64 mft_no,
+			      const void *rec, u32 rec_len)
 {
 	u64 vcn, page_lcn, bvcn, bpage_lcn;
 	u16 cluster_off, bcluster_off;
@@ -13552,7 +13552,7 @@ static int stage_one_free(struct ntfs_journal_unlink *u,
 	err = mft_coords(vol, mft_no, &vcn, &cluster_off, &page_lcn);
 	if (err)
 		return err;
-	err = ntfs_log_txn_deallocate_record(u->t, vol->log_mft_data_attr,
+	err = ntfs_log_txn_deallocate_record(t, vol->log_mft_data_attr,
 					     vcn, cluster_off, page_lcn,
 					     rec, rec_len);
 	if (err)
@@ -13560,9 +13560,16 @@ static int stage_one_free(struct ntfs_journal_unlink *u,
 	err = bitmap_coords(vol, mft_no, &bvcn, &bcluster_off, &bpage_lcn);
 	if (err)
 		return err;
-	return ntfs_log_txn_set_bitmap(u->t, vol->log_mft_bitmap_attr,
+	return ntfs_log_txn_set_bitmap(t, vol->log_mft_bitmap_attr,
 				       bvcn, bcluster_off, bpage_lcn,
 				       (u32)mft_no, 1, false);
+}
+
+static int stage_one_free(struct ntfs_journal_unlink *u,
+			  struct ntfs_volume *vol, u64 mft_no,
+			  const void *rec, u32 rec_len)
+{
+	return stage_one_free_txn(u->t, vol, mft_no, rec, rec_len);
 }
 
 int ntfs_journal_unlink_stage_free(struct ntfs_journal_unlink *u,
@@ -19498,6 +19505,19 @@ struct ntfs_journal_ea {
 	u32 mft_snap_fn_attr_len;
 	u8 *mft_snap_bmp_attr;
 	u32 mft_snap_bmp_attr_len;
+	/* Round 244, split-pair removal phase 1 (design
+	 * docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.1): whole
+	 * used bytes of each record holding a pair half at
+	 * begin, when the pair is split — the Deallocate undo
+	 * payload for a pair record the removal empties. NULL
+	 * when that half sits in the base record (rec_old
+	 * covers it; the base is never deallocated here) or
+	 * the pair is not split. All zeroed by the begin's
+	 * explicit init; freed in ea_free_snapshot. */
+	u8 *ea_info_rec_old;
+	u32 ea_info_rec_old_len;
+	u8 *ea_rec_old;
+	u32 ea_rec_old_len;
 };
 
 static void ea_free_snapshot(struct ntfs_journal_ea *et)
@@ -19557,6 +19577,14 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	kfree(et->mft_snap_bmp_attr);
 	et->mft_snap_bmp_attr = NULL;
 	et->mft_snap_bmp_attr_len = 0;
+	/* Round 244, split-pair removal phase 1: the pair
+	 * records' whole-byte begin snapshots. */
+	kfree(et->ea_info_rec_old);
+	et->ea_info_rec_old = NULL;
+	et->ea_info_rec_old_len = 0;
+	kfree(et->ea_rec_old);
+	et->ea_rec_old = NULL;
+	et->ea_rec_old_len = 0;
 }
 
 /*
@@ -19714,6 +19742,43 @@ static int ea_snapshot_attr(struct ntfs_journal_ea *et,
 	return 0;
 }
 
+/*
+ * Round 244, split-pair removal phase 1 (design §4.1): snapshot
+ * the whole used bytes of the extent record @mref holding one
+ * pair half at begin — the Deallocate undo payload if the
+ * removal empties that record (the unlink carrier's
+ * stage_one_free shape). The record may be freed and unmapped
+ * by stage time, so the bytes must be taken now. A snapshot
+ * failure is a begin failure (the op proceeds unjournaled, as
+ * for any snapshot failure).
+ */
+static int ea_snapshot_pair_record(struct ntfs_journal_ea *et,
+				   struct ntfs_inode *ni, u64 mref,
+				   u8 **out, u32 *out_len)
+{
+	struct ntfs_inode *ext_ni = NULL;
+	struct mft_record *em;
+	u32 used;
+
+	*out = NULL;
+	*out_len = 0;
+	em = map_extent_mft_record(ni, mref, &ext_ni);
+	if (IS_ERR(em))
+		return PTR_ERR(em);
+	used = le32_to_cpu(em->bytes_in_use);
+	if (used < (u32)le16_to_cpu(em->attrs_offset) + 8 ||
+	    used > et->vol->mft_record_size) {
+		unmap_extent_mft_record(ext_ni);
+		return -EIO;
+	}
+	*out = kmemdup(em, used, GFP_NOFS);
+	unmap_extent_mft_record(ext_ni);
+	if (!*out)
+		return -ENOMEM;
+	*out_len = used;
+	return 0;
+}
+
 int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 			  struct ntfs_inode *ni,
 			  struct ntfs_journal_ea **out)
@@ -19786,6 +19851,12 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->mft_snap_fn_attr_len = 0;
 	et->mft_snap_bmp_attr = NULL;
 	et->mft_snap_bmp_attr_len = 0;
+	/* Round 244, split-pair removal phase 1: the pair
+	 * records' whole-byte begin snapshots. */
+	et->ea_info_rec_old = NULL;
+	et->ea_info_rec_old_len = 0;
+	et->ea_rec_old = NULL;
+	et->ea_rec_old_len = 0;
 	if (ni->attr_list) {
 		et->had_list = true;
 		et->list_old = kmemdup(ni->attr_list,
@@ -19863,6 +19934,35 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 			goto out_nonresident;
 		et->ea_info_mft = et->ea_info_present ? ei_mref : 0;
 		et->ea_mft = et->ea_present ? ea_mref : 0;
+		/* Round 244, split-pair removal phase 1 (design
+		 * §4.1): a split pair's removal can empty a
+		 * pair-holding extent record, which the live
+		 * path then frees synchronously; staging that
+		 * free needs the record's begin bytes (the
+		 * Deallocate undo). Snapshot each non-base pair
+		 * record whole, now, while it is still mapped
+		 * and in use. A half in the base needs none —
+		 * rec_old covers the base, and the base is
+		 * never deallocated by a removal. */
+		if (et->ea_present &&
+		    MREF(et->ea_info_mft) != MREF(et->ea_mft)) {
+			if (MREF(et->ea_info_mft) != ni->mft_no) {
+				err = ea_snapshot_pair_record(
+					et, ni, et->ea_info_mft,
+					&et->ea_info_rec_old,
+					&et->ea_info_rec_old_len);
+				if (err)
+					goto out_unmap;
+			}
+			if (MREF(et->ea_mft) != ni->mft_no) {
+				err = ea_snapshot_pair_record(
+					et, ni, et->ea_mft,
+					&et->ea_rec_old,
+					&et->ea_rec_old_len);
+				if (err)
+					goto out_unmap;
+			}
+		}
 	}
 	/* Round 115, G61: copy the base record's used bytes, before
 	 * the mutation. The record is already mapped for the $SI/pair
@@ -21314,16 +21414,141 @@ static int stage_ea_filename(struct ntfs_journal_ea *et,
 }
 
 /*
+ * Round 244, split-pair removal phase 1: does the live
+ * $ATTRIBUTE_LIST still name record @mft_no? A pair record it no
+ * longer names was emptied by the removal and freed live.
+ */
+static bool ea_list_names_record(struct ntfs_inode *ni, u64 mft_no)
+{
+	size_t off = 0;
+
+	if (!ni->attr_list)
+		return false;
+	while (off + 26 <= ni->attr_list_size) {
+		const struct attr_list_entry *e =
+			(const struct attr_list_entry *)(ni->attr_list + off);
+		u16 elen = le16_to_cpu(e->length);
+
+		if (elen < 26)
+			break;
+		if (MREF(le64_to_cpu(e->mft_reference)) == mft_no)
+			return true;
+		off += elen;
+	}
+	return false;
+}
+
+/*
+ * Round 244, split-pair removal phase 1 (design
+ * docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.1): stage a split
+ * pair's removal, the list surviving. Both halves are absent
+ * live; each Delete stages from the begin bytes against its
+ * begin record's coordinates — the live extent may already be
+ * freed and unmapped (ntfs_mft_record_free writes it
+ * synchronously inside ntfs_set_ea), so nothing here maps a
+ * pair record. Order: Delete $EA + volume-$Bitmap ClearBits,
+ * Delete $EA_INFORMATION, then Deallocate + $MFT:$BITMAP
+ * ClearBits for each pair record the live list no longer names
+ * (emptied by the removal; undo is the begin whole-record
+ * snapshot). Deletes before Deallocate is load-bearing: replay
+ * skips a Delete targeting the already-free record (G45), and
+ * undo runs the Deallocate's Initialize first, restoring the
+ * record before the Delete undos re-create the halves. The
+ * list shrink stages after this in the finish, against the
+ * pre-shrink layout the Deletes' offsets assume. List
+ * collapse (no live list) still aborts — phase 2.
+ */
+static int stage_ea_split_remove(struct ntfs_journal_ea *et,
+				 struct ntfs_inode *ni)
+{
+	struct ntfs_volume *vol = et->vol;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	size_t i;
+	int err;
+
+	if (!ni->attr_list)
+		return -ENOENT;
+	/* Delete $EA against its begin record, then the
+	 * volume-$Bitmap ClearBits for its clusters when begin
+	 * was non-resident (stage_ea_value's removal branch,
+	 * from begin bytes only). */
+	err = mft_coords(vol, MREF(et->ea_mft), &vcn, &cluster_off,
+			 &page_lcn);
+	if (err)
+		return err;
+	err = ntfs_log_txn_delete_attr(et->t, vol->log_mft_data_attr,
+				       vcn, cluster_off, page_lcn,
+				       et->ea_attr_off, et->ea_old,
+				       et->ea_old_len);
+	if (err)
+		return err;
+	if (((const struct attr_record *)et->ea_old)->non_resident) {
+		for (i = 0; et->ea_old_rl[i].length; i++) {
+			if (et->ea_old_rl[i].lcn < 0)
+				continue;
+			err = stage_bitmap_range_txn(
+				vol, et->t, (u64)et->ea_old_rl[i].lcn,
+				et->ea_old_rl[i].length, false);
+			if (err)
+				return err;
+		}
+	}
+	/* Delete $EA_INFORMATION against its begin record. */
+	err = mft_coords(vol, MREF(et->ea_info_mft), &vcn,
+			 &cluster_off, &page_lcn);
+	if (err)
+		return err;
+	err = ntfs_log_txn_delete_attr(et->t, vol->log_mft_data_attr,
+				       vcn, cluster_off, page_lcn,
+				       et->ea_info_attr_off,
+				       et->ea_info_old,
+				       et->ea_info_old_len);
+	if (err)
+		return err;
+	/* Deallocate + $MFT:$BITMAP ClearBits for each pair
+	 * record the removal emptied: a non-base pair record the
+	 * live list no longer names. A pair record still named
+	 * (other attributes remain — R1) stages nothing. The
+	 * begin snapshot is the undo; its absence is
+	 * undescribable, so abort. */
+	if (MREF(et->ea_mft) != ni->mft_no &&
+	    !ea_list_names_record(ni, MREF(et->ea_mft))) {
+		if (!et->ea_rec_old)
+			return -ENOENT;
+		err = stage_one_free_txn(et->t, vol, MREF(et->ea_mft),
+					 et->ea_rec_old,
+					 et->ea_rec_old_len);
+		if (err)
+			return err;
+	}
+	if (MREF(et->ea_info_mft) != ni->mft_no &&
+	    MREF(et->ea_info_mft) != MREF(et->ea_mft) &&
+	    !ea_list_names_record(ni, MREF(et->ea_info_mft))) {
+		if (!et->ea_info_rec_old)
+			return -ENOENT;
+		err = stage_one_free_txn(et->t, vol,
+					 MREF(et->ea_info_mft),
+					 et->ea_info_rec_old,
+					 et->ea_info_rec_old_len);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
  * Round 111, G58: stage the $EA pair for a file that already had a
  * list at begin. Resolves the pair's live record through the list:
  * both halves in one record (base or an extent) stage against it;
  * a split pair's update stages each half against its own record
  * (round 220, 134(c)), and so does a split pair's create
- * (round 222, 126(c)); a split removal or a mixed begin state
- * aborts; a removal stages against the begin-time record, or
- * aborts when the pair was split at begin (round 220); a half-pair
- * stages against the present half's record so stage_ea sees it
- * and aborts. Returns 0 or -errno (abort).
+ * (round 222, 126(c)); a mixed begin state aborts; a removal
+ * stages against the begin-time record, and a split pair's
+ * removal stages from the begin snapshots (round 244, phase 1,
+ * list surviving; collapse still aborts); a half-pair stages
+ * against the present half's record so stage_ea sees it and
+ * aborts. Returns 0 or -errno (abort).
  */
 static int stage_ea_listed(struct ntfs_journal_ea *et,
 			   struct ntfs_inode *ni,
@@ -21347,12 +21572,12 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 		 * guarantees the stage side — each half's
 		 * CreateAttribute against its own record, via the
 		 * same per-half helpers as the single-record
-		 * create). A split removal or a mixed begin state
-		 * (one half present at begin, the other created by
-		 * this op) still fails closed: removal journaling
-		 * is a separate design round (round 221
-		 * follow-up (a)), and the mixed shape is
-		 * unmeasured. */
+		 * create). A mixed begin state (one half present
+		 * at begin, the other created by this op) still
+		 * fails closed: the mixed shape is unmeasured.
+		 * A split removal never reaches here — both
+		 * halves are absent live, so it stages in the
+		 * both-absent branch below (round 244). */
 		struct ntfs_inode *info_ni = NULL, *ea_ni = NULL;
 		const struct mft_record *info_m, *ea_m;
 		u64 info_vcn, info_page_lcn, ea_vcn, ea_page_lcn;
@@ -21444,15 +21669,15 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 	/* Both absent: a removal. Stage against the begin-time
 	 * record (et->ea_mft), or the base record when the pair was
 	 * absent at begin too (stage_ea then returns 0 — the pair
-	 * was never there). Round 220, 134(c): a pair split at
-	 * begin was removed — fail closed (the $EA Delete would
-	 * otherwise land against the info record's coordinates).
-	 * Only a single-record begin pair stages its removal. */
+	 * was never there). Round 244, phase 1: a pair split at
+	 * begin stages its removal from the begin snapshots
+	 * (stage_ea_split_remove), list surviving; list collapse
+	 * still aborts there. */
 	if (!et->ea_mft)
 		return stage_ea(et, ni, mrec, (u64)ni->mft_no,
 				vcn, cluster_off, page_lcn);
 	if (et->ea_info_mft != et->ea_mft)
-		return -ENOENT;
+		return stage_ea_split_remove(et, ni);
 	if (MREF(et->ea_mft) == ni->mft_no) {
 		return stage_ea(et, ni, mrec, et->ea_mft,
 				vcn, cluster_off, page_lcn);

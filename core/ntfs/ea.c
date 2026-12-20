@@ -1627,23 +1627,26 @@ out:
 	 * force-write's forget just as much, and the extent count
 	 * alone would miss it. Round 221: the gate also fires when
 	 * the op SHRANK the extent count — a teardown that freed
-	 * an extent record. The removal is unjournaled by design
-	 * (stage_ea_listed fails a split-pair removal closed), so
-	 * without the force-write the removal lives in dirty
-	 * memory only — except ntfs_mft_record_free, which writes
-	 * the freed record synchronously: a crash then leaves the
-	 * stale base list pointing at a freed record (ntfsck
-	 * errors, extent unmappable). The force-write lands the
-	 * base record (list/info gone) and both bitmaps, so the
-	 * post-removal state is durable and consistent. There is
-	 * no $EA value left to flush after a teardown, so the
-	 * value flush is skipped when $EA is absent (it would
-	 * fail -ENOENT and skip the record write). Residual
-	 * window: a crash between the record-free write and this
-	 * force-write is still torn — microseconds inside one
-	 * setxattr call, the same class as the §3.6 forget gap.
-	 * Journaling the split removal itself is the principled
-	 * fix and a separate round. Round 239 (round-238
+	 * an extent record. Round 244 (split-pair removal
+	 * phase 1) journals the split removal when the list
+	 * survives, so a crash after the commit replays the
+	 * Deletes, the Deallocate and the bitmap clears; the
+	 * force-write still runs (design §6: no gate retired),
+	 * lands the base record and both bitmaps, and remains
+	 * the only durability for the shapes that still abort
+	 * to unjournaled (list collapse, phase 2) — without it
+	 * those removals live in dirty memory only, except
+	 * ntfs_mft_record_free, which writes the freed record
+	 * synchronously: a crash then leaves the stale base
+	 * list pointing at a freed record (ntfsck errors,
+	 * extent unmappable). There is no $EA value left to
+	 * flush after a teardown, so the value flush is
+	 * skipped when $EA is absent (it would fail -ENOENT
+	 * and skip the record write). Residual window: a crash
+	 * between the record-free write and the commit append
+	 * is still torn — microseconds inside one setxattr
+	 * call, the same class as the §3.6 forget gap (phase 4
+	 * evaluates closing it). Round 239 (round-238
 	 * follow-up (h)): the gate also fires when the op
 	 * successfully mutated the $EA pair and the mutation
 	 * stands unjournaled — begin NULL (symlink, special
