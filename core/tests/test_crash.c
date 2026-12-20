@@ -13629,6 +13629,261 @@ out_unlink:
 	unlink(pre);
 }
 
+/* ---- round 248: extent-sole ADS removal -EROFS ----------------------- */
+
+/* The record holding the named $DATA @name (ASCII, stored
+ * UTF-16LE) scanning the first 128 records of the synced
+ * fixture image, or -1. */
+static int r248_find_named_data_record(const char *path, const char *name)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+	uint64_t no;
+	size_t nlen = strlen(name);
+
+	for (no = 0; no < 128; no++) {
+		if (r244_read_record(path, no, rec, &rec_size))
+			continue;
+		if (!(r185_le(rec + 0x16, 2) & 1))
+			continue;
+		for (off = (uint32_t)r185_le(rec + 0x14, 2);
+		     off + 0x18 <= rec_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(rec + off, 4);
+			size_t i;
+
+			len = (uint32_t)r185_le(rec + off + 4, 4);
+			if (t == 0xffffffff || len < 0x18 ||
+			    off + len > rec_size)
+				break;
+			if (t != 0x80 || rec[off + 9] != nlen)
+				continue;
+			for (i = 0; i < nlen; i++) {
+				uint32_t noff =
+					(uint32_t)r185_le(rec + off + 0x0a, 2);
+
+				if (off + noff + i * 2 + 1 >= rec_size ||
+				    rec[off + noff + i * 2] !=
+					    (uint8_t)name[i] ||
+				    rec[off + noff + i * 2 + 1])
+					break;
+			}
+			if (i == nlen)
+				return (int)no;
+		}
+	}
+	return -1;
+}
+
+/* Round 248: sequential extent-sole ADS removals (round-243
+ * fixture C). Nine 256-byte resident ADS fillers plus a
+ * 1536-byte EA leave a05-a08 each sole in its own extent
+ * record. Removing a05 empties and frees its extent; the
+ * xattr staging then mapped the freed record, hit the
+ * stale-extent ntfs_error (sequence bumped by the free),
+ * set the filesystem read-only and aborted — a06-a08 and
+ * every later write failed -EROFS. The staging now works
+ * from the begin snapshots (Delete + Deallocate +
+ * $MFT:$BITMAP ClearBits) and maps nothing. Pins: every
+ * removal succeeds, the filesystem stays read-write, and
+ * the crash copy taken right after the removals replays
+ * to a STRICT-ntfsck-clean image with the freed extent's
+ * bitmap bit clear and the last ADS gone. */
+static void test_journaled_ads_extent_sole_remove_seq(void)
+{
+	char work[1024], crash[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char aval[256], ebuf[1536], rbuf[64];
+	size_t len = 0;
+	int err, i, nfill = 0, a05_rec;
+
+	scratch_path(work, sizeof(work), "r248-work");
+	scratch_path(crash, sizeof(crash), "r248-crash");
+	scratch_path(pre, sizeof(pre), "r248-pre");
+	if (make_image_mb(work, 16) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ads_extent_sole_"
+				"remove_seq: ntfsck unavailable "
+				"at '%s'\n", ntfsck_path);
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(aval, 'A', sizeof(aval));
+	for (i = 0; i < 40; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%02d", i);
+		if (ntfs_setxattr(f, aname, aval, sizeof(aval), 0) != 0)
+			break;
+		nfill++;
+		if (ntfs_test_file_has_list((struct inode *)f) == 1 &&
+		    i >= 8)
+			break;
+	}
+	checks++;
+	if (nfill != 9 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: setup fillers=%d has_list=%d, "
+				"want 9/1 (round-243 fixture C)\n",
+			nfill, ntfs_test_file_has_list((struct inode *)f));
+		goto out_unmount;
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: setup ea_set user.big err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	a05_rec = r248_find_named_data_record(pre, "user.a05");
+	checks++;
+	if (a05_rec < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: no record holds user.a05 in "
+				"the synced fixture image\n");
+		goto out_unmount;
+	}
+	for (i = 0; i < nfill; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%02d", i);
+		err = ntfs_removexattr(f, aname);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: removexattr %s err=%d, "
+					"want 0 — the extent-sole "
+					"removal sequence broke "
+					"(round 243 shape C)\n",
+				aname, err);
+		}
+	}
+	/* Crash copy right after the removals, before iput. */
+	if (copy_file(work, crash) != 0) {
+		FAILF("copy crash failed\n");
+		goto out_unmount;
+	}
+	/* The filesystem must still be read-write. */
+	err = ntfs_setxattr(f, "user.after", aval, 16, 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: setxattr user.after err=%d, "
+				"want 0 — filesystem was set "
+				"read-only by a removal\n", err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+				 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk || an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: crash-copy replay err=%d "
+				"needs_chkdsk=%d redone=%u, want "
+				"0/0/>=1\n",
+			err, an.needs_chkdsk, an.records_redone);
+	}
+	err = replay_image(crash, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: crash-copy second replay "
+				"err=%d redone=%u, want 0/0\n",
+			err, an2.records_redone);
+	}
+	checks++;
+	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: crash copy does not pass "
+				"STRICT ntfsck after replay\n");
+	}
+	checks++;
+	if (r244_mft_bitmap_bit(crash, (uint64_t)a05_rec) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: $MFT:$BITMAP bit %d is %d "
+				"post-replay, want 0 — the emptied "
+				"extent record's bit leaked\n",
+			a05_rec,
+			r244_mft_bitmap_bit(crash, (uint64_t)a05_rec));
+	}
+	if (lc_mount(crash, &dev, &vol) != 0) {
+		FAILF("crash-copy post-replay mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("crash-copy post-replay lookup f.txt failed\n");
+		goto out_unmount;
+	}
+	err = ntfs_getxattr(f, "user.a08", rbuf, sizeof(rbuf), &len);
+	checks++;
+	if (err != -ENOATTR) {
+		failures++;
+		fprintf(stderr, "FAIL: crash-copy post-replay "
+				"getxattr user.a08 err=%d, want "
+				"-ENOATTR — the last removal did "
+				"not replay whole\n", err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	printf("test_journaled_ads_extent_sole_remove_seq\n");
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(crash);
+	unlink(pre);
+}
+
 /* ---- round 220: round-134(c) ------------------------------------------- */
 
 /* Round 220, 134(c): a second EA name set on a file whose $EA is
@@ -20808,6 +21063,7 @@ int main(void)
 	test_journaled_ea_split_pair_remove_journaled();
 	test_journaled_ea_list_collapse_remove_journaled();
 	test_journaled_ads_multiseg_remove_journaled();
+	test_journaled_ads_extent_sole_remove_seq();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
 	test_journaled_ea_listed_split_pair_create_commits();

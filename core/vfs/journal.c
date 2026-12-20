@@ -17147,6 +17147,15 @@ struct ntfs_journal_xattr {
 	u8 *list_old;
 	u32 list_old_len;
 	u64 ads_mft;
+	/* Round 248: whole used bytes of the extent record
+	 * holding the ADS at begin (NULL when it sits in the
+	 * base record) — the Deallocate undo payload when a
+	 * removal empties that extent. Best-effort like the
+	 * list snapshot: an absent snapshot aborts only an
+	 * extent-emptying removal, every other op keeps
+	 * journaling. Zeroed by kzalloc. */
+	u8 *ads_rec_old;
+	u32 ads_rec_old_len;
 	/* Round 245, split-pair removal phase 2: the begin
 	 * snapshot of the $ATTRIBUTE_LIST attribute itself
 	 * (header bytes, offset, runlist when non-resident),
@@ -17182,6 +17191,9 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 	kfree(xt->list_old);
 	xt->list_old = NULL;
 	xt->list_old_len = 0;
+	kfree(xt->ads_rec_old);
+	xt->ads_rec_old = NULL;
+	xt->ads_rec_old_len = 0;
 	free_list_snap(&xt->list_snap);
 	if (xt->ads_segs) {
 		int i;
@@ -17416,10 +17428,22 @@ static int xattr_snapshot_ads(struct ntfs_journal_xattr *xt,
 				      &ads_off);
 			if (a) {
 				u32 alen = le32_to_cpu(a->length);
+				u32 used = le32_to_cpu(em->bytes_in_use);
 
 				xt->ads_present = true;
 				xt->ads_attr_off = ads_off;
 				xt->ads_mft = mref;
+				/* Round 248: whole-record snapshot
+				 * for the Deallocate undo if a
+				 * removal empties this extent.
+				 * Best-effort (see the field). */
+				if (used <= vol->mft_record_size) {
+					xt->ads_rec_old = kmemdup(em,
+						used, GFP_KERNEL);
+					if (xt->ads_rec_old)
+						xt->ads_rec_old_len =
+							used;
+				}
 				xt->ads_old = kmemdup(a, alen, GFP_KERNEL);
 				if (!xt->ads_old) {
 					unmap_extent_mft_record(ext_ni);
@@ -19242,15 +19266,33 @@ static int stage_xattr_ads(struct ntfs_journal_xattr *xt,
 			xt->ads_old_len);
 		if (err)
 			return err;
-		if (!xt->old_rl)
-			return 0;
-
-		for (i = 0; xt->old_rl[i].length; i++) {
-			if (xt->old_rl[i].lcn < 0)
-				continue;
-			err = stage_bitmap_range_txn(
-				vol, t, (u64)xt->old_rl[i].lcn,
-				xt->old_rl[i].length, false);
+		if (xt->old_rl) {
+			for (i = 0; xt->old_rl[i].length; i++) {
+				if (xt->old_rl[i].lcn < 0)
+					continue;
+				err = stage_bitmap_range_txn(
+					vol, t, (u64)xt->old_rl[i].lcn,
+					xt->old_rl[i].length, false);
+				if (err)
+					return err;
+			}
+		}
+		/* Round 248: the removal emptied the extent record
+		 * that held the ADS (the live list no longer names
+		 * it; under a collapse there is no list) and the
+		 * live path freed it — stage the Deallocate +
+		 * $MFT:$BITMAP ClearBits from the begin whole-record
+		 * snapshot, Deletes before Deallocate as in the
+		 * multi-segment staging above. Without the snapshot
+		 * abort rather than commit a partial description;
+		 * the force-write is the net. */
+		if (MREF(xt->ads_mft) != ni->mft_no &&
+		    !ea_list_names_record(ni, MREF(xt->ads_mft))) {
+			if (!xt->ads_rec_old)
+				return -ENOENT;
+			err = stage_one_free_txn(t, vol,
+				MREF(xt->ads_mft), xt->ads_rec_old,
+				xt->ads_rec_old_len);
 			if (err)
 				return err;
 		}
@@ -19794,36 +19836,33 @@ static int stage_xattr_ads_listed(struct ntfs_journal_xattr *xt,
 	/* ADS absent from the live list. */
 	if (!xt->ads_present)
 		return -ENOENT;
-	/* A removal: stage against the begin-time record.
-	 * Round 246, phase 3: a multi-segment removal stages
-	 * from begin snapshots and maps nothing — the begin
-	 * extent may already be freed live, and mapping it is
-	 * the round-221 dead-extent shape. */
+	/* A removal: stage against the begin-time record from
+	 * the begin snapshots, mapping nothing. Round 246,
+	 * phase 3 did this for a multi-segment removal; round
+	 * 248 extends it to a single-segment ADS in an extent:
+	 * when the ADS was the extent's sole attribute the
+	 * live path has already freed the record and bumped
+	 * its sequence number, so mapping it here hit the
+	 * stale-extent ntfs_error, set the filesystem
+	 * read-only, and aborted staging — every later op
+	 * then failed -EROFS. The remove staging reads only
+	 * the snapshots and the record coordinates. */
 	if (xt->ads_seg_count > 1 ||
 	    MREF(xt->ads_mft) == ni->mft_no) {
 		return stage_xattr_ads(xt, ni, mrec, NULL, 0,
 				       xt->ads_mft, vcn, cluster_off,
 				       page_lcn);
 	} else {
-		struct ntfs_inode *ext_ni = NULL;
-		struct mft_record *em;
 		u64 evcn, epage_lcn;
 		u16 ecluster_off;
 
-		em = map_extent_mft_record(ni, xt->ads_mft, &ext_ni);
-		if (IS_ERR(em))
-			return PTR_ERR(em);
 		err = mft_coords(vol, MREF(xt->ads_mft), &evcn,
 				 &ecluster_off, &epage_lcn);
-		if (err) {
-			unmap_extent_mft_record(ext_ni);
+		if (err)
 			return err;
-		}
-		err = stage_xattr_ads(xt, ni, em, NULL, 0,
-				      xt->ads_mft, evcn, ecluster_off,
-				      epage_lcn);
-		unmap_extent_mft_record(ext_ni);
-		return err;
+		return stage_xattr_ads(xt, ni, mrec, NULL, 0,
+				       xt->ads_mft, evcn, ecluster_off,
+				       epage_lcn);
 	}
 }
 
