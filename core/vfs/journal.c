@@ -20558,10 +20558,17 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		 * record whole, now, while it is still mapped
 		 * and in use. A half in the base needs none —
 		 * rec_old covers the base, and the base is
-		 * never deallocated by a removal. */
-		if (et->ea_present &&
-		    MREF(et->ea_info_mft) != MREF(et->ea_mft)) {
-			if (MREF(et->ea_info_mft) != ni->mft_no) {
+		 * never deallocated by a removal. Round 249:
+		 * the same holds for a single-record pair in an
+		 * extent (both halves in one non-base record,
+		 * sole there on a foreign volume) — its removal
+		 * empties and frees that record too, so snapshot
+		 * it as well; the info half needs its own
+		 * snapshot only when it sits in a different
+		 * record from the $EA half. */
+		if (et->ea_present) {
+			if (MREF(et->ea_info_mft) != ni->mft_no &&
+			    MREF(et->ea_info_mft) != MREF(et->ea_mft)) {
 				err = ea_snapshot_pair_record(
 					et, ni, et->ea_info_mft,
 					&et->ea_info_rec_old,
@@ -22063,7 +22070,11 @@ static bool ea_list_names_record(struct ntfs_inode *ni, u64 mft_no)
  * Round 244, split-pair removal phase 1 (design
  * docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.1): stage a split
  * pair's removal, list surviving or collapsing (round
- * 245, phase 2). Both halves are absent
+ * 245, phase 2); round 249: a single-record pair in an
+ * extent stages the same way (both Deletes against the one
+ * begin record, one Deallocate when it empties — the second
+ * Deallocate below is guarded on distinct records). Both
+ * halves are absent
  * live; each Delete stages from the begin bytes against its
  * begin record's coordinates — the live extent may already be
  * freed and unmapped (ntfs_mft_record_free writes it
@@ -22296,35 +22307,23 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 	 * was never there). Round 244, phase 1: a pair split at
 	 * begin stages its removal from the begin snapshots
 	 * (stage_ea_split_remove); a list collapse stages its
-	 * own Delete in the finish (round 245, phase 2). */
+	 * own Delete in the finish (round 245, phase 2).
+	 * Round 249: a single-record pair in an extent does the
+	 * same — mapping the begin extent here was the
+	 * dead-extent shape round 248 fixed on the ADS side:
+	 * when the pair was sole in the extent, the live path
+	 * had already emptied and freed it (sequence bumped),
+	 * so the map hit the stale-extent ntfs_error, set the
+	 * filesystem read-only and aborted staging, leaving
+	 * the removal to the force-write net. Removal staging
+	 * maps nothing. */
 	if (!et->ea_mft)
 		return stage_ea(et, ni, mrec, (u64)ni->mft_no,
 				vcn, cluster_off, page_lcn);
-	if (et->ea_info_mft != et->ea_mft)
-		return stage_ea_split_remove(et, ni);
-	if (MREF(et->ea_mft) == ni->mft_no) {
+	if (MREF(et->ea_mft) == ni->mft_no)
 		return stage_ea(et, ni, mrec, et->ea_mft,
 				vcn, cluster_off, page_lcn);
-	} else {
-		struct ntfs_inode *ext_ni = NULL;
-		struct mft_record *em;
-		u64 evcn, epage_lcn;
-		u16 ecluster_off;
-
-		em = map_extent_mft_record(ni, et->ea_mft, &ext_ni);
-		if (IS_ERR(em))
-			return PTR_ERR(em);
-		err = mft_coords(vol, MREF(et->ea_mft), &evcn,
-				 &ecluster_off, &epage_lcn);
-		if (err) {
-			unmap_extent_mft_record(ext_ni);
-			return err;
-		}
-		err = stage_ea(et, ni, em, et->ea_mft,
-			       evcn, ecluster_off, epage_lcn);
-		unmap_extent_mft_record(ext_ni);
-		return err;
-	}
+	return stage_ea_split_remove(et, ni);
 }
 
 int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
