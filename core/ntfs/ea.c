@@ -1634,7 +1634,8 @@ out:
 	 * force-write still runs (design §6: no gate retired),
 	 * lands the base record and both bitmaps, and remains
 	 * the only durability for the shapes that still abort
-	 * to unjournaled (list collapse, phase 2) — without it
+	 * to unjournaled (round 245, phase 2, journals the list
+	 * collapse too) — without it
 	 * those removals live in dirty memory only, except
 	 * ntfs_mft_record_free, which writes the freed record
 	 * synchronously: a crash then leaves the stale base

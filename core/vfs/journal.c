@@ -16820,6 +16820,213 @@ out_unlock:
 	return 0;
 }
 
+/* ---- $ATTRIBUTE_LIST collapse (round 245, split-pair removal
+ * phase 2; design docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.2) ----
+ *
+ * When a removal leaves every remaining attribute in the base
+ * record, the live path deletes the $ATTRIBUTE_LIST attribute
+ * itself (ntfs_attr_record_rm: !ntfs_attrlist_need -> recursive
+ * remove, attr_list = NULL; attr_list_size keeps the stale shrunk
+ * value, so collapse is detected as had_list && !ni->attr_list,
+ * never from sizes). Before this round the finishes routed that
+ * shape into stage_xattr_list_update, which aborts on the NULL
+ * list: the whole transaction aborted and durability rested on
+ * the op-end force-write, so a crash in the pre-force-write
+ * window tore (round-243 fixture A: hook copy redone 0, ntfsck
+ * exit 4, ea_get -5, the freed extent's $MFT:$BITMAP bit leaked).
+ * The collapse staging below is shared by the EA and xattr
+ * carriers: the same abort hit single-record EA and ADS removals
+ * on foreign volumes that present the shape, even though phase 0
+ * could not position those fixtures locally.
+ *
+ * Begin side: snapshot the list attribute's header bytes and
+ * offset in the base record, plus its decompressed runlist when
+ * non-resident. A snapshot failure (list header not in the base
+ * record, allocation failure, undecodable pairs) leaves the
+ * snapshot absent rather than failing the begin: only a collapse
+ * needs it, and stage_list_collapse then aborts exactly as
+ * before — every other op on the file keeps journaling.
+ *
+ * Stage side, after the pair/ADS Deletes and any extent
+ * Deallocates (design §10 Q3, pinned): DeleteAttribute for the
+ * list at its begin offset — type 0x20 precedes the pair/ADS
+ * types (0xd0/0xe0/0x80), so the earlier Deletes do not shift it,
+ * and the $FILE_NAME stage after it reads live (post-collapse)
+ * offsets. A resident list needs nothing more: its value rides
+ * the Delete's undo payload. A non-resident list also stages the
+ * volume-$Bitmap ClearBits over the begin runlist (the live path
+ * freed those clusters) and an old->old UpdateNonresidentValue
+ * over the list value clusters, so an undo after the clusters
+ * were reused restores the list bytes instead of resurrecting a
+ * header over foreign data. Undo composes in reverse: value
+ * bytes, SetBits, CreateAttribute(list), then the Deallocate
+ * undos and pair/ADS Creates — the final layout is the begin
+ * layout. No force-write gate is retired (design §6) and
+ * abort-undo is unchanged: staged Deletes discard on abort and
+ * the force-write lands the removal. */
+
+struct ntfs_journal_list_snap {
+	u8 *attr;		/* kmalloc'd copy of the list attribute */
+	u32 attr_len;
+	u16 attr_off;		/* its offset in the base record */
+	struct runlist_element *rl;	/* non-resident only */
+	size_t rl_count;
+};
+
+static void free_list_snap(struct ntfs_journal_list_snap *snap)
+{
+	kfree(snap->attr);
+	snap->attr = NULL;
+	snap->attr_len = 0;
+	snap->attr_off = 0;
+	kvfree(snap->rl);
+	snap->rl = NULL;
+	snap->rl_count = 0;
+}
+
+/*
+ * Snapshot the $ATTRIBUTE_LIST attribute from the mapped base
+ * record @mrec at begin. Best-effort by design (see the section
+ * comment): any failure leaves @snap absent (attr NULL) and the
+ * collapse staging aborts if the op collapses the list.
+ */
+static void snapshot_list_attr(struct ntfs_volume *vol,
+			       const struct mft_record *mrec,
+			       struct ntfs_journal_list_snap *snap)
+{
+	const struct attr_record *la;
+	u16 la_off = 0;
+	u32 alen;
+
+	memset(snap, 0, sizeof(*snap));
+	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+	if (!la)
+		return;
+	alen = le32_to_cpu(la->length);
+	if (alen < sizeof(*la) ||
+	    (u32)la_off + alen > le32_to_cpu(mrec->bytes_in_use))
+		return;
+	snap->attr = kmemdup(la, alen, GFP_KERNEL);
+	if (!snap->attr)
+		return;
+	snap->attr_len = alen;
+	snap->attr_off = la_off;
+	if (la->non_resident) {
+		snap->rl = ntfs_mapping_pairs_decompress(
+			vol, (const struct attr_record *)snap->attr,
+			NULL, &snap->rl_count);
+		if (IS_ERR(snap->rl)) {
+			snap->rl = NULL;
+			free_list_snap(snap);
+		}
+	}
+}
+
+/*
+ * Stage a list collapse: DeleteAttribute($ATTRIBUTE_LIST) from
+ * the begin snapshot, plus (non-resident list) the volume-$Bitmap
+ * ClearBits over the begin runlist and the old->old value update.
+ * @old_list/@old_len are the carrier's begin list bytes; the
+ * snapshot header must agree with them (resident value bytes /
+ * non-resident data_size), else the snapshot is stale or the
+ * header moved and the shape is undescribable — abort before
+ * staging anything. Returns 0 or -errno (abort).
+ */
+static int stage_list_collapse(struct ntfs_volume *vol,
+			       ntfs_log_txn_t *t,
+			       struct ntfs_inode *ni,
+			       const struct mft_record *mrec,
+			       u64 vcn, u16 cluster_off, u64 page_lcn,
+			       const struct ntfs_journal_list_snap *snap,
+			       const u8 *old_list, u32 old_len)
+{
+	const struct attr_record *la;
+	int err;
+
+	if (!snap->attr || !old_list || old_len > 0xffff)
+		return -ENOENT;
+	la = (const struct attr_record *)snap->attr;
+	if (!la->non_resident) {
+		u16 voff = le16_to_cpu(la->data.resident.value_offset);
+
+		if (le32_to_cpu(la->data.resident.value_length) !=
+		    old_len ||
+		    (u32)voff + old_len > snap->attr_len ||
+		    memcmp(snap->attr + voff, old_list, old_len))
+			return -ENOENT;
+		return ntfs_log_txn_delete_attr(
+			t, vol->log_mft_data_attr, vcn, cluster_off,
+			page_lcn, snap->attr_off, snap->attr,
+			snap->attr_len);
+	}
+	{
+		u32 cs = vol->cluster_size;
+		u64 alloc = le64_to_cpu(
+			la->data.non_resident.allocated_size);
+		u32 alloc_ncl = (u32)((alloc + cs - 1) / cs);
+		u32 ncl = (old_len + cs - 1) / cs;
+		u32 attr_id = 0;
+		u64 *page_lcns;
+		size_t i;
+		u32 n;
+
+		if (!snap->rl ||
+		    le64_to_cpu(la->data.non_resident.data_size) !=
+		    old_len ||
+		    !ncl || ncl > 64 || ncl > alloc_ncl)
+			return -ENOENT;
+		page_lcns = kmalloc_array(ncl, sizeof(u64),
+					  GFP_KERNEL);
+		if (!page_lcns)
+			return -ENOMEM;
+		n = 0;
+		for (i = 0; snap->rl[i].length && n < ncl; i++) {
+			u32 j;
+
+			if (snap->rl[i].lcn < 0)
+				continue;
+			for (j = 0; j < snap->rl[i].length && n < ncl;
+			     j++)
+				page_lcns[n++] =
+					(u64)snap->rl[i].lcn + j;
+		}
+		if (n < ncl) {
+			kfree(page_lcns);
+			return -ENOENT;
+		}
+		err = ntfs_log_writer_open_attr(
+			vol->log_writer, AT_ATTRIBUTE_LIST, ni->mft_no,
+			le16_to_cpu(mrec->sequence_number), NULL, 0,
+			&attr_id);
+		if (err) {
+			kfree(page_lcns);
+			return -ENOENT;
+		}
+		err = ntfs_log_txn_delete_attr(
+			t, vol->log_mft_data_attr, vcn, cluster_off,
+			page_lcn, snap->attr_off, snap->attr,
+			snap->attr_len);
+		if (!err) {
+			for (i = 0; snap->rl[i].length; i++) {
+				if (snap->rl[i].lcn < 0)
+					continue;
+				err = stage_bitmap_range_txn(
+					vol, t, (u64)snap->rl[i].lcn,
+					snap->rl[i].length, false);
+				if (err)
+					break;
+			}
+		}
+		if (!err)
+			err = ntfs_log_txn_update_nonresident_undo(
+				t, attr_id, 0, 0, page_lcns, (u16)ncl,
+				0, 0, old_list, (u16)old_len,
+				old_list, (u16)old_len);
+		kfree(page_lcns);
+		return err;
+	}
+}
+
 /* ---- Xattr (Phase 3, sixth class) --------------------------------------
  *
  * One transaction per ntfs_setxattr / ntfs_removexattr call. The
@@ -16913,6 +17120,13 @@ struct ntfs_journal_xattr {
 	u8 *list_old;
 	u32 list_old_len;
 	u64 ads_mft;
+	/* Round 245, split-pair removal phase 2: the begin
+	 * snapshot of the $ATTRIBUTE_LIST attribute itself
+	 * (header bytes, offset, runlist when non-resident),
+	 * the collapse staging's begin side. Absent (attr
+	 * NULL) when the snapshot could not be taken — a
+	 * collapse then aborts as before. Zeroed by kzalloc. */
+	struct ntfs_journal_list_snap list_snap;
 };
 
 static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
@@ -16931,6 +17145,7 @@ static void xattr_free_snapshot(struct ntfs_journal_xattr *xt)
 	kfree(xt->list_old);
 	xt->list_old = NULL;
 	xt->list_old_len = 0;
+	free_list_snap(&xt->list_snap);
 }
 
 /* find_list_mft is defined later in the file (round 107, G42);
@@ -17142,6 +17357,12 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 		}
 		xt->rec_old_len = used;
 	}
+	/* Round 245, split-pair removal phase 2: snapshot the
+	 * $ATTRIBUTE_LIST attribute itself while the base record
+	 * is mapped, for the collapse staging. Best-effort: an
+	 * absent snapshot aborts only a collapse. */
+	if (xt->had_list)
+		snapshot_list_attr(vol, m, &xt->list_snap);
 	/* Round 107, G42: snapshot $MFT's sizes and list length,
 	 * the growth check's begin side. Read without the $MFT
 	 * lock: the values only change on $MFT growth, and any
@@ -19348,7 +19569,7 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	 * is valid only against the post-update layout (the list
 	 * sits before the ADS, type 0x20 < 0x80). A shrunk list
 	 * goes AFTER the ADS DeleteAttr (below). */
-	if (xt->had_list &&
+	if (xt->had_list && ni->attr_list &&
 	    ni->attr_list_size > xt->list_old_len) {
 		err = stage_xattr_list_update(vol, t, ni, mrec,
 					      vcn, cluster_off, page_lcn,
@@ -19369,11 +19590,26 @@ int ntfs_journal_xattr_finish(struct ntfs_journal_xattr *xt,
 	}
 	if (err)
 		goto out_abort;
+	/* Round 245, split-pair removal phase 2: the removal
+	 * collapsed the list (had one at begin, none now — the
+	 * live path deleted the $ATTRIBUTE_LIST itself). Stage
+	 * its Delete after the ADS Delete, from the begin
+	 * snapshot; attr_list_size is stale after a collapse, so
+	 * this is checked before the shrink branch and never
+	 * inferred from sizes. */
+	if (xt->had_list && !ni->attr_list) {
+		err = stage_list_collapse(vol, t, ni, mrec,
+					  vcn, cluster_off, page_lcn,
+					  &xt->list_snap,
+					  xt->list_old,
+					  xt->list_old_len);
+		if (err)
+			goto out_abort;
 	/* Round 111, G58: a SHRUNK list (a removal) goes AFTER the
 	 * ADS DeleteAttr — the Delete's begin-time offset is valid
 	 * only against the pre-update layout. A same-size change
 	 * goes after too. */
-	if (xt->had_list &&
+	} else if (xt->had_list &&
 	    (ni->attr_list_size < xt->list_old_len ||
 	     (ni->attr_list_size == xt->list_old_len &&
 	      memcmp(ni->attr_list, xt->list_old,
@@ -19518,6 +19754,15 @@ struct ntfs_journal_ea {
 	u32 ea_info_rec_old_len;
 	u8 *ea_rec_old;
 	u32 ea_rec_old_len;
+	/* Round 245, split-pair removal phase 2: the begin
+	 * snapshot of the $ATTRIBUTE_LIST attribute itself
+	 * (header bytes, offset, runlist when non-resident),
+	 * the collapse staging's begin side — the xattr
+	 * carrier's shape. Absent (attr NULL) when the
+	 * snapshot could not be taken; a collapse then
+	 * aborts as before. Zeroed by the begin's explicit
+	 * init; freed in ea_free_snapshot. */
+	struct ntfs_journal_list_snap list_snap;
 };
 
 static void ea_free_snapshot(struct ntfs_journal_ea *et)
@@ -19585,6 +19830,7 @@ static void ea_free_snapshot(struct ntfs_journal_ea *et)
 	kfree(et->ea_rec_old);
 	et->ea_rec_old = NULL;
 	et->ea_rec_old_len = 0;
+	free_list_snap(&et->list_snap);
 }
 
 /*
@@ -19857,6 +20103,9 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 	et->ea_info_rec_old_len = 0;
 	et->ea_rec_old = NULL;
 	et->ea_rec_old_len = 0;
+	/* Round 245, split-pair removal phase 2: the list
+	 * attribute's begin snapshot. */
+	memset(&et->list_snap, 0, sizeof(et->list_snap));
 	if (ni->attr_list) {
 		et->had_list = true;
 		et->list_old = kmemdup(ni->attr_list,
@@ -19986,6 +20235,12 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		}
 		et->rec_old_len = used;
 	}
+	/* Round 245, split-pair removal phase 2: snapshot the
+	 * $ATTRIBUTE_LIST attribute itself while the base record
+	 * is mapped, for the collapse staging. Best-effort: an
+	 * absent snapshot aborts only a collapse. */
+	if (et->had_list)
+		snapshot_list_attr(vol, m, &et->list_snap);
 	/* Round 115, G61: snapshot $MFT's sizes and list length,
 	 * the growth check's begin side. Read without the $MFT
 	 * lock: the values only change on $MFT growth, and any
@@ -21441,7 +21696,8 @@ static bool ea_list_names_record(struct ntfs_inode *ni, u64 mft_no)
 /*
  * Round 244, split-pair removal phase 1 (design
  * docs/R240-SPLIT-PAIR-REMOVAL-DESIGN.md §4.1): stage a split
- * pair's removal, the list surviving. Both halves are absent
+ * pair's removal, list surviving or collapsing (round
+ * 245, phase 2). Both halves are absent
  * live; each Delete stages from the begin bytes against its
  * begin record's coordinates — the live extent may already be
  * freed and unmapped (ntfs_mft_record_free writes it
@@ -21455,8 +21711,12 @@ static bool ea_list_names_record(struct ntfs_inode *ni, u64 mft_no)
  * undo runs the Deallocate's Initialize first, restoring the
  * record before the Delete undos re-create the halves. The
  * list shrink stages after this in the finish, against the
- * pre-shrink layout the Deletes' offsets assume. List
- * collapse (no live list) still aborts — phase 2.
+ * pre-shrink layout the Deletes' offsets assume. Round 245,
+ * phase 2: list collapse (no live list) stages here too —
+ * ea_list_names_record is false for every non-base pair
+ * record under a collapse, so each emptied pair extent gets
+ * its Deallocate, and the finish stages the list's own
+ * Delete after this (stage_list_collapse).
  */
 static int stage_ea_split_remove(struct ntfs_journal_ea *et,
 				 struct ntfs_inode *ni)
@@ -21467,8 +21727,6 @@ static int stage_ea_split_remove(struct ntfs_journal_ea *et,
 	size_t i;
 	int err;
 
-	if (!ni->attr_list)
-		return -ENOENT;
 	/* Delete $EA against its begin record, then the
 	 * volume-$Bitmap ClearBits for its clusters when begin
 	 * was non-resident (stage_ea_value's removal branch,
@@ -21545,8 +21803,8 @@ static int stage_ea_split_remove(struct ntfs_journal_ea *et,
  * (round 220, 134(c)), and so does a split pair's create
  * (round 222, 126(c)); a mixed begin state aborts; a removal
  * stages against the begin-time record, and a split pair's
- * removal stages from the begin snapshots (round 244, phase 1,
- * list surviving; collapse still aborts); a half-pair stages
+ * removal stages from the begin snapshots (round 244, phase 1;
+ * round 245, phase 2, collapse included); a half-pair stages
  * against the present half's record so stage_ea sees it and
  * aborts. Returns 0 or -errno (abort).
  */
@@ -21671,8 +21929,8 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 	 * absent at begin too (stage_ea then returns 0 — the pair
 	 * was never there). Round 244, phase 1: a pair split at
 	 * begin stages its removal from the begin snapshots
-	 * (stage_ea_split_remove), list surviving; list collapse
-	 * still aborts there. */
+	 * (stage_ea_split_remove); a list collapse stages its
+	 * own Delete in the finish (round 245, phase 2). */
 	if (!et->ea_mft)
 		return stage_ea(et, ni, mrec, (u64)ni->mft_no,
 				vcn, cluster_off, page_lcn);
@@ -21753,7 +22011,7 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	 * (the Creates' live offsets are valid only against the
 	 * post-update layout). A pair REMOVE shrinks it — after
 	 * stage_ea (below). An update leaves the list unchanged. */
-	if (et->had_list &&
+	if (et->had_list && ni->attr_list &&
 	    ni->attr_list_size > et->list_old_len) {
 		err = stage_xattr_list_update(vol, t, ni, mrec,
 					      vcn, cluster_off, page_lcn,
@@ -21783,11 +22041,26 @@ int ntfs_journal_ea_finish(struct ntfs_journal_ea *et,
 	}
 	if (err)
 		goto out_abort;
+	/* Round 245, split-pair removal phase 2: the removal
+	 * collapsed the list (had one at begin, none now — the
+	 * live path deleted the $ATTRIBUTE_LIST itself). Stage
+	 * its Delete after the pair Deletes and any Deallocate,
+	 * from the begin snapshot; attr_list_size is stale
+	 * after a collapse, so this is checked before the
+	 * shrink branch and never inferred from sizes. */
+	if (et->had_list && !ni->attr_list) {
+		err = stage_list_collapse(vol, t, ni, mrec,
+					  vcn, cluster_off, page_lcn,
+					  &et->list_snap,
+					  et->list_old,
+					  et->list_old_len);
+		if (err)
+			goto out_abort;
 	/* Round 111, G58: a SHRUNK list (a pair removal) goes
 	 * AFTER stage_ea — the Deletes' begin-time offsets are
 	 * valid only against the pre-update layout. A same-size
 	 * change goes after too. */
-	if (et->had_list &&
+	} else if (et->had_list &&
 	    (ni->attr_list_size < et->list_old_len ||
 	     (ni->attr_list_size == et->list_old_len &&
 	      memcmp(ni->attr_list, et->list_old,
