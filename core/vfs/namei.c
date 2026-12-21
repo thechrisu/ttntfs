@@ -1973,7 +1973,8 @@ void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 		__le16 *uname_old, int old_name_len,
 		struct inode *new_dir, struct inode *new_inode,
-		__le16 *uname_new, int new_name_len)
+		__le16 *uname_new, int new_name_len,
+		bool *unjournaled_out)
 {
 	int err = 0;
 	int is_dir;
@@ -2000,6 +2001,21 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	int extents_old_before = 0, extents_old_dir_before = 0;
 	int extents_new_dir_before = 0;
 	bool op_allocated = false;
+	/* Round 257: whether the rename mutated anything (target
+	 * deleted or link added) and whether it stands journaled
+	 * (transaction committed). A mutated rename that stands
+	 * unjournaled — begin failed, a staging failure aborted
+	 * the transaction (the new entry lives in an
+	 * $INDEX_ALLOCATION block, which stage_link cannot
+	 * describe: the root and any big directory), or the
+	 * commit failed — force-writes at op end below, the
+	 * round-236-239 gate shape. Without it the dirty index
+	 * block, records and bitmaps flush in writeback order,
+	 * and the replaced target's evict free (synchronous)
+	 * lands first: a crash then leaves the index pointing
+	 * at the freed record (ntfsck 4, lookup -ENOENT). */
+	bool mutated = false;
+	bool journaled_commit = false;
 
 	old_ni = NTFS_I(old_inode);
 
@@ -2124,6 +2140,7 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 				goto err_out;
 		}
 
+		mutated = true;
 		err = ntfs_delete(new_ni, new_dir_ni, uname_new, new_name_len, false,
 				&ut);
 		if (err)
@@ -2133,6 +2150,7 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
 	if (err)
 		goto err_out;
+	mutated = true;
 	/* Round 203: capture the ledger while it is still live. The
 	 * allocations are complete here — stage_link stages only, and
 	 * the old-name delete below is removal-only (round 202) — so
@@ -2224,6 +2242,8 @@ err_out:
 							 new_ni);
 			if (err)
 				NVolSetErrors(vol);
+			else
+				journaled_commit = true;
 		}
 		/* Commit consumed the transaction either way. */
 		ut = NULL;
@@ -2255,11 +2275,20 @@ err_out:
 	 * the extension stands in memory either way — and the gate also
 	 * fires when the op allocated clusters without growing extents
 	 * (an $INDEX_ALLOCATION split), which the extent count alone
-	 * would miss (round 202). */
+	 * would miss (round 202). Round 257: the gate also fires
+	 * whenever the rename mutated anything and stands
+	 * unjournaled (see mutated/journaled_commit above) — the
+	 * whole rename is then live-only until this write lands
+	 * it, exactly as the round-236-239 carriers' unjournaled
+	 * shapes. The in-mutation crash window remains, as there;
+	 * the post-return tear closes. */
+	if (unjournaled_out && mutated && !journaled_commit)
+		*unjournaled_out = true;
 	if (ntfs_count_extents(old_ni) > extents_old_before ||
 	    ntfs_count_extents(old_dir_ni) > extents_old_dir_before ||
 	    ntfs_count_extents(new_dir_ni) > extents_new_dir_before ||
-	    op_allocated) {
+	    op_allocated ||
+	    (mutated && !journaled_commit)) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		ntfs_rename_force_write(vol, old_inode, old_dir, new_dir,
@@ -2286,6 +2315,11 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 	struct inode *old_inode, *new_inode = NULL;
 	__le16 *uname_old = NULL, *uname_new = NULL;
 	int old_name_len, new_name_len, err;
+	/* Round 257: an unjournaled mutated rename force-wrote
+	 * inside __ntfs_vfs_rename, before the iputs below; the
+	 * replaced target's evict free at iput then dirties the
+	 * bitmap clears, so flush them again after the iputs. */
+	bool unjournaled = false;
 
 	if (NVolShutdown(vol))
 		return -EIO;
@@ -2351,11 +2385,12 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 			utmp[tmp_len] = 0;
 			ntfs_vfs_set_dirty(vol);
 			err = __ntfs_vfs_rename(old_dir, old_inode, uname_old,
-					old_name_len, old_dir, NULL, utmp, tmp_len);
+					old_name_len, old_dir, NULL, utmp, tmp_len,
+					&unjournaled);
 			if (!err)
 				err = __ntfs_vfs_rename(old_dir, old_inode, utmp,
 						tmp_len, old_dir, NULL, uname_new,
-						new_name_len);
+						new_name_len, &unjournaled);
 			kmem_cache_free(ntfs_name_cache, utmp);
 			goto out;
 		}
@@ -2374,7 +2409,8 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 
 	ntfs_vfs_set_dirty(vol);
 	err = __ntfs_vfs_rename(old_dir, old_inode, uname_old, old_name_len,
-				new_dir, new_inode, uname_new, new_name_len);
+				new_dir, new_inode, uname_new, new_name_len,
+				&unjournaled);
 out:
 	if (uname_new)
 		kmem_cache_free(ntfs_name_cache, uname_new);
@@ -2382,6 +2418,16 @@ out:
 		kmem_cache_free(ntfs_name_cache, uname_old);
 	iput(new_inode);
 	iput(old_inode);
+	/* Round 257: land the evict free's bitmap clears (see
+	 * unjournaled above). The participants' records and index
+	 * blocks already landed in __ntfs_vfs_rename's force-write;
+	 * this second call flushes the $MFT layout and both
+	 * bitmaps and syncs the device. A target still open
+	 * elsewhere evicts later, outside this flush — its bitmap
+	 * clears then ride writeback, a leak-only window (the
+	 * index already points at the moved file). */
+	if (unjournaled)
+		ntfs_rename_force_write(vol, NULL, NULL, NULL, NULL);
 	return err;
 }
 
