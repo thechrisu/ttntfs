@@ -1797,6 +1797,13 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	struct ntfs_journal_unlink *ut = NULL;
 	__le16 *uname;
 	int uname_len, err;
+	/* Round 258: the delete mutated but no journal transaction
+	 * committed (begin failed, or a staging failure aborted it
+	 * inside ntfs_delete — e.g. a $FILE_NAME in an extent
+	 * record). The op-end force-write below lands it, the
+	 * rename gate's shape (round 257); without it a crash
+	 * after the unlink returned replayed to ntfsck 4. */
+	bool unjournaled = false;
 
 	if (NVolShutdown(vol))
 		return -EIO;
@@ -1863,6 +1870,8 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 			ntfs_journal_unlink_abort(ut);
 		goto out_unlock;
 	}
+	if (!ut)
+		unjournaled = true;
 	if (ut) {
 		err = ntfs_journal_unlink_commit(ut, NTFS_I(vi),
 						 NTFS_I(dir));
@@ -1891,8 +1900,19 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 out_unlock:
 	ntfs_parent_mrec_unlock(NTFS_I(dir));
 	mutex_unlock(&NTFS_I(vi)->mrec_lock);
+	if (!err && unjournaled) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_rename_force_write(vol, vi, dir, NULL, NULL);
+	}
 out:
 	iput(vi);
+	/* The evict at iput frees the record and clusters, dirtying
+	 * the bitmap clears; flush them again (round 257's shape).
+	 * A target still open elsewhere evicts later, outside this
+	 * flush — a leak-only window, as in rename. */
+	if (!err && unjournaled)
+		ntfs_rename_force_write(vol, NULL, NULL, NULL, NULL);
 	return err;
 }
 

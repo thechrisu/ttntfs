@@ -8764,7 +8764,9 @@ static int g169_ia_bitmap_bit(const char *path, uint64_t dir_mft_no,
  * root delete. The counts alone do not discriminate (pre-fix the
  * same records were staged, only later); the order pin and
  * Phase B do. Phase B crash/replay, lookups S -ENOENT / succ 0 /
- * N 0 / g66after 0, replay redone 93 (N=52) / 118 (N=65),
+ * N 0 / g66after 0, replay redone 113 (N=52) / 145 (N=65)
+ * (round 258: unlink staging now also stages volume-$Bitmap
+ * ClearBits for the freed file's clusters, +20 / +27 records),
  * ntfsck clean (cluster-bitmap lag allowed), tree-shape checks
  * (promoted successor in the root at S's child, N demoted plain
  * at T's head, the freed leaf unreferenced, its $IA $BITMAP bit
@@ -9049,8 +9051,8 @@ out:
 
 static void test_g66_general_root_promotion_bitmap_journaled(void)
 {
-	test_g66_general_root_promotion_bitmap_journaled_n(52, 93u);
-	test_g66_general_root_promotion_bitmap_journaled_n(65, 118u);
+	test_g66_general_root_promotion_bitmap_journaled_n(52, 113u);
+	test_g66_general_root_promotion_bitmap_journaled_n(65, 145u);
 }
 
 /* ---- Round 177 (G48): pure re-pack split helpers ----

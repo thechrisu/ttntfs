@@ -13572,12 +13572,80 @@ static int stage_one_free(struct ntfs_journal_unlink *u,
 	return stage_one_free_txn(u->t, vol, mft_no, rec, rec_len);
 }
 
+/*
+ * Round 258: stage volume-$Bitmap ClearBits for every cluster a
+ * record's non-resident attributes own. The unlink transaction
+ * staged the index delete, the $FILE_NAME delete and the record
+ * Deallocates, but the clusters themselves are freed at evict,
+ * outside the transaction — a crash after the commit and before
+ * the bitmap page flushed replayed to a volume whose $Bitmap
+ * still marked the dead file's clusters used (ntfsck cluster
+ * bitmap mismatch; the clusters leak). Staging the clears here,
+ * from the live mapping pairs, makes the transaction describe
+ * the whole removal; the undo SetBits restore them for a loser.
+ * Holes (sparse/compressed, lcn < 0) own no clusters. The run
+ * budget bounds the transaction size: a file fragmented past it
+ * fails staging, the unlink proceeds unjournaled, and the
+ * op-end force-write lands the clears instead.
+ */
+#define R258_MAX_CLEAR_RUNS 512
+static int stage_record_cluster_clears(struct ntfs_journal_unlink *u,
+				       const struct mft_record *m,
+				       int *budget)
+{
+	u16 off = le16_to_cpu(m->attrs_offset);
+	u32 used = le32_to_cpu(m->bytes_in_use);
+
+	while ((u32)off + 8 <= used) {
+		const struct attr_record *a =
+			(const struct attr_record *)((const u8 *)m + off);
+		u32 len;
+		struct runlist_element *rl;
+		size_t count = 0, i;
+		int err = 0;
+
+		if (a->type == AT_END)
+			break;
+		len = le32_to_cpu(a->length);
+		if (len < 8 || off + len > used)
+			return -ENOENT;
+		if (!a->non_resident) {
+			off += (u16)len;
+			continue;
+		}
+		rl = ntfs_mapping_pairs_decompress(u->vol, a, NULL,
+						   &count);
+		if (IS_ERR(rl))
+			return -ENOENT;
+		for (i = 0; rl[i].length; i++) {
+			if (rl[i].lcn < 0)
+				continue;
+			if (--*budget < 0) {
+				err = -ENOENT;
+				break;
+			}
+			err = stage_bitmap_range_txn(u->vol, u->t,
+						     (u64)rl[i].lcn,
+						     (u64)rl[i].length,
+						     false);
+			if (err)
+				break;
+		}
+		kvfree(rl);
+		if (err)
+			return err;
+		off += (u16)len;
+	}
+	return 0;
+}
+
 int ntfs_journal_unlink_stage_free(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   const struct mft_record *mrec)
 {
 	int err, i, n;
 	u32 len;
+	int budget = R258_MAX_CLEAR_RUNS;
 
 	if (!u || !mrec)
 		return -EINVAL;
@@ -13595,6 +13663,11 @@ int ntfs_journal_unlink_stage_free(struct ntfs_journal_unlink *u,
 	if (len < (u32)sizeof(struct mft_record) ||
 	    len > ni->vol->mft_record_size)
 		return -EINVAL;
+	/* Round 258: the clusters first (see
+	 * stage_record_cluster_clears), then the Deallocate. */
+	err = stage_record_cluster_clears(u, mrec, &budget);
+	if (err)
+		return err;
 	err = stage_one_free(u, ni->vol, ni->mft_no, mrec, len);
 	if (err)
 		return err;
@@ -13617,9 +13690,14 @@ int ntfs_journal_unlink_stage_free(struct ntfs_journal_unlink *u,
 		if (elen < (u32)sizeof(struct mft_record) ||
 		    elen > ni->vol->mft_record_size)
 			err = -EINVAL;
-		else
-			err = stage_one_free(u, ni->vol, ext->mft_no,
-					     em, elen);
+		else {
+			err = stage_record_cluster_clears(u, em,
+							  &budget);
+			if (!err)
+				err = stage_one_free(u, ni->vol,
+						     ext->mft_no, em,
+						     elen);
+		}
 		unmap_mft_record(ext);
 	}
 	return err;

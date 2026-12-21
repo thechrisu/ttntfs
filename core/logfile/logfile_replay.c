@@ -1164,6 +1164,39 @@ static int mft_runs_load(struct replay *r)
 	return 0;
 }
 
+/*
+ * Round 258: does the index entry at @e differ from the deleted
+ * entry @undo, by identity? The $FILE_NAME dup fields between
+ * the parent reference and the name (times, allocated/data
+ * sizes, flags, and the packed-EA-size/reparse-tag union at key
+ * offset 60) legitimately disagree between the live entry the
+ * unlink staged from and the entry on disk: the cached entry is
+ * refreshed by ntfs_inode_sync_filename (which also zeroes the
+ * union), while the flushed block can still carry the create's
+ * packed EA size and pre-write sizes. A whole-entry compare
+ * then skips a delete that has NOT been applied, leaving a
+ * stale entry pointing at the freed record (ntfsck index-entry
+ * corruption). Compare identity only — entry header, parent
+ * reference, name length/type/name, the same fields the Add
+ * duplicate check uses — so the round-109 protection against
+ * excising a different entry (a recreated file has a bumped
+ * sequence in its reference; a successor has a different name
+ * or reference) stands. Only $FILE_NAME-keyed entries (key
+ * length >= 66) get the identity compare; other indexes
+ * compare whole.
+ */
+static bool index_entry_differs(const uint8_t *e, const uint8_t *undo,
+				uint16_t esize)
+{
+	uint16_t key_len = lf_get16(undo + IE_KEY_LENGTH);
+
+	if (key_len < 66 || IE_KEY + 66 > esize)
+		return memcmp(e, undo, esize) != 0;
+	return memcmp(e, undo, IE_KEY + 8) != 0 ||
+	       memcmp(e + IE_KEY + 64, undo + IE_KEY + 64,
+		      esize - (IE_KEY + 64)) != 0;
+}
+
 /* ---- do_action --------------------------------------------------------- */
 
 struct action_ctx {
@@ -2143,7 +2176,7 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 
 						if (ulen && ulen == esize &&
 						    uoff + ulen <= a->rec_len &&
-						    memcmp(e, a->lr + uoff, ulen)) {
+						    index_entry_differs(e, a->lr + uoff, ulen)) {
 							free(buf);
 							return plan_skip(r, a->lsn,
 									 op, a->undo,

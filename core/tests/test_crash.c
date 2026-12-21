@@ -15807,6 +15807,204 @@ static void test_rename_unjournaled_force_write(void)
 	printf("test_rename_unjournaled_force_write\n");
 }
 
+/* ---- round 258: listed-file unlink evict crash --------------------- */
+
+/* Round 256 shape E triage: unlinking a listed file (EA pair in
+ * an extent) and crashing at/after the unlink returned replayed
+ * to ntfsck 4 — stale root index entry plus cluster-bitmap
+ * mismatch. Three gaps composed: (1) the unlink transaction
+ * staged the index delete, $FILE_NAME delete and record
+ * Deallocates but no volume-$Bitmap ClearBits for the file's
+ * clusters, freed at evict outside the transaction; (2) the
+ * replay's DeleteIndexEntryAllocation whole-entry compare
+ * skipped the delete when the dup fields (times/sizes/flags/
+ * packed-EA union) in the flushed block lagged the live entry
+ * the staging copied; (3) an unlink whose staging aborted
+ * (e.g. $FILE_NAME in an extent) proceeded unjournaled with no
+ * force-write gate at all. Fixes: stage cluster ClearBits in
+ * stage_free, identity-compare in the replay, and the rename
+ * force-write gate shape for unjournaled unlink.
+ *
+ * Shapes: listed EA+DATA (journaled, gate down) and listed
+ * resident-ADS with $FILE_NAME in the extent (unjournaled,
+ * gate fires). Pins: hook count, crash copy at unlink return
+ * STRICT ntfsck clean (journaled shape also replay 0/0,
+ * second replay 0, lookup -ENOENT). Pre-fix both shapes:
+ * ntfsck 4. The unjournaled shape's replay still refuses on a
+ * stale dirty-page entry for the freed record's non-resident
+ * $ATTRIBUTE_LIST — a separate follow-up, not pinned here. */
+static void r258_shape(int unjournaled)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	static char ebuf[1536];
+	static char dbuf[8192];
+	char aval[16];
+	int err, i;
+
+	scratch_path(work, sizeof(work),
+		     unjournaled ? "r258-ads-work" : "r258-ea-work");
+	scratch_path(crash, sizeof(crash),
+		     unjournaled ? "r258-ads-crash" : "r258-ea-crash");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_unlink_listed_evict_crash "
+			"%s: ntfsck unavailable\n",
+			unjournaled ? "ads" : "ea");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	if (unjournaled) {
+		memset(aval, 'A', sizeof(aval));
+		for (i = 0; i < 40; i++) {
+			char aname[32];
+
+			snprintf(aname, sizeof(aname), "user.a%d", i);
+			if (ntfs_setxattr(f, aname, aval,
+					  sizeof(aval), 0) != 0)
+				break;
+			if (ntfs_test_file_has_list((struct inode *)f) == 1 &&
+			    i >= 20)
+				break;
+		}
+	} else {
+		memset(ebuf, 'M', sizeof(ebuf));
+		memset(dbuf, 'D', sizeof(dbuf));
+		if (ea_crash_set(f, "user.big", ebuf, sizeof(ebuf)) != 0 ||
+		    ntfs_write(f, dbuf, sizeof(dbuf), 0) !=
+			    (s64)sizeof(dbuf)) {
+			FAILF("setup EA/DATA failed\n");
+			goto out_unmount;
+		}
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s setup has_list=%d, "
+			"want 1\n", unjournaled ? "ads" : "ea",
+			ntfs_test_file_has_list((struct inode *)f));
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_unlink(root, "f.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s unlink err=%d, want 0\n",
+			unjournaled ? "ads" : "ea", err);
+	}
+	checks++;
+	if (r257_fw_fired != (unjournaled ? 1 : 0)) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s force-write fired %d "
+			"times, want %d\n", unjournaled ? "ads" : "ea",
+			r257_fw_fired, unjournaled ? 1 : 0);
+	}
+	if (copy_file(work, crash) != 0) {
+		FAILF("copy crash failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	if (!unjournaled) {
+		err = replay_image(crash, &an);
+		checks++;
+		if (err != 0 || an.needs_chkdsk ||
+		    an.records_redone < 1) {
+			failures++;
+			fprintf(stderr, "FAIL: r258 ea crash-copy "
+				"replay err=%d needs_chkdsk=%d "
+				"redone=%u, want 0/0/>=1\n", err,
+				an.needs_chkdsk, an.records_redone);
+		}
+		err = replay_image(crash, &an);
+		checks++;
+		if (err != 0 || an.records_redone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r258 ea second replay "
+				"err=%d redone=%u, want 0/0\n", err,
+				an.records_redone);
+		}
+	}
+	checks++;
+	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s crash copy does not "
+			"pass STRICT ntfsck — the listed-unlink "
+			"evict tear is back\n",
+			unjournaled ? "ads" : "ea");
+	}
+	if (!unjournaled) {
+		if (lc_mount(crash, &dev, &vol) != 0) {
+			FAILF("post-replay mount failed\n");
+			unlink(work);
+			unlink(crash);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0) {
+			FAILF("post-replay root?\n");
+			goto out_unmount;
+		}
+		err = ntfs_lookup(root, "f.txt", &f);
+		checks++;
+		if (err != -ENOENT) {
+			failures++;
+			fprintf(stderr, "FAIL: r258 ea post-replay "
+				"f.txt lookup err=%d, want -ENOENT\n",
+				err);
+		}
+		if (f)
+			ntfs_inode_put(f);
+		f = NULL;
+	}
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+	}
+	unlink(work);
+	unlink(crash);
+}
+
+static void test_unlink_listed_evict_crash(void)
+{
+	r258_shape(0);
+	r258_shape(1);
+	printf("test_unlink_listed_evict_crash\n");
+}
+
 static void test_journaled_ea_pair_extent_remove_journaled(void)
 {
 	char work[1024], hookc[1024];
@@ -23260,6 +23458,7 @@ int main(void)
 	test_record_free_deferral();
 	test_record_free_deferral_phase2();
 	test_rename_unjournaled_force_write();
+	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
