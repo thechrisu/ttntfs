@@ -752,6 +752,90 @@ which has no deterministic natural trigger.
   keep synchronous permanently; record either way. Do not
   fold into phase 1.
 
+**Phase 3 results (round 256, evaluate-only; verdict: keep
+base-record frees synchronous permanently, closed not-needed
+unless a future carrier frees a base record inside its own
+mutation with Deallocate staging).**
+
+1. **No live path frees a base record under its own open
+   transaction.** Re-audit of all 14 free sites at head
+   `5e62b959a59d`: extent-only sites are `attr_record_move_away`,
+   the five `__ntfs_attr_update_mapping_pairs` rollbacks,
+   `ntfs_inode_free_empty_extents`, the $MFT-extent test hook,
+   and the extent halves of `ntfs_delete_base_inode` /
+   `__ntfs_create` err_out. Base-capable sites: (i)
+   `ntfs_delete_base_inode` (evict only, `i_nlink == 0`) — the
+   unlink/rename carrier has already committed or aborted
+   before the iput that evicts; the Deallocate + ClearBits
+   were staged at link-count-zero inside that transaction
+   (`ntfs_journal_unlink_stage_free`), the physical free is
+   post-commit by construction. (ii) `__ntfs_create` err_out —
+   the create transaction is plain-aborted before the frees
+   (round 206), force-write after. (iii)
+   `ntfs_attr_record_rm` with `ni == base_ni` (last attribute
+   removed) — every live caller removes one attribute type
+   (EA pair, ADS, reparse, $FILE_NAME in `ntfs_delete`,
+   $VOLUME_NAME, $ATTRIBUTE_LIST rollback, mapping-pairs
+   deallocation pass); the base always retains
+   $STANDARD_INFORMATION/$FILE_NAME/$DATA-class attributes, so
+   the record never empties. Only a foreign record holding a
+   single attribute could reach it, and no carrier stages a
+   base Deallocate for that shape — staging would abort to
+   the force-write net. (iv) `ntfs_attr_add` `free_err_out`
+   with `attr_ni` the base — only if the base was already
+   empty before the add (fresh create record, first
+   $STANDARD_INFORMATION add failing); no deterministic
+   trigger, and the create err_out free + force-write is the
+   net either way.
+2. **Measured crash shapes (probe, hook snapshot inside
+   `ntfs_mft_record_free`).** Plain unlink: base free at evict
+   after commit; hook/after copies pre-replay ntfsck 4
+   (bitmap bit not yet landed), replay redone 3, ntfsck 0,
+   lookup -ENOENT, second replay no-op. Open-file unlink:
+   pre-evict copy (link-0 record in use on disk) replays
+   redone 5 to the freed state, ntfsck 0 — the committed
+   Deallocate describes the free before it physically
+   happens. Evict under a held WAL gate (concurrent
+   transaction simulation): identical to plain unlink,
+   replay repairs. The synchronous base write is therefore
+   not a tear source in the journaled shapes: the log
+   already describes the end state, and replay reaches it
+   from either side of the physical free.
+3. **The tears that do exist are not base-deferral-fixable.**
+   Rename-overwrite crash copies stay ntfsck 4 post-replay
+   (target freed, index still naming it, lookup fails):
+   the rename ran unjournaled in the walk (round-253 shape,
+   no rename transaction in the log), so there is no own
+   transaction to defer behind — the predicate would not
+   fire. Listed-file unlink hook copy (snapshot at the
+   extent free inside evict) replays the base free but
+   stays ntfsck 4 (stale index entry + cluster-bitmap
+   difference): evict-time index/cluster flush ordering,
+   not base-write timing. Both recorded as follow-ups for
+   the parent; neither is closed by deferring the base
+   write, and deferring it behind a concurrent transaction
+   would recreate the §4.1 orphan/alias hazard.
+4. **Simulation confirms the predicate would never fire.**
+   Temporarily removing the extent-only check (reverted
+   byte-identical, SHA-256 verified) and re-running all
+   five shapes changed nothing: deferred counter stayed 0
+   in every shape, crash outcomes identical. Extending the
+   predicate to base records is dead code today.
+5. **What a future base deferral would need, if a carrier
+   ever frees a base in-mutation:** a may-write allowance
+   ahead of the BeingDeleted/icache check (today a
+   BeingDeleted or dirty cached base blocks the slot, and
+   the round-254 IN_USE-clear allowance sits in the extent
+   branch only — a deferred base slot could strand until
+   evict, re-dirtying via round-232); cached attribute
+   inode invalidation (finding-27 class: attr inodes hashed
+   under the record number must not write the freed form
+   over a reused record); abort-undo composition for a
+   base Deallocate staged by that carrier; and reuse pins
+   for the base slot. Sibling-bio and coalescer analysis
+   carries over unchanged from §2.2/§3.6. None of this is
+   justified without a live in-mutation base free.
+
 ## 9. Risks and honest residuals
 
 - **The window moves, for unjournaled ops it stays.** Begin-NULL
