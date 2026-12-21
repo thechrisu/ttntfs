@@ -1282,6 +1282,26 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 		return true;
 	}
 	/*
+	 * Round 254 (R251 design §2.3, phase 0 measured): a freed
+	 * extent slot (IN_USE clear in the slot bytes) is safe to
+	 * write regardless of base presence — nothing can be
+	 * mid-mutation on a free record, and the slot holds the
+	 * bumped sequence number. Without this, a deferred free
+	 * whose base is evicted before the folio flushes strands:
+	 * may-write keeps returning false, the round-232 re-dirty
+	 * never resolves, and destroy discards the slot, leaving
+	 * the record in-use on disk with its bitmap bit clear
+	 * (the round-247 orphan shape). Reallocation overwrites
+	 * the slot with IN_USE set before the record is handed
+	 * out, so this cannot flush a stale freed form over a
+	 * live record.
+	 */
+	if (!(m->flags & MFT_RECORD_IN_USE)) {
+		ntfs_debug("Mft record 0x%llx is a freed extent record, "
+				"write it.", mft_no);
+		return true;
+	}
+	/*
 	 * This is an extent mft record.  Check if the inode corresponding to
 	 * its base mft record is in icache and obtain a reference to it if it
 	 * is.
@@ -3332,6 +3352,98 @@ max_err_out:
 }
 
 /*
+ * Round 254 test scaffolding (R251 design §8 phase 1): fired at
+ * the end of a successful ntfs_mft_record_free, after the bitmap
+ * clear, still inside the caller's live mutation (before the
+ * carrier finish stages/commits) — the in-mutation crash point
+ * phase 0 had to add temporarily. The counter records how many
+ * frees took the deferred path. Test-only; NULL/0 in production
+ * use.
+ */
+void (*ntfs_test_record_free_hook)(unsigned long long mft_no) = NULL;
+unsigned long ntfs_test_record_free_deferred = 0;
+
+/*
+ * mft_record_slot_copy - copy a mapped mft record into its folio
+ * slot in on-disk MST-fixup form and mark the folio dirty,
+ * without submitting any I/O (round 254, R251 design §2.1).
+ *
+ * The fixup is applied to a temporary copy first: on failure the
+ * slot keeps its previous bytes and the caller falls back to
+ * the synchronous write, so a half-copied slot is never left
+ * dirty. Caller holds the record's mrec_lock (as for
+ * write_mft_record); the folio lock is taken here, matching
+ * write_mft_record's wrapper.
+ *
+ * Returns 0 on success, -errno on error.
+ */
+static int mft_record_slot_copy(struct ntfs_inode *ni,
+		struct mft_record *m)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct folio *folio = ni->folio;
+	struct mft_record *tmp;
+	u8 *kaddr;
+	int err;
+
+	tmp = kmalloc(vol->mft_record_size, GFP_NOFS);
+	if (!tmp)
+		return -ENOMEM;
+	memcpy(tmp, m, vol->mft_record_size);
+	err = pre_write_mst_fixup((struct ntfs_record *)tmp,
+			vol->mft_record_size);
+	if (err) {
+		kfree(tmp);
+		return err;
+	}
+	folio_lock(folio);
+	kaddr = kmap_local_folio(folio, 0);
+	memcpy(kaddr + ni->folio_ofs, tmp, vol->mft_record_size);
+	kunmap_local(kaddr);
+	ntfs_mft_mark_dirty(folio);
+	folio_unlock(folio);
+	kfree(tmp);
+	return 0;
+}
+
+/*
+ * mft_record_free_may_defer - round 254 (R251 design §4.1/§7):
+ * may this free's write be deferred behind the open journal
+ * transaction, in folio-slot form, instead of writing the freed
+ * record synchronously inside the live mutation?
+ *
+ * Only the transaction owner's own extent-record frees defer:
+ * the log must describe the free (Deallocate + ClearBits staged
+ * at the carrier's finish), or deferral recreates the
+ * round-247 orphan/sequence-alias hazard on an op the log
+ * cannot repair. Base frees, keep-reserved records, $MFT's own
+ * extents, low records, shutdown and unjournaled/concurrent
+ * frees all stay synchronous (fail closed).
+ */
+static bool mft_record_free_may_defer(struct ntfs_volume *vol,
+		struct ntfs_inode *ni, struct ntfs_inode *base_ni,
+		bool keep_reserved)
+{
+	if (keep_reserved || !ni->folio)
+		return false;
+	if (ni->nr_extents >= 0)
+		return false;	/* base record: phase 3 evaluate */
+	if (base_ni->mft_no == FILE_MFT)
+		return false;	/* $MFT's own extents */
+	if (ni->mft_no < 24)
+		return false;	/* system/reserved/mirrored records */
+	if (NVolShutdown(vol))
+		return false;
+	if (atomic_read(&vol->log_txn_open) <= 0)
+		return false;
+	if (!mutex_is_locked(&vol->log_txn_lock))
+		return false;
+	if (!vol->alloc_ledger)
+		return false;
+	return pthread_equal(vol->alloc_ledger_owner, pthread_self());
+}
+
+/*
  * ntfs_mft_record_free - free an mft record on an ntfs volume
  * @vol:	volume on which to free the mft record
  * @ni:		open ntfs inode of the mft record to free
@@ -3353,6 +3465,7 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	unsigned int memalloc_flags;
 	struct ntfs_inode *base_ni;
 	bool keep_reserved;
+	bool deferred = false;
 
 	if (!vol || !ni)
 		return -EINVAL;
@@ -3404,13 +3517,35 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	 * Set the ntfs inode dirty and write it out.  We do not need to worry
 	 * about the base inode here since whatever caused the extent mft
 	 * record to be freed is guaranteed to do it already.
+	 *
+	 * Round 254 (R251 design §2.1): when the freeing thread owns
+	 * the open journal transaction and this is an extent record,
+	 * defer the write instead — copy the freed bytes into the
+	 * $MFT folio slot (MST-fixup form), mark the folio dirty and
+	 * clear NInoDirty, transferring ownership to the folio. The
+	 * existing WAL gates hold the folio until the transaction
+	 * commits or aborts, so a crash before the commit append
+	 * leaves the pre-free record on disk (pre-op state, replay
+	 * undoes/ignores the uncommitted transaction) instead of
+	 * the torn freed-extent/stale-base shape. Any failure to
+	 * defer falls back to the synchronous write (fail closed).
 	 */
-	NInoSetDirty(ni);
-	err = write_mft_record(ni, ni_mrec, 0);
-	if (err)
-		goto sync_rollback;
+	if (mft_record_free_may_defer(vol, ni, base_ni, keep_reserved) &&
+	    !mft_record_slot_copy(ni, ni_mrec)) {
+		NInoClearDirty(ni);
+		deferred = true;
+		ntfs_test_record_free_deferred++;
+		err = 0;
+	} else {
+		NInoSetDirty(ni);
+		err = write_mft_record(ni, ni_mrec, 0);
+		if (err)
+			goto sync_rollback;
+	}
 
 	if (keep_reserved) {
+		if (ntfs_test_record_free_hook)
+			ntfs_test_record_free_hook(mft_no);
 		unmap_mft_record(ni);
 		return 0;
 	}
@@ -3437,6 +3572,8 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	if (err)
 		goto bitmap_rollback;
 
+	if (ntfs_test_record_free_hook)
+		ntfs_test_record_free_hook(mft_no);
 	unmap_mft_record(ni);
 	return 0;
 
@@ -3456,6 +3593,20 @@ sync_rollback:
 	ni_mrec->flags |= MFT_RECORD_IN_USE;
 	ni_mrec->sequence_number = old_seq_no;
 	ni_mrec->base_mft_record = old_base_mft_record;
+	/*
+	 * Round 254 (R251 design §3.5): if the free was deferred,
+	 * the folio slot holds the freed bytes; restore the slot
+	 * from the rolled-back record too, or the dirty folio
+	 * would later flush freed bytes for a record the caller
+	 * believes is live again. If the slot copy fails, fall
+	 * through to the synchronous rewrite, which overwrites
+	 * slot and disk together.
+	 */
+	if (deferred && !mft_record_slot_copy(ni, ni_mrec)) {
+		NInoClearDirty(ni);
+		unmap_mft_record(ni);
+		return err;
+	}
 	NInoSetDirty(ni);
 	write_mft_record(ni, ni_mrec, 0);
 	unmap_mft_record(ni);

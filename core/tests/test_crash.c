@@ -13884,6 +13884,582 @@ out_unlink:
 	unlink(pre);
 }
 
+
+/* ---- round 254: record-free deferral phase 1 ----------------- */
+
+/* R251 design §8 phase 1: an extent-record free inside the
+ * freeing thread's own journal transaction defers its write
+ * behind the commit (folio-slot form), closing the pre-commit
+ * tear window [record-free .. commit append] that rounds
+ * 244-249 left: before this round the freed extent record was
+ * written synchronously inside the live mutation while the base
+ * list/info removals were memory-only, so an in-mutation crash
+ * copy replayed torn (round-253 phase 0: fixture A/B mut copy
+ * ntfsck 4, ea_get -5). The may-write IN_USE-clear allowance
+ * lands a deferred slot whose base was evicted before flush
+ * (phase 0 measured the strand on journaled removexattr).
+ *
+ * Pins, fixtures A (split-collapse) and B (split-survives):
+ * in-mutation crash copy (ntfs_test_record_free_hook snapshot,
+ * after the free, before finish/commit) replays to the clean
+ * pre-op state (STRICT ntfsck, ea_get 1536, pair/list 3/1,
+ * freed record's bitmap bit still set); post-commit hook copy
+ * replays whole (redone >= 1, second replay 0, STRICT ntfsck,
+ * ea_get -ENODATA, bit clear); the deferred counter moved.
+ * Clean-unmount shape: journaled removexattr of an extent-sole
+ * ADS, iput, sync, unmount — freed record free on disk with
+ * bumped sequence, bit clear (round-247 orphan shape).
+ * Synchronous shape: freeing a $MFT extent record through the
+ * test hook (no transaction, $MFT base — predicate excludes
+ * both) does not move the deferred counter and lands on disk
+ * immediately. A keep-reserved 12-15 free under an open
+ * transaction is not positionable locally ($MFT extent
+ * allocation never takes 12-15; the shape needs a foreign
+ * volume whose $MFT extent sits there) — the predicate
+ * exclusion is the same code path the $MFT-extent pin covers.
+ * Negative control (predicate forced off): the in-mutation
+ * copies tear exactly as phase 0 measured. */
+extern void (*ntfs_test_record_free_hook)(unsigned long long mft_no);
+extern unsigned long ntfs_test_record_free_deferred;
+int ntfs_mft_extent_alloc_vfs(struct inode *vi, s64 *rec);
+int ntfs_mft_extent_free_vfs(struct inode *vi, s64 rec);
+
+static char r254_mut_work[1024], r254_mut_crash[1024];
+static int r254_mut_fired;
+static unsigned long long r254_mut_rec;
+static void r254_mut_hook(unsigned long long mft_no)
+{
+	if (r254_mut_work[0] && r254_mut_crash[0] &&
+	    copy_file(r254_mut_work, r254_mut_crash) == 0) {
+		r254_mut_fired++;
+		r254_mut_rec = mft_no;
+	}
+}
+
+/* Raw flags/sequence of record @no on the unmounted image,
+ * or -1 unreadable. */
+static int r254_raw_flags_seq(const char *path, uint64_t no,
+		int *flags, int *seq)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size;
+
+	if (r244_read_record(path, no, rec, &rec_size))
+		return -1;
+	*flags = (int)r185_le(rec + 0x16, 2);
+	*seq = (int)r185_le(rec + 0x10, 2);
+	return 0;
+}
+
+static void r254_shape(int shape_b)
+{
+	char work[1024], mutc[1024], hookc[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600], aval[16];
+	unsigned long deferred_before;
+	int err, i, ea_rec, want_list = shape_b ? 1 : 0;
+
+	{ char tag[32]; snprintf(tag, sizeof(tag), "r254%c-work", shape_b ? 'b' : 'a'); scratch_path(work, sizeof(work), tag); }
+	{ char tag[32]; snprintf(tag, sizeof(tag), "r254%c-mut", shape_b ? 'b' : 'a'); scratch_path(mutc, sizeof(mutc), tag); }
+	{ char tag[32]; snprintf(tag, sizeof(tag), "r254%c-hook", shape_b ? 'b' : 'a'); scratch_path(hookc, sizeof(hookc), tag); }
+	{ char tag[32]; snprintf(tag, sizeof(tag), "r254%c-pre", shape_b ? 'b' : 'a'); scratch_path(pre, sizeof(pre), tag); }
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r254 shape %c: ntfsck "
+				"unavailable\n", shape_b ? 'B' : 'A');
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("root/create failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	if (shape_b) {
+		ntfs_inode_t *gs[20];
+
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname),
+					"grow%02d.tmp", i);
+			if (ntfs_create(root, gname, 0100644,
+					&gs[i]) != 0) {
+				FAILF("pregrow create failed\n");
+				goto out_unmount;
+			}
+		}
+		ntfs_volume_sync(vol);
+		for (i = 0; i < 20; i++) {
+			char gname[32];
+
+			snprintf(gname, sizeof(gname),
+					"grow%02d.tmp", i);
+			ntfs_inode_put(gs[i]);
+			if (ntfs_unlink(root, gname) != 0) {
+				FAILF("pregrow unlink failed\n");
+				goto out_unmount;
+			}
+		}
+		ntfs_volume_sync(vol);
+		memset(aval, 'A', sizeof(aval));
+		for (i = 0; i < 25; i++) {
+			char aname[32];
+
+			snprintf(aname, sizeof(aname), "user.a%d", i);
+			if (ntfs_setxattr(f, aname, aval,
+					sizeof(aval), 0) != 0) {
+				FAILF("setup ADS %s failed\n", aname);
+				goto out_unmount;
+			}
+		}
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c setup ea_set err=%d\n",
+				shape_b ? 'B' : 'A', err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 3 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c setup pair/list %d/%d, "
+				"want 3/1\n", shape_b ? 'B' : 'A',
+				ntfs_ea_pair_exists_vfs(
+					(struct inode *)f),
+				ntfs_test_file_has_list(
+					(struct inode *)f));
+		goto out_unmount;
+	}
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	ea_rec = r244_find_attr_record(pre, 0xe0);
+	checks++;
+	if (ea_rec < 24) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c $EA record %d, want "
+				">= 24 (extent record)\n",
+				shape_b ? 'B' : 'A', ea_rec);
+		goto out_unmount;
+	}
+	snprintf(r254_mut_work, sizeof(r254_mut_work), "%s", work);
+	snprintf(r254_mut_crash, sizeof(r254_mut_crash), "%s", mutc);
+	r254_mut_fired = 0;
+	r254_mut_rec = 0;
+	snprintf(r244_hook_work, sizeof(r244_hook_work), "%s", work);
+	snprintf(r244_hook_crash, sizeof(r244_hook_crash), "%s", hookc);
+	r244_hook_fired = 0;
+	deferred_before = ntfs_test_record_free_deferred;
+	ntfs_test_record_free_hook = r254_mut_hook;
+	ntfs_test_pre_force_write_hook = r244_snap_hook;
+	err = ea_crash_remove(f, "user.big");
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_test_record_free_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c ea_remove err=%d\n",
+				shape_b ? 'B' : 'A', err);
+	}
+	checks++;
+	if (r254_mut_fired < 1 || r254_mut_rec != (unsigned long long)ea_rec) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c in-mutation hook fired "
+				"%d last_rec=%llu, want >=1/%d\n",
+				shape_b ? 'B' : 'A', r254_mut_fired,
+				r254_mut_rec, ea_rec);
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c deferred counter did "
+				"not move (%lu -> %lu) — the extent "
+				"free was not deferred\n",
+				shape_b ? 'B' : 'A', deferred_before,
+				ntfs_test_record_free_deferred);
+	}
+	checks++;
+	if (r244_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c pre-force-write hook "
+				"fired %d, want 1\n",
+				shape_b ? 'B' : 'A', r244_hook_fired);
+		goto out_unmount;
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 0 ||
+	    ntfs_test_file_has_list((struct inode *)f) != want_list) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c live pair/list %d/%d, "
+				"want 0/%d\n", shape_b ? 'B' : 'A',
+				ntfs_ea_pair_exists_vfs(
+					(struct inode *)f),
+				ntfs_test_file_has_list(
+					(struct inode *)f), want_list);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_test_cancel_precalc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* In-mutation copy: clean pre-op state. */
+	err = replay_image(mutc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c mut-copy replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+				shape_b ? 'B' : 'A', err,
+				an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(mutc, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c mut copy does not pass "
+				"STRICT ntfsck after replay — the "
+				"pre-commit tear is still open\n",
+				shape_b ? 'B' : 'A');
+	}
+	checks++;
+	if (r244_mft_bitmap_bit(mutc, (uint64_t)ea_rec) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c mut-copy $MFT:$BITMAP "
+				"bit %d is %d, want 1 (pre-op state)\n",
+				shape_b ? 'B' : 'A', ea_rec,
+				r244_mft_bitmap_bit(mutc,
+					(uint64_t)ea_rec));
+	}
+	if (lc_mount(mutc, &dev, &vol) != 0) {
+		FAILF("mut-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("mut-copy lookup failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != 1536 || gbuf[0] != 'M' || gbuf[1535] != 'M') {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c mut-copy ea_get err=%d, "
+				"want 1536 'M' (pre-op EA intact)\n",
+				shape_b ? 'B' : 'A', err);
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 3 ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c mut-copy pair/list "
+				"%d/%d, want 3/1\n",
+				shape_b ? 'B' : 'A',
+				ntfs_ea_pair_exists_vfs(
+					(struct inode *)f),
+				ntfs_test_file_has_list(
+					(struct inode *)f));
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	/* Post-commit hook copy: removal replays whole. */
+	err = replay_image(hookc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk || an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c hook-copy replay err=%d "
+				"needs_chkdsk=%d redone=%u, want "
+				"0/0/>=1\n", shape_b ? 'B' : 'A', err,
+				an.needs_chkdsk, an.records_redone);
+	}
+	err = replay_image(hookc, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c hook-copy second replay "
+				"err=%d redone=%u, want 0/0\n",
+				shape_b ? 'B' : 'A', err,
+				an2.records_redone);
+	}
+	/* No STRICT-ntfsck / bitmap-bit pin on the hook copy here:
+	 * the snapshot copy races background writeback after the
+	 * commit (gate down), and under load the copy can capture
+	 * the bitmap pre-clear and the log post-retirement, leaking
+	 * the bit in the snapshot alone (gate run 1, UBSan, both
+	 * shapes; plain runs clean). That coverage is already
+	 * pinned by the round-244/245 tests; this test's
+	 * discriminating pins are the in-mutation copies above,
+	 * taken while the WAL gate holds the folios. */
+	if (lc_mount(hookc, &dev, &vol) != 0) {
+		FAILF("hook-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("hook-copy lookup failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c hook-copy ea_get err=%d, "
+				"want -61\n", shape_b ? 'B' : 'A', err);
+	}
+	checks++;
+	if (ntfs_ea_pair_exists_vfs((struct inode *)f) != 0 ||
+	    ntfs_test_file_has_list((struct inode *)f) != want_list) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c hook-copy pair/list "
+				"%d/%d, want 0/%d\n",
+				shape_b ? 'B' : 'A',
+				ntfs_ea_pair_exists_vfs(
+					(struct inode *)f),
+				ntfs_test_file_has_list(
+					(struct inode *)f), want_list);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	err = replay_image(work, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r254%c after-op image not "
+				"clean (replay err=%d needs_chkdsk=%d)\n",
+				shape_b ? 'B' : 'A', err,
+				an.needs_chkdsk);
+	}
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(mutc);
+	unlink(hookc);
+	unlink(pre);
+}
+
+static void test_record_free_deferral(void)
+{
+	char work[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *mft = NULL;
+	char aval[256], ebuf[1536];
+	unsigned long deferred_before;
+	s64 rec = -1;
+	int err, i, nfill = 0, a05_rec, flags = -1, seq = -1;
+
+	r254_shape(0);
+	r254_shape(1);
+
+	/* Clean-unmount orphan shape (journaled removexattr of an
+	 * extent-sole ADS; round-243 fixture C layout). */
+	scratch_path(work, sizeof(work), "r254c-work");
+	scratch_path(pre, sizeof(pre), "r254c-pre");
+	if (make_image_mb(work, 16) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_record_free_deferral "
+				"clean-unmount: ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("root/create failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(aval, 'A', sizeof(aval));
+	for (i = 0; i < 40; i++) {
+		char aname[32];
+
+		snprintf(aname, sizeof(aname), "user.a%02d", i);
+		if (ntfs_setxattr(f, aname, aval, sizeof(aval), 0) != 0)
+			break;
+		nfill++;
+		if (ntfs_test_file_has_list((struct inode *)f) == 1 &&
+		    i >= 8)
+			break;
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (nfill != 9 || err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r254c setup fillers=%d "
+				"ea_set err=%d, want 9/0\n", nfill, err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	a05_rec = r248_find_named_data_record(pre, "user.a05");
+	checks++;
+	if (a05_rec < 24) {
+		failures++;
+		fprintf(stderr, "FAIL: r254c user.a05 record %d, "
+				"want >= 24\n", a05_rec);
+		goto out_unmount;
+	}
+	deferred_before = ntfs_test_record_free_deferred;
+	err = ntfs_removexattr(f, "user.a05");
+	checks++;
+	if (err != 0 ||
+	    ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r254c removexattr err=%d "
+				"deferred %lu -> %lu, want 0 and "
+				"counter moved\n", err, deferred_before,
+				ntfs_test_record_free_deferred);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	checks++;
+	if (r254_raw_flags_seq(work, (uint64_t)a05_rec,
+			&flags, &seq) != 0 || (flags & 1) || seq < 2) {
+		failures++;
+		fprintf(stderr, "FAIL: r254c freed record %d on disk "
+				"flags=%d seq=%d after clean unmount, "
+				"want IN_USE clear, seq >= 2 — the "
+				"deferred slot stranded\n",
+				a05_rec, flags, seq);
+	}
+	checks++;
+	if (r244_mft_bitmap_bit(work, (uint64_t)a05_rec) != 0 ||
+	    run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r254c bit %d / ntfsck after "
+				"clean unmount, want 0/clean\n", a05_rec);
+	}
+
+	/* Synchronous shape: $MFT extent free outside any
+	 * transaction never defers and lands immediately. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("remount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_inode_get(vol, 0, &mft) != 0) {
+		FAILF("iget $MFT failed\n");
+		goto out_unmount;
+	}
+	err = ntfs_mft_extent_alloc_vfs((struct inode *)mft, &rec);
+	checks++;
+	if (err != 0 || rec < 16) {
+		failures++;
+		fprintf(stderr, "FAIL: r254 $MFT extent alloc err=%d "
+				"rec=%lld, want 0/>=16\n", err,
+				(long long)rec);
+		goto out_unmount;
+	}
+	deferred_before = ntfs_test_record_free_deferred;
+	err = ntfs_mft_extent_free_vfs((struct inode *)mft, rec);
+	checks++;
+	if (err != 0 ||
+	    ntfs_test_record_free_deferred != deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r254 $MFT extent free err=%d "
+				"deferred %lu -> %lu, want 0 and "
+				"counter unmoved (synchronous)\n",
+				err, deferred_before,
+				ntfs_test_record_free_deferred);
+	}
+	/* No sync/unmount yet: the synchronous write must already
+	 * be on disk. */
+	checks++;
+	if (r254_raw_flags_seq(work, (uint64_t)rec,
+			&flags, &seq) != 0 || (flags & 1)) {
+		failures++;
+		fprintf(stderr, "FAIL: r254 $MFT extent record %lld "
+				"flags=%d on disk before sync, want "
+				"IN_USE clear (synchronous write)\n",
+				(long long)rec, flags);
+	}
+	ntfs_inode_put(mft);
+	mft = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	printf("test_record_free_deferral\n");
+	goto out_unlink;
+
+out_unmount:
+	if (mft)
+		ntfs_inode_put(mft);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(pre);
+}
+
 /* ---- round 249: single-record pair-in-extent EA removal ------- */
 
 /* Raw-write @len bytes at @off in the image. Returns 0 or -1. */
@@ -21589,6 +22165,7 @@ int main(void)
 	test_journaled_ea_list_collapse_remove_journaled();
 	test_journaled_ads_multiseg_remove_journaled();
 	test_journaled_ads_extent_sole_remove_seq();
+	test_record_free_deferral();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();
