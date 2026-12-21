@@ -3364,6 +3364,16 @@ void (*ntfs_test_record_free_hook)(unsigned long long mft_no) = NULL;
 unsigned long ntfs_test_record_free_deferred = 0;
 
 /*
+ * Round 255 test scaffolding (R251 design §8 phase 2): when set,
+ * the next ntfs_mft_record_free fails its $MFT:$BITMAP bit clear
+ * with -EIO (consumed on use), exercising the bitmap_rollback
+ * path — including the round-254 folio-slot restore for a
+ * deferred free — which has no deterministic natural trigger.
+ * Test-only; 0 in production use.
+ */
+int ntfs_test_bitmap_clear_fail = 0;
+
+/*
  * mft_record_slot_copy - copy a mapped mft record into its folio
  * slot in on-disk MST-fixup form and mark the folio dirty,
  * without submitting any I/O (round 254, R251 design §2.1).
@@ -3554,7 +3564,11 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	memalloc_flags = memalloc_nofs_save();
 	if (base_ni->mft_no != FILE_MFT)
 		down_write(&vol->mftbmp_lock);
-	err = ntfs_bitmap_clear_bit(vol->mftbmp_ino, mft_no);
+	if (ntfs_test_bitmap_clear_fail) {
+		ntfs_test_bitmap_clear_fail = 0;
+		err = -EIO;
+	} else
+		err = ntfs_bitmap_clear_bit(vol->mftbmp_ino, mft_no);
 	if (!err && base_ni->mft_no == FILE_MFT &&
 	    mft_no + 1 == vol->mft_record_reserve_pos &&
 	    mft_no < vol->mft_record_reserve_end)

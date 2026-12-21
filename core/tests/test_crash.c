@@ -14460,6 +14460,887 @@ out_unlink:
 	unlink(pre);
 }
 
+
+/* ---- round 255: record-free deferral phase 2 ----------------- */
+
+/* R251 design §8 phase 2: reuse and abort shapes on top of the
+ * round-254 deferral. Same-transaction free-then-reuse remains
+ * not positionable (round-253 phase 0: EA replace 1536/8192/16
+ * and ADS replace extent-sole free no record, rename overwrite
+ * of a listed file frees an extent in-mutation but allocates
+ * no record in the same op) — recorded here, not improvised.
+ * The shapes that are positionable:
+ *
+ * (a) Next-op reuse: fixture A EA removal defers the extent
+ *     free; the next create reuses the freed record (bumped
+ *     sequence preserved from the folio slot, no alias — the
+ *     round-247 naive-skip hazard). Crash copy after the reuse
+ *     create, before sync: replay applies the removal
+ *     Deallocate and the create Initialize in log order
+ *     (round-150 ordering), STRICT ntfsck clean, EA gone, the
+ *     reused file present at the freed record number, second
+ *     replay 0. After clean unmount the record is in use with
+ *     the bumped sequence and its bitmap bit set.
+ * (b) Abort after a deferred free: multi-segment ADS
+ *     shrink-replace (round-246 fixture) frees the
+ *     continuation record in-mutation, then staging fails
+ *     closed (multi-segment update) and the op lands via the
+ *     force-write net. In-mutation and pre-force-write crash
+ *     copies are the clean pre-op state (STRICT ntfsck, ADS
+ *     still 1.25 MiB, continuation bit set); the after-op
+ *     image has the 16-byte ADS, bit clear, STRICT ntfsck.
+ *     This is the discriminating abort pin: with the deferral
+ *     predicate forced off the in-mutation copy tears (freed
+ *     continuation record durable, base list stale).
+ * (c) Alloc-rollback free + abort: failed big EA set on a
+ *     nearly-full volume (round-223 fixture) allocates an
+ *     extent record, fails -EIO, and the cleanup frees it
+ *     inside the EA transaction (deferred); the abort appends
+ *     a compensating transaction and the force-write forgets
+ *     it. In-mutation copy replays clean (EA absent, freed
+ *     record's bit clear — the pre-op state), pre-force-write
+ *     copy replays the compensating transaction's undo and
+ *     passes STRICT ntfsck, free clusters unchanged.
+ * (d) Bitmap-clear-failure rollback slot restore: no natural
+ *     trigger exists, so the round-255 test-only fault hook
+ *     (ntfs_test_bitmap_clear_fail) fails the bit clear of a
+ *     deferred free. The rollback must restore the folio slot
+ *     (design §3.5): after sync + unmount the record is in
+ *     use on disk with its pre-free sequence and its bit set.
+ *     Without the slot restore the dirty folio flushes the
+ *     freed bytes (IN_USE clear, sequence bumped, bit set).
+ *     No ntfsck pin: the rollback error path itself leaves a
+ *     half-removed pair and remounts read-only (pre-existing,
+ *     with or without deferral — ntfsck exit 4 either way). */
+extern int ntfs_test_bitmap_clear_fail;
+
+static void r255_reuse_shape(void)
+{
+	char work[1024], crash[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600], dbuf[4096], rbuf[16];
+	unsigned long deferred_before;
+	int err, i, ea_rec, reused = -1, flags = -1, seq = -1;
+	int pre_flags = -1, pre_seq = -1;
+
+	scratch_path(work, sizeof(work), "r255a-work");
+	scratch_path(crash, sizeof(crash), "r255a-crash");
+	scratch_path(pre, sizeof(pre), "r255a-pre");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r255 reuse: ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("root/create failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a setup ea_set err=%d\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	ea_rec = r244_find_attr_record(pre, 0xe0);
+	checks++;
+	if (ea_rec < 24 ||
+	    r254_raw_flags_seq(pre, (uint64_t)ea_rec,
+			       &pre_flags, &pre_seq) != 0 ||
+	    !(pre_flags & 1)) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a $EA record %d flags=%d, "
+				"want >= 24 in use\n", ea_rec, pre_flags);
+		goto out_unmount;
+	}
+	deferred_before = ntfs_test_record_free_deferred;
+	err = ea_crash_remove(f, "user.big");
+	checks++;
+	if (err != 0 ||
+	    ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a ea_remove err=%d deferred "
+				"%lu -> %lu, want 0 and counter moved\n",
+				err, deferred_before,
+				ntfs_test_record_free_deferred);
+		if (err != 0)
+			goto out_unmount;
+	}
+	/* Next-op reuse: creates until one takes the freed record. */
+	memset(dbuf, 'R', sizeof(dbuf));
+	for (i = 0; i < 64 && reused < 0; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "r%03d", i);
+		if (ntfs_create(root, name, 0100644, &g) != 0)
+			break;
+		if (ntfs_inode_number(g) == (uint64_t)ea_rec) {
+			reused = i;
+			ntfs_write(g, dbuf, sizeof(dbuf), 0);
+		}
+		ntfs_inode_put(g);
+		g = NULL;
+	}
+	checks++;
+	if (reused < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a freed record %d not reused "
+				"by 64 creates\n", ea_rec);
+		goto out_unmount;
+	}
+	if (copy_file(work, crash) != 0) {
+		FAILF("copy crash failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	/* Clean unmount: reused record in use, bumped sequence. */
+	checks++;
+	if (r254_raw_flags_seq(work, (uint64_t)ea_rec,
+			       &flags, &seq) != 0 || !(flags & 1) ||
+	    seq != pre_seq + 1 ||
+	    r244_mft_bitmap_bit(work, (uint64_t)ea_rec) != 1 ||
+	    run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a reused record %d after "
+				"unmount flags=%d seq=%d (pre seq=%d), "
+				"want in use, seq bumped once, bit "
+				"set, STRICT ntfsck clean — sequence "
+				"alias or stranded slot\n",
+				ea_rec, flags, seq, pre_seq);
+	}
+	/* Crash copy (after reuse create, before sync): replay
+	 * applies Deallocate then Initialize in log order. */
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a crash-copy replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+				err, an.needs_chkdsk);
+	}
+	err = replay_image(crash, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0 ||
+	    an2.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a crash-copy second replay "
+				"err=%d redone=%u undone=%u, want 0/0/0\n",
+				err, an2.records_redone,
+				an2.records_undone);
+	}
+	checks++;
+	if (run_ntfsck(crash, NULL, 0) != V_CLEAN ||
+	    r244_mft_bitmap_bit(crash, (uint64_t)ea_rec) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a crash copy STRICT ntfsck / "
+				"bit %d post-replay, want clean / 1\n",
+				ea_rec);
+	}
+	if (lc_mount(crash, &dev, &vol) != 0) {
+		FAILF("crash-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("crash-copy lookup f.txt failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: r255a crash-copy ea_get err=%d, "
+				"want -61 (removal replayed whole)\n",
+				err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	{
+		char name[32];
+
+		snprintf(name, sizeof(name), "r%03d", reused);
+		err = ntfs_lookup(root, name, &g);
+		checks++;
+		if (err != 0 ||
+		    ntfs_inode_number(g) != (uint64_t)ea_rec) {
+			failures++;
+			fprintf(stderr, "FAIL: r255a crash-copy reused "
+					"file %s lookup err=%d ino=%llu, "
+					"want 0/%d\n", name, err,
+					err == 0 ?
+					(unsigned long long)
+					ntfs_inode_number(g) : 0ULL,
+					ea_rec);
+		}
+		if (g) {
+			ntfs_inode_put(g);
+			g = NULL;
+		}
+	}
+	(void)rbuf;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	goto out_unlink;
+
+out_unmount:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(crash);
+	unlink(pre);
+}
+
+static void r255_ms_update_shape(void)
+{
+	char work[1024], mutc[1024], hookc[1024], afterc[1024],
+	     pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	static char big[1310720];
+	char buf[4096], rbuf[64];
+	size_t len = 0;
+	unsigned long deferred_before;
+	int err, i, n = 0, cont_rec;
+
+	scratch_path(work, sizeof(work), "r255b-work");
+	scratch_path(mutc, sizeof(mutc), "r255b-mut");
+	scratch_path(hookc, sizeof(hookc), "r255b-hook");
+	scratch_path(afterc, sizeof(afterc), "r255b-after");
+	scratch_path(pre, sizeof(pre), "r255b-pre");
+	if (make_image_mb(work, 32) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r255 ms-update: ntfsck "
+				"unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root failed\n");
+		goto out_unmount;
+	}
+	memset(buf, 'F', sizeof(buf));
+	for (i = 0; i < 7000; i++) {
+		char name[32];
+		ntfs_inode_t *g = NULL;
+
+		snprintf(name, sizeof(name), "g%05d", i);
+		if (ntfs_create(root, name, 0100644, &g) != 0)
+			break;
+		if (ntfs_write(g, buf, sizeof(buf), 0) !=
+		    (ssize_t)sizeof(buf)) {
+			ntfs_inode_put(g);
+			break;
+		}
+		ntfs_inode_put(g);
+		n++;
+	}
+	ntfs_volume_sync(vol);
+	for (i = 0; i < n; i += 2) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "g%05d", i);
+		ntfs_unlink(root, name);
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(big, 'B', sizeof(big));
+	err = ntfs_setxattr(f, "user.big", big, sizeof(big), 0);
+	checks++;
+	if (err != 0 || ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b setup setxattr err=%d "
+				"list=%d, want 0/1\n", err,
+				ntfs_test_file_has_list((struct inode *)f));
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	cont_rec = r246_find_continuation_record(pre);
+	checks++;
+	if (cont_rec < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b no continuation segment "
+				"in fixture — did not position\n");
+		goto out_unmount;
+	}
+	snprintf(r254_mut_work, sizeof(r254_mut_work), "%s", work);
+	snprintf(r254_mut_crash, sizeof(r254_mut_crash), "%s", mutc);
+	r254_mut_fired = 0;
+	r254_mut_rec = 0;
+	snprintf(r244_hook_work, sizeof(r244_hook_work), "%s", work);
+	snprintf(r244_hook_crash, sizeof(r244_hook_crash), "%s", hookc);
+	r244_hook_fired = 0;
+	deferred_before = ntfs_test_record_free_deferred;
+	ntfs_test_record_free_hook = r254_mut_hook;
+	ntfs_test_pre_force_write_hook = r244_snap_hook;
+	err = ntfs_setxattr(f, "user.big", "0123456789abcdef", 16, 0);
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_test_record_free_hook = NULL;
+	checks++;
+	if (err != 0 || r254_mut_fired < 1 ||
+	    r254_mut_rec != (unsigned long long)cont_rec ||
+	    ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b update err=%d mut_fired=%d "
+				"mut_rec=%llu (cont %d) deferred "
+				"%lu -> %lu, want 0/>=1/cont/moved\n",
+				err, r254_mut_fired, r254_mut_rec,
+				cont_rec, deferred_before,
+				ntfs_test_record_free_deferred);
+		if (err != 0 || r254_mut_fired < 1)
+			goto out_unmount;
+	}
+	/* Staging fails closed for a multi-segment update, so the
+	 * op lands via the force-write net (hook fired). */
+	checks++;
+	if (r244_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b pre-force-write hook fired "
+				"%d, want 1 (aborted staging, "
+				"force-write net)\n", r244_hook_fired);
+		goto out_unmount;
+	}
+	if (copy_file(work, afterc) != 0) {
+		FAILF("copy after failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_test_cancel_precalc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* In-mutation copy: clean pre-op state. */
+	err = replay_image(mutc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    run_ntfsck(mutc, NULL, 0) != V_CLEAN ||
+	    r244_mft_bitmap_bit(mutc, (uint64_t)cont_rec) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b mut copy replay err=%d "
+				"needs_chkdsk=%d / STRICT ntfsck / "
+				"bit %d, want 0/0/clean/1 — the "
+				"abort-path tear is open\n",
+				err, an.needs_chkdsk, cont_rec);
+	}
+	if (lc_mount(mutc, &dev, &vol) != 0) {
+		FAILF("mut-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("mut-copy lookup failed\n");
+		goto out_unmount;
+	}
+	len = 0;
+	err = ntfs_getxattr(f, "user.big", rbuf, sizeof(rbuf), &len);
+	checks++;
+	if (err != -ERANGE || len != sizeof(big)) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b mut-copy getxattr err=%d "
+				"len=%zu, want -ERANGE/%zu (pre-op "
+				"ADS intact)\n", err, len, sizeof(big));
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	/* Pre-force-write copy: abort appended, force-write not
+	 * yet landed — still the pre-op state after replay. */
+	err = replay_image(hookc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    run_ntfsck(hookc, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b hook copy replay err=%d "
+				"needs_chkdsk=%d / STRICT ntfsck, "
+				"want 0/0/clean\n", err, an.needs_chkdsk);
+	}
+	err = replay_image(hookc, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0 ||
+	    an2.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b hook-copy second replay "
+				"err=%d redone=%u undone=%u, want "
+				"0/0/0\n", err, an2.records_redone,
+				an2.records_undone);
+	}
+
+	/* After-op image: force-write landed the shrink. */
+	err = replay_image(afterc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    run_ntfsck(afterc, NULL, 0) != V_CLEAN ||
+	    r244_mft_bitmap_bit(afterc, (uint64_t)cont_rec) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b after copy replay err=%d "
+				"needs_chkdsk=%d / STRICT ntfsck / "
+				"bit %d, want 0/0/clean/0\n",
+				err, an.needs_chkdsk, cont_rec);
+	}
+	if (lc_mount(afterc, &dev, &vol) != 0) {
+		FAILF("after-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "f.txt", &f) != 0) {
+		FAILF("after-copy lookup failed\n");
+		goto out_unmount;
+	}
+	len = 0;
+	err = ntfs_getxattr(f, "user.big", rbuf, sizeof(rbuf), &len);
+	checks++;
+	if (err != 0 || len != 16 || rbuf[0] != '0' ||
+	    ntfs_test_file_has_list((struct inode *)f) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255b after-copy getxattr err=%d "
+				"len=%zu list=%d, want 0/16/1\n",
+				err, len,
+				ntfs_test_file_has_list((struct inode *)f));
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(mutc);
+	unlink(hookc);
+	unlink(afterc);
+	unlink(pre);
+}
+
+static void r255_failed_ea_shape(void)
+{
+	char work[1024], mutc[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL, *fill = NULL;
+	struct ntfs_volume *vcore;
+	struct ntfs_logfile_analysis an, an2;
+	static char bigval[49152];
+	char name[32], gbuf[1600];
+	unsigned long deferred_before;
+	u32 append_tid, forget_tid;
+	int err, i, free_before, free_after;
+
+	scratch_path(work, sizeof(work), "r255c-work");
+	scratch_path(mutc, sizeof(mutc), "r255c-mut");
+	scratch_path(hookc, sizeof(hookc), "r255c-hook");
+	if (make_image_mb(work, 16) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r255 failed-ea: ntfsck "
+				"unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	vcore = ((struct ntfs_volume_handle_test *)vol)->vol;
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &d) != 0) {
+		FAILF("root/mkdir failed\n");
+		goto out_unmount;
+	}
+	for (i = 0; i < 60; i++) {
+		ntfs_inode_t *c = NULL;
+
+		snprintf(name, sizeof(name), "pg%02d", i);
+		if (ntfs_create(d, name, 0100644, &c) != 0) {
+			FAILF("pregrow create failed\n");
+			goto out_unmount;
+		}
+		ntfs_inode_put(c);
+	}
+	for (i = 0; i < 60; i++) {
+		snprintf(name, sizeof(name), "pg%02d", i);
+		ntfs_unlink(d, name);
+	}
+	ntfs_volume_sync(vol);
+	if (ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+		FAILF("create f.txt failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	if (ntfs_create(root, "fill", 0100644, &fill) != 0) {
+		FAILF("create fill failed\n");
+		goto out_unmount;
+	}
+	ntfs_test_set_disable_sparse(vcore, 1);
+	{
+		u64 fill_size = 0;
+
+		for (i = 0; i < 64; i++) {
+			int free_c = ntfs_test_volume_free_clusters(vcore);
+			int step;
+
+			if (free_c <= 4)
+				break;
+			step = free_c - 4 < 1000 ? free_c - 4 : 1000;
+			fill_size += (u64)step * 4096;
+			if (ntfs_truncate(fill, fill_size) != 0)
+				break;
+		}
+	}
+	ntfs_test_set_disable_sparse(vcore, 0);
+	free_before = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (free_before > 4) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c free clusters %d, want "
+				"<= 4 — fixture did not position\n",
+				free_before);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	snprintf(r254_mut_work, sizeof(r254_mut_work), "%s", work);
+	snprintf(r254_mut_crash, sizeof(r254_mut_crash), "%s", mutc);
+	r254_mut_fired = 0;
+	r254_mut_rec = 0;
+	snprintf(r244_hook_work, sizeof(r244_hook_work), "%s", work);
+	snprintf(r244_hook_crash, sizeof(r244_hook_crash), "%s", hookc);
+	r244_hook_fired = 0;
+	ntfs_test_abort_undo_reset();
+	deferred_before = ntfs_test_record_free_deferred;
+	ntfs_test_record_free_hook = r254_mut_hook;
+	ntfs_test_pre_force_write_hook = r244_snap_hook;
+	memset(bigval, 'B', sizeof(bigval));
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_test_record_free_hook = NULL;
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	free_after = ntfs_test_volume_free_clusters(vcore);
+	checks++;
+	if (err != -EIO || r254_mut_fired < 1 || r254_mut_rec < 24 ||
+	    ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c ea_set err=%d mut_fired=%d "
+				"mut_rec=%llu deferred %lu -> %lu, "
+				"want -EIO/>=1/>=24/moved "
+				"(alloc-rollback free deferred)\n",
+				err, r254_mut_fired, r254_mut_rec,
+				deferred_before,
+				ntfs_test_record_free_deferred);
+		if (err != -EIO || r254_mut_fired < 1)
+			goto out_unmount;
+	}
+	checks++;
+	if (append_tid == 0 || forget_tid != append_tid ||
+	    free_after != free_before ||
+	    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c append_tid=%u "
+				"forget_tid=%u free %d -> %d pair=%d, "
+				"want comp appended+forgotten, free "
+				"unchanged, pair gone\n",
+				append_tid, forget_tid, free_before,
+				free_after,
+				ntfs_ea_pair_exists_vfs(
+					(struct inode *)f));
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(fill);
+	fill = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_test_cancel_precalc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	/* In-mutation copy (alloc-rollback free, before abort):
+	 * pre-op state — EA absent, record bit clear on disk. */
+	err = replay_image(mutc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    run_ntfsck(mutc, NULL, 0) != V_CLEAN ||
+	    r244_mft_bitmap_bit(mutc, r254_mut_rec) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c mut copy replay err=%d "
+				"needs_chkdsk=%d / STRICT ntfsck / "
+				"bit %llu, want 0/0/clean/0\n",
+				err, an.needs_chkdsk, r254_mut_rec);
+	}
+	if (lc_mount(mutc, &dev, &vol) != 0) {
+		FAILF("mut-copy mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "sub", &d) != 0 ||
+	    ntfs_lookup(d, "f.txt", &f) != 0) {
+		FAILF("mut-copy lookup sub/f.txt failed\n");
+		goto out_unmount;
+	}
+	err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+	checks++;
+	if (err != -ENODATA) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c mut-copy ea_get err=%d, "
+				"want -61\n", err);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	/* Pre-force-write copy: compensating transaction active,
+	 * replay undoes it; second replay is a no-op. */
+	err = replay_image(hookc, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk || an.records_undone < 1 ||
+	    run_ntfsck(hookc, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c hook copy replay err=%d "
+				"needs_chkdsk=%d undone=%u / STRICT "
+				"ntfsck, want 0/0/>=1/clean\n",
+				err, an.needs_chkdsk, an.records_undone);
+	}
+	err = replay_image(hookc, &an2);
+	checks++;
+	if (err != 0 || an2.records_redone != 0 ||
+	    an2.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255c hook-copy second replay "
+				"err=%d redone=%u undone=%u, want "
+				"0/0/0\n", err, an2.records_redone,
+				an2.records_undone);
+	}
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (fill)
+		ntfs_inode_put(fill);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(mutc);
+	unlink(hookc);
+}
+
+static void r255_rollback_shape(void)
+{
+	char work[1024], pre[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char ebuf[1536];
+	unsigned long deferred_before;
+	int err, ea_rec, flags = -1, seq = -1;
+	int pre_flags = -1, pre_seq = -1;
+
+	scratch_path(work, sizeof(work), "r255d-work");
+	scratch_path(pre, sizeof(pre), "r255d-pre");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r255 rollback: ntfsck "
+				"unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("root/create failed\n");
+		goto out_unmount;
+	}
+	ntfs_ea_strip_wsl_vfs((struct inode *)f);
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r255d setup ea_set err=%d\n", err);
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, pre) != 0) {
+		FAILF("copy pre failed\n");
+		goto out_unmount;
+	}
+	ea_rec = r244_find_attr_record(pre, 0xe0);
+	checks++;
+	if (ea_rec < 24 ||
+	    r254_raw_flags_seq(pre, (uint64_t)ea_rec,
+			       &pre_flags, &pre_seq) != 0 ||
+	    !(pre_flags & 1)) {
+		failures++;
+		fprintf(stderr, "FAIL: r255d $EA record %d flags=%d, "
+				"want >= 24 in use\n", ea_rec, pre_flags);
+		goto out_unmount;
+	}
+	deferred_before = ntfs_test_record_free_deferred;
+	ntfs_test_bitmap_clear_fail = 1;
+	err = ea_crash_remove(f, "user.big");
+	checks++;
+	if (err != -EIO || ntfs_test_bitmap_clear_fail != 0 ||
+	    ntfs_test_record_free_deferred <= deferred_before) {
+		failures++;
+		fprintf(stderr, "FAIL: r255d ea_remove err=%d "
+				"fail_hook=%d deferred %lu -> %lu, "
+				"want -EIO/consumed/moved\n",
+				err, ntfs_test_bitmap_clear_fail,
+				deferred_before,
+				ntfs_test_record_free_deferred);
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+	/* Slot restore: the record the caller believes live again
+	 * is in use on disk with its pre-free sequence, bit set.
+	 * No ntfsck pin (see header comment). */
+	checks++;
+	if (r254_raw_flags_seq(work, (uint64_t)ea_rec,
+			       &flags, &seq) != 0 || !(flags & 1) ||
+	    seq != pre_seq ||
+	    r244_mft_bitmap_bit(work, (uint64_t)ea_rec) != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r255d record %d after rollback "
+				"+ unmount flags=%d seq=%d (pre "
+				"seq=%d), want in use, seq restored, "
+				"bit set — folio slot not restored\n",
+				ea_rec, flags, seq, pre_seq);
+	}
+	goto out_unlink;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+out_unlink:
+	unlink(work);
+	unlink(pre);
+}
+
+static void test_record_free_deferral_phase2(void)
+{
+	r255_reuse_shape();
+	r255_ms_update_shape();
+	r255_failed_ea_shape();
+	r255_rollback_shape();
+	printf("test_record_free_deferral_phase2\n");
+}
+
 /* ---- round 249: single-record pair-in-extent EA removal ------- */
 
 /* Raw-write @len bytes at @off in the image. Returns 0 or -1. */
@@ -22166,6 +23047,7 @@ int main(void)
 	test_journaled_ads_multiseg_remove_journaled();
 	test_journaled_ads_extent_sole_remove_seq();
 	test_record_free_deferral();
+	test_record_free_deferral_phase2();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
 	test_journaled_ea_split_pair_remove_commits();

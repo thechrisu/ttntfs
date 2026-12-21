@@ -696,6 +696,53 @@ temporary instrumentation reverted byte-identical).**
   reason). Fix only what these expose, one defect per commit;
   if all pass on phase-1 code, this phase is test-only pins.
 
+**Phase 1 results (round 254, landed `e8513f12e1ec`).** Extent-free
+deferral in folio-slot form plus the may-write IN_USE-clear
+allowance, as designed. In-mutation crash copies on fixtures
+A/B replay to the clean pre-op state; clean-unmount orphan
+shape lands; negative control (predicate forced off) tears
+exactly as phase 0 measured. Keep-reserved 12–15 free under
+an open transaction proved not positionable locally ($MFT
+extent allocation never takes 12–15); the predicate exclusion
+is the same code path as the $MFT-extent synchronous pin.
+
+**Phase 2 results (round 255).** All positionable shapes pass
+on phase-1 code; no driver defect exposed. The only driver
+change is test scaffolding: a one-shot fault hook
+(`ntfs_test_bitmap_clear_fail`) for the bitmap-clear rollback,
+which has no deterministic natural trigger.
+
+1. **Next-op reuse.** Fixture A removal defers the extent
+   free; the next create reuses the freed record with the
+   bumped sequence preserved from the slot. Crash copy after
+   the reuse create replays Deallocate then Initialize in log
+   order, STRICT ntfsck clean, EA gone, reused file present
+   at the freed record number, second replay a no-op.
+2. **Abort after a deferred free.** Multi-segment ADS
+   shrink-replace frees the continuation record in-mutation,
+   staging fails closed, the op lands via the force-write
+   net. In-mutation and pre-force-write copies are the clean
+   pre-op state; after-op image has the shrunk ADS, bit
+   clear, STRICT ntfsck clean. Discriminating pin: predicate
+   forced off tears the in-mutation copy.
+3. **Alloc-rollback free + abort.** Failed big EA set on a
+   nearly-full volume allocates an extent, fails, cleanup
+   frees it deferred inside the EA transaction; abort appends
+   a compensating transaction, force-write forgets it.
+   In-mutation copy is the pre-op state; pre-force-write copy
+   replays the compensating undo, STRICT ntfsck clean.
+4. **Bitmap-clear rollback slot restore.** Fault-injected
+   bit-clear failure on a deferred free: rollback restores
+   the folio slot, so after sync + unmount the record is in
+   use on disk with its pre-free sequence and bit set. The
+   rollback error path itself leaves a half-removed pair and
+   remounts read-only (pre-existing, ntfsck exit 4 with or
+   without deferral) — no ntfsck pin on that shape.
+5. **Same-transaction free-then-reuse** remains not
+   positionable (phase 0 shapes stand; alloc-rollback in
+   item 3 is the reverse order in one transaction). Closed
+   as fixture infeasibility, recorded in the test.
+
 ### Phase 3 — Evaluate base-record frees
 
 - Only with phase 1–2 evidence: evict free under concurrent
