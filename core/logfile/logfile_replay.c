@@ -25,6 +25,11 @@ struct ovl_mft {
 	uint64_t mft_no;
 	uint8_t *rec;		/* deprotected record */
 	bool dirty, bad;
+	/* On-disk flags/sequence as first loaded (round 259): the
+	 * dead-incarnation check must tell a record already free
+	 * on disk from one this replay freed itself. */
+	uint16_t init_flags, init_seq;
+	bool init_valid;
 };
 
 struct ovl_clu {
@@ -253,6 +258,11 @@ static int ovl_get_mft(struct replay *r, uint64_t mft_no, bool init, struct ovl_
 	if (err) {
 		free(m->rec);
 		return err;
+	}
+	if (!m->bad && lf_get32(m->rec) == LFS_MAGIC_FILE) {
+		m->init_flags = lf_get16(m->rec + MR_FLAGS);
+		m->init_seq = lf_get16(m->rec + MR_SEQUENCE);
+		m->init_valid = true;
 	}
 	r->nmft++;
 	*out = m;
@@ -1100,6 +1110,62 @@ done:
 		return -EINVAL;
 	*out = oa;
 	return 0;
+}
+
+/*
+ * Round 259: does open attribute @off name a dead incarnation?
+ * The dirty page table can outlive the file: a page dirtied by a
+ * committed transaction (e.g. $ATTRIBUTE_LIST value updates while
+ * ADS were added) stays in the checkpointed DPT until a later
+ * checkpoint retires it, but the file may since have been deleted
+ * -- unjournaled, with the round-258 force-write landing the
+ * record free -- and the record may even have been re-allocated
+ * to a new file. Redoing the old page update then has no target:
+ * oa_load refuses the freed record (IN_USE gate), and against a
+ * re-allocated record it would load the new file's attribute and
+ * write the old incarnation's bytes over it. The G45 rule for MFT
+ * ops applies here too: a structurally intact record that is
+ * free, or whose sequence no longer matches the open attribute's
+ * file reference, makes the action a no-op. A BAAD/torn record
+ * is not a dead incarnation and still refuses. Returns the skip
+ * reason, or NULL when the target is live (or unprovable).
+ *
+ * The free must be the on-disk state, not one this replay
+ * applied: a Deallocate redo freeing the record earlier in the
+ * window, with a later action still targeting it, is the
+ * round-150 B2 shape (an Initialize follows in the same
+ * transaction) and keeps refusing -- silently dropping that
+ * committed update would lose data for a live file, while the
+ * M1 update targets a file already deleted on disk. A record
+ * free on disk but resurrected by an Initialize redo before the
+ * action is IN_USE in the overlay by then and not skipped.
+ */
+static const char *oa_dead_incarnation(struct replay *r, uint32_t off)
+{
+	const uint8_t *oe = oa_entry(r, off);
+	struct ovl_mft *m;
+	uint64_t mft_no;
+	uint16_t seq;
+
+	if (!oe)
+		return NULL;
+	if (r->log->crst_major)
+		mft_ref_no(oe + OA1_FILE_REF, &mft_no, &seq);
+	else
+		mft_ref_no(oe + OA0_FILE_REF, &mft_no, &seq);
+	if (ovl_get_mft(r, mft_no, false, &m) || m->bad ||
+	    !check_file_record_struct(m->rec, r->rs))
+		return NULL;
+	if (!(lf_get16(m->rec + MR_FLAGS) & MFT_RECORD_IN_USE) &&
+	    m->init_valid && !(m->init_flags & MFT_RECORD_IN_USE))
+		return "target record already free";
+	/* Sequence against the on-disk incarnation, not the
+	 * overlay: a Deallocate redo bumps the overlay sequence,
+	 * which must not make its own transaction's later actions
+	 * look re-allocated (round-150 B2). */
+	if (seq && m->init_valid && m->init_seq != seq)
+		return "target record re-allocated";
+	return NULL;
 }
 
 /*
@@ -1970,8 +2036,19 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 		bool deprotected = false;
 
 		err = oa_load(r, target_attr, &oa);
-		if (err)
+		if (err) {
+			const char *dead = oa_dead_incarnation(r, target_attr);
+
+			if (dead)
+				return plan_skip(r, a->lsn, op, a->undo, dead);
 			return err;
+		}
+		{
+			const char *dead = oa_dead_incarnation(r, target_attr);
+
+			if (dead)
+				return plan_skip(r, a->lsn, op, a->undo, dead);
+		}
 		bytes = op == LOP_UpdateNonresidentValue ? dlen : 0;
 		if (oa->type == ATTR_TYPE_INDEX_ALLOCATION && bytes < oa->bytes_per_index)
 			bytes = oa->bytes_per_index;
@@ -2605,9 +2682,31 @@ static int redo_pass(struct replay *r, uint64_t rlsn)
 			goto next_rec;
 		err = oa_load(r, ta, &oa);
 		if (err) {
+			const char *dead = oa_dead_incarnation(r, ta);
+
+			if (dead) {
+				err = plan_skip(r, lsn,
+						lf_get16(lr + NR_REDO_OP),
+						false, dead);
+				if (err < 0)
+					goto fail;
+				goto next_rec;
+			}
 			lfs_free_record(&rec);
 			return lfs_seterr(log, -EINVAL, "redo: lsn 0x%llx targets unloadable attribute 0x%x",
 					  (unsigned long long)lsn, ta);
+		}
+		{
+			const char *dead = oa_dead_incarnation(r, ta);
+
+			if (dead) {
+				err = plan_skip(r, lsn,
+						lf_get16(lr + NR_REDO_OP),
+						false, dead);
+				if (err < 0)
+					goto fail;
+				goto next_rec;
+			}
 		}
 		if (!run_lookup(oa, tvcn, &lcn) || lcn == SPARSE_LCN) {
 			/*

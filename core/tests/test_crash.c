@@ -15828,11 +15828,17 @@ static void test_rename_unjournaled_force_write(void)
  * Shapes: listed EA+DATA (journaled, gate down) and listed
  * resident-ADS with $FILE_NAME in the extent (unjournaled,
  * gate fires). Pins: hook count, crash copy at unlink return
- * STRICT ntfsck clean (journaled shape also replay 0/0,
- * second replay 0, lookup -ENOENT). Pre-fix both shapes:
- * ntfsck 4. The unjournaled shape's replay still refuses on a
+ * STRICT ntfsck clean, replay 0/0, second replay 0, lookup
+ * -ENOENT. Pre-fix both shapes: ntfsck 4.
+ *
+ * Round 259: the unjournaled shape's replay refused -22 on a
  * stale dirty-page entry for the freed record's non-resident
- * $ATTRIBUTE_LIST — a separate follow-up, not pinned here. */
+ * $ATTRIBUTE_LIST (page dirtied by the setup ADS creates,
+ * checkpointed DPT entry outliving the unjournaled delete;
+ * oa_load's IN_USE gate rejected the freed record). Replay
+ * now skips redo/undo actions whose open attribute names a
+ * dead incarnation (record free or sequence mismatch), the
+ * G45 rule; the replay pins below cover both shapes. */
 static void r258_shape(int unjournaled)
 {
 	char work[1024], crash[1024];
@@ -15933,25 +15939,26 @@ static void r258_shape(int unjournaled)
 	ntfs_bdev_close(dev);
 	vol = NULL;
 
-	if (!unjournaled) {
-		err = replay_image(crash, &an);
-		checks++;
-		if (err != 0 || an.needs_chkdsk ||
-		    an.records_redone < 1) {
-			failures++;
-			fprintf(stderr, "FAIL: r258 ea crash-copy "
-				"replay err=%d needs_chkdsk=%d "
-				"redone=%u, want 0/0/>=1\n", err,
-				an.needs_chkdsk, an.records_redone);
-		}
-		err = replay_image(crash, &an);
-		checks++;
-		if (err != 0 || an.records_redone != 0) {
-			failures++;
-			fprintf(stderr, "FAIL: r258 ea second replay "
-				"err=%d redone=%u, want 0/0\n", err,
-				an.records_redone);
-		}
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk ||
+	    (!unjournaled && an.records_redone < 1)) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s crash-copy "
+			"replay err=%d needs_chkdsk=%d "
+			"redone=%u, want 0/0/%s\n",
+			unjournaled ? "ads" : "ea", err,
+			an.needs_chkdsk, an.records_redone,
+			unjournaled ? "any" : ">=1");
+	}
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s second replay "
+			"err=%d redone=%u, want 0/0\n",
+			unjournaled ? "ads" : "ea", err,
+			an.records_redone);
 	}
 	checks++;
 	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
@@ -15961,29 +15968,27 @@ static void r258_shape(int unjournaled)
 			"evict tear is back\n",
 			unjournaled ? "ads" : "ea");
 	}
-	if (!unjournaled) {
-		if (lc_mount(crash, &dev, &vol) != 0) {
-			FAILF("post-replay mount failed\n");
-			unlink(work);
-			unlink(crash);
-			return;
-		}
-		if (ntfs_volume_root(vol, &root) != 0) {
-			FAILF("post-replay root?\n");
-			goto out_unmount;
-		}
-		err = ntfs_lookup(root, "f.txt", &f);
-		checks++;
-		if (err != -ENOENT) {
-			failures++;
-			fprintf(stderr, "FAIL: r258 ea post-replay "
-				"f.txt lookup err=%d, want -ENOENT\n",
-				err);
-		}
-		if (f)
-			ntfs_inode_put(f);
-		f = NULL;
+	if (lc_mount(crash, &dev, &vol) != 0) {
+		FAILF("post-replay mount failed\n");
+		unlink(work);
+		unlink(crash);
+		return;
 	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("post-replay root?\n");
+		goto out_unmount;
+	}
+	err = ntfs_lookup(root, "f.txt", &f);
+	checks++;
+	if (err != -ENOENT) {
+		failures++;
+		fprintf(stderr, "FAIL: r258 %s post-replay "
+			"f.txt lookup err=%d, want -ENOENT\n",
+			unjournaled ? "ads" : "ea", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
 out_unmount:
 	if (f)
 		ntfs_inode_put(f);
