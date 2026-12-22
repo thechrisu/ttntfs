@@ -2423,6 +2423,464 @@ static int make_base_list_growth(const char *base, const char *prebatch,
 	return 0;
 }
 
+/* ---- round 260: $MFT tail-move (rebalance) segment shape --------- */
+
+/* Raw $MFT $DATA segment shape on an unmounted/synced image:
+ * segment count, each segment's lowest VCN, the last segment's
+ * mapping-pairs slack (record space the pairs could still grow
+ * into minus the encoded pairs size), the earlier segments'
+ * maximum slack, and the tail run. Returns 0 or -1. */
+struct r260_shape {
+	int nseg;
+	uint64_t lowest[8];
+	long slack;
+	long early_max;
+	uint64_t tail_vcn, tail_len, end_vcn;
+};
+
+static int r260_parse_runs(const uint8_t *buf, uint32_t len,
+			   uint64_t base_vcn, uint64_t *vcns,
+			   uint64_t *lens, int64_t *lcns, int max,
+			   uint32_t *enc_out)
+{
+	uint32_t i = 0;
+	uint64_t vcn = base_vcn;
+	int64_t lcn = 0;
+	int n = 0;
+
+	while (i < len && buf[i]) {
+		uint32_t lb = buf[i] & 0xf, ob = buf[i] >> 4, j;
+		uint64_t length = 0;
+		int64_t delta = 0;
+
+		i++;
+		if (i + lb + ob > len || !lb)
+			return -1;
+		for (j = 0; j < lb; j++)
+			length |= (uint64_t)buf[i + j] << (8 * j);
+		i += lb;
+		if (ob) {
+			for (j = 0; j < ob; j++)
+				delta |= (int64_t)buf[i + j] << (8 * j);
+			if (buf[i + ob - 1] & 0x80)
+				delta -= (int64_t)1 << (8 * ob);
+			i += ob;
+			lcn += delta;
+		}
+		if (n < max) {
+			vcns[n] = vcn;
+			lens[n] = length;
+			lcns[n] = ob ? lcn : -1;
+		}
+		n++;
+		vcn += length;
+	}
+	if (i >= len)
+		return -1;
+	*enc_out = i + 1;
+	return n;
+}
+
+static int r260_mft_shape(const char *path, struct r260_shape *sh)
+{
+	uint8_t bs[512], rec[1024];
+	uint32_t cluster_size, rec_size, mft_lcn, off, len;
+	uint64_t seg_ref[8], seg_low[8];
+	int nseg = 0, i;
+	/* $MFT runs accumulated so far (for extent-record reads). */
+	static uint64_t run_vcn[4096], run_len[4096];
+	static int64_t run_lcn[4096];
+	int nruns = 0;
+
+	memset(sh, 0, sizeof(*sh));
+	sh->slack = -1;
+	sh->early_max = -1;
+	if (r185_img_pread(path, bs, sizeof(bs), 0))
+		return -1;
+	cluster_size = (uint32_t)r185_le(bs + 0x0b, 2) * bs[0x0d];
+	mft_lcn = (uint32_t)r185_le(bs + 0x30, 8);
+	if (!cluster_size || r185_read_record0(path, rec, &rec_size))
+		return -1;
+	/* Segment entries from the attribute list (or record 0 alone). */
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20 && !rec[off + 9]) {
+			uint8_t val[4096];
+			uint32_t vlen;
+
+			if (rec[off + 8]) {
+				uint32_t poff = (uint32_t)r185_le(
+					rec + off + 0x20, 2);
+				uint64_t dsize = r185_le(rec + off + 0x30, 8);
+				uint64_t vc[64], ln[64];
+				int64_t lc[64];
+				uint32_t enc;
+				int nr, j;
+				uint64_t done = 0;
+
+				if (dsize > sizeof(val) || poff >= len)
+					return -1;
+				nr = r260_parse_runs(rec + off + poff,
+						     len - poff, 0, vc, ln,
+						     lc, 64, &enc);
+				if (nr < 0)
+					return -1;
+				for (j = 0; j < nr && done < dsize; j++) {
+					uint64_t want = ln[j] * cluster_size;
+
+					if (want > dsize - done)
+						want = dsize - done;
+					if (lc[j] < 0 || r185_img_pread(
+						    path, val + done,
+						    (size_t)want,
+						    (uint64_t)lc[j] *
+							    cluster_size))
+						return -1;
+					done += want;
+				}
+				vlen = (uint32_t)dsize;
+			} else {
+				vlen = (uint32_t)r185_le(rec + off + 0x10, 4);
+				if (vlen > sizeof(val) ||
+				    (uint32_t)r185_le(rec + off + 0x14, 2) +
+					    vlen > len)
+					return -1;
+				memcpy(val,
+				       rec + off +
+					       (uint32_t)r185_le(
+						       rec + off + 0x14, 2),
+				       vlen);
+			}
+			{
+				uint32_t p = 0;
+
+				while (p + 0x1a <= vlen) {
+					uint32_t et = (uint32_t)r185_le(
+						val + p, 4);
+					uint32_t elen = (uint32_t)r185_le(
+						val + p + 4, 2);
+
+					if (elen < 0x1a || p + elen > vlen)
+						break;
+					if (et == 0x80 && !val[p + 6] &&
+					    nseg < 8) {
+						seg_low[nseg] = r185_le(
+							val + p + 0x08, 8);
+						seg_ref[nseg] = r185_le(
+							val + p + 0x10, 8) &
+							0xffffffffffffULL;
+						nseg++;
+					}
+					p += elen;
+				}
+			}
+		}
+	}
+	if (!nseg) {
+		seg_low[0] = 0;
+		seg_ref[0] = 0;
+		nseg = 1;
+	}
+	/* Sort segments by lowest VCN (insertion sort, nseg <= 8). */
+	for (i = 1; i < nseg; i++) {
+		uint64_t lo = seg_low[i], rf = seg_ref[i];
+		int j = i - 1;
+
+		while (j >= 0 && seg_low[j] > lo) {
+			seg_low[j + 1] = seg_low[j];
+			seg_ref[j + 1] = seg_ref[j];
+			j--;
+		}
+		seg_low[j + 1] = lo;
+		seg_ref[j + 1] = rf;
+	}
+	sh->nseg = nseg;
+	for (i = 0; i < nseg; i++) {
+		uint8_t srec[1024];
+		uint32_t in_use, allocated;
+		long slack = -1;
+		int found = 0;
+
+		sh->lowest[i] = seg_low[i];
+		if (seg_ref[i] == 0) {
+			memcpy(srec, rec, rec_size);
+		} else {
+			uint64_t byte_off = seg_ref[i] * rec_size;
+			uint64_t vcn = byte_off / cluster_size;
+			uint32_t within = (uint32_t)(byte_off % cluster_size);
+			uint32_t usa, n, k;
+			int j, ok = 0;
+
+			for (j = 0; j < nruns; j++) {
+				if (run_lcn[j] >= 0 && vcn >= run_vcn[j] &&
+				    vcn < run_vcn[j] + run_len[j]) {
+					if (r185_img_pread(
+						    path, srec, rec_size,
+						    ((uint64_t)run_lcn[j] +
+						     (vcn - run_vcn[j])) *
+							    cluster_size +
+						    within))
+						return -1;
+					ok = 1;
+					break;
+				}
+			}
+			if (!ok || memcmp(srec, "FILE", 4))
+				return -1;
+			usa = (uint32_t)r185_le(srec + 4, 2);
+			n = (uint32_t)r185_le(srec + 6, 2);
+			for (k = 1; k < n && k * 512 <= rec_size; k++)
+				memcpy(srec + k * 512 - 2,
+				       srec + usa + 2 * k, 2);
+		}
+		in_use = (uint32_t)r185_le(srec + 0x18, 4);
+		allocated = (uint32_t)r185_le(srec + 0x1c, 4);
+		for (off = (uint32_t)r185_le(srec + 0x14, 2);
+		     off + 0x18 <= rec_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(srec + off, 4);
+			uint32_t poff, enc;
+			int nr, j;
+
+			len = (uint32_t)r185_le(srec + off + 4, 4);
+			if (t == 0xffffffff || len < 0x18 ||
+			    off + len > rec_size)
+				break;
+			if (t != 0x80 || srec[off + 9] || !srec[off + 8] ||
+			    r185_le(srec + off + 0x10, 8) != seg_low[i])
+				continue;
+			poff = (uint32_t)r185_le(srec + off + 0x20, 2);
+			if (poff >= len)
+				return -1;
+			nr = r260_parse_runs(srec + off + poff, len - poff,
+					     seg_low[i], run_vcn + nruns,
+					     run_len + nruns,
+					     run_lcn + nruns,
+					     4096 - nruns, &enc);
+			if (nr < 0 || nruns + nr > 4096)
+				return -1;
+			slack = (long)(allocated - in_use) +
+				(long)(len - poff) - (long)enc;
+			for (j = 0; j < nr; j++) {
+				sh->tail_vcn = run_vcn[nruns + j];
+				sh->tail_len = run_len[nruns + j];
+				sh->end_vcn = sh->tail_vcn + sh->tail_len;
+			}
+			nruns += nr;
+			found = 1;
+		}
+		if (!found)
+			return -1;
+		if (i == nseg - 1)
+			sh->slack = slack;
+		else if (slack > sh->early_max)
+			sh->early_max = slack;
+	}
+	return 0;
+}
+
+/*
+ * Base image for the round-260 tail-move test, positioned one
+ * create before the crossing growth (probe_r260b measured shape:
+ * 128 MiB, last segment pairs slack 0, earlier slack <= 2, tail
+ * run 124 clusters). Interleaved filler-file appends and empty
+ * creates in 16-per-directory subdirectories fragment $MFT into
+ * 4-cluster runs until the last segment's pairs exactly fill its
+ * record with the earlier segments maximal; the filler is then
+ * deleted, opening a free stretch after the tail run, and
+ * creates in the existing subdirectories merge growth into the
+ * tail run 4 clusters at a time up to 124. The next growth
+ * (tail 124 -> 128, crossing the 127 length-encoding boundary)
+ * is the tail move. Returns 0 with *fcount_out set to the
+ * crossing create's f-file index, or -1.
+ */
+static int make_base_tail_move(const char *base, int *fcount_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *dir = NULL, *big = NULL;
+	ntfs_inode_t *top[32];
+	struct r260_shape sh;
+	char name[32];
+	uint8_t *wbuf;
+	long long bigoff = 0;
+	int err, i, ecount = 0, fcount = 0, dnum = 0, last_remount = 0;
+	int hit = 0;
+
+	memset(top, 0, sizeof(top));
+	memset(&sh, 0, sizeof(sh));
+	sh.slack = -1;
+	if (make_image_mb(base, 128) != 0)
+		return -1;
+	if (lc_mount(base, &dev, &vol) != 0)
+		return -1;
+	if (ntfs_volume_root(vol, &root) != 0)
+		goto fail;
+	for (i = 0; i < 32; i++) {
+		snprintf(name, sizeof(name), "t%02d", i);
+		if (ntfs_mkdir(root, name, 0100755, &top[i]) != 0)
+			goto fail;
+	}
+	if (ntfs_create(root, "big", 0100644, &big) != 0)
+		goto fail;
+	wbuf = malloc(4096);
+	if (!wbuf)
+		goto fail;
+	memset(wbuf, 0xAB, 4096);
+	while (!hit) {
+		int batch = (sh.nseg >= 2 && sh.slack >= 0 &&
+			     sh.slack <= 45) ? 16 : 160;
+
+		for (i = 0; i < batch; i++) {
+			if (ecount % 2 == 0) {
+				if (ntfs_write(big, wbuf, 4096, bigoff) !=
+				    4096)
+					goto fail_free;
+				bigoff += 4096;
+			}
+			if (ecount % 16 == 0) {
+				if (dir) {
+					ntfs_inode_put(dir);
+					dir = NULL;
+				}
+				snprintf(name, sizeof(name), "d%05d", dnum);
+				err = ntfs_mkdir(top[dnum % 32], name,
+						 0100755, &dir);
+				dnum++;
+				if (err)
+					goto fail_free;
+			}
+			snprintf(name, sizeof(name), "e%05d", ecount);
+			if (ntfs_create(dir, name, 0100644, &f) != 0)
+				goto fail_free;
+			ntfs_inode_put(f);
+			f = NULL;
+			ecount++;
+			if (ecount % 16 == 0)
+				ntfs_volume_sync(vol);
+			if (ecount > 60000)
+				goto fail_free;
+		}
+		ntfs_volume_sync(vol);
+		if (r260_mft_shape(base, &sh) != 0) {
+			printf("  (tail-move base: shape read failed at "
+			       "e=%d)\n", ecount);
+			goto fail_free;
+		}
+		if (sh.nseg >= 2 && sh.slack == 0 && sh.early_max < 3)
+			hit = 1;
+		else if (ecount - last_remount >= 4000) {
+			/* Remount: reset the log open-attribute table
+			 * (its checkpoint dump fails -E2BIG past
+			 * 64 KiB of open attributes). */
+			last_remount = ecount;
+			if (dir) {
+				ntfs_inode_put(dir);
+				dir = NULL;
+			}
+			ntfs_inode_put(big);
+			big = NULL;
+			for (i = 0; i < 32; i++) {
+				ntfs_inode_put(top[i]);
+				top[i] = NULL;
+			}
+			ntfs_inode_put(root);
+			root = NULL;
+			lc_umount(dev, vol);
+			if (lc_mount(base, &dev, &vol) != 0)
+				goto fail_free;
+			if (ntfs_volume_root(vol, &root) != 0)
+				goto fail_free;
+			for (i = 0; i < 32; i++) {
+				snprintf(name, sizeof(name), "t%02d", i);
+				if (ntfs_lookup(root, name, &top[i]) != 0)
+					goto fail_free;
+			}
+			if (ntfs_lookup(root, "big", &big) != 0)
+				goto fail_free;
+		}
+	}
+	printf("  (tail-move base: slack 0 at e=%d nseg=%d early_max=%ld "
+	       "tail=(%llu,%llu))\n",
+	       ecount, sh.nseg, sh.early_max,
+	       (unsigned long long)sh.tail_vcn,
+	       (unsigned long long)sh.tail_len);
+	for (i = 0; i < 300; i++) {
+		if (ntfs_write(big, wbuf, 4096, bigoff) != 4096)
+			goto fail_free;
+		bigoff += 4096;
+	}
+	free(wbuf);
+	wbuf = NULL;
+	ntfs_inode_put(big);
+	big = NULL;
+	ntfs_volume_sync(vol);
+	if (ntfs_unlink(root, "big") != 0)
+		goto fail;
+	ntfs_volume_sync(vol);
+	if (dir) {
+		ntfs_inode_put(dir);
+		dir = NULL;
+	}
+	/* Merge growth into the tail run up to 124 clusters. */
+	for (;;) {
+		if (r260_mft_shape(base, &sh) != 0)
+			goto fail;
+		if (sh.tail_len == 124 && sh.slack == 0)
+			break;
+		if (sh.tail_len > 124 || fcount > 20000)
+			goto fail;
+		for (i = 0; i < 16; i++) {
+			if (fcount % 8 == 0) {
+				if (dir) {
+					ntfs_inode_put(dir);
+					dir = NULL;
+				}
+				snprintf(name, sizeof(name), "d%05d",
+					 fcount / 8);
+				if (ntfs_lookup(top[(fcount / 8) % 32],
+						name, &dir) != 0)
+					goto fail;
+			}
+			snprintf(name, sizeof(name), "f%05d", fcount);
+			if (ntfs_create(dir, name, 0100644, &f) != 0)
+				goto fail;
+			ntfs_inode_put(f);
+			f = NULL;
+			fcount++;
+		}
+		ntfs_volume_sync(vol);
+	}
+	printf("  (tail-move base: tail 124 at f=%d nseg=%d end_vcn=%llu)\n",
+	       fcount, sh.nseg, (unsigned long long)sh.end_vcn);
+	if (dir)
+		ntfs_inode_put(dir);
+	for (i = 0; i < 32; i++)
+		ntfs_inode_put(top[i]);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	*fcount_out = fcount;
+	return 0;
+fail_free:
+	free(wbuf);
+fail:
+	if (dir)
+		ntfs_inode_put(dir);
+	if (big)
+		ntfs_inode_put(big);
+	for (i = 0; i < 32; i++)
+		if (top[i])
+			ntfs_inode_put(top[i]);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	return -1;
+}
+
 /* Round 185 (F27, follow-up (a) from round 184): cut-point proof for
  * the $MFT $ATTRIBUTE_LIST resident -> non-resident conversion
  * composition. Round 184 stages the conversion as DeleteAttribute
@@ -11879,6 +12337,280 @@ out_unmount:
 	unlink(base);
 	unlink(work);
 	unlink(prebatch);
+}
+
+
+/* ---- round 260: $MFT tail-move segment journaled ------------------ */
+
+/* Round 260: the round-235 rebalance shape occurs on a healthy
+ * volume via local creates. When the last $MFT $DATA segment's
+ * mapping pairs exactly fill its record (slack 0), the earlier
+ * segments are maximal, and adjacent growth merges into the
+ * tail run across the 127 -> 128 cluster length-encoding
+ * boundary, the pairs rewrite stops before the tail run and
+ * moves it into a new segment whose lowest VCN (6375) is below
+ * the old end VCN (6499). Pre-fix stage_mft_new_segment required
+ * lowest_vcn >= old end VCN and aborted -ENOENT: the crossing
+ * create aborted to unjournaled (s7 +1) and survived only via
+ * the op-end force-write. The snapshot segments keep their
+ * starts in this shape, so the existing staging (Initialize,
+ * list update, truncated pairs, sizes, SetBits) describes it;
+ * the fix accepts a new segment starting after the last
+ * snapshot segment's start and still fails closed on an earlier
+ * segment moving. Fixture: make_base_tail_move (probe_r260b
+ * measured scalars: base nseg 2, slack 0, tail 124 at f=496;
+ * crossing create f00499, new segment lowest 6375, tail 128,
+ * end_vcn 6503; committed log walk Initialize SetBits SetSizes
+ * UpdNonresVal SetSizes UpdMapPairs SetBits ... Commit).
+ * Pins: base shape, crossing create s7 delta 0, replay redone
+ * >= 1, second replay 0, post-replay shape nseg 3 with new
+ * segment lowest below the old end and tail 128, crossing file
+ * present, STRICT ntfsck clean. */
+static void test_journaled_create_mft_tail_move_journaled(void)
+{
+	char base[1024], work[1024], name[32];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *dir = NULL, *top = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	struct r260_shape sh;
+	uint64_t alloc_before, alloc_now, old_end;
+	unsigned long s7_before, s7_after;
+	int fcount = -1, i, err, crossed = -1, err_rep;
+
+	scratch_path(base, sizeof(base), "r260-tailmove-base");
+	scratch_path(work, sizeof(work), "r260-tailmove-work");
+	if (make_base_tail_move(base, &fcount) != 0) {
+		FAILF("base build failed\n");
+		return;
+	}
+	if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_create_mft_tail_move_"
+				"journaled: ntfsck unavailable at '%s'\n",
+			ntfsck_path);
+		unlink(base);
+		return;
+	}
+	checks++;
+	if (r260_mft_shape(base, &sh) != 0 || sh.nseg != 2 ||
+	    sh.slack != 0 || sh.tail_len != 124) {
+		failures++;
+		fprintf(stderr, "FAIL: tail-move base shape nseg=%d "
+				"slack=%ld tail_len=%llu, want 2/0/124 — "
+				"the base is not one growth before the "
+				"tail move\n",
+			sh.nseg, sh.slack,
+			(unsigned long long)sh.tail_len);
+	}
+	old_end = sh.end_vcn;
+	if (copy_file(base, work) != 0) {
+		FAILF("copy failed\n");
+		unlink(base);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(base);
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	alloc_before = ntfs_test_mft_data_alloc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	s7_before = ntfs_test_s7_aborted_creates;
+	/* Single-step creates until the crossing growth lands. */
+	for (i = 0; i < 32 && crossed < 0; i++) {
+		int fc = fcount + i;
+
+		if (fc % 8 == 0 || !dir) {
+			if (dir) {
+				ntfs_inode_put(dir);
+				dir = NULL;
+			}
+			if (top) {
+				ntfs_inode_put(top);
+				top = NULL;
+			}
+			snprintf(name, sizeof(name), "t%02d",
+				 (fc / 8) % 32);
+			if (ntfs_lookup(root, name, &top) != 0) {
+				FAILF("lookup top failed\n");
+				goto out_unmount;
+			}
+			snprintf(name, sizeof(name), "d%05d", fc / 8);
+			if (ntfs_lookup(top, name, &dir) != 0) {
+				FAILF("lookup dsub failed\n");
+				goto out_unmount;
+			}
+		}
+		snprintf(name, sizeof(name), "f%05d", fc);
+		err = ntfs_create(dir, name, 0100644, &f);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: crossing-window create "
+					"%s err=%d, want 0\n",
+				name, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		alloc_now = ntfs_test_mft_data_alloc(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		if (alloc_now > alloc_before)
+			crossed = fc;
+	}
+	s7_after = ntfs_test_s7_aborted_creates;
+	checks++;
+	if (crossed < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: no $MFT growth in 32 creates from "
+				"the tail-move base — fixture is not "
+				"positioned at the crossing\n");
+		goto out_unmount;
+	}
+	checks++;
+	if (s7_after != s7_before) {
+		failures++;
+		fprintf(stderr, "FAIL: tail-move crossing create aborted "
+				"%lu time(s) — the new segment below the "
+				"old end VCN did not stage\n",
+			s7_after - s7_before);
+	}
+	if (dir)
+		ntfs_inode_put(dir);
+	dir = NULL;
+	if (top)
+		ntfs_inode_put(top);
+	top = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	/* The crash: no sync, no unmount. */
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->
+					 vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	vol = NULL;
+
+	err_rep = replay_image(work, &an);
+	checks++;
+	if (err_rep != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: replay of the crash image: err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+			err_rep, an.needs_chkdsk);
+	}
+	checks++;
+	if (an.records_redone < 1) {
+		failures++;
+		fprintf(stderr, "FAIL: replay redid %u records, want >= 1 "
+				"— the crossing create did not commit\n",
+			an.records_redone);
+	}
+	err_rep = replay_image(work, &an2);
+	checks++;
+	if (err_rep != 0 || an2.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: second replay failed or redid %u "
+				"records: err=%d (want 0/0)\n",
+			an2.records_redone, err_rep);
+	}
+	checks++;
+	if (r260_mft_shape(work, &sh) != 0 || sh.nseg != 3 ||
+	    sh.lowest[2] >= old_end || sh.tail_len != 128) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay shape nseg=%d new "
+				"lowest=%llu old_end=%llu tail_len=%llu, "
+				"want 3/<old_end/128 — not the tail-move "
+				"shape\n",
+			sh.nseg, (unsigned long long)sh.lowest[2],
+			(unsigned long long)old_end,
+			(unsigned long long)sh.tail_len);
+	}
+	checks++;
+	if (lc_mount(work, &dev, &vol) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: post-replay mount failed\n");
+	} else {
+		if (ntfs_volume_root(vol, &root) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: post-replay root?\n");
+		} else {
+			snprintf(name, sizeof(name), "t%02d",
+				 (crossed / 8) % 32);
+			if (ntfs_lookup(root, name, &top) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: post-replay lookup "
+						"top failed\n");
+			} else {
+				snprintf(name, sizeof(name), "d%05d",
+					 crossed / 8);
+				if (ntfs_lookup(top, name, &dir) != 0) {
+					failures++;
+					fprintf(stderr, "FAIL: post-replay "
+							"lookup dsub "
+							"failed\n");
+				} else {
+					snprintf(name, sizeof(name),
+						 "f%05d", crossed);
+					checks++;
+					if (ntfs_lookup(dir, name, &f) !=
+					    0) {
+						failures++;
+						fprintf(stderr, "FAIL: "
+								"crossing "
+								"file %s "
+								"lost on "
+								"crash\n",
+							name);
+					} else {
+						ntfs_inode_put(f);
+						f = NULL;
+					}
+					ntfs_inode_put(dir);
+					dir = NULL;
+				}
+				ntfs_inode_put(top);
+				top = NULL;
+			}
+		}
+		if (root)
+			ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	checks++;
+	if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: replayed image does not pass STRICT "
+				"ntfsck\n");
+	}
+	unlink(base);
+	unlink(work);
+	printf("test_journaled_create_mft_tail_move_journaled\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (dir)
+		ntfs_inode_put(dir);
+	if (top)
+		ntfs_inode_put(top);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
 }
 
 /* ---- round 236: setattr '>' force-write gate audit ------------------ */
@@ -23452,6 +24184,7 @@ int main(void)
 	test_journaled_ea_mft_growth_list_conversion_journaled();
 	test_journaled_ea_mft_growth_list_creation_journaled();
 	test_journaled_ea_mft_growth_list_growth_journaled();
+	test_journaled_create_mft_tail_move_journaled();
 	test_setattr_listed_shrink_force_write();
 	test_removexattr_unjournaled_force_write();
 	test_setxattr_unjournaled_shrink_force_write();

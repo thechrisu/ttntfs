@@ -4963,7 +4963,6 @@ static int stage_mft_new_segment(struct ntfs_journal_txn *t, __le32 type,
 	struct ntfs_inode *ni = NULL;
 	struct mft_record *m;
 	const struct attr_record *a;
-	u64 old_end_vcn;
 	u16 off = 0;
 	u64 vcn, page_lcn;
 	u16 cluster_off;
@@ -4973,12 +4972,22 @@ static int stage_mft_new_segment(struct ntfs_journal_txn *t, __le32 type,
 
 	if (n_snaps < 1 || MREF(mref) == 0)
 		return -ENOENT;
-	/* The old end VCN is the snapshot's total allocated size in
-	 * clusters (sizes live in the first segment's header only,
-	 * round 55 — the same arithmetic
-	 * stage_mft_extension_bitmap uses for old_clusters). */
-	old_end_vcn = snaps[0].alloc >> vol->cluster_size_bits;
-	if (lowest_vcn < old_end_vcn)
+	/* Round 260: the new segment may start before the old end
+	 * VCN. When the last snapshot segment's mapping pairs exactly
+	 * fill its record and adjacent growth merges into the tail
+	 * run across a length-encoding boundary (127 -> 128
+	 * clusters), the pairs rewrite stops before the tail run and
+	 * moves it into the new segment: lowest_vcn is the tail
+	 * run's VCN, below the old end (measured: lowest 6375, old
+	 * end 6499). The snapshot segments keep their starts, so the
+	 * existing staging describes the shape: Initialize first,
+	 * then the list update, then the snapshot segments' pairs
+	 * (the last one's truncated; replay recomputes highest_vcn
+	 * from the pairs) and sizes. What must still fail closed is
+	 * a new segment at or before the last snapshot segment's
+	 * start — that is an earlier segment moving, which the
+	 * snapshot staging cannot describe. */
+	if (lowest_vcn <= snaps[n_snaps - 1].lowest_vcn)
 		return -ENOENT;
 	/* The new segment must live in a record no snapshot segment
 	 * uses: a segment appearing in an already-referenced record
@@ -10688,9 +10697,10 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
  * $DATA gained exactly one segment since begin — an append whose
  * lowest VCN is at or past the old end VCN (round 235: growth
  * runs that still fit the last snapshot segment append there
- * first) and whose record is a fresh extent of record 0. It is
- * staged as a whole-record Initialize of that extent record
- * (stage_mft_new_segment).
+ * first), or a tail move whose lowest VCN is the tail run's VCN
+ * below the old end (round 260), and whose record is a fresh
+ * extent of record 0. It is staged as a whole-record Initialize
+ * of that extent record (stage_mft_new_segment).
  *
  * This runs FIRST in ntfs_journal_create_mft_sizes, before the
  * list conversion, and only once per transaction
