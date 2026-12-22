@@ -13942,6 +13942,27 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	if (!u)
 		return -EINVAL;
 	/*
+	 * Round 264 (R261 phase 0 shape S7): a listed moved file
+	 * cannot journal its link half. The link added a
+	 * $FILE_NAME, so the $ATTRIBUTE_LIST value grew by one
+	 * entry live (resident list: every later attribute in
+	 * the base record shifted; non-resident list: the value
+	 * clusters changed), but nothing here stages the list
+	 * update — and the old-name delete that follows shrinks
+	 * it again, also unstaged. The CreateAttribute below
+	 * therefore carries a post-growth offset against the
+	 * pre-growth on-disk record, and replay refuses the
+	 * whole transaction (-22, CreateAttribute inconsistent
+	 * sizes), leaving the volume unmountable read-write
+	 * until chkdsk. Staging both list updates needs a
+	 * begin-time list snapshot threaded through the
+	 * old-name delete (the R261 snapshot machinery), so
+	 * fail closed here: the caller aborts the transaction
+	 * and the round-257 gate force-writes the rename.
+	 */
+	if (NInoAttrList(ni) || ni->attr_list)
+		return -ENOENT;
+	/*
 	 * The $FILE_NAME half: find the new name's attribute in the
 	 * moved record (by value, not first match) and stage a
 	 * CreateAttribute carrying its bytes. The INDEXED flag on the

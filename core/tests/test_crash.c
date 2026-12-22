@@ -16871,6 +16871,191 @@ out_unlink:
 	printf("test_rename_ia_stamp_replay\n");
 }
 
+/* ---- round 264: listed moved-file rename (S7) ---------------------- */
+
+/* R261 phase 0 shape S7: renaming a listed file ($EA pair in an
+ * extent, $FILE_NAME in the base record) into a small directory
+ * journaled with force-write 0, but the after-op crash copy's
+ * replay refused -22 (CreateAttribute inconsistent sizes): the
+ * link grew the $ATTRIBUTE_LIST value by one entry live,
+ * shifting every later base-record attribute, and stage_link
+ * staged the new $FILE_NAME at its post-growth offset without
+ * staging the list update (the old-name delete's list shrink
+ * is likewise unstaged). Replay refused the whole transaction
+ * and the volume mounted read-only. Fix: stage_link fails
+ * closed for a listed moved file, so the transaction aborts
+ * and the round-257 gate force-writes the rename; journaling
+ * the list updates needs the R261 begin-time snapshot.
+ * Pins: fixture is listed, force-write fires once, crash copy
+ * at rename return replays 0, second replay 0, STRICT ntfsck
+ * clean, new name present with its EA, old name gone. Pre-fix:
+ * hook 0, replay -22, second replay -22, new name -ENOENT. */
+static void test_rename_listed_moved_force_write(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	static char ebuf[1536], gbuf[1536];
+	int err;
+
+	scratch_path(work, sizeof(work), "r264-work");
+	scratch_path(crash, sizeof(crash), "r264-crash");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_listed_moved_force_write: "
+				"ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_mkdir(root, "sub", 0100755, &sub) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("mkdir/create failed\n");
+		goto out_unmount;
+	}
+	if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		FAILF("ea strip failed\n");
+		goto out_unmount;
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 ea_set user.big err=%d, "
+				"want 0\n", err);
+	}
+	checks++;
+	if (!ntfs_test_file_has_list((struct inode *)f)) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 fixture f.txt has no "
+				"$ATTRIBUTE_LIST — shape not positioned\n");
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(root, "f.txt", sub, "f.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 rename err=%d, want 0\n", err);
+	}
+	checks++;
+	if (r257_fw_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 force-write fired %d times, "
+				"want 1 — a listed moved file must fail "
+				"closed to the force-write path\n",
+			r257_fw_fired);
+	}
+	/* Crash copy: the moment the rename returns, no sync. */
+	if (copy_file(work, crash) != 0) {
+		FAILF("copy crash failed\n");
+		goto out_unmount;
+	}
+	if (sub)
+		ntfs_inode_put(sub);
+	sub = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	vol = NULL;
+
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 crash-copy replay err=%d "
+				"needs_chkdsk=%d, want 0/0 — the S7 "
+				"replay refusal is back\n",
+			err, an.needs_chkdsk);
+	}
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 second replay err=%d, "
+				"want 0\n", err);
+	}
+	checks++;
+	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 crash copy does not pass "
+				"STRICT ntfsck\n");
+	}
+	if (lc_mount(crash, &dev, &vol) != 0) {
+		FAILF("post-replay mount failed\n");
+		unlink(work);
+		unlink(crash);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("post-replay root?\n");
+		goto out_unmount;
+	}
+	if (ntfs_lookup(root, "sub", &sub) != 0) {
+		FAILF("post-replay lookup sub failed\n");
+		goto out_unmount;
+	}
+	err = ntfs_lookup(sub, "f.txt", &f);
+	checks++;
+	if (err != 0 || !f ||
+	    ea_crash_get(f, "user.big", gbuf, sizeof(gbuf)) !=
+		    (int)sizeof(ebuf) ||
+	    memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 post-replay sub/f.txt "
+				"lookup err=%d or EA mismatch, want the "
+				"moved listed file intact\n", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_lookup(root, "f.txt", &f);
+	checks++;
+	if (err != -ENOENT) {
+		failures++;
+		fprintf(stderr, "FAIL: r264 post-replay f.txt lookup "
+				"err=%d, want -ENOENT\n", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+	}
+	unlink(work);
+	unlink(crash);
+	printf("test_rename_listed_moved_force_write\n");
+}
+
 /* ---- round 258: listed-file unlink evict crash --------------------- */
 
 /* Round 256 shape E triage: unlinking a listed file (EA pair in
@@ -24529,6 +24714,7 @@ int main(void)
 	test_record_free_deferral_phase2();
 	test_rename_unjournaled_force_write();
 	test_rename_ia_stamp_replay();
+	test_rename_listed_moved_force_write();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
