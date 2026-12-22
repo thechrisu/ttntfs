@@ -161,82 +161,15 @@ int ntfs_test_truncate_mft_ext_err = 0;
 #define R145_MAX_LVL (R145_MAX_ANC + 1)
 #define R145_MAX_STAMP 80
 
-struct ntfs_journal_txn {
-	struct ntfs_volume *vol;
-	ntfs_log_txn_t *t;
-	/* $MFT's $DATA and $BITMAP as they stood at begin, before the
-	 * allocation. The staging call compares the live records
-	 * against these and logs what moved. One snapshot per segment,
-	 * in lowest_vcn order (round 55): past the first $MFT extent
-	 * $BITMAP lives in an extent record and $DATA's pairs split
-	 * across segments, so a single record-0 snapshot cannot
-	 * describe them. */
-	struct mft_attr_snapshot snap_data[NTFS_JOURNAL_MAX_MFT_SEGS];
-	int n_data;
-	struct mft_attr_snapshot snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
-	int n_bmp;
-	bool snap_ok;
-	/* $MFT's $ATTRIBUTE_LIST at begin (round 67, F27), and the
-	 * list attribute's length change in this transaction (live
-	 * minus snapshot, 0 when no list at begin and none created,
-	 * negative when the pairs shrink): stage_mft_attr_seg allows
-	 * a $DATA/$BITMAP roff shift of exactly this much (D5).
-	 * Set by stage_mft_attr_list; 0 until then. */
-	struct mft_list_snapshot snap_list;
-	int list_len_delta;
-	/* $MFT $DATA's length change in record 0 in this transaction
-	 * (live minus snapshot, 0 when it did not grow): $BITMAP
-	 * follows $DATA, so its roff shifts by the list growth plus
-	 * this. Set by stage_mft_attr_seg while staging $DATA (which
-	 * runs before $BITMAP); 0 until then. Without it every
-	 * extending create aborted at the $BITMAP check — the pairs
-	 * growth moved $BITMAP but the check only allowed the list
-	 * delta — so extending creates were silently unjournaled
-	 * (round 55's test never caught it: its sizes assertion is
-	 * satisfied by non-extending creates). */
-	int data_len_delta;
-	/* $MFT record 0's $FILE_NAME and $BITMAP attribute bytes at
-	 * begin (round 189, phase 2): the repack eviction moves them
-	 * to an extent record, reassigning their instance numbers in
-	 * the target record, so the live bytes cannot serve as a
-	 * DeleteAttribute undo payload — the undo must restore the
-	 * pre-move bytes, instance included (only the instance
-	 * differs: move_to copies the attribute verbatim, then
-	 * rewrites instance/next_attr_instance). NULL/0 when the
-	 * attribute was not in record 0 at begin (already in an
-	 * extent, or absent) — the eviction staging then cannot fire
-	 * for it and aborts instead. Allocated at begin, freed in
-	 * free_mft_snapshots. */
-	u8 *snap_fn_attr;
-	u32 snap_fn_attr_len;
-	u8 *snap_bmp_attr;
-	u32 snap_bmp_attr_len;
-	/* The repack extent record (round 189, phase 2): the record
-	 * the eviction moved $FILE_NAME/$BITMAP to, when
-	 * stage_mft_repack_eviction staged the move. 0 when no
-	 * eviction was staged. stage_mft_attr_seg recognises a
-	 * segment that moved there (its pairs/sizes are unchanged —
-	 * only the location moved, carried by the list Create and
-	 * the extent Initialize) and stages nothing for it. */
-	u64 mft_repack_extent;
-	/* Evicted attributes (round 189, phase 2): snapshot offset
-	 * and length of each attribute the repack moved out of
-	 * record 0, in snapshot-offset order. stage_mft_attr_seg
-	 * subtracts the evicted length before an attribute from the
-	 * D5 allowance: $DATA's shift is the list growth minus the
-	 * evicted length before it, not the list growth. At most
-	 * two entries ($FILE_NAME, $BITMAP — the only attributes a
-	 * record-0 repack moves). */
-	struct {
-		u16 snap_off;
-		u16 len;
-	} mft_evict[2];
-	int n_mft_evict;
-	/* $Reparse's MFT record number, when the create staged a $R
-	 * index entry there (a symlink): the commit stamps its MR_LSN
-	 * too, so the replay skips the $R entry record. 0 when no $R
-	 * entry was staged. */
-	u64 reparse_mft_no;
+/* Round 265 (R261 phase 1a): the index snapshot state create's
+ * snapshot-diff staging diffs against, extracted from the create
+ * carrier so rename can embed the same state in the unlink carrier
+ * (phase 1). Field-for-field the create carrier's former
+ * snap_root, snap_spill and snap_split fields plus its IB_LSN stamp
+ * list; no field added, dropped or reordered in meaning. Embedded
+ * in both carriers; initialised by init_index_snap and freed by
+ * free_index_snap at carrier end (kmalloc does not zero). */
+struct ntfs_index_snap {
 	/* Pre-spill $INDEX_ROOT $I30 value (round 63, F23): the parent's
 	 * $INDEX_ROOT value bytes as they stood before the add, taken in
 	 * __ntfs_create just before ntfs_index_add_filename, only when
@@ -412,6 +345,110 @@ struct ntfs_journal_txn {
 	 * by R145_MAX_NEW, so R145_MAX_STAMP leaves room, deduped. */
 	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[R145_MAX_STAMP];
 	int n_stamp_ib;
+};
+
+/* Round 265 (R261 phase 1a): the carrier-agnostic context the
+ * index snapshot/staging functions take. @snap is the embedding
+ * carrier's snapshot state (its stamp list included). @snap_data /
+ * @n_data are the create carrier's begin-time $MFT $DATA segment
+ * snapshot, read only by the r94/r95 validators to prove a record
+ * was allocated mid-transaction; a carrier without one passes
+ * NULL/0 and those validators fail closed (-ENOENT), as they do
+ * today when n_data == 0. @mft_ext_nstaged points at the create
+ * carrier's staged-$MFT-extension record count and @restage_mft
+ * re-stages $MFT after the add (r94/r95); both NULL on a carrier
+ * that cannot describe $MFT growth, and the r94/r95 staging then
+ * fails closed before staging anything. */
+struct ntfs_index_stage_ctx {
+	struct ntfs_volume *vol;
+	ntfs_log_txn_t *t;
+	struct ntfs_index_snap *snap;
+	struct mft_attr_snapshot *snap_data;
+	int n_data;
+	uint32_t *mft_ext_nstaged;
+	int (*restage_mft)(void *arg);
+	void *restage_arg;
+};
+
+struct ntfs_journal_txn {
+	struct ntfs_volume *vol;
+	ntfs_log_txn_t *t;
+	/* $MFT's $DATA and $BITMAP as they stood at begin, before the
+	 * allocation. The staging call compares the live records
+	 * against these and logs what moved. One snapshot per segment,
+	 * in lowest_vcn order (round 55): past the first $MFT extent
+	 * $BITMAP lives in an extent record and $DATA's pairs split
+	 * across segments, so a single record-0 snapshot cannot
+	 * describe them. */
+	struct mft_attr_snapshot snap_data[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_data;
+	struct mft_attr_snapshot snap_bmp[NTFS_JOURNAL_MAX_MFT_SEGS];
+	int n_bmp;
+	bool snap_ok;
+	/* $MFT's $ATTRIBUTE_LIST at begin (round 67, F27), and the
+	 * list attribute's length change in this transaction (live
+	 * minus snapshot, 0 when no list at begin and none created,
+	 * negative when the pairs shrink): stage_mft_attr_seg allows
+	 * a $DATA/$BITMAP roff shift of exactly this much (D5).
+	 * Set by stage_mft_attr_list; 0 until then. */
+	struct mft_list_snapshot snap_list;
+	int list_len_delta;
+	/* $MFT $DATA's length change in record 0 in this transaction
+	 * (live minus snapshot, 0 when it did not grow): $BITMAP
+	 * follows $DATA, so its roff shifts by the list growth plus
+	 * this. Set by stage_mft_attr_seg while staging $DATA (which
+	 * runs before $BITMAP); 0 until then. Without it every
+	 * extending create aborted at the $BITMAP check — the pairs
+	 * growth moved $BITMAP but the check only allowed the list
+	 * delta — so extending creates were silently unjournaled
+	 * (round 55's test never caught it: its sizes assertion is
+	 * satisfied by non-extending creates). */
+	int data_len_delta;
+	/* $MFT record 0's $FILE_NAME and $BITMAP attribute bytes at
+	 * begin (round 189, phase 2): the repack eviction moves them
+	 * to an extent record, reassigning their instance numbers in
+	 * the target record, so the live bytes cannot serve as a
+	 * DeleteAttribute undo payload — the undo must restore the
+	 * pre-move bytes, instance included (only the instance
+	 * differs: move_to copies the attribute verbatim, then
+	 * rewrites instance/next_attr_instance). NULL/0 when the
+	 * attribute was not in record 0 at begin (already in an
+	 * extent, or absent) — the eviction staging then cannot fire
+	 * for it and aborts instead. Allocated at begin, freed in
+	 * free_mft_snapshots. */
+	u8 *snap_fn_attr;
+	u32 snap_fn_attr_len;
+	u8 *snap_bmp_attr;
+	u32 snap_bmp_attr_len;
+	/* The repack extent record (round 189, phase 2): the record
+	 * the eviction moved $FILE_NAME/$BITMAP to, when
+	 * stage_mft_repack_eviction staged the move. 0 when no
+	 * eviction was staged. stage_mft_attr_seg recognises a
+	 * segment that moved there (its pairs/sizes are unchanged —
+	 * only the location moved, carried by the list Create and
+	 * the extent Initialize) and stages nothing for it. */
+	u64 mft_repack_extent;
+	/* Evicted attributes (round 189, phase 2): snapshot offset
+	 * and length of each attribute the repack moved out of
+	 * record 0, in snapshot-offset order. stage_mft_attr_seg
+	 * subtracts the evicted length before an attribute from the
+	 * D5 allowance: $DATA's shift is the list growth minus the
+	 * evicted length before it, not the list growth. At most
+	 * two entries ($FILE_NAME, $BITMAP — the only attributes a
+	 * record-0 repack moves). */
+	struct {
+		u16 snap_off;
+		u16 len;
+	} mft_evict[2];
+	int n_mft_evict;
+	/* $Reparse's MFT record number, when the create staged a $R
+	 * index entry there (a symlink): the commit stamps its MR_LSN
+	 * too, so the replay skips the $R entry record. 0 when no $R
+	 * entry was staged. */
+	u64 reparse_mft_no;
+	/* Index snapshot state + IB_LSN stamp list (round 265,
+	 * R261 phase 1a): see struct ntfs_index_snap. */
+	struct ntfs_index_snap idx;
 	/* Records staged by ntfs_journal_create_mft_sizes for the
 	 * $MFT extension this create performed (round 76): the $MFT
 	 * extension records are staged first, so they are the prefix
@@ -790,6 +827,151 @@ static void free_snapshot(struct mft_attr_snapshot *snap)
 	snap->pairs = NULL;
 }
 
+/* Round 265 (R261 phase 1a): initialise/free the embedded index
+ * snapshot state. The field lists are the create carrier's former
+ * begin/free lists verbatim, plus snap_split_pindex and the stamp
+ * count reset on free (the create begin never initialised pindex
+ * and its free never reset either count; both are now
+ * deterministic for the unlink carrier, whose snapshot is unused
+ * until phase 1 — no staged record changes). */
+static void init_index_snap(struct ntfs_index_snap *s)
+{
+	s->snap_root = NULL;
+	s->snap_root_len = 0;
+	s->snap_root_ok = false;
+	s->snap_root_mft_no = 0;
+	s->snap_spill_dir_list = NULL;
+	s->snap_spill_dir_list_len = 0;
+	s->snap_spill_list_alloc = 0;
+	s->snap_spill_list_data = 0;
+	s->snap_spill_list_init = 0;
+	s->snap_spill_list_present = false;
+	s->snap_spill_list_nonresident = false;
+	s->snap_split_ia.pairs = NULL;
+	s->snap_split_ia_first.pairs = NULL;
+	{
+		int i;
+
+		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
+			s->snap_split_ia_segs[i].pairs = NULL;
+	}
+	s->snap_split_ia_nsegs = 0;
+	s->snap_split_root = NULL;
+	s->snap_split_root_len = 0;
+	s->snap_split_root_off = 0;
+	s->snap_split_root_mft_no = 0;
+	s->snap_split_base_rec = NULL;
+	s->snap_split_base_rec_len = 0;
+	s->snap_split_ia_seg_rec = NULL;
+	s->snap_split_ia_seg_rec_len = 0;
+	s->snap_split_dir_list = NULL;
+	s->snap_split_dir_list_len = 0;
+	s->snap_split_bmp = NULL;
+	s->snap_split_bmp_len = 0;
+	s->snap_split_bmp_nonresident = false;
+	s->snap_split_bmp_pairs = NULL;
+	s->snap_split_bmp_pairs_len = 0;
+	s->snap_split_bmp_lowest_vcn = 0;
+	s->snap_split_bmp_mft_no = 0;
+	s->snap_split_blk = NULL;
+	s->snap_split_blk_vcn = 0;
+	{
+		int i;
+
+		for (i = 0; i < R145_MAX_ANC; i++) {
+			s->snap_split_anc[i] = NULL;
+			s->snap_split_anc_vcn[i] = 0;
+		}
+	}
+	s->snap_split_nanc = 0;
+	s->snap_split_parent_is_root = false;
+	s->snap_split_pindex = 0;
+	s->snap_split_ok = false;
+	s->n_stamp_ib = 0;
+}
+
+static void free_index_snap(struct ntfs_index_snap *s)
+{
+	int i;
+
+	kfree(s->snap_root);
+	s->snap_root = NULL;
+	s->snap_root_len = 0;
+	s->snap_root_ok = false;
+	s->snap_root_mft_no = 0;
+	kfree(s->snap_spill_dir_list);
+	s->snap_spill_dir_list = NULL;
+	s->snap_spill_dir_list_len = 0;
+	s->snap_spill_list_alloc = 0;
+	s->snap_spill_list_data = 0;
+	s->snap_spill_list_init = 0;
+	s->snap_spill_list_present = false;
+	s->snap_spill_list_nonresident = false;
+	free_snapshot(&s->snap_split_ia);
+	free_snapshot(&s->snap_split_ia_first);
+	for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
+		free_snapshot(&s->snap_split_ia_segs[i]);
+	s->snap_split_ia_nsegs = 0;
+	kfree(s->snap_split_root);
+	s->snap_split_root = NULL;
+	s->snap_split_root_len = 0;
+	s->snap_split_root_off = 0;
+	s->snap_split_root_mft_no = 0;
+	kfree(s->snap_split_base_rec);
+	s->snap_split_base_rec = NULL;
+	s->snap_split_base_rec_len = 0;
+	kfree(s->snap_split_ia_seg_rec);
+	s->snap_split_ia_seg_rec = NULL;
+	s->snap_split_ia_seg_rec_len = 0;
+	kfree(s->snap_split_dir_list);
+	s->snap_split_dir_list = NULL;
+	s->snap_split_dir_list_len = 0;
+	kfree(s->snap_split_bmp);
+	s->snap_split_bmp = NULL;
+	s->snap_split_bmp_len = 0;
+	s->snap_split_bmp_nonresident = false;
+	kfree(s->snap_split_bmp_pairs);
+	s->snap_split_bmp_pairs = NULL;
+	s->snap_split_bmp_pairs_len = 0;
+	s->snap_split_bmp_lowest_vcn = 0;
+	s->snap_split_bmp_mft_no = 0;
+	kfree(s->snap_split_blk);
+	s->snap_split_blk = NULL;
+	s->snap_split_blk_vcn = 0;
+	for (i = 0; i < R145_MAX_ANC; i++) {
+		kfree(s->snap_split_anc[i]);
+		s->snap_split_anc[i] = NULL;
+		s->snap_split_anc_vcn[i] = 0;
+	}
+	s->snap_split_nanc = 0;
+	s->snap_split_parent_is_root = false;
+	s->snap_split_ok = false;
+	s->snap_split_pindex = 0;
+	s->n_stamp_ib = 0;
+}
+
+/* Round 265 (R261 phase 1a): build the staging context for the
+ * create carrier — the thin wrapper the design calls for. The
+ * rename carrier builds its own in phase 1 (snap_data NULL/0,
+ * no restage callback: the r94/r95 shapes fail closed there). */
+static int create_restage_mft(void *arg)
+{
+	return ntfs_journal_create_mft_sizes(arg);
+}
+
+static void create_index_ctx(struct ntfs_journal_txn *t,
+			     struct ntfs_index_stage_ctx *ctx)
+{
+	ctx->vol = t->vol;
+	ctx->t = t->t;
+	ctx->snap = &t->idx;
+	ctx->snap_data = t->snap_data;
+	ctx->n_data = t->n_data;
+	ctx->mft_ext_nstaged = &t->mft_ext_nstaged;
+	ctx->restage_mft = create_restage_mft;
+	ctx->restage_arg = t;
+}
+
 /* Free every per-segment snapshot a create transaction holds. */
 static void free_mft_snapshots(struct ntfs_journal_txn *t)
 {
@@ -820,58 +1002,7 @@ static void free_mft_snapshots(struct ntfs_journal_txn *t)
 	t->snap_bmp_attr_len = 0;
 	t->mft_repack_extent = 0;
 	t->n_mft_evict = 0;
-	kfree(t->snap_root);
-	t->snap_root = NULL;
-	t->snap_root_len = 0;
-	t->snap_root_ok = false;
-	t->snap_root_mft_no = 0;
-	kfree(t->snap_spill_dir_list);
-	t->snap_spill_dir_list = NULL;
-	t->snap_spill_dir_list_len = 0;
-	t->snap_spill_list_alloc = 0;
-	t->snap_spill_list_data = 0;
-	t->snap_spill_list_init = 0;
-	t->snap_spill_list_present = false;
-	t->snap_spill_list_nonresident = false;
-	free_snapshot(&t->snap_split_ia);
-	free_snapshot(&t->snap_split_ia_first);
-	for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
-		free_snapshot(&t->snap_split_ia_segs[i]);
-	t->snap_split_ia_nsegs = 0;
-	kfree(t->snap_split_root);
-	t->snap_split_root = NULL;
-	t->snap_split_root_len = 0;
-	t->snap_split_root_off = 0;
-	t->snap_split_root_mft_no = 0;
-	kfree(t->snap_split_base_rec);
-	t->snap_split_base_rec = NULL;
-	t->snap_split_base_rec_len = 0;
-	kfree(t->snap_split_ia_seg_rec);
-	t->snap_split_ia_seg_rec = NULL;
-	t->snap_split_ia_seg_rec_len = 0;
-	kfree(t->snap_split_dir_list);
-	t->snap_split_dir_list = NULL;
-	t->snap_split_dir_list_len = 0;
-	kfree(t->snap_split_bmp);
-	t->snap_split_bmp = NULL;
-	t->snap_split_bmp_len = 0;
-	t->snap_split_bmp_nonresident = false;
-	kfree(t->snap_split_bmp_pairs);
-	t->snap_split_bmp_pairs = NULL;
-	t->snap_split_bmp_pairs_len = 0;
-	t->snap_split_bmp_lowest_vcn = 0;
-	t->snap_split_bmp_mft_no = 0;
-	kfree(t->snap_split_blk);
-	t->snap_split_blk = NULL;
-	t->snap_split_blk_vcn = 0;
-	for (i = 0; i < R145_MAX_ANC; i++) {
-		kfree(t->snap_split_anc[i]);
-		t->snap_split_anc[i] = NULL;
-		t->snap_split_anc_vcn[i] = 0;
-	}
-	t->snap_split_nanc = 0;
-	t->snap_split_parent_is_root = false;
-	t->snap_split_ok = false;
+	free_index_snap(&t->idx);
 }
 
 /*
@@ -1218,57 +1349,7 @@ int ntfs_journal_create_begin(struct ntfs_volume *vol, mode_t mode,
 	jt->mft_repack_extent = 0;
 	jt->n_mft_evict = 0;
 	jt->reparse_mft_no = 0;
-	jt->snap_root = NULL;
-	jt->snap_root_len = 0;
-	jt->snap_root_ok = false;
-	jt->snap_root_mft_no = 0;
-	jt->snap_spill_dir_list = NULL;
-	jt->snap_spill_dir_list_len = 0;
-	jt->snap_spill_list_alloc = 0;
-	jt->snap_spill_list_data = 0;
-	jt->snap_spill_list_init = 0;
-	jt->snap_spill_list_present = false;
-	jt->snap_spill_list_nonresident = false;
-	jt->snap_split_ia.pairs = NULL;
-	jt->snap_split_ia_first.pairs = NULL;
-	{
-		int i;
-
-		for (i = 0; i < NTFS_JOURNAL_MAX_MFT_SEGS; i++)
-			jt->snap_split_ia_segs[i].pairs = NULL;
-	}
-	jt->snap_split_ia_nsegs = 0;
-	jt->snap_split_root = NULL;
-	jt->snap_split_root_len = 0;
-	jt->snap_split_root_off = 0;
-	jt->snap_split_root_mft_no = 0;
-	jt->snap_split_base_rec = NULL;
-	jt->snap_split_base_rec_len = 0;
-	jt->snap_split_ia_seg_rec = NULL;
-	jt->snap_split_ia_seg_rec_len = 0;
-	jt->snap_split_dir_list = NULL;
-	jt->snap_split_dir_list_len = 0;
-	jt->snap_split_bmp = NULL;
-	jt->snap_split_bmp_len = 0;
-	jt->snap_split_bmp_nonresident = false;
-	jt->snap_split_bmp_pairs = NULL;
-	jt->snap_split_bmp_pairs_len = 0;
-	jt->snap_split_bmp_lowest_vcn = 0;
-	jt->snap_split_bmp_mft_no = 0;
-	jt->snap_split_blk = NULL;
-	jt->snap_split_blk_vcn = 0;
-	{
-		int i;
-
-		for (i = 0; i < R145_MAX_ANC; i++) {
-			jt->snap_split_anc[i] = NULL;
-			jt->snap_split_anc_vcn[i] = 0;
-		}
-	}
-	jt->snap_split_nanc = 0;
-	jt->snap_split_parent_is_root = false;
-	jt->snap_split_ok = false;
-	jt->n_stamp_ib = 0;
+	init_index_snap(&jt->idx);
 	jt->mft_ext_nstaged = 0;
 	jt->mft_new_seg_staged = false;
 	mutex_lock(&vol->log_txn_lock);
@@ -2172,20 +2253,20 @@ static void stamp_mft0_mft_lsn(struct ntfs_volume *vol, u64 last_lsn)
  * touches at most 2 blocks, so the 4-slot list never overflows —
  * a full list silently drops the extra block (best-effort: it
  * keeps the pre-fix re-application risk for that block only). */
-static void record_stamp_ib(struct ntfs_journal_txn *t, u64 mft_no,
+static void record_stamp_ib(struct ntfs_index_stage_ctx *ctx, u64 mft_no,
 			    u64 vcn, u32 block_size)
 {
 	int i;
 
-	for (i = 0; i < t->n_stamp_ib; i++)
-		if (t->stamp_ib[i].mft_no == mft_no &&
-		    t->stamp_ib[i].vcn == vcn)
+	for (i = 0; i < ctx->snap->n_stamp_ib; i++)
+		if (ctx->snap->stamp_ib[i].mft_no == mft_no &&
+		    ctx->snap->stamp_ib[i].vcn == vcn)
 			return;
-	if (t->n_stamp_ib < R145_MAX_STAMP) {
-		t->stamp_ib[t->n_stamp_ib].mft_no = mft_no;
-		t->stamp_ib[t->n_stamp_ib].vcn = vcn;
-		t->stamp_ib[t->n_stamp_ib].block_size = block_size;
-		t->n_stamp_ib++;
+	if (ctx->snap->n_stamp_ib < R145_MAX_STAMP) {
+		ctx->snap->stamp_ib[ctx->snap->n_stamp_ib].mft_no = mft_no;
+		ctx->snap->stamp_ib[ctx->snap->n_stamp_ib].vcn = vcn;
+		ctx->snap->stamp_ib[ctx->snap->n_stamp_ib].block_size = block_size;
+		ctx->snap->n_stamp_ib++;
 	}
 }
 
@@ -2289,11 +2370,11 @@ int ntfs_journal_create_commit(struct ntfs_journal_txn *t,
 		{
 			int i;
 
-			for (i = 0; i < t->n_stamp_ib; i++)
+			for (i = 0; i < t->idx.n_stamp_ib; i++)
 				stamp_index_block_lsn(t->vol,
-						      t->stamp_ib[i].mft_no,
-						      t->stamp_ib[i].vcn,
-						      t->stamp_ib[i].block_size,
+						      t->idx.stamp_ib[i].mft_no,
+						      t->idx.stamp_ib[i].vcn,
+						      t->idx.stamp_ib[i].block_size,
 						      last_lsn);
 		}
 	}
@@ -2477,7 +2558,7 @@ int ntfs_journal_create_ea(struct ntfs_journal_txn *t,
  * instead (stage_index_split, defined below): the new-block
  * record subsumes the Add.
  */
-static int stage_index_spill(struct ntfs_journal_txn *t,
+static int stage_index_spill(struct ntfs_index_stage_ctx *ctx,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
 			     struct ntfs_index_context *icx);
@@ -2685,7 +2766,7 @@ static int resolve_index_bitmap_nonresident(
 	}
 }
 
-static int stage_index_split(struct ntfs_journal_txn *t,
+static int stage_index_split(struct ntfs_index_stage_ctx *ctx,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
 			     struct ntfs_index_context *icx);
@@ -2710,7 +2791,7 @@ static int r95_live_ia_segs(struct ntfs_inode *dir_ni, u64 *mrefs,
  * the entry sorts before the median — so the entry's block alone
  * does not detect it; the IA growth does. Returns 1 if it grew by
  * exactly one block, 0 if it did not, or a negative errno. */
-static int ia_grew_by_blocks(struct ntfs_journal_txn *t,
+static int ia_grew_by_blocks(struct ntfs_index_stage_ctx *ctx,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
 			     u32 block_size)
@@ -2730,7 +2811,7 @@ static int ia_grew_by_blocks(struct ntfs_journal_txn *t,
 	 * always in the base record (D14 relocation) — a
 	 * base-record lookup fails -ENOENT there and the split
 	 * aborts unjournaled. */
-	if (!t->snap_split_ia_first.pairs)
+	if (!ctx->snap->snap_split_ia_first.pairs)
 		return 0;
 	err = resolve_index_allocation_first(dir_ni, dir_mrec, &a_first,
 					     &first_off, &first_mft_no,
@@ -2748,10 +2829,10 @@ static int ia_grew_by_blocks(struct ntfs_journal_txn *t,
 	 * blocks, and the old one-block test missed those when the
 	 * old-block shrink signal read stale bytes. 0 when the IA
 	 * did not grow by a whole number of blocks. */
-	if (alloc < t->snap_split_ia_first.alloc ||
-	    (alloc - t->snap_split_ia_first.alloc) % block_size)
+	if (alloc < ctx->snap->snap_split_ia_first.alloc ||
+	    (alloc - ctx->snap->snap_split_ia_first.alloc) % block_size)
 		return 0;
-	return (int)((alloc - t->snap_split_ia_first.alloc) /
+	return (int)((alloc - ctx->snap->snap_split_ia_first.alloc) /
 		     block_size);
 }
 
@@ -2762,7 +2843,7 @@ static int ia_grew_by_blocks(struct ntfs_journal_txn *t,
  * live bytes come from a pread through the page cache, which the
  * live add just updated. Returns 1 if it shrank, 0 if it did not,
  * or a negative errno. */
-static int old_block_shrank(struct ntfs_journal_txn *t,
+static int old_block_shrank(struct ntfs_index_stage_ctx *ctx,
 			    struct ntfs_index_context *icx)
 {
 	u8 *blk;
@@ -2770,13 +2851,13 @@ static int old_block_shrank(struct ntfs_journal_txn *t,
 	u32 used_live, used_snap;
 	int ret;
 
-	if (!t->snap_split_blk)
+	if (!ctx->snap->snap_split_blk)
 		return 0;
 	blk = kmalloc(icx->block_size, GFP_NOFS);
 	if (!blk)
 		return -ENOMEM;
 	nread = ntfs_inode_attr_pread(VFS_I(icx->ia_ni),
-				      (s64)t->snap_split_blk_vcn *
+				      (s64)ctx->snap->snap_split_blk_vcn *
 				      (s64)icx->block_size,
 				      (s64)icx->block_size, blk);
 	if (nread != (s64)icx->block_size) {
@@ -2797,12 +2878,12 @@ static int old_block_shrank(struct ntfs_journal_txn *t,
 	used_live = (u32)offsetof(struct index_block, index) +
 		le32_to_cpu(((const struct index_block *)blk)->index.index_length);
 	used_snap = (u32)offsetof(struct index_block, index) +
-		le32_to_cpu(((const struct index_block *)t->snap_split_blk)->index.index_length);
+		le32_to_cpu(((const struct index_block *)ctx->snap->snap_split_blk)->index.index_length);
 	kfree(blk);
 	return (used_live < used_snap) ? 1 : 0;
 }
 
-static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
+static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 					struct ntfs_inode *dir_ni,
 					const struct mft_record *dir_mrec,
 					const struct file_name_attr *fn,
@@ -2870,11 +2951,11 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 		memcpy(copy, icx->entry, len);
 		entry_off = (u16)((const u8 *)icx->entry - (const u8 *)a);
 		ntfs_index_ctx_put(icx);
-		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+		err = mft_coords(ctx->vol, dir_ni->mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
-			err = ntfs_log_txn_add_index_root(t->t,
-					t->vol->log_mft_data_attr,
+			err = ntfs_log_txn_add_index_root(ctx->t,
+					ctx->vol->log_mft_data_attr,
 					vcn, cluster_off, page_lcn,
 					attr_off, entry_off,
 					copy, len);
@@ -2887,7 +2968,7 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 		return -ENOENT;
 	}
 	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
-	if (t->snap_root_ok && block_vcn == 0) {
+	if (ctx->snap->snap_root_ok && block_vcn == 0) {
 		/* Spill (round 63, F23): the parent had no
 		 * $INDEX_ALLOCATION before the add and the entry landed in
 		 * the first block the spill just created. Stage the spill
@@ -2895,25 +2976,25 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 		 * block vcn here would mean something other than a first
 		 * spill; that case stays on the Add path below and the
 		 * spill staging does not run. */
-		err = stage_index_spill(t, dir_ni, dir_mrec, icx);
+		err = stage_index_spill(ctx, dir_ni, dir_mrec, icx);
 		if (!err)
-			record_stamp_ib(t, dir_ni->mft_no, 0,
+			record_stamp_ib(ctx, dir_ni->mft_no, 0,
 					icx->block_size);
 		ntfs_index_ctx_put(icx);
 		return err;
 	}
-	if (t->snap_split_ok && block_vcn != t->snap_split_blk_vcn) {
+	if (ctx->snap->snap_split_ok && block_vcn != ctx->snap->snap_split_blk_vcn) {
 		/* Split (round 88, G33): the add split the snapshot's
 		 * target block and the entry landed in a new block.
 		 * Stage the split — the Add is subsumed — instead of
 		 * the Add. snap_split_ok false means the snapshot was
 		 * not taken (no IA, or it could not be described);
 		 * the Add path below runs then, as before round 88. */
-		err = stage_index_split(t, dir_ni, dir_mrec, icx);
+		err = stage_index_split(ctx, dir_ni, dir_mrec, icx);
 		ntfs_index_ctx_put(icx);
 		return err;
 	}
-	if (t->snap_split_ok && block_vcn == t->snap_split_blk_vcn) {
+	if (ctx->snap->snap_split_ok && block_vcn == ctx->snap->snap_split_blk_vcn) {
 		/* Split with the entry staying in the old block
 		 * (round 88, G33): the tail moved out and the entry
 		 * sorts before the median, so the block alone does
@@ -2925,7 +3006,7 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 		 * miss the split and replay would refuse it against
 		 * the nearly-full block. Stage the split instead;
 		 * the Add is subsumed by the old-block write. */
-		int grew = ia_grew_by_blocks(t, dir_ni, dir_mrec,
+		int grew = ia_grew_by_blocks(ctx, dir_ni, dir_mrec,
 					       icx->block_size);
 		int shrank;
 
@@ -2933,13 +3014,13 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 			ntfs_index_ctx_put(icx);
 			return -ENOENT;
 		}
-		shrank = old_block_shrank(t, icx);
+		shrank = old_block_shrank(ctx, icx);
 		if (shrank < 0) {
 			ntfs_index_ctx_put(icx);
 			return -ENOENT;
 		}
 		if (grew > 0 || shrank > 0) {
-			err = stage_index_split(t, dir_ni, dir_mrec, icx);
+			err = stage_index_split(ctx, dir_ni, dir_mrec, icx);
 			ntfs_index_ctx_put(icx);
 			return err;
 		}
@@ -2953,7 +3034,7 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 	}
 	memcpy(copy, icx->entry, len);
 	/* The block's disk location, via the $INDEX_ALLOCATION runs. */
-	err = attr_coords(t->vol, icx->ia_ni,
+	err = attr_coords(ctx->vol, icx->ia_ni,
 			  block_vcn * (u64)icx->block_size,
 			  &vcn, &cluster_off, &page_lcn);
 	if (err) {
@@ -2963,7 +3044,7 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 	}
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
 	 * staged record has a target the replay can resolve. */
-	err = ntfs_log_writer_open_attr(t->vol->log_writer,
+	err = ntfs_log_writer_open_attr(ctx->vol->log_writer,
 					AT_INDEX_ALLOCATION,
 					dir_ni->mft_no,
 					le16_to_cpu(dir_mrec->sequence_number),
@@ -2978,13 +3059,13 @@ static int stage_index_entry_allocation(struct ntfs_journal_txn *t,
 			kfree(copy);
 			return err;
 		}
-		err = ntfs_log_txn_add_index_allocation(t->t, attr_id,
+		err = ntfs_log_txn_add_index_allocation(ctx->t, attr_id,
 							vcn, cluster_off, page_lcn,
 							0, entry_off,
 							copy, len);
 		kfree(copy);
 		if (!err)
-			record_stamp_ib(t, dir_ni->mft_no, block_vcn,
+			record_stamp_ib(ctx, dir_ni->mft_no, block_vcn,
 					block_size);
 		return err;
 	}
@@ -3019,7 +3100,7 @@ static int resolve_index_allocation(struct ntfs_inode *dir_ni,
  * described (missing or non-resident); the caller then aborts and
  * proceeds unjournaled.
  */
-int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
+static int snapshot_index_root_ctx(struct ntfs_index_stage_ctx *ctx,
 				     struct ntfs_inode *dir_ni)
 {
 	struct mft_record *mrec;
@@ -3029,7 +3110,7 @@ int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 	u16 off = 0;
 	u8 *copy;
 
-	if (!t)
+	if (!ctx || !ctx->snap)
 		return -EINVAL;
 	mrec = map_mft_record(dir_ni);
 	if (IS_ERR(mrec))
@@ -3091,10 +3172,10 @@ int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 			return -ENOMEM;
 		}
 		memcpy(copy, value, vlen);
-		t->snap_root = copy;
-		t->snap_root_len = vlen;
-		t->snap_root_mft_no = root_mft_no;
-		t->snap_root_ok = true;
+		ctx->snap->snap_root = copy;
+		ctx->snap->snap_root_len = vlen;
+		ctx->snap->snap_root_mft_no = root_mft_no;
+		ctx->snap->snap_root_ok = true;
 		if (rctx)
 			ntfs_attr_put_search_ctx(rctx);
 	}
@@ -3121,19 +3202,19 @@ int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
 
 			memcpy(lcopy, dir_ni->attr_list,
 			       dir_ni->attr_list_size);
-			t->snap_spill_dir_list = lcopy;
-			t->snap_spill_dir_list_len =
+			ctx->snap->snap_spill_dir_list = lcopy;
+			ctx->snap->snap_spill_dir_list_len =
 				dir_ni->attr_list_size;
-			t->snap_spill_list_present = true;
+			ctx->snap->snap_spill_list_present = true;
 			a_list = find_attr(mrec, AT_ATTRIBUTE_LIST,
 					   NULL, 0, NULL);
 			if (a_list && a_list->non_resident) {
-				t->snap_spill_list_nonresident = true;
-				t->snap_spill_list_alloc = le64_to_cpu(
+				ctx->snap->snap_spill_list_nonresident = true;
+				ctx->snap->snap_spill_list_alloc = le64_to_cpu(
 					a_list->data.non_resident.allocated_size);
-				t->snap_spill_list_data = le64_to_cpu(
+				ctx->snap->snap_spill_list_data = le64_to_cpu(
 					a_list->data.non_resident.data_size);
-				t->snap_spill_list_init = le64_to_cpu(
+				ctx->snap->snap_spill_list_init = le64_to_cpu(
 					a_list->data.non_resident.initialized_size);
 			}
 		}
@@ -3142,6 +3223,20 @@ out:
 	unmap_mft_record(dir_ni);
 	return 0;
 }
+
+/* Create-carrier wrapper (round 265, R261 phase 1a): the public
+ * signature is unchanged; the snapshot itself is carrier-agnostic. */
+int ntfs_journal_snapshot_index_root(struct ntfs_journal_txn *t,
+				     struct ntfs_inode *dir_ni)
+{
+	struct ntfs_index_stage_ctx ctx;
+
+	if (!t)
+		return -EINVAL;
+	create_index_ctx(t, &ctx);
+	return snapshot_index_root_ctx(&ctx, dir_ni);
+}
+
 
 /*
  * resolve_index_root / resolve_index_allocation (defined below, after
@@ -3362,7 +3457,7 @@ static int snapshot_index_block(struct ntfs_index_context *icx,
  * failure never stages a half-described split: snap_split_ok is
  * set only at the very end, on full success.
  */
-int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
+static int snapshot_index_split_ctx(struct ntfs_index_stage_ctx *ctx,
 				      struct ntfs_inode *dir_ni,
 				      const struct file_name_attr *fn,
 				      u32 fn_len)
@@ -3379,7 +3474,7 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	s64 nread;
 	int err;
 
-	if (!t)
+	if (!ctx || !ctx->snap)
 		return -EINVAL;
 	mrec = map_mft_record(dir_ni);
 	if (IS_ERR(mrec))
@@ -3438,10 +3533,10 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		goto out_unmap;
 	}
 	memcpy(copy, value, vlen);
-	t->snap_split_root = copy;
-	t->snap_split_root_len = vlen;
-	t->snap_split_root_off = off;
-	t->snap_split_root_mft_no = root_mft_no;
+	ctx->snap->snap_split_root = copy;
+	ctx->snap->snap_split_root_len = vlen;
+	ctx->snap->snap_split_root_off = off;
+	ctx->snap->snap_split_root_mft_no = root_mft_no;
 	if (root_ctx)
 		ntfs_attr_put_search_ctx(root_ctx);
 	root_ctx = NULL;
@@ -3454,10 +3549,10 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		goto out_unmap;
 	err = snapshot_mft_attr(ia_ctx ? ia_ctx->mrec : mrec,
 				AT_INDEX_ALLOCATION, I30, 4, (u64)-1,
-				&t->snap_split_ia);
+				&ctx->snap->snap_split_ia);
 	if (!err) {
-		t->snap_split_ia.mft_no = ia_mft_no;
-		t->snap_split_ia.lowest_vcn =
+		ctx->snap->snap_split_ia.mft_no = ia_mft_no;
+		ctx->snap->snap_split_ia.lowest_vcn =
 			le64_to_cpu(a_ia->data.non_resident.lowest_vcn);
 	}
 	/* The last-segment record's full bytes (round 95, G40b):
@@ -3474,13 +3569,13 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	    ia_ctx->mrec) {
 		u32 seg_used = le32_to_cpu(ia_ctx->mrec->bytes_in_use);
 
-		if (seg_used <= t->vol->mft_record_size) {
+		if (seg_used <= ctx->vol->mft_record_size) {
 			u8 *scopy = kmalloc(seg_used, GFP_NOFS);
 
 			if (scopy) {
 				memcpy(scopy, ia_ctx->mrec, seg_used);
-				t->snap_split_ia_seg_rec = scopy;
-				t->snap_split_ia_seg_rec_len = seg_used;
+				ctx->snap->snap_split_ia_seg_rec = scopy;
+				ctx->snap->snap_split_ia_seg_rec_len = seg_used;
 			}
 		}
 	}
@@ -3512,10 +3607,10 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 						first_ctx->mrec : mrec,
 						AT_INDEX_ALLOCATION, I30, 4,
 						0,
-						&t->snap_split_ia_first);
+						&ctx->snap->snap_split_ia_first);
 		if (!err) {
-			t->snap_split_ia_first.mft_no = first_mft_no;
-			t->snap_split_ia_first.lowest_vcn = 0;
+			ctx->snap->snap_split_ia_first.mft_no = first_mft_no;
+			ctx->snap->snap_split_ia_first.lowest_vcn = 0;
 		}
 		if (first_ctx)
 			ntfs_attr_put_search_ctx(first_ctx);
@@ -3544,7 +3639,7 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 				struct mft_record *seg_m;
 				bool mapped = false;
 
-				t->snap_split_ia_segs[i].pairs = NULL;
+				ctx->snap->snap_split_ia_segs[i].pairs = NULL;
 				if (MREF(seg_mrefs[i]) == dir_ni->mft_no) {
 					seg_m = mrec;
 				} else {
@@ -3570,23 +3665,23 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 				cerr = snapshot_mft_attr(seg_m,
 							 AT_INDEX_ALLOCATION,
 							 I30, 4, seg_vcns[i],
-							 &t->snap_split_ia_segs[i]);
+							 &ctx->snap->snap_split_ia_segs[i]);
 				if (mapped)
 					unmap_extent_mft_record(seg_ni);
 				if (cerr)
 					break;
-				t->snap_split_ia_segs[i].mft_no =
+				ctx->snap->snap_split_ia_segs[i].mft_no =
 					MREF(seg_mrefs[i]);
-				t->snap_split_ia_segs[i].lowest_vcn =
+				ctx->snap->snap_split_ia_segs[i].lowest_vcn =
 					seg_vcns[i];
 			}
 			if (cerr) {
 				while (i-- > 0)
 					free_snapshot(
-						&t->snap_split_ia_segs[i]);
-				t->snap_split_ia_nsegs = 0;
+						&ctx->snap->snap_split_ia_segs[i]);
+				ctx->snap->snap_split_ia_nsegs = 0;
 			} else {
-				t->snap_split_ia_nsegs = nseg;
+				ctx->snap->snap_split_ia_nsegs = nseg;
 			}
 		}
 	}
@@ -3654,11 +3749,11 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		s64 pvcn = icx->parent_vcn[icx->pindex - 1];
 		int k;
 
-		t->snap_split_nanc = 0;
+		ctx->snap->snap_split_nanc = 0;
 		if (pvcn == VCN_INDEX_ROOT_PARENT) {
-			t->snap_split_parent_is_root = true;
+			ctx->snap->snap_split_parent_is_root = true;
 		} else {
-			t->snap_split_parent_is_root = false;
+			ctx->snap->snap_split_parent_is_root = false;
 			if (icx->pindex - 1 > R145_MAX_ANC) {
 				kfree(copy);
 				err = -ENOENT;
@@ -3681,15 +3776,15 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 					kfree(copy);
 					goto out_unmap;
 				}
-				t->snap_split_anc[k] = acopy;
-				t->snap_split_anc_vcn[k] = (u64)vcn;
-				t->snap_split_nanc = k + 1;
+				ctx->snap->snap_split_anc[k] = acopy;
+				ctx->snap->snap_split_anc_vcn[k] = (u64)vcn;
+				ctx->snap->snap_split_nanc = k + 1;
 			}
 		}
 	}
-	t->snap_split_blk = copy;
-	t->snap_split_blk_vcn = target_vcn;
-	t->snap_split_pindex = icx->pindex;
+	ctx->snap->snap_split_blk = copy;
+	ctx->snap->snap_split_blk_vcn = target_vcn;
+	ctx->snap->snap_split_pindex = icx->pindex;
 	/* The base record's full bytes (round 94, G40a): the
 	 * Deallocate undo payload if the root relocates
 	 * mid-transaction. Captured here, at snapshot time, while
@@ -3700,13 +3795,13 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 	{
 		u32 rec_used = le32_to_cpu(mrec->bytes_in_use);
 
-		if (rec_used <= t->vol->mft_record_size) {
+		if (rec_used <= ctx->vol->mft_record_size) {
 			u8 *rcopy = kmalloc(rec_used, GFP_NOFS);
 
 			if (rcopy) {
 				memcpy(rcopy, mrec, rec_used);
-				t->snap_split_base_rec = rcopy;
-				t->snap_split_base_rec_len = rec_used;
+				ctx->snap->snap_split_base_rec = rcopy;
+				ctx->snap->snap_split_base_rec_len = rec_used;
 			}
 		}
 	}
@@ -3723,8 +3818,8 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		if (lcopy) {
 			memcpy(lcopy, dir_ni->attr_list,
 			       dir_ni->attr_list_size);
-			t->snap_split_dir_list = lcopy;
-			t->snap_split_dir_list_len =
+			ctx->snap->snap_split_dir_list = lcopy;
+			ctx->snap->snap_split_dir_list_len =
 				dir_ni->attr_list_size;
 		}
 	}
@@ -3761,10 +3856,10 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 					memcpy(bcopy,
 					       (const u8 *)a_bmp + bmp_voff,
 					       bmp_vlen);
-					t->snap_split_bmp = bcopy;
-					t->snap_split_bmp_len = bmp_vlen;
-					t->snap_split_bmp_nonresident = false;
-					t->snap_split_bmp_mft_no = bmp_mft_no;
+					ctx->snap->snap_split_bmp = bcopy;
+					ctx->snap->snap_split_bmp_len = bmp_vlen;
+					ctx->snap->snap_split_bmp_nonresident = false;
+					ctx->snap->snap_split_bmp_mft_no = bmp_mft_no;
 				}
 			}
 		} else if (!resolve_index_bitmap_nonresident(
@@ -3810,18 +3905,18 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 						iput(bmp_vi);
 					}
 					if (bmp_nread == (s64)bmp_dsz) {
-						t->snap_split_bmp = bcopy;
-						t->snap_split_bmp_len =
+						ctx->snap->snap_split_bmp = bcopy;
+						ctx->snap->snap_split_bmp_len =
 							(u32)bmp_dsz;
-						t->snap_split_bmp_nonresident =
+						ctx->snap->snap_split_bmp_nonresident =
 							true;
-						t->snap_split_bmp_pairs =
+						ctx->snap->snap_split_bmp_pairs =
 							pcopy;
-						t->snap_split_bmp_pairs_len =
+						ctx->snap->snap_split_bmp_pairs_len =
 							(u16)(bmp_alen - bmp_poff);
-						t->snap_split_bmp_lowest_vcn =
+						ctx->snap->snap_split_bmp_lowest_vcn =
 							le64_to_cpu(a_bmp->data.non_resident.lowest_vcn);
-						t->snap_split_bmp_mft_no =
+						ctx->snap->snap_split_bmp_mft_no =
 							bmp_mft_no;
 						bcopy = NULL;
 						pcopy = NULL;
@@ -3834,7 +3929,7 @@ int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
 		if (bmp_ctx)
 			ntfs_attr_put_search_ctx(bmp_ctx);
 	}
-	t->snap_split_ok = true;
+	ctx->snap->snap_split_ok = true;
 	err = 0;
 out_unmap:
 	if (icx)
@@ -3846,6 +3941,21 @@ out_unmap:
 	unmap_mft_record(dir_ni);
 	return err;
 }
+
+/* Create-carrier wrapper (round 265, R261 phase 1a). */
+int ntfs_journal_snapshot_index_split(struct ntfs_journal_txn *t,
+				      struct ntfs_inode *dir_ni,
+				      const struct file_name_attr *fn,
+				      u32 fn_len)
+{
+	struct ntfs_index_stage_ctx ctx;
+
+	if (!t)
+		return -EINVAL;
+	create_index_ctx(t, &ctx);
+	return snapshot_index_split_ctx(&ctx, dir_ni, fn, fn_len);
+}
+
 
 /*
  * resolve_index_root - find the parent's $INDEX_ROOT $I30 and the
@@ -4155,7 +4265,13 @@ int ntfs_journal_create_index(struct ntfs_journal_txn *t,
 	 * the transaction aborts as before. */
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
-	return stage_index_entry_allocation(t, dir_ni, dir_mrec, fn, fn_len);
+	{
+		struct ntfs_index_stage_ctx ictx;
+
+		create_index_ctx(t, &ictx);
+		return stage_index_entry_allocation(&ictx, dir_ni,
+						    dir_mrec, fn, fn_len);
+	}
 
 found:
 	copy = kmalloc(len, GFP_NOFS);
@@ -5839,7 +5955,7 @@ static int root_is_reparent_stub(const u8 *root_val, u32 root_vlen,
  * its per-cluster LCNs come back in @lcns_out (ncl entries) for the
  * caller's SetBits. Returns 0, or a negative errno.
  */
-static int stage_index_block_bytes(struct ntfs_journal_txn *t,
+static int stage_index_block_bytes(struct ntfs_index_stage_ctx *ctx,
 				   u32 attr_id,
 				   struct ntfs_index_context *icx, u16 ncl,
 				   u64 block_vcn,
@@ -5852,26 +5968,26 @@ static int stage_index_block_bytes(struct ntfs_journal_txn *t,
 	int err;
 
 	for (i = 0; i < ncl; i++) {
-		err = attr_coords(t->vol, icx->ia_ni,
+		err = attr_coords(ctx->vol, icx->ia_ni,
 				  block_vcn * (u64)icx->block_size +
-				  (u64)i * t->vol->cluster_size,
+				  (u64)i * ctx->vol->cluster_size,
 				  &blk_vcn, &cluster_off, &lcns_out[i]);
 		if (err)
 			return err;
 	}
-	err = attr_coords(t->vol, icx->ia_ni,
+	err = attr_coords(ctx->vol, icx->ia_ni,
 			  block_vcn * (u64)icx->block_size,
 			  &blk_vcn, &cluster_off, &page_lcn);
 	if (err)
 		return err;
 	if (undo_bytes)
 		err = ntfs_log_txn_update_nonresident_undo(
-			t->t, attr_id, blk_vcn, cluster_off,
+			ctx->t, attr_id, blk_vcn, cluster_off,
 			lcns_out, ncl,
 			0, 0, bytes, used, undo_bytes, undo_used);
 	else
 		err = ntfs_log_txn_update_nonresident(
-			t->t, attr_id, blk_vcn, cluster_off,
+			ctx->t, attr_id, blk_vcn, cluster_off,
 			lcns_out, ncl,
 			0, 0, bytes, used);
 	return err;
@@ -5904,7 +6020,7 @@ static int stage_index_block_bytes(struct ntfs_journal_txn *t,
  * set it — an inconsistent state, do not describe it), the begin
  * snapshot is missing/unusable, or the value shrank.
  */
-static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
+static int stage_ia_bitmap_bits(struct ntfs_index_stage_ctx *ctx,
 				struct ntfs_inode *dir_ni,
 				const struct mft_record *dir_mrec,
 				const u64 *new_vcns, int n_new)
@@ -5959,9 +6075,9 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 	 * with differing lengths instead (below): redo = live value,
 	 * undo = begin (snapshot) value. A missing/unusable snapshot
 	 * or a shrunk value still aborts. */
-	if (!t->snap_split_bmp || !t->snap_split_bmp_len ||
-	    t->snap_split_bmp_nonresident ||
-	    bmp_len < t->snap_split_bmp_len) {
+	if (!ctx->snap->snap_split_bmp || !ctx->snap->snap_split_bmp_len ||
+	    ctx->snap->snap_split_bmp_nonresident ||
+	    bmp_len < ctx->snap->snap_split_bmp_len) {
 		err = -ENOENT;
 		goto out_bmp;
 	}
@@ -5981,24 +6097,24 @@ static int stage_ia_bitmap_bits(struct ntfs_journal_txn *t,
 		goto out_bmp;
 	}
 	memcpy(new_bmp, bmp_val, bmp_len);
-	if (bmp_len > t->snap_split_bmp_len) {
+	if (bmp_len > ctx->snap->snap_split_bmp_len) {
 		/* G65: the value grew during the add. The undo is the
 		 * begin value (snapshot bytes); the replay's
 		 * grow/shrink path extends the on-disk attribute on
 		 * redo and shrinks it back on undo. */
-		memcpy(old_bmp, t->snap_split_bmp, t->snap_split_bmp_len);
-		old_len = t->snap_split_bmp_len;
+		memcpy(old_bmp, ctx->snap->snap_split_bmp, ctx->snap->snap_split_bmp_len);
+		old_len = ctx->snap->snap_split_bmp_len;
 	} else {
 		memcpy(old_bmp, bmp_val, bmp_len);
 		for (i = 0; i < n_new; i++)
 			old_bmp[new_vcns[i] / 8] &= (u8)~(1 << (new_vcns[i] % 8));
 		old_len = bmp_len;
 	}
-	err = mft_coords(t->vol, bmp_mft_no, &vcn, &cluster_off,
+	err = mft_coords(ctx->vol, bmp_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_update_resident(
-			t->t, t->vol->log_mft_data_attr,
+			ctx->t, ctx->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			bmp_off, bmp_voff,
 			new_bmp, (u16)bmp_len,
@@ -6147,7 +6263,7 @@ static int r94_find_attr(const struct r94_rec_attr *list, int n,
  * against the live layout step 0 establishes. Returns 0 when the
  * dest pairs are the snapshot pairs plus new blocks, -ENOENT
  * otherwise. */
-static int r146_ia_pairs_grew(struct ntfs_journal_txn *t,
+static int r146_ia_pairs_grew(struct ntfs_index_stage_ctx *ctx,
 			      const struct attr_record *sa,
 			      const struct attr_record *da,
 			      u32 root_block_size)
@@ -6170,10 +6286,10 @@ static int r146_ia_pairs_grew(struct ntfs_journal_txn *t,
 	    d_len - d_off > 0xffff)
 		return -ENOENT;
 	if (!root_block_size || root_block_size & (root_block_size - 1) ||
-	    root_block_size < t->vol->cluster_size ||
-	    root_block_size % t->vol->cluster_size)
+	    root_block_size < ctx->vol->cluster_size ||
+	    root_block_size % ctx->vol->cluster_size)
 		return -ENOENT;
-	ncl = (u16)(root_block_size >> t->vol->cluster_size_bits);
+	ncl = (u16)(root_block_size >> ctx->vol->cluster_size_bits);
 	if (!ncl)
 		return -ENOENT;
 	return pairs_grew_by_runs((const u8 *)sa + s_off,
@@ -6191,7 +6307,7 @@ static int r146_ia_pairs_grew(struct ntfs_journal_txn *t,
  * aborts the split. @root_ctx is the resolved root's search context
  * (its list entry carries the dest mref); @a_root is the live root
  * attribute record, @root_vlen its live value length. */
-static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
+static int r94_validate_root_relocation(struct ntfs_index_stage_ctx *ctx,
 			struct ntfs_inode *dir_ni,
 			const struct mft_record *dir_mrec,
 			u64 root_mft_no,
@@ -6224,9 +6340,9 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 	}
 
 	/* (1) A move happened, and the snapshot bytes exist. */
-	if (root_mft_no == t->snap_split_root_mft_no)
+	if (root_mft_no == ctx->snap->snap_split_root_mft_no)
 		return -ENOENT;
-	if (!t->snap_split_base_rec || !t->snap_split_base_rec_len)
+	if (!ctx->snap->snap_split_base_rec || !ctx->snap->snap_split_base_rec_len)
 		return -ENOENT;
 	/* (2) The root value is unchanged — the split did not touch
 	 * it, so no root record needs staging. Round 151: it may
@@ -6239,22 +6355,22 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 	 * the root did not shrink (a shrink is the reparent-stub
 	 * shape, not A) and that the equal case is still
 	 * byte-identical. */
-	if (root_vlen < t->snap_split_root_len)
+	if (root_vlen < ctx->snap->snap_split_root_len)
 		return -ENOENT;
 	if (root_vlen > le32_to_cpu(a_root->length) -
 			le16_to_cpu(a_root->data.resident.value_offset))
 		return -ENOENT;
-	if (root_vlen == t->snap_split_root_len &&
+	if (root_vlen == ctx->snap->snap_split_root_len &&
 	    memcmp((const u8 *)a_root +
 			le16_to_cpu(a_root->data.resident.value_offset),
-		   t->snap_split_root, root_vlen))
+		   ctx->snap->snap_split_root, root_vlen))
 		return -ENOENT;
 	/* (3) The dest record is beyond the snapshot $MFT:$DATA — it
 	 * was allocated mid-transaction. */
-	if (t->n_data == 0)
+	if (ctx->n_data == 0)
 		return -ENOENT;
-	rec_size = t->vol->mft_record_size;
-	if (root_mft_no * (u64)rec_size < t->snap_data[0].data)
+	rec_size = ctx->vol->mft_record_size;
+	if (root_mft_no * (u64)rec_size < ctx->snap_data[0].data)
 		return -ENOENT;
 	/* (4) The dest mref comes from the root's list entry. */
 	if (!root_ctx || !root_ctx->al_entry)
@@ -6271,8 +6387,8 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 		unmap_extent_mft_record(dest_ni);
 		return -ENOENT;
 	}
-	snap_rec = (const struct mft_record *)t->snap_split_base_rec;
-	err = r94_walk_rec(snap_rec, t->snap_split_base_rec_len,
+	snap_rec = (const struct mft_record *)ctx->snap->snap_split_base_rec;
+	err = r94_walk_rec(snap_rec, ctx->snap->snap_split_base_rec_len,
 			   snap_attrs, 16, &n_snap);
 	if (!err)
 		err = r94_walk_rec(dir_mrec, le32_to_cpu(dir_mrec->bytes_in_use),
@@ -6343,8 +6459,8 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
 				 * this one, is still not shape A. */
 				if (moved[i].type != AT_INDEX_ALLOCATION ||
 				    moved[i].lowest_vcn !=
-				    t->snap_split_ia.lowest_vcn ||
-				    r146_ia_pairs_grew(t, sa, da,
+				    ctx->snap->snap_split_ia.lowest_vcn ||
+				    r146_ia_pairs_grew(ctx, sa, da,
 						       root_block_size)) {
 					unmap_extent_mft_record(dest_ni);
 					return -ENOENT;
@@ -6444,7 +6560,7 @@ static int r94_validate_root_relocation(struct ntfs_journal_txn *t,
  * Initialize(base, live), then Initialize(dest, live). Called from
  * stage_index_split's emission section, before the existing split
  * records. Returns 0 or -ENOENT (caller aborts the split). */
-static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
+static int r94_stage_root_relocation(struct ntfs_index_stage_ctx *ctx,
 				     struct ntfs_inode *dir_ni,
 				     const struct mft_record *dir_mrec,
 				     u64 dest_mref)
@@ -6456,38 +6572,42 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 	u64 vcn, page_lcn;
 	u16 cluster_off;
 
+	/* Round 265: a carrier that cannot re-stage $MFT (rename,
+	 * phase 1) fails closed before staging anything. */
+	if (!ctx->mft_ext_nstaged || !ctx->restage_mft)
+		return -ENOENT;
 	/* (iv) Re-stage $MFT after the add: the pre-add call only
 	 * covered the new file's record; the extent record needs
 	 * $MFT:$DATA growth and $MFT:$BITMAP bits staged before any
 	 * record targeting it can apply. Preserve the pre-add staged
 	 * count (the abort path tests it for nonzero). */
-	saved_nstaged = t->mft_ext_nstaged;
-	err = ntfs_journal_create_mft_sizes(t);
+	saved_nstaged = (*ctx->mft_ext_nstaged);
+	err = ctx->restage_mft(ctx->restage_arg);
 	if (err) {
 		/* Round 188: keep the larger count — the failed
 		 * re-call may itself have staged extension records
 		 * before failing (create_mft_sizes records them
 		 * on non-EAGAIN errors), and overwriting with the
 		 * saved count would lose them. */
-		if (t->mft_ext_nstaged < saved_nstaged)
-			t->mft_ext_nstaged = saved_nstaged;
+		if ((*ctx->mft_ext_nstaged) < saved_nstaged)
+			(*ctx->mft_ext_nstaged) = saved_nstaged;
 		return -ENOENT;
 	}
-	if (t->mft_ext_nstaged < saved_nstaged)
-		t->mft_ext_nstaged = saved_nstaged;
+	if ((*ctx->mft_ext_nstaged) < saved_nstaged)
+		(*ctx->mft_ext_nstaged) = saved_nstaged;
 	/* Replace the base record wholesale: Deallocate (undo =
 	 * snapshot bytes) then Initialize (live bytes). */
-	err = mft_coords(t->vol, dir_ni->mft_no, &vcn, &cluster_off,
+	err = mft_coords(ctx->vol, dir_ni->mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_deallocate_record(
-			t->t, t->vol->log_mft_data_attr,
+			ctx->t, ctx->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
-			(const u8 *)t->snap_split_base_rec,
-			t->snap_split_base_rec_len);
+			(const u8 *)ctx->snap->snap_split_base_rec,
+			ctx->snap->snap_split_base_rec_len);
 	if (!err)
 		err = ntfs_log_txn_init_record(
-			t->t, t->vol->log_mft_data_attr,
+			ctx->t, ctx->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			(const u8 *)dir_mrec,
 			le32_to_cpu(dir_mrec->bytes_in_use));
@@ -6497,11 +6617,11 @@ static int r94_stage_root_relocation(struct ntfs_journal_txn *t,
 	dest_rec = map_extent_mft_record(dir_ni, dest_mref, &dest_ni);
 	if (IS_ERR(dest_rec))
 		return -ENOENT;
-	err = mft_coords(t->vol, dest_mref & 0x0000ffffffffffffULL,
+	err = mft_coords(ctx->vol, dest_mref & 0x0000ffffffffffffULL,
 			 &vcn, &cluster_off, &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_init_record(
-			t->t, t->vol->log_mft_data_attr,
+			ctx->t, ctx->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			(const u8 *)dest_rec,
 			le32_to_cpu(dest_rec->bytes_in_use));
@@ -6620,22 +6740,22 @@ static int r95_live_ia_segs(struct ntfs_inode *dir_ni, u64 *mrefs,
  * any move, since the snapshot's last segment will not match
  * the single-segment claim. Returns the count, or a negative
  * errno. */
-static int r95_snap_ia_segs(struct ntfs_journal_txn *t, u64 dir_mft_no,
+static int r95_snap_ia_segs(struct ntfs_index_stage_ctx *ctx, u64 dir_mft_no,
 			    u64 *mrefs, u64 *lowest_vcns, int max)
 {
 	const u8 *lv;
 	u32 lvlen, off = 0;
 	int n = 0;
 
-	if (!t->snap_split_dir_list || !t->snap_split_dir_list_len) {
+	if (!ctx->snap->snap_split_dir_list || !ctx->snap->snap_split_dir_list_len) {
 		if (max < 1)
 			return -ENOSPC;
 		mrefs[0] = dir_mft_no;
 		lowest_vcns[0] = 0;
 		return 1;
 	}
-	lv = t->snap_split_dir_list;
-	lvlen = t->snap_split_dir_list_len;
+	lv = ctx->snap->snap_split_dir_list;
+	lvlen = ctx->snap->snap_split_dir_list_len;
 	if (lvlen < 26)
 		return -EIO;
 	while (off + 26 <= lvlen) {
@@ -6721,7 +6841,7 @@ out:
  * pure re-pack, which is NOT stageable and returns -ENOENT);
  * on any mismatch returns -ENOENT and the caller aborts the
  * split (counting it in ntfs_test_split_aborts_ia_segment). */
-static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
+static int r95_validate_ia_segment_change(struct ntfs_index_stage_ctx *ctx,
 			struct ntfs_inode *dir_ni, u16 ncl,
 			u64 *new_vcns, u64 *new_lcns,
 			bool *new_extends, int *n_new_out,
@@ -6738,7 +6858,7 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 	int n_snap, n_live, n_new = 0, i;
 	int err = -ENOENT;
 
-	n_snap = r95_snap_ia_segs(t, dir_ni->mft_no, snap_mrefs,
+	n_snap = r95_snap_ia_segs(ctx, dir_ni->mft_no, snap_mrefs,
 				  snap_vcns, NTFS_JOURNAL_MAX_MFT_SEGS);
 	n_live = r95_live_ia_segs(dir_ni, live_mrefs, live_vcns,
 				  NTFS_JOURNAL_MAX_MFT_SEGS);
@@ -6756,9 +6876,9 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 	 * it the middle segments' pairs cannot be described. */
 	if (snap_vcns[0] != 0 ||
 	    live_vcns[0] != 0 ||
-	    MREF(snap_mrefs[n_snap - 1]) != t->snap_split_ia.mft_no ||
-	    snap_vcns[n_snap - 1] != t->snap_split_ia.lowest_vcn ||
-	    (n_snap > 2 && t->snap_split_ia_nsegs != n_snap))
+	    MREF(snap_mrefs[n_snap - 1]) != ctx->snap->snap_split_ia.mft_no ||
+	    snap_vcns[n_snap - 1] != ctx->snap->snap_split_ia.lowest_vcn ||
+	    (n_snap > 2 && ctx->snap->snap_split_ia_nsegs != n_snap))
 		return -ENOENT;
 	if (n_live == n_snap + 1) {
 		/* Append: the first n_snap live segments are the
@@ -6778,10 +6898,10 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 		 * $MFT:$DATA — allocated mid-transaction. A reused
 		 * freed record cannot be verified free at snapshot
 		 * time, so it aborts. */
-		if (t->n_data == 0)
+		if (ctx->n_data == 0)
 			return -ENOENT;
-		if (chg->seg_mft_no * (u64)t->vol->mft_record_size <
-		    t->snap_data[0].data)
+		if (chg->seg_mft_no * (u64)ctx->vol->mft_record_size <
+		    ctx->snap_data[0].data)
 			return -ENOENT;
 	} else if (n_live == n_snap - 1 && n_snap >= 2) {
 		/* Shrink: the live segments are the snapshot's
@@ -6798,13 +6918,13 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 		 * $MFT:$BITMAP bit clear (the allocator's ground
 		 * truth — ntfs_mft_record_free clears it), and its
 		 * snapshot bytes captured (the Deallocate undo). */
-		if (!t->snap_split_ia_seg_rec ||
-		    !t->snap_split_ia_seg_rec_len)
+		if (!ctx->snap->snap_split_ia_seg_rec ||
+		    !ctx->snap->snap_split_ia_seg_rec_len)
 			return -ENOENT;
 		{
 			u8 byte = 0;
 			s64 nread = ntfs_inode_attr_pread(
-				VFS_I(NTFS_I(t->vol->mftbmp_ino)),
+				VFS_I(NTFS_I(ctx->vol->mftbmp_ino)),
 				(s64)(chg->seg_mft_no >> 3), 1, &byte);
 
 			if (nread != 1 ||
@@ -6837,8 +6957,8 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 		 * segment lives in an extent record; a base-record
 		 * last segment is covered by snap_split_base_rec,
 		 * which this shape does not stage — abort there. */
-		if (!t->snap_split_ia_seg_rec ||
-		    !t->snap_split_ia_seg_rec_len)
+		if (!ctx->snap->snap_split_ia_seg_rec ||
+		    !ctx->snap->snap_split_ia_seg_rec_len)
 			return -ENOENT;
 		/* The first segment must live in the base record:
 		 * the staging replaces the base record wholesale
@@ -6857,28 +6977,28 @@ static int r95_validate_ia_segment_change(struct ntfs_journal_txn *t,
 	 * <= 2 segments the snapshot first + last pairs are the
 	 * whole map; for > 2 the all-segments snapshot (round
 	 * 147, S5b) supplies the middle segments. */
-	if (t->snap_split_ia_nsegs == n_snap) {
+	if (ctx->snap->snap_split_ia_nsegs == n_snap) {
 		for (i = 0; i < n_snap; i++) {
-			if (!t->snap_split_ia_segs[i].pairs) {
+			if (!ctx->snap->snap_split_ia_segs[i].pairs) {
 				err = -ENOENT;
 				goto out;
 			}
 			snap_segs[i].pairs =
-				t->snap_split_ia_segs[i].pairs;
+				ctx->snap->snap_split_ia_segs[i].pairs;
 			snap_segs[i].len =
-				t->snap_split_ia_segs[i].pairs_len;
+				ctx->snap->snap_split_ia_segs[i].pairs_len;
 			snap_segs[i].lowest_vcn =
-				t->snap_split_ia_segs[i].lowest_vcn;
+				ctx->snap->snap_split_ia_segs[i].lowest_vcn;
 		}
 	} else {
-		snap_segs[0].pairs = t->snap_split_ia_first.pairs;
-		snap_segs[0].len = t->snap_split_ia_first.pairs_len;
+		snap_segs[0].pairs = ctx->snap->snap_split_ia_first.pairs;
+		snap_segs[0].len = ctx->snap->snap_split_ia_first.pairs_len;
 		snap_segs[0].lowest_vcn = 0;
 		if (n_snap == 2) {
-			snap_segs[1].pairs = t->snap_split_ia.pairs;
-			snap_segs[1].len = t->snap_split_ia.pairs_len;
+			snap_segs[1].pairs = ctx->snap->snap_split_ia.pairs;
+			snap_segs[1].len = ctx->snap->snap_split_ia.pairs_len;
 			snap_segs[1].lowest_vcn =
-				t->snap_split_ia.lowest_vcn;
+				ctx->snap->snap_split_ia.lowest_vcn;
 		}
 	}
 	for (i = 0; i < n_live; i++) {
@@ -6917,10 +7037,28 @@ out:
 	return err;
 }
 
+/* Stage a SetBits for one $MFT:$BITMAP bit (round 265: the
+ * carrier-agnostic form of ntfs_journal_create_bitmap, which
+ * stages the same record through the create carrier). */
+static int stage_mft_bitmap_set(struct ntfs_index_stage_ctx *ctx,
+				struct ntfs_volume *vol, u64 mft_no)
+{
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	err = bitmap_coords(vol, mft_no, &vcn, &cluster_off, &page_lcn);
+	if (err)
+		return err;
+	return ntfs_log_txn_set_bitmap(ctx->t, vol->log_mft_bitmap_attr,
+				       vcn, cluster_off, page_lcn,
+				       (u32)mft_no, 1, true);
+}
+
 /* Stage a ClearBits for one $MFT:$BITMAP bit (round 95, G40b):
  * the mirror of ntfs_journal_create_bitmap (set), for a record
  * freed mid-transaction. */
-static int r95_stage_mft_bitmap_clear(struct ntfs_journal_txn *t,
+static int r95_stage_mft_bitmap_clear(struct ntfs_index_stage_ctx *ctx,
 				      struct ntfs_volume *vol, u64 mft_no)
 {
 	u64 vcn, page_lcn;
@@ -6930,7 +7068,7 @@ static int r95_stage_mft_bitmap_clear(struct ntfs_journal_txn *t,
 	err = bitmap_coords(vol, mft_no, &vcn, &cluster_off, &page_lcn);
 	if (err)
 		return err;
-	return ntfs_log_txn_set_bitmap(t->t, vol->log_mft_bitmap_attr,
+	return ntfs_log_txn_set_bitmap(ctx->t, vol->log_mft_bitmap_attr,
 				       vcn, cluster_off, page_lcn,
 				       (u32)mft_no, 1, false);
 }
@@ -6942,7 +7080,7 @@ static int r95_stage_mft_bitmap_clear(struct ntfs_journal_txn *t,
  * last-segment split (round 152) the segment record itself is
  * replaced wholesale (Deallocate + Initialize) with no bitmap
  * change. Returns 0 or -ENOENT (caller aborts the split). */
-static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
+static int r95_stage_ia_segment_change(struct ntfs_index_stage_ctx *ctx,
 			struct ntfs_inode *dir_ni,
 			const struct mft_record *dir_mrec,
 			const struct r95_ia_seg_change *chg,
@@ -6952,13 +7090,16 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 	u16 cluster_off;
 	int err;
 
+	if (!base_replaced &&
+	    (!ctx->mft_ext_nstaged || !ctx->restage_mft))
+		return -ENOENT;
 	if (!base_replaced) {
-		u32 saved_nstaged = t->mft_ext_nstaged;
+		u32 saved_nstaged = (*ctx->mft_ext_nstaged);
 
 		/* (iv) Re-stage $MFT after the add (same as G40a):
 		 * the pre-add call does not cover records allocated
 		 * during the add. Preserve the pre-add staged count. */
-		err = ntfs_journal_create_mft_sizes(t);
+		err = ctx->restage_mft(ctx->restage_arg);
 		if (err) {
 			/* Round 188: keep the larger count — the
 			 * failed re-call may itself have staged
@@ -6966,26 +7107,26 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 			 * (create_mft_sizes records them on
 			 * non-EAGAIN errors), and overwriting with
 			 * the saved count would lose them. */
-			if (t->mft_ext_nstaged < saved_nstaged)
-				t->mft_ext_nstaged = saved_nstaged;
+			if ((*ctx->mft_ext_nstaged) < saved_nstaged)
+				(*ctx->mft_ext_nstaged) = saved_nstaged;
 			return -ENOENT;
 		}
-		if (t->mft_ext_nstaged < saved_nstaged)
-			t->mft_ext_nstaged = saved_nstaged;
+		if ((*ctx->mft_ext_nstaged) < saved_nstaged)
+			(*ctx->mft_ext_nstaged) = saved_nstaged;
 		/* Replace the base record wholesale: Deallocate
 		 * (undo = snapshot bytes) then Initialize (live
 		 * bytes). */
-		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+		err = mft_coords(ctx->vol, dir_ni->mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_deallocate_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
-				(const u8 *)t->snap_split_base_rec,
-				t->snap_split_base_rec_len);
+				(const u8 *)ctx->snap->snap_split_base_rec,
+				ctx->snap->snap_split_base_rec_len);
 		if (!err)
 			err = ntfs_log_txn_init_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
 				(const u8 *)dir_mrec,
 				le32_to_cpu(dir_mrec->bytes_in_use));
@@ -7004,11 +7145,11 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 		if (IS_ERR(seg_rec)) {
 			return -ENOENT;
 		}
-		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+		err = mft_coords(ctx->vol, chg->seg_mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_init_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
 				(const u8 *)seg_rec,
 				le32_to_cpu(seg_rec->bytes_in_use));
@@ -7016,7 +7157,7 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 		if (err) {
 			return -ENOENT;
 		}
-		err = ntfs_journal_create_bitmap(t, t->vol,
+		err = stage_mft_bitmap_set(ctx, ctx->vol,
 						 chg->seg_mft_no);
 		if (err) {
 			return -ENOENT;
@@ -7038,17 +7179,17 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 		if (IS_ERR(seg_rec)) {
 			return -ENOENT;
 		}
-		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+		err = mft_coords(ctx->vol, chg->seg_mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_deallocate_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
-				(const u8 *)t->snap_split_ia_seg_rec,
-				t->snap_split_ia_seg_rec_len);
+				(const u8 *)ctx->snap->snap_split_ia_seg_rec,
+				ctx->snap->snap_split_ia_seg_rec_len);
 		if (!err)
 			err = ntfs_log_txn_init_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
 				(const u8 *)seg_rec,
 				le32_to_cpu(seg_rec->bytes_in_use));
@@ -7059,18 +7200,18 @@ static int r95_stage_ia_segment_change(struct ntfs_journal_txn *t,
 	} else {
 		/* Deallocate the removed segment record (undo =
 		 * snapshot bytes), then clear its $MFT:$BITMAP bit. */
-		err = mft_coords(t->vol, chg->seg_mft_no, &vcn,
+		err = mft_coords(ctx->vol, chg->seg_mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_deallocate_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
-				(const u8 *)t->snap_split_ia_seg_rec,
-				t->snap_split_ia_seg_rec_len);
+				(const u8 *)ctx->snap->snap_split_ia_seg_rec,
+				ctx->snap->snap_split_ia_seg_rec_len);
 		if (err) {
 			return -ENOENT;
 		}
-		err = r95_stage_mft_bitmap_clear(t, t->vol,
+		err = r95_stage_mft_bitmap_clear(ctx, ctx->vol,
 						 chg->seg_mft_no);
 		if (err) {
 			return -ENOENT;
@@ -7276,7 +7417,7 @@ struct r96_bmp_change {
 	u16 list_ncl;
 };
 
-static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
+static int r96_validate_ia_bitmap(struct ntfs_index_stage_ctx *ctx,
 				  struct ntfs_inode *dir_ni,
 				  const struct mft_record *dir_mrec,
 				  const u64 *new_vcns, int n_new,
@@ -7323,10 +7464,10 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	}
 	/* (1) The snapshot captured the bitmap, in the base record,
 	 * and the live bitmap is in the base record too. */
-	if (!t->snap_split_bmp || !t->snap_split_bmp_len) {
+	if (!ctx->snap->snap_split_bmp || !ctx->snap->snap_split_bmp_len) {
 		goto fail;
 	}
-	if (t->snap_split_bmp_mft_no != dir_ni->mft_no ||
+	if (ctx->snap->snap_split_bmp_mft_no != dir_ni->mft_no ||
 	    bmp_mft_no != dir_ni->mft_no) {
 		goto fail;
 	}
@@ -7344,11 +7485,11 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	 * changed value is staged with a real undo at step 0c: the
 	 * list predates the transaction, so its cluster is not the
 	 * transaction's to free. */
-	if (!t->snap_split_dir_list || !t->snap_split_dir_list_len ||
+	if (!ctx->snap->snap_split_dir_list || !ctx->snap->snap_split_dir_list_len ||
 	    !NInoAttrList(dir_ni) || !dir_ni->attr_list ||
 	    dir_ni->attr_list_size < 26 ||
 	    dir_ni->attr_list_size > 0xffff ||
-	    t->snap_split_dir_list_len > 0xffff) {
+	    ctx->snap->snap_split_dir_list_len > 0xffff) {
 		goto fail;
 	}
 	{
@@ -7356,8 +7497,8 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 		u64 extra_lowest_vcn = 0, extra_mref = 0;
 		int ldiff = 0;
 
-		if (r96_list_diff_entry(t->snap_split_dir_list,
-					t->snap_split_dir_list_len,
+		if (r96_list_diff_entry(ctx->snap->snap_split_dir_list,
+					ctx->snap->snap_split_dir_list_len,
 					dir_ni->attr_list,
 					dir_ni->attr_list_size,
 					&extra_type, &extra_lowest_vcn,
@@ -7383,7 +7524,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 								 mrefs, vcns, 8);
 				else
 					nsegs = r95_snap_ia_segs(
-						t, dir_ni->mft_no,
+						ctx, dir_ni->mft_no,
 						mrefs, vcns, 8);
 				if (nsegs < 0) {
 					goto fail;
@@ -7411,14 +7552,14 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 				int n_snap_list_runs = 0, n_live_list_runs = 0;
 				int k;
 
-				if (!t->snap_split_base_rec) {
+				if (!ctx->snap->snap_split_base_rec) {
 					goto fail;
 				}
 				a_list = find_attr(dir_mrec, AT_ATTRIBUTE_LIST,
 						   NULL, 0, &list_off);
 				a_snap_list = find_attr(
 					(const struct mft_record *)
-					t->snap_split_base_rec,
+					ctx->snap->snap_split_base_rec,
 					AT_ATTRIBUTE_LIST, NULL, 0,
 					&snap_list_off);
 				if (!a_list || !a_snap_list ||
@@ -7429,7 +7570,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 				    le64_to_cpu(a_list->data.non_resident.data_size) !=
 				    dir_ni->attr_list_size ||
 				    le64_to_cpu(a_snap_list->data.non_resident.data_size) !=
-				    t->snap_split_dir_list_len) {
+				    ctx->snap->snap_split_dir_list_len) {
 					goto fail;
 				}
 				{
@@ -7476,8 +7617,8 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 				 * pairs (authoritative — the record's own
 				 * bytes). */
 				chg->list_ncl = (u16)((dir_ni->attr_list_size +
-						       (u64)t->vol->cluster_size - 1) >>
-					      t->vol->cluster_size_bits);
+						       (u64)ctx->vol->cluster_size - 1) >>
+					      ctx->vol->cluster_size_bits);
 				if (!chg->list_ncl || chg->list_ncl > 64) {
 					goto fail;
 				}
@@ -7486,7 +7627,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 					size_t count = 0;
 
 					rl = ntfs_mapping_pairs_decompress(
-						t->vol, a_list, NULL, &count);
+						ctx->vol, a_list, NULL, &count);
 					if (IS_ERR(rl)) {
 						goto fail;
 					}
@@ -7517,7 +7658,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	/* (3) The live bitmap's shape: one value starting at vcn 0,
 	 * small enough to stage, clusters exactly covering it. */
 	chg->dsz = le64_to_cpu(a_bmp->data.non_resident.data_size);
-	chg->snap_len = t->snap_split_bmp_len;
+	chg->snap_len = ctx->snap->snap_split_bmp_len;
 	chg->bmp_mft_no = bmp_mft_no;
 	if (!chg->dsz || chg->dsz > 0xffff || chg->snap_len > 0xffff ||
 	    le64_to_cpu(a_bmp->data.non_resident.lowest_vcn) != 0 ||
@@ -7525,8 +7666,8 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	    chg->dsz) {
 		goto fail;
 	}
-	chg->ncl = (u16)((chg->dsz + (u64)t->vol->cluster_size - 1) >>
-			 t->vol->cluster_size_bits);
+	chg->ncl = (u16)((chg->dsz + (u64)ctx->vol->cluster_size - 1) >>
+			 ctx->vol->cluster_size_bits);
 	if (!chg->ncl || chg->ncl > 64) {
 		goto fail;
 	}
@@ -7535,7 +7676,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	 * needs the snapshot base record (the replacement undo)
 	 * unless steps 0/0b already replaced record 5 — those
 	 * required it themselves, so requiring it here is safe. */
-	if (t->snap_split_bmp_nonresident) {
+	if (ctx->snap->snap_split_bmp_nonresident) {
 		struct runlist_element *rl = NULL;
 		size_t count = 0;
 
@@ -7546,9 +7687,9 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 		/* The runs are identical, decoded (not byte-compared:
 		 * the pairs can be re-encoded). */
 		n_snap_runs = pairs_decode_runs(
-			t->snap_split_bmp_pairs,
-			t->snap_split_bmp_pairs_len,
-			t->snap_split_bmp_lowest_vcn,
+			ctx->snap->snap_split_bmp_pairs,
+			ctx->snap->snap_split_bmp_pairs_len,
+			ctx->snap->snap_split_bmp_lowest_vcn,
 			snap_runs, 8, NULL);
 		{
 			u16 poff = le16_to_cpu(a_bmp->data.non_resident.mapping_pairs_offset);
@@ -7576,7 +7717,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 		}
 		/* The live clusters, from the live pairs
 		 * (authoritative — the record's own bytes). */
-		rl = ntfs_mapping_pairs_decompress(t->vol, a_bmp,
+		rl = ntfs_mapping_pairs_decompress(ctx->vol, a_bmp,
 						   NULL, &count);
 		if (IS_ERR(rl)) {
 			goto fail;
@@ -7603,7 +7744,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 		if (chg->dsz < chg->snap_len) {
 			goto fail;
 		}
-		if (!t->snap_split_base_rec) {
+		if (!ctx->snap->snap_split_base_rec) {
 			goto fail;
 		}
 		/* The new data clusters, from the live pairs. */
@@ -7611,7 +7752,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 			struct runlist_element *rl = NULL;
 			size_t count = 0;
 
-			rl = ntfs_mapping_pairs_decompress(t->vol, a_bmp,
+			rl = ntfs_mapping_pairs_decompress(ctx->vol, a_bmp,
 							   NULL, &count);
 			if (IS_ERR(rl)) {
 				goto fail;
@@ -7672,7 +7813,7 @@ static int r96_validate_ia_bitmap(struct ntfs_journal_txn *t,
 	}
 	for (i = 0; i < (int)chg->dsz; i++) {
 		u8 snap_b = i < (int)chg->snap_len ?
-			t->snap_split_bmp[i] : 0;
+			ctx->snap->snap_split_bmp[i] : 0;
 		u8 diff = (u8)(chg->live_bytes[i] ^ snap_b);
 		u8 want = 0;
 
@@ -7711,7 +7852,7 @@ fail:
  * (step 0c, after step 0b), so the pairs/sizes records below apply
  * against the live layout. Step 8 is skipped when this staged the
  * bits. Returns 0 or -ENOENT (caller aborts the split). */
-static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
+static int r96_stage_ia_bitmap(struct ntfs_index_stage_ctx *ctx,
 			       struct ntfs_inode *dir_ni,
 			       const struct mft_record *dir_mrec,
 			       const struct r96_bmp_change *chg,
@@ -7728,17 +7869,17 @@ static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
 		 * (undo = snapshot bytes) then Initialize (live
 		 * bytes). No $MFT re-staging: the conversion
 		 * allocates data clusters, not MFT records. */
-		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+		err = mft_coords(ctx->vol, dir_ni->mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_deallocate_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
-				(const u8 *)t->snap_split_base_rec,
-				t->snap_split_base_rec_len);
+				(const u8 *)ctx->snap->snap_split_base_rec,
+				ctx->snap->snap_split_base_rec_len);
 		if (!err)
 			err = ntfs_log_txn_init_record(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
 				(const u8 *)dir_mrec,
 				le32_to_cpu(dir_mrec->bytes_in_use));
@@ -7748,19 +7889,19 @@ static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
 	/* Open the bitmap in the writer, so the staged value record
 	 * has a target the replay can resolve. */
 	err = ntfs_log_writer_open_attr(
-		t->vol->log_writer, AT_BITMAP, dir_ni->mft_no,
+		ctx->vol->log_writer, AT_BITMAP, dir_ni->mft_no,
 		le16_to_cpu(dir_mrec->sequence_number),
 		I30, 4, &attr_id);
 	if (err)
 		return -ENOENT;
 	if (chg->shape == R96_BMP_PREEXISTING) {
 		err = ntfs_log_txn_update_nonresident_undo(
-			t->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
+			ctx->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
 			0, 0, chg->live_bytes, (u16)chg->dsz,
-			t->snap_split_bmp, (u16)chg->snap_len);
+			ctx->snap->snap_split_bmp, (u16)chg->snap_len);
 	} else {
 		err = ntfs_log_txn_update_nonresident(
-			t->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
+			ctx->t, attr_id, 0, 0, chg->page_lcns, chg->ncl,
 			0, 0, chg->live_bytes, (u16)chg->dsz);
 		if (!err) {
 			/* SetBits for the new cluster(s), per
@@ -7775,7 +7916,7 @@ static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
 				       chg->page_lcns[j] + 1)
 					j++;
 				err = stage_bitmap_range_txn(
-					t->vol, t->t, chg->page_lcns[k],
+					ctx->vol, ctx->t, chg->page_lcns[k],
 					j - k + 1, true);
 				k = j + 1;
 			}
@@ -7795,20 +7936,20 @@ static int r96_stage_ia_bitmap(struct ntfs_journal_txn *t,
 		u32 list_attr_id = 0;
 
 		err = ntfs_log_writer_open_attr(
-			t->vol->log_writer, AT_ATTRIBUTE_LIST,
+			ctx->vol->log_writer, AT_ATTRIBUTE_LIST,
 			dir_ni->mft_no,
 			le16_to_cpu(dir_mrec->sequence_number),
 			NULL, 0, &list_attr_id);
 		if (err)
 			return -ENOENT;
 		err = ntfs_log_txn_update_nonresident_undo(
-			t->t, list_attr_id, 0, 0,
+			ctx->t, list_attr_id, 0, 0,
 			chg->list_page_lcns, chg->list_ncl,
 			0, 0,
 			dir_ni->attr_list,
 			(u16)dir_ni->attr_list_size,
-			t->snap_split_dir_list,
-			(u16)t->snap_split_dir_list_len);
+			ctx->snap->snap_split_dir_list,
+			(u16)ctx->snap->snap_split_dir_list_len);
 		if (err)
 			return -ENOENT;
 	}
@@ -8109,7 +8250,7 @@ static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
  * $BITMAP tracks — a cluster remap with no bitmap change is
  * not a shape this path can produce.
  */
-static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
+static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 				  struct ntfs_inode *dir_ni,
 				  const struct mft_record *dir_mrec,
 				  struct ntfs_index_context *icx,
@@ -8129,7 +8270,7 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 	int ns, nl, i, n_new = 0;
 	int err = -ENOENT;
 
-	if (!t->snap_split_bmp || !t->snap_split_bmp_len)
+	if (!ctx->snap->snap_split_bmp || !ctx->snap->snap_split_bmp_len)
 		return -ENOENT;
 	s_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*s_runs), GFP_NOFS);
 	l_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*l_runs), GFP_NOFS);
@@ -8137,12 +8278,12 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 		err = -ENOMEM;
 		goto out;
 	}
-	ns = pairs_decode_runs(t->snap_split_ia.pairs,
-			       t->snap_split_ia.pairs_len,
-			       t->snap_split_ia.lowest_vcn,
+	ns = pairs_decode_runs(ctx->snap->snap_split_ia.pairs,
+			       ctx->snap->snap_split_ia.pairs_len,
+			       ctx->snap->snap_split_ia.lowest_vcn,
 			       s_runs, PAIRS_MAX_RUNS, NULL);
 	nl = pairs_decode_runs(live_pairs, live_pairs_len,
-			       t->snap_split_ia.lowest_vcn,
+			       ctx->snap->snap_split_ia.lowest_vcn,
 			       l_runs, PAIRS_MAX_RUNS, NULL);
 	if (ns < 0 || nl < 0 || ns != nl)
 		goto out;
@@ -8158,10 +8299,10 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 	bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
 	bmp_val = (const u8 *)a_bmp +
 		  le16_to_cpu(a_bmp->data.resident.value_offset);
-	if (bmp_len != t->snap_split_bmp_len)
+	if (bmp_len != ctx->snap->snap_split_bmp_len)
 		goto out;
 	for (i = 0; (u32)i < bmp_len; i++) {
-		u8 snap_b = t->snap_split_bmp[i];
+		u8 snap_b = ctx->snap->snap_split_bmp[i];
 		u8 live_b = bmp_val[i];
 		u8 set = (u8)(live_b & ~snap_b);
 		u8 cleared = (u8)(snap_b & ~live_b);
@@ -8187,7 +8328,7 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 	 * it (stays unjournaled). Without a segment snapshot
 	 * (nsegs 0) the shape cannot be told apart, so reject
 	 * too. Reuses s_runs, decoded per segment. */
-	if (t->snap_split_ia_nsegs <= 0)
+	if (ctx->snap->snap_split_ia_nsegs <= 0)
 		goto out;
 	for (i = 0; i < n_new; i++) {
 		u64 first_clu = new_vcns[i] * (u64)ncl;
@@ -8195,9 +8336,9 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 		int seg, r, nseg_runs;
 		bool covered = false;
 
-		for (seg = 0; seg < t->snap_split_ia_nsegs; seg++) {
+		for (seg = 0; seg < ctx->snap->snap_split_ia_nsegs; seg++) {
 			const struct mft_attr_snapshot *ss =
-				&t->snap_split_ia_segs[seg];
+				&ctx->snap->snap_split_ia_segs[seg];
 
 			if (!ss->pairs)
 				goto out;
@@ -8230,7 +8371,7 @@ static int r177_repack_new_blocks(struct ntfs_journal_txn *t,
 
 		if (new_vcns[i] == old_vcn)
 			goto out;
-		aerr = attr_coords(t->vol, icx->ia_ni,
+		aerr = attr_coords(ctx->vol, icx->ia_ni,
 				   new_vcns[i] * (u64)icx->block_size,
 				   &blk_vcn, &cluster_off, &page_lcn);
 		if (aerr || blk_vcn != new_vcns[i] * (u64)ncl)
@@ -8250,7 +8391,7 @@ out:
 	return err;
 }
 
-static int stage_index_split(struct ntfs_journal_txn *t,
+static int stage_index_split(struct ntfs_index_stage_ctx *ctx,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
 			     struct ntfs_index_context *icx)
@@ -8336,12 +8477,12 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	int n_new = 0, n_extending = 0;
 	int new_leaf_idx = -1, evac_idx = -1;
 
-	if (!t->snap_split_ok || !t->snap_split_root ||
-	    !t->snap_split_blk || !t->snap_split_ia.pairs)
+	if (!ctx->snap->snap_split_ok || !ctx->snap->snap_split_root ||
+	    !ctx->snap->snap_split_blk || !ctx->snap->snap_split_ia.pairs)
 		return -ENOENT;
 	if (!icx->ib || !icx->ia_ni || !icx->entry)
 		return -ENOENT;
-	old_vcn = t->snap_split_blk_vcn;
+	old_vcn = ctx->snap->snap_split_blk_vcn;
 	entry_vcn = le64_to_cpu(icx->ib->index_block_vcn);
 	entry_in_new = (entry_vcn != old_vcn);
 	/* The entry's block, used portion only (as in the spill). */
@@ -8362,11 +8503,11 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		    (const u8 *)icx->ib + used_new)
 			return -ENOENT;
 	}
-	ncl = (u16)(icx->block_size >> t->vol->cluster_size_bits);
+	ncl = (u16)(icx->block_size >> ctx->vol->cluster_size_bits);
 	if (!ncl || ncl > 16)
 		return -ENOENT;
 	snap_used = (u32)offsetof(struct index_block, index) +
-		le32_to_cpu(((const struct index_block *)t->snap_split_blk)->index.index_length);
+		le32_to_cpu(((const struct index_block *)ctx->snap->snap_split_blk)->index.index_length);
 	/* The leaf median: the first entry of the new leaf block
 	 * (ntfs_ib_copy_tail), and the entry inserted into the
 	 * parent — there as a NODE entry, 8 bytes longer
@@ -8380,7 +8521,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * level with fewer than two snapshot entries cannot have
 	 * split, so demanding its median up front aborted plain
 	 * splits under a one-entry parent (round 145). */
-	leaf_med = index_block_median_entry(t->snap_split_blk, snap_used,
+	leaf_med = index_block_median_entry(ctx->snap->snap_split_blk, snap_used,
 					    &leaf_median_len);
 	if (!leaf_med) {
 		err = -ENOENT;
@@ -8391,7 +8532,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * anc[k-1]. The live blocks and the split/grew
 	 * classification are filled in below, once the old block
 	 * is read. */
-	n_levels = 1 + t->snap_split_nanc;
+	n_levels = 1 + ctx->snap->snap_split_nanc;
 	level_blk[0] = NULL; /* filled by the old-block read below */
 	level_used[0] = 0;
 	level_snap[0] = snap_used;
@@ -8406,8 +8547,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		level_used[i] = 0;
 		level_snap[i] = (u32)offsetof(struct index_block, index) +
 			le32_to_cpu(((const struct index_block *)
-				     t->snap_split_anc[i - 1])->index.index_length);
-		level_vcn[i] = t->snap_split_anc_vcn[i - 1];
+				     ctx->snap->snap_split_anc[i - 1])->index.index_length);
+		level_vcn[i] = ctx->snap->snap_split_anc_vcn[i - 1];
 		level_split[i] = false;
 		level_med[i] = NULL;
 		level_med_len[i] = 0;
@@ -8431,7 +8572,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	if (err) {
 		goto out;
 	}
-	if (root_mft_no != t->snap_split_root_mft_no) {
+	if (root_mft_no != ctx->snap->snap_split_root_mft_no) {
 		/* Round 94, G40a: the root moved mid-transaction
 		 * (the $ATTRIBUTE_LIST was created and the root moved
 		 * with $FILE_NAME + $SECURITY_DESCRIPTOR to a fresh
@@ -8444,8 +8585,8 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			le16_to_cpu(a_root->data.resident.value_offset);
 		root_vlen = le32_to_cpu(a_root->data.resident.value_length);
 		if (root_vlen > 0xffff ||
-		    t->snap_split_root_len > 0xffff ||
-		    r94_validate_root_relocation(t, dir_ni, dir_mrec,
+		    ctx->snap->snap_split_root_len > 0xffff ||
+		    r94_validate_root_relocation(ctx, dir_ni, dir_mrec,
 						 root_mft_no, root_ctx,
 						 a_root, root_vlen,
 						 &reloc_dest_mref)) {
@@ -8458,7 +8599,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	root_val = (const u8 *)a_root +
 		le16_to_cpu(a_root->data.resident.value_offset);
 	root_vlen = le32_to_cpu(a_root->data.resident.value_length);
-	if (root_vlen > 0xffff || t->snap_split_root_len > 0xffff) {
+	if (root_vlen > 0xffff || ctx->snap->snap_split_root_len > 0xffff) {
 		err = -ENOENT;
 		goto out;
 	}
@@ -8482,27 +8623,27 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		u64 snap_evac_vcn = 0;
 		bool snap_is_stub =
 			root_is_reparent_stub(
-				t->snap_split_root,
-				(u32)t->snap_split_root_len,
+				ctx->snap->snap_split_root,
+				(u32)ctx->snap->snap_split_root_len,
 				&snap_evac_vcn) == 0;
 
 		root_reparented = root_is_stub &&
 			(!snap_is_stub || snap_evac_vcn != evac_vcn);
 	}
-	if (t->snap_split_parent_is_root) {
+	if (ctx->snap->snap_split_parent_is_root) {
 		if (!root_is_stub &&
-		    root_vlen <= t->snap_split_root_len) {
+		    root_vlen <= ctx->snap->snap_split_root_len) {
 			err = -ENOENT;
 			goto out;
 		}
 	} else {
 		if (!root_is_stub &&
-		    root_vlen < t->snap_split_root_len) {
+		    root_vlen < ctx->snap->snap_split_root_len) {
 			err = -ENOENT;
 			goto out;
 		}
 	}
-	root_delta = (s32)root_vlen - (s32)t->snap_split_root_len;
+	root_delta = (s32)root_vlen - (s32)ctx->snap->snap_split_root_len;
 	/* The IA: same record as the snapshot, offset moved only by
 	 * the root change (when the IA sits in the same record,
 	 * after the root). The delta is signed now (round 92, G49):
@@ -8513,7 +8654,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	if (err) {
 		goto out;
 	}
-	if (ia_mft_no != t->snap_split_ia.mft_no) {
+	if (ia_mft_no != ctx->snap->snap_split_ia.mft_no) {
 		/* Round 146, S4: the last segment moved with the
 		 * root relocation to the dest record — the r94
 		 * validator already proved it is the snapshot's
@@ -8537,7 +8678,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			seg_chg.shape = 0;
 			seg_chg.seg_mref = 0;
 			seg_chg.seg_mft_no = 0;
-			if (r95_validate_ia_segment_change(t, dir_ni, ncl,
+			if (r95_validate_ia_segment_change(ctx, dir_ni, ncl,
 							   new_vcns, new_lcns,
 							   new_extends, &n_new,
 							   &seg_chg)) {
@@ -8550,7 +8691,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	}
 	if (!ia_segment_moved && !root_relocated &&
 	    le64_to_cpu(a_ia->data.non_resident.lowest_vcn) !=
-	    t->snap_split_ia.lowest_vcn) {
+	    ctx->snap->snap_split_ia.lowest_vcn) {
 		/* Round 152: shape (ii) — the last segment split
 		 * in the same record: it is still in its snapshot
 		 * record, but its lowest_vcn advanced (its low
@@ -8561,14 +8702,14 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		 * instead. A lowest_vcn that went backwards is not
 		 * this shape — abort. */
 		if (le64_to_cpu(a_ia->data.non_resident.lowest_vcn) <
-		    t->snap_split_ia.lowest_vcn) {
+		    ctx->snap->snap_split_ia.lowest_vcn) {
 			err = -ENOENT;
 			goto out;
 		}
 		seg_chg.shape = 0;
 		seg_chg.seg_mref = 0;
 		seg_chg.seg_mft_no = 0;
-		if (r95_validate_ia_segment_change(t, dir_ni, ncl,
+		if (r95_validate_ia_segment_change(ctx, dir_ni, ncl,
 						   new_vcns, new_lcns,
 						   new_extends, &n_new,
 						   &seg_chg)) {
@@ -8579,10 +8720,10 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		ia_segment_moved = true;
 	}
 	{
-		u16 expect_off = t->snap_split_ia.attr_off;
+		u16 expect_off = ctx->snap->snap_split_ia.attr_off;
 
 		if (ia_mft_no == root_mft_no &&
-		    t->snap_split_ia.attr_off > t->snap_split_root_off)
+		    ctx->snap->snap_split_ia.attr_off > ctx->snap->snap_split_root_off)
 			expect_off = (u16)((int)expect_off + root_delta);
 		/* Round 94, G40a: when the root relocated, the
 		 * whole-record replacement staged below establishes
@@ -8624,16 +8765,16 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 					     &first_ctx);
 	if (err)
 		goto out;
-	if (first_mft_no != t->snap_split_ia_first.mft_no &&
+	if (first_mft_no != ctx->snap->snap_split_ia_first.mft_no &&
 	    !(root_relocated && first_mft_no == root_mft_no)) {
 		err = -ENOENT;
 		goto out;
 	}
 	{
-		u16 expect_off = t->snap_split_ia_first.attr_off;
+		u16 expect_off = ctx->snap->snap_split_ia_first.attr_off;
 
 		if (first_mft_no == root_mft_no &&
-		    t->snap_split_ia_first.attr_off > t->snap_split_root_off)
+		    ctx->snap->snap_split_ia_first.attr_off > ctx->snap->snap_split_root_off)
 			expect_off = (u16)((int)expect_off + root_delta);
 		/* Round 94, G40a: as above — the replacement
 		 * establishes the live layout, so skip the offset
@@ -8667,9 +8808,9 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * snapshot's. The pairs content check is replaced by the
 	 * multi-segment map comparison in the validator. */
 	if (!ia_segment_moved &&
-	    (live_pairs_off != t->snap_split_ia.pairs_off ||
-	     le16_to_cpu(a_ia->flags) != t->snap_split_ia.flags ||
-	     le16_to_cpu(a_ia->name_offset) != t->snap_split_ia.name_off)) {
+	    (live_pairs_off != ctx->snap->snap_split_ia.pairs_off ||
+	     le16_to_cpu(a_ia->flags) != ctx->snap->snap_split_ia.flags ||
+	     le16_to_cpu(a_ia->name_offset) != ctx->snap->snap_split_ia.name_off)) {
 		err = -ENOENT;
 		goto out;
 	}
@@ -8686,28 +8827,28 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	data = le64_to_cpu(a_first->data.non_resident.data_size);
 	total = le16_to_cpu(a_first->data.non_resident.mapping_pairs_offset) >= 0x48 ?
 		le64_to_cpu(a_first->data.non_resident.compressed_size) : 0;
-	if (total != t->snap_split_ia_first.total) {
+	if (total != ctx->snap->snap_split_ia_first.total) {
 		err = -ENOENT;
 		goto out;
 	}
-	if (alloc == t->snap_split_ia_first.alloc &&
-	    valid == t->snap_split_ia_first.valid &&
-	    data == t->snap_split_ia_first.data) {
+	if (alloc == ctx->snap->snap_split_ia_first.alloc &&
+	    valid == ctx->snap->snap_split_ia_first.valid &&
+	    data == ctx->snap->snap_split_ia_first.data) {
 		growth_blocks = 0;
 	} else {
 		u64 growth_bytes;
 
-		if (alloc < t->snap_split_ia_first.alloc ||
-		    valid < t->snap_split_ia_first.valid ||
-		    data < t->snap_split_ia_first.data ||
-		    alloc - t->snap_split_ia_first.alloc !=
-		    valid - t->snap_split_ia_first.valid ||
-		    alloc - t->snap_split_ia_first.alloc !=
-		    data - t->snap_split_ia_first.data) {
+		if (alloc < ctx->snap->snap_split_ia_first.alloc ||
+		    valid < ctx->snap->snap_split_ia_first.valid ||
+		    data < ctx->snap->snap_split_ia_first.data ||
+		    alloc - ctx->snap->snap_split_ia_first.alloc !=
+		    valid - ctx->snap->snap_split_ia_first.valid ||
+		    alloc - ctx->snap->snap_split_ia_first.alloc !=
+		    data - ctx->snap->snap_split_ia_first.data) {
 			err = -ENOENT;
 			goto out;
 		}
-		growth_bytes = alloc - t->snap_split_ia_first.alloc;
+		growth_bytes = alloc - ctx->snap->snap_split_ia_first.alloc;
 		if (!growth_bytes ||
 		    growth_bytes % (u64)icx->block_size ||
 		    growth_bytes / (u64)icx->block_size > R145_MAX_NEW) {
@@ -8730,10 +8871,10 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * bit was clear. Resolve the reused blocks from the
 	 * bitmap diff instead of aborting. */
 	if (!ia_segment_moved) {
-		err = pairs_grew_by_runs(t->snap_split_ia.pairs,
-					 t->snap_split_ia.pairs_len,
+		err = pairs_grew_by_runs(ctx->snap->snap_split_ia.pairs,
+					 ctx->snap->snap_split_ia.pairs_len,
 					 live_pairs, live_pairs_len,
-					 t->snap_split_ia.lowest_vcn,
+					 ctx->snap->snap_split_ia.lowest_vcn,
 					 ncl, new_vcns, new_lcns, new_extends,
 					 &n_new);
 		/* Round 177, G48: pairs_grew_by_runs returns 0
@@ -8748,7 +8889,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		 * shape that is not a pure re-pack. */
 		if (err == -ENOENT || (!err && !n_new)) {
 			err = r177_repack_new_blocks(
-				t, dir_ni, dir_mrec, icx, old_vcn, ncl,
+				ctx, dir_ni, dir_mrec, icx, old_vcn, ncl,
 				live_pairs, live_pairs_len,
 				new_vcns, new_lcns, new_extends, new_reused,
 				&n_new);
@@ -8787,7 +8928,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		}
 	}
 	for (i = 0; i < (u16)n_new; i++) {
-		err = attr_coords(t->vol, icx->ia_ni,
+		err = attr_coords(ctx->vol, icx->ia_ni,
 				  new_vcns[i] * (u64)icx->block_size,
 				  &blk_vcn, &cluster_off, &page_lcn);
 		if (err || blk_vcn != new_vcns[i] * ncl ||
@@ -8911,7 +9052,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * full). Levels that did not split need no median. */
 	for (i = 1; i <= top_split; i++) {
 		level_med[i] = index_block_median_entry(
-			t->snap_split_anc[i - 1], level_snap[i],
+			ctx->snap->snap_split_anc[i - 1], level_snap[i],
 			&level_med_len[i]);
 		if (!level_med[i]) {
 			err = -ENOENT;
@@ -9018,7 +9159,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	}
 	level_new[0] = new_leaf_idx;
 	for (i = 1; i <= top_split; i++) {
-		const u8 *snap = t->snap_split_anc[i - 1];
+		const u8 *snap = ctx->snap->snap_split_anc[i - 1];
 		const struct index_block *sb =
 			(const struct index_block *)snap;
 		const u8 *e, *end;
@@ -9126,13 +9267,13 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * chain (top_split == nanc) — or when the parent IS the
 	 * root (nanc == 0). Otherwise it is untouched. */
 	if (!root_is_stub) {
-		if (t->snap_split_nanc == 0) {
+		if (ctx->snap->snap_split_nanc == 0) {
 			if (root_delta !=
 			    (s32)leaf_median_len + 8) {
 				err = -ENOENT;
 				goto out;
 			}
-		} else if (top_split == t->snap_split_nanc) {
+		} else if (top_split == ctx->snap->snap_split_nanc) {
 			if (root_delta !=
 			    (s32)level_med_len[top_split]) {
 				err = -ENOENT;
@@ -9160,10 +9301,10 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	if (root_reparented) {
 		u32 snap_root_index_len =
 			le32_to_cpu(((const struct index_root *)
-				     t->snap_split_root)->index.index_length);
+				     ctx->snap->snap_split_root)->index.index_length);
 		u32 snap_root_entries_off =
 			le32_to_cpu(((const struct index_root *)
-				     t->snap_split_root)->index.entries_offset);
+				     ctx->snap->snap_split_root)->index.entries_offset);
 		u32 evac_index_len =
 			le32_to_cpu(((const struct index_block *)
 				     new_blks[evac_idx])->index.index_length);
@@ -9198,7 +9339,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		err = r145_diff_split_level(
 			level_blk[i], level_used[i],
 			new_blks[level_new[i]], new_used[level_new[i]],
-			t->snap_split_anc[i - 1], level_snap[i],
+			ctx->snap->snap_split_anc[i - 1], level_snap[i],
 			level_med[i], level_med_len[i],
 			i == 1 ? leaf_med : level_med[i - 1],
 			i == 1 ? leaf_median_len + 8 :
@@ -9293,7 +9434,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		int mlen = parent_block_median_len(
 				level_blk[top_split + 1],
 				level_used[top_split + 1],
-				t->snap_split_anc[top_split],
+				ctx->snap->snap_split_anc[top_split],
 				level_snap[top_split + 1],
 				level_vcn[top_split],
 				new_vcns[level_new[top_split]]);
@@ -9311,7 +9452,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * the normal path (shape NONE) and step 8 runs as before.
 	 * A bitmap that is missing entirely is not shape C — the
 	 * validator aborts the same way step 8 would. */
-	if (r96_validate_ia_bitmap(t, dir_ni, dir_mrec,
+	if (r96_validate_ia_bitmap(ctx, dir_ni, dir_mrec,
 				    new_vcns, n_new, ia_segment_moved,
 				    &seg_chg, &bmp_chg)) {
 		err = -ENOENT;
@@ -9321,7 +9462,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
 	 * staged block records have a target the replay can resolve
 	 * (as in the spill). */
-	err = ntfs_log_writer_open_attr(t->vol->log_writer,
+	err = ntfs_log_writer_open_attr(ctx->vol->log_writer,
 					AT_INDEX_ALLOCATION,
 					dir_ni->mft_no,
 					le16_to_cpu(dir_mrec->sequence_number),
@@ -9329,7 +9470,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	if (err) {
 		goto out;
 	}
-	err = ntfs_log_writer_set_bytes_per_index(t->vol->log_writer,
+	err = ntfs_log_writer_set_bytes_per_index(ctx->vol->log_writer,
 						  attr_id,
 						  (u32)icx->block_size);
 	if (err) {
@@ -9344,7 +9485,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * against the live layout. In shape A the root value is
 	 * unchanged, so step 1 below stages nothing. */
 	if (root_relocated) {
-		err = r94_stage_root_relocation(t, dir_ni, dir_mrec,
+		err = r94_stage_root_relocation(ctx, dir_ni, dir_mrec,
 						reloc_dest_mref);
 		if (err) {
 			err = -ENOENT;
@@ -9360,7 +9501,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * with its $MFT:$BITMAP bit — so the sizes record below
 	 * applies against the live layout. */
 	if (ia_segment_moved) {
-		err = r95_stage_ia_segment_change(t, dir_ni, dir_mrec,
+		err = r95_stage_ia_segment_change(ctx, dir_ni, dir_mrec,
 						  &seg_chg,
 						  root_relocated);
 		if (err) {
@@ -9375,7 +9516,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * against the live layout. Step 8 below is skipped when
 	 * this staged the bits. */
 	if (ia_bitmap_moved) {
-		err = r96_stage_ia_bitmap(t, dir_ni, dir_mrec,
+		err = r96_stage_ia_bitmap(ctx, dir_ni, dir_mrec,
 					  &bmp_chg,
 					  root_relocated,
 					  ia_segment_moved);
@@ -9399,19 +9540,19 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * length-but-different shape also covers a flip landing
 	 * on a root entry. Mirrors r135_stage_split, which
 	 * already compares bytes. */
-	if (root_vlen != t->snap_split_root_len ||
-	    memcmp(root_val, t->snap_split_root, root_vlen) != 0) {
-		err = mft_coords(t->vol, root_mft_no, &vcn, &cluster_off,
+	if (root_vlen != ctx->snap->snap_split_root_len ||
+	    memcmp(root_val, ctx->snap->snap_split_root, root_vlen) != 0) {
+		err = mft_coords(ctx->vol, root_mft_no, &vcn, &cluster_off,
 				 &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_update_resident(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn,
 				root_off,
 				le16_to_cpu(a_root->data.resident.value_offset),
 				root_val, (u16)root_vlen,
-				t->snap_split_root,
-				(u16)t->snap_split_root_len);
+				ctx->snap->snap_split_root,
+				(u16)ctx->snap->snap_split_root_len);
 		if (err) {
 			goto out;
 		}
@@ -9422,17 +9563,17 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * staging it here would target the wrong record with a
 	 * bogus undo. */
 	if (!ia_segment_moved) {
-		err = mft_coords(t->vol, ia_mft_no, &vcn, &cluster_off, &page_lcn);
+		err = mft_coords(ctx->vol, ia_mft_no, &vcn, &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_update_mapping_pairs(
-				t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
+				ctx->t, ctx->vol->log_mft_data_attr, vcn, cluster_off,
 				page_lcn, ia_off, live_pairs_off,
 				le16_to_cpu(a_ia->flags),
 				le16_to_cpu(a_ia->name_offset),
 				live_pairs, live_pairs_len,
-				t->snap_split_ia.flags, t->snap_split_ia.name_off,
-				t->snap_split_ia.pairs_off,
-				t->snap_split_ia.pairs, t->snap_split_ia.pairs_len);
+				ctx->snap->snap_split_ia.flags, ctx->snap->snap_split_ia.name_off,
+				ctx->snap->snap_split_ia.pairs_off,
+				ctx->snap->snap_split_ia.pairs, ctx->snap->snap_split_ia.pairs_len);
 		if (err) {
 			goto out;
 		}
@@ -9443,23 +9584,23 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * 0, and staging them left the replayed $IA short of its
 	 * pairs. The coords target the first segment's record
 	 * (round 136): it is not always the base record. */
-	err = mft_coords(t->vol, first_mft_no, &vcn, &cluster_off,
+	err = mft_coords(ctx->vol, first_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_set_attr_sizes(
-			t->t, t->vol->log_mft_data_attr, vcn, cluster_off,
+			ctx->t, ctx->vol->log_mft_data_attr, vcn, cluster_off,
 			page_lcn, first_ia_off, alloc, valid, data, total,
-			t->snap_split_ia_first.alloc,
-			t->snap_split_ia_first.valid,
-			t->snap_split_ia_first.data,
-			t->snap_split_ia_first.total);
+			ctx->snap->snap_split_ia_first.alloc,
+			ctx->snap->snap_split_ia_first.valid,
+			ctx->snap->snap_split_ia_first.data,
+			ctx->snap->snap_split_ia_first.total);
 	if (err) {
 		goto out;
 	}
 	/* 4. The old block, with a real undo (the snapshot bytes). */
-	err = stage_index_block_bytes(t, attr_id, icx, ncl, old_vcn,
+	err = stage_index_block_bytes(ctx, attr_id, icx, ncl, old_vcn,
 				      old_blk, (u16)used_old,
-				      t->snap_split_blk, (u16)snap_used,
+				      ctx->snap->snap_split_blk, (u16)snap_used,
 				      blk_lcns);
 	if (err) {
 		goto out;
@@ -9476,7 +9617,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	for (i = 0; i < (u16)n_new; i++) {
 		u16 k = 0;
 
-		err = stage_index_block_bytes(t, attr_id, icx, ncl,
+		err = stage_index_block_bytes(ctx, attr_id, icx, ncl,
 					      new_vcns[i],
 					      new_blks[i], (u16)new_used[i],
 					      NULL, 0, blk_lcns);
@@ -9491,7 +9632,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 			while (j + 1 < ncl &&
 			       blk_lcns[j + 1] == blk_lcns[j] + 1)
 				j++;
-			err = stage_bitmap_range_txn(t->vol, t->t,
+			err = stage_bitmap_range_txn(ctx->vol, ctx->t,
 						     blk_lcns[k],
 						     j - k + 1, true);
 			k = j + 1;
@@ -9507,7 +9648,7 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * mid-transaction (round 96, G40c): step 0c staged its
 	 * bytes (and its $Bitmap bit, in the conversion case). */
 	if (!ia_bitmap_moved) {
-		err = stage_ia_bitmap_bits(t, dir_ni, dir_mrec, new_vcns, n_new);
+		err = stage_ia_bitmap_bits(ctx, dir_ni, dir_mrec, new_vcns, n_new);
 		if (err) {
 			goto out;
 		}
@@ -9522,18 +9663,18 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	 * intermediate level to stage — the root staging (step 0)
 	 * already covers it. */
 	for (i = 1; i <= top_split; i++) {
-		err = stage_index_block_bytes(t, attr_id, icx, ncl,
+		err = stage_index_block_bytes(ctx, attr_id, icx, ncl,
 					      level_vcn[i],
 					      level_blk[i],
 					      (u16)level_used[i],
-					      t->snap_split_anc[i - 1],
+					      ctx->snap->snap_split_anc[i - 1],
 					      (u16)level_snap[i],
 					      blk_lcns);
 		if (err) {
 			goto out;
 		}
 		err = stage_index_block_bytes(
-			t, attr_id, icx, ncl,
+			ctx, attr_id, icx, ncl,
 			new_vcns[level_new[i]],
 			new_blks[level_new[i]],
 			(u16)new_used[level_new[i]],
@@ -9543,11 +9684,11 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 		}
 	}
 	if (top_split + 1 < n_levels) {
-		err = stage_index_block_bytes(t, attr_id, icx, ncl,
+		err = stage_index_block_bytes(ctx, attr_id, icx, ncl,
 					      level_vcn[top_split + 1],
 					      level_blk[top_split + 1],
 					      (u16)level_used[top_split + 1],
-					      t->snap_split_anc[top_split],
+					      ctx->snap->snap_split_anc[top_split],
 					      (u16)level_snap[top_split + 1],
 					      blk_lcns);
 		if (err) {
@@ -9557,15 +9698,15 @@ static int stage_index_split(struct ntfs_journal_txn *t,
 	/* The LSN stamps (round 88, G33 (A)): every block this
 	 * split touched, so the replay skips the records for a
 	 * block that was already flushed with them applied. */
-	record_stamp_ib(t, dir_ni->mft_no, old_vcn, icx->block_size);
+	record_stamp_ib(ctx, dir_ni->mft_no, old_vcn, icx->block_size);
 	for (i = 0; i < (u16)n_new; i++)
-		record_stamp_ib(t, dir_ni->mft_no, new_vcns[i],
+		record_stamp_ib(ctx, dir_ni->mft_no, new_vcns[i],
 				icx->block_size);
 	for (i = 1; i <= top_split; i++)
-		record_stamp_ib(t, dir_ni->mft_no, level_vcn[i],
+		record_stamp_ib(ctx, dir_ni->mft_no, level_vcn[i],
 				icx->block_size);
 	if (top_split + 1 < n_levels)
-		record_stamp_ib(t, dir_ni->mft_no,
+		record_stamp_ib(ctx, dir_ni->mft_no,
 				level_vcn[top_split + 1],
 				icx->block_size);
 	err = 0;
@@ -9717,7 +9858,7 @@ static int spill_list_diff_ia_bmp(const u8 *snap, u32 snap_len,
  * when the spill cannot be described; the caller then aborts and
  * proceeds unjournaled.
  */
-static int stage_index_spill(struct ntfs_journal_txn *t,
+static int stage_index_spill(struct ntfs_index_stage_ctx *ctx,
 			     struct ntfs_inode *dir_ni,
 			     const struct mft_record *dir_mrec,
 			     struct ntfs_index_context *icx)
@@ -9736,7 +9877,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	u8 *blk;
 	int err;
 
-	if (!t->snap_root_ok || !t->snap_root || !t->snap_root_len)
+	if (!ctx->snap->snap_root_ok || !ctx->snap->snap_root || !ctx->snap->snap_root_len)
 		return -ENOENT;
 	/* The block, used portion only: the index header starts at
 	 * offsetof(struct index_block, index) and index_length is
@@ -9749,7 +9890,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	    le32_to_cpu(icx->ib->index.index_length) <
 	    le32_to_cpu(icx->ib->index.entries_offset))
 		return -ENOENT;
-	ncl = (u16)(icx->block_size >> t->vol->cluster_size_bits);
+	ncl = (u16)(icx->block_size >> ctx->vol->cluster_size_bits);
 	if (!ncl || ncl > 16)
 		return -ENOENT;
 	blk = kmalloc(used, GFP_NOFS);
@@ -9758,8 +9899,8 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	memcpy(blk, icx->ib, used);
 	/* One LCN per cluster of the block, via the IA runs. */
 	for (i = 0; i < ncl; i++) {
-		err = attr_coords(t->vol, icx->ia_ni,
-				  (u64)i * t->vol->cluster_size,
+		err = attr_coords(ctx->vol, icx->ia_ni,
+				  (u64)i * ctx->vol->cluster_size,
 				  &vcn, &cluster_off, &blk_lcns[i]);
 		if (err) {
 			kfree(blk);
@@ -9786,7 +9927,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	}
 	if (!ia || !ia->non_resident ||
 	    le64_to_cpu(ia->data.non_resident.allocated_size) !=
-	    (u64)ncl * t->vol->cluster_size) {
+	    (u64)ncl * ctx->vol->cluster_size) {
 		if (ia_ctx)
 			ntfs_attr_put_search_ctx(ia_ctx);
 		kfree(blk);
@@ -9795,7 +9936,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	ia_mrec = ia_ctx ? ia_ctx->mrec : dir_mrec;
 	/* Open the directory's $INDEX_ALLOCATION in the writer, so the
 	 * staged block record has a target the replay can resolve. */
-	err = ntfs_log_writer_open_attr(t->vol->log_writer,
+	err = ntfs_log_writer_open_attr(ctx->vol->log_writer,
 					AT_INDEX_ALLOCATION,
 					dir_ni->mft_no,
 					le16_to_cpu(dir_mrec->sequence_number),
@@ -9816,7 +9957,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	 * spill cannot be described correctly: -ENOENT, so the
 	 * caller aborts to unjournaled rather than staging a record
 	 * replay would refuse. */
-	err = ntfs_log_writer_set_bytes_per_index(t->vol->log_writer,
+	err = ntfs_log_writer_set_bytes_per_index(ctx->vol->log_writer,
 						  attr_id,
 						  (u32)icx->block_size);
 	if (err) {
@@ -9859,7 +10000,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		kfree(blk);
 		return -ENOENT;
 	}
-	if (root_mft_no != t->snap_root_mft_no) {
+	if (root_mft_no != ctx->snap->snap_root_mft_no) {
 		if (root_ctx)
 			ntfs_attr_put_search_ctx(root_ctx);
 		if (ia_ctx)
@@ -9878,16 +10019,16 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		kfree(blk);
 		return -ENOENT;
 	}
-	err = mft_coords(t->vol, root_mft_no, &vcn, &cluster_off,
+	err = mft_coords(ctx->vol, root_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
 	if (!err)
 		err = ntfs_log_txn_update_resident(
-			t->t, t->vol->log_mft_data_attr,
+			ctx->t, ctx->vol->log_mft_data_attr,
 			vcn, cluster_off, page_lcn,
 			attr_off,
 			le16_to_cpu(a->data.resident.value_offset),
 			value, (u16)vlen,
-			t->snap_root, (u16)t->snap_root_len);
+			ctx->snap->snap_root, (u16)ctx->snap->snap_root_len);
 	if (root_ctx)
 		ntfs_attr_put_search_ctx(root_ctx);
 	if (err) {
@@ -9900,7 +10041,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	 * the record holding it (round 138): the $IA and its $BITMAP
 	 * may live in different records (the $BITMAP is resolved
 	 * separately; it may sit in a record of its own). */
-	err = stage_create_attr_at(t->t, t->vol, ia_mft_no, ia_mrec,
+	err = stage_create_attr_at(ctx->t, ctx->vol, ia_mft_no, ia_mrec,
 				   AT_INDEX_ALLOCATION, I30, 4, false);
 	if (ia_ctx)
 		ntfs_attr_put_search_ctx(ia_ctx);
@@ -9920,7 +10061,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 			return -ENOENT;
 		}
 		bmp_mrec = bmp_ctx ? bmp_ctx->mrec : dir_mrec;
-		err = stage_create_attr_at(t->t, t->vol, bmp_mft_no,
+		err = stage_create_attr_at(ctx->t, ctx->vol, bmp_mft_no,
 					   bmp_mrec, AT_BITMAP, I30, 4,
 					   false);
 		if (bmp_ctx)
@@ -9942,7 +10083,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	 * cannot be staged as a cluster write (follow-up). The
 	 * list predates the transaction, so its cluster's $Bitmap
 	 * bit is NOT staged. */
-	if (t->snap_spill_list_present) {
+	if (ctx->snap->snap_spill_list_present) {
 		const struct attr_record *a_list = NULL;
 		u16 list_off = 0;
 		u16 list_ncl = 0;
@@ -9950,18 +10091,18 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		u32 list_attr_id = 0;
 		u64 live_alloc, live_data, live_init;
 
-		if (!t->snap_spill_list_nonresident ||
-		    !t->snap_spill_dir_list ||
-		    !t->snap_spill_dir_list_len ||
+		if (!ctx->snap->snap_spill_list_nonresident ||
+		    !ctx->snap->snap_spill_dir_list ||
+		    !ctx->snap->snap_spill_dir_list_len ||
 		    !NInoAttrList(dir_ni) || !dir_ni->attr_list ||
 		    dir_ni->attr_list_size < 26 ||
 		    dir_ni->attr_list_size > 0xffff ||
-		    t->snap_spill_dir_list_len > 0xffff) {
+		    ctx->snap->snap_spill_dir_list_len > 0xffff) {
 			kfree(blk);
 			return -ENOENT;
 		}
-		if (spill_list_diff_ia_bmp(t->snap_spill_dir_list,
-					   t->snap_spill_dir_list_len,
+		if (spill_list_diff_ia_bmp(ctx->snap->snap_spill_dir_list,
+					   ctx->snap->snap_spill_dir_list_len,
 					   dir_ni->attr_list,
 					   dir_ni->attr_list_size,
 					   dir_ni->mft_no)) {
@@ -9985,14 +10126,14 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		/* The value must still fit the snapshot's clusters
 		 * (no realloc): the live size fits the snapshot
 		 * allocation, and the allocation did not change. */
-		if (live_data > t->snap_spill_list_alloc ||
-		    live_alloc != t->snap_spill_list_alloc) {
+		if (live_data > ctx->snap->snap_spill_list_alloc ||
+		    live_alloc != ctx->snap->snap_spill_list_alloc) {
 			kfree(blk);
 			return -ENOENT;
 		}
 		list_ncl = (u16)((live_data +
-				  (u64)t->vol->cluster_size - 1) >>
-				 t->vol->cluster_size_bits);
+				  (u64)ctx->vol->cluster_size - 1) >>
+				 ctx->vol->cluster_size_bits);
 		if (!list_ncl || list_ncl > 64) {
 			kfree(blk);
 			return -ENOENT;
@@ -10003,7 +10144,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 			u16 k;
 
 			rl = ntfs_mapping_pairs_decompress(
-				t->vol, a_list, NULL, &count);
+				ctx->vol, a_list, NULL, &count);
 			if (IS_ERR(rl)) {
 				kfree(blk);
 				return -ENOENT;
@@ -10033,23 +10174,23 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 		 * under the new data_size on replay; the undo's
 		 * shorter old value is bounded by the restored
 		 * header on rollback. */
-		err = mft_coords(t->vol, dir_ni->mft_no, &vcn,
+		err = mft_coords(ctx->vol, dir_ni->mft_no, &vcn,
 				 &cluster_off, &page_lcn);
 		if (!err)
 			err = ntfs_log_txn_set_attr_sizes(
-				t->t, t->vol->log_mft_data_attr,
+				ctx->t, ctx->vol->log_mft_data_attr,
 				vcn, cluster_off, page_lcn, list_off,
 				live_alloc, live_init, live_data, 0,
-				t->snap_spill_list_alloc,
-				t->snap_spill_list_init,
-				t->snap_spill_list_data, 0);
+				ctx->snap->snap_spill_list_alloc,
+				ctx->snap->snap_spill_list_init,
+				ctx->snap->snap_spill_list_data, 0);
 		if (err) {
 			kfree(list_page_lcns);
 			kfree(blk);
 			return -ENOENT;
 		}
 		err = ntfs_log_writer_open_attr(
-			t->vol->log_writer, AT_ATTRIBUTE_LIST,
+			ctx->vol->log_writer, AT_ATTRIBUTE_LIST,
 			dir_ni->mft_no,
 			le16_to_cpu(dir_mrec->sequence_number),
 			NULL, 0, &list_attr_id);
@@ -10059,13 +10200,13 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 			return -ENOENT;
 		}
 		err = ntfs_log_txn_update_nonresident_undo(
-			t->t, list_attr_id, 0, 0,
+			ctx->t, list_attr_id, 0, 0,
 			list_page_lcns, list_ncl,
 			0, 0,
 			dir_ni->attr_list,
 			(u16)dir_ni->attr_list_size,
-			t->snap_spill_dir_list,
-			(u16)t->snap_spill_dir_list_len);
+			ctx->snap->snap_spill_dir_list,
+			(u16)ctx->snap->snap_spill_dir_list_len);
 		kfree(list_page_lcns);
 		if (err) {
 			kfree(blk);
@@ -10080,7 +10221,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 
 		while (j + 1 < ncl && blk_lcns[j + 1] == blk_lcns[j] + 1)
 			j++;
-		err = stage_bitmap_range_txn(t->vol, t->t, blk_lcns[i],
+		err = stage_bitmap_range_txn(ctx->vol, ctx->t, blk_lcns[i],
 					     j - i + 1, true);
 		i = j + 1;
 	}
@@ -10092,7 +10233,7 @@ static int stage_index_spill(struct ntfs_journal_txn *t,
 	 * pre-image was written before staging and is unrecoverable,
 	 * and irrelevant: the paired SetBits undo + CreateAttribute
 	 * undos free the clusters. */
-	err = ntfs_log_txn_update_nonresident(t->t, attr_id,
+	err = ntfs_log_txn_update_nonresident(ctx->t, attr_id,
 					      0, 0, blk_lcns, ncl,
 					      0, 0, blk, (u16)used);
 	kfree(blk);
@@ -10864,17 +11005,20 @@ struct ntfs_journal_unlink {
 	 * skips the $R removal record. 0 when no $R entry was staged.
 	 * Initialized at begin: kmalloc does not zero (round 25). */
 	u64 reparse_mft_no;
-	/* $INDEX_ALLOCATION blocks the unlink staged a
+	/* Index snapshot state + IB_LSN stamp list (round 265,
+	 * R261 phase 1a): see struct ntfs_index_snap. The stamp list
+	 * records the $INDEX_ALLOCATION blocks the unlink staged a
 	 * DeleteIndexEntryAllocation against (round 109): the commit
 	 * stamps each block's IB_LSN, so a post-commit flush + crash
 	 * skips the offset-based delete instead of re-applying it
-	 * onto the flushed block and excising the wrong entry.
-	 * At most two blocks per unlink (round 110: a separator
-	 * unlink also stamps the successor's leaf block); the 8-slot
-	 * list mirrors the create carrier and never overflows.
-	 * Initialized at begin. */
-	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[8];
-	int n_stamp_ib;
+	 * onto the flushed block and excising the wrong entry. The
+	 * bound is unified with the create carrier's R145_MAX_STAMP
+	 * (was 8, sized for delete-only shapes, round 110): a rename
+	 * journaling its link add (phase 1) touches the link's blocks
+	 * plus both deletes' blocks. The snapshot fields are unused
+	 * until phase 1; initialised at begin, freed at carrier end
+	 * regardless (kmalloc does not zero). */
+	struct ntfs_index_snap idx;
 	/* Round 141 (Shape-B): full mft references (number +
 	 * sequence) of $INDEX_ROOT extent records, when staged
 	 * root Delete/Add records targeted an extent root: the
@@ -10896,7 +11040,9 @@ struct ntfs_journal_unlink {
 };
 
 /* Record one $INDEX_ALLOCATION block for the commit-time IB_LSN
- * stamp (round 109): the unlink-carrier mirror of record_stamp_ib.
+ * stamp (round 109): the unlink-carrier mirror of record_stamp_ib
+ * (round 265: both write the embedded snap stamp list; the bound
+ * is R145_MAX_STAMP in both carriers).
  * Deduped; a full list silently drops the extra block (best-effort,
  * as in the create carrier — it keeps the pre-fix re-application
  * risk for that block only). */
@@ -10905,15 +11051,15 @@ static void record_unlink_stamp_ib(struct ntfs_journal_unlink *u,
 {
 	int i;
 
-	for (i = 0; i < u->n_stamp_ib; i++)
-		if (u->stamp_ib[i].mft_no == mft_no &&
-		    u->stamp_ib[i].vcn == vcn)
+	for (i = 0; i < u->idx.n_stamp_ib; i++)
+		if (u->idx.stamp_ib[i].mft_no == mft_no &&
+		    u->idx.stamp_ib[i].vcn == vcn)
 			return;
-	if (u->n_stamp_ib < 8) {
-		u->stamp_ib[u->n_stamp_ib].mft_no = mft_no;
-		u->stamp_ib[u->n_stamp_ib].vcn = vcn;
-		u->stamp_ib[u->n_stamp_ib].block_size = block_size;
-		u->n_stamp_ib++;
+	if (u->idx.n_stamp_ib < R145_MAX_STAMP) {
+		u->idx.stamp_ib[u->idx.n_stamp_ib].mft_no = mft_no;
+		u->idx.stamp_ib[u->idx.n_stamp_ib].vcn = vcn;
+		u->idx.stamp_ib[u->idx.n_stamp_ib].block_size = block_size;
+		u->idx.n_stamp_ib++;
 	}
 }
 
@@ -10968,10 +11114,10 @@ static void stamp_unlink_index_targets(struct ntfs_journal_unlink *u,
 						 last_lsn);
 		iput(dir_vi);
 	}
-	for (i = 0; i < u->n_stamp_ib; i++)
-		stamp_index_block_lsn(u->vol, u->stamp_ib[i].mft_no,
-				      u->stamp_ib[i].vcn,
-				      u->stamp_ib[i].block_size,
+	for (i = 0; i < u->idx.n_stamp_ib; i++)
+		stamp_index_block_lsn(u->vol, u->idx.stamp_ib[i].mft_no,
+				      u->idx.stamp_ib[i].vcn,
+				      u->idx.stamp_ib[i].block_size,
 				      last_lsn);
 }
 
@@ -10991,12 +11137,13 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->t = NULL;
 	u->reparse_mft_no = 0;
 	u->n_root_stamp = 0;
-	u->n_stamp_ib = 0;
+	init_index_snap(&u->idx);
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
 	if (err) {
 		mutex_unlock(&vol->log_txn_lock);
-		kfree(u);
+		free_index_snap(&u->idx);
+	kfree(u);
 		return err;
 	}
 	/* Flush-on-pressure (round 109, as in the create begin): an
@@ -11067,6 +11214,7 @@ void ntfs_journal_unlink_abort(struct ntfs_journal_unlink *u)
 	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
+	free_index_snap(&u->idx);
 	kfree(u);
 }
 
@@ -11128,6 +11276,7 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
+	free_index_snap(&u->idx);
 	kfree(u);
 	return err;
 }
@@ -11654,7 +11803,8 @@ static int r135_stage_split(struct ntfs_journal_unlink *u,
 			    u32 attr_id,
 			    struct r135_split_snap *s)
 {
-	struct ntfs_journal_txn jt;
+	struct ntfs_index_snap jsnap;
+	struct ntfs_index_stage_ctx jt;
 	const struct attr_record *a_root, *a_ia, *a_bmp, *a_first;
 	const u8 *root_val, *live_pairs;
 	u32 root_vlen, bmp_len;
@@ -11684,15 +11834,18 @@ static int r135_stage_split(struct ntfs_journal_unlink *u,
 	if (!ncl || ncl > 16)
 		return -ENOENT;
 	old_nblocks = s->ia_first.data / icx->block_size;
-	/* A synthetic create-style txn for the two shared helpers
+	/* A staging context for the two shared helpers
 	 * (stage_index_block_bytes, stage_ia_bitmap_bits): they read
-	 * only .vol/.t and the snap_split_bmp* fields. */
+	 * only vol/t and the snap_split_bmp* fields (round 265: this
+	 * was a synthetic create-style txn before the extraction). */
+	memset(&jsnap, 0, sizeof(jsnap));
+	jsnap.snap_split_bmp = s->bmp;
+	jsnap.snap_split_bmp_len = s->bmp_len;
+	jsnap.snap_split_bmp_nonresident = false;
 	memset(&jt, 0, sizeof(jt));
 	jt.vol = u->vol;
 	jt.t = u->t;
-	jt.snap_split_bmp = s->bmp;
-	jt.snap_split_bmp_len = s->bmp_len;
-	jt.snap_split_bmp_nonresident = false;
+	jt.snap = &jsnap;
 	/* 1. The new VCNs: bits set live but clear at snapshot. The
 	 * split only sets bits, so a cleared bit (or a shrunk bitmap)
 	 * means the bitmap moved under us. */
@@ -14108,6 +14261,7 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 	ntfs_alloc_ledger_end(u->vol);
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
+	free_index_snap(&u->idx);
 	kfree(u);
 	return err;
 }
