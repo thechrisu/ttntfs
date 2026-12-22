@@ -115,10 +115,12 @@
  *                        rename's records are skipped on their MR_LSN
  *                        stamps — and the file is under its new name
  *                        and ntfsck -n is clean.
- *   rename_in_root_unjournaled
- *                        a rename in the root writes no transaction records
- *                        (both entries live in the root's
- *                        $INDEX_ALLOCATION block) and still succeeds.
+ *   rename_in_root_journaled
+ *                        a rename in the root journals (round 266,
+ *                        R261 phase 1): both entries live in the
+ *                        root's $INDEX_ALLOCATION block, staged as
+ *                        a plain AddIndexEntryAllocation plus the
+ *                        old name's DeleteIndexEntryAllocation.
  *   rename_over_journaled
  *                        renaming over an existing file journals the
  *                        target's removal (including its record free)
@@ -12915,6 +12917,144 @@ out2:
 	unlink(snap1);
 }
 
+/* Round 266 (R261 phase 1): renaming over a file in a directory
+ * whose $INDEX_ROOT lives in an extent record journals the link
+ * half — stage_link resolves the root through the
+ * $ATTRIBUTE_LIST, stages AddIndexEntryRoot against the extent
+ * record and records its MR_LSN stamp; the target/old-name
+ * delete halves resolve the root the same way. Before this
+ * round the base-record root search missed, the transaction
+ * aborted and the rename force-wrote. Fixture: the g138
+ * surgery (src/dst created, then 10 ADS on
+ * the directory, root moved base -> extent offline), src/dst
+ * created before the surgery so both entries sit in the extent
+ * root. Pins: root really in the extent, force-write hook
+ * silent, crash copy at rename return replays clean, second
+ * replay redoes 0, dst present / src gone, ntfsck clean. */
+static int r266_fw_fired;
+static void r266_fw_hook(void)
+{
+	r266_fw_fired++;
+}
+
+static void test_r266_rename_extent_root_journaled(void)
+{
+	char orig[1024], snap[1024];
+	struct ntfs_bdev *dev = NULL;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	uint64_t dir_mft_no = 0, ext_no = 0, root_rec = 0;
+	bool has_list = false;
+	int err = 0, k;
+	uint8_t xbuf[16];
+	char wbuf[64];
+
+	printf("test_r266_rename_extent_root_journaled\n");
+	scratch_path(orig, sizeof(orig), "r266extorig");
+	scratch_path(snap, sizeof(snap), "r266extsnap");
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_r266_rename_extent_root_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out1; }
+	memset(wbuf, 'F', sizeof(wbuf));
+	err = ntfs_create(d, "src.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out1; }
+	CHECK_EQ(ntfs_write(f, wbuf, sizeof(wbuf), 0),
+		 (s64)sizeof(wbuf));
+	ntfs_inode_put(f);
+	f = NULL;
+	memset(wbuf, 'G', sizeof(wbuf));
+	err = ntfs_create(d, "dst.txt", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out1; }
+	CHECK_EQ(ntfs_write(f, wbuf, sizeof(wbuf), 0),
+		 (s64)sizeof(wbuf));
+	ntfs_inode_put(f);
+	f = NULL;
+	memset(xbuf, 0x41, sizeof(xbuf));
+	for (k = 0; k < 10; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "user.a%d", k);
+		err = ntfs_setxattr(d, name, xbuf, sizeof(xbuf), 0);
+		CHECK_EQ(err, 0);
+		if (err) { goto out1; }
+	}
+	dir_mft_no = ntfs_inode_number(d);
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+out1:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	/* Offline surgery: move $INDEX_ROOT base -> extent. */
+	err = g138_move_root_to_extent(orig, dir_mft_no, &ext_no);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); unlink(snap); return; }
+	err = g138_root_record(orig, dir_mft_no, &root_rec, &has_list);
+	CHECK_EQ(err, 0);
+	if (err) { unlink(orig); unlink(snap); return; }
+	CHECK_EQ(root_rec, ext_no);
+	CHECK(has_list);
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); unlink(snap); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); unlink(snap); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); unlink(snap); return; }
+	err = ntfs_lookup(root, "big", &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out2; }
+	r266_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r266_fw_hook;
+	err = ntfs_rename(d, "src.txt", d, "dst.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	CHECK_EQ(r266_fw_fired, 0);
+	if (err) { goto out2; }
+	CHECK_EQ(copy_file(orig, snap), 0);
+out2:
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); return; }
+
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", "dst.txt"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", "src.txt"),
+		 -ENOENT);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", "dst.txt"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+}
+
 static void test_g66_create_split_first_segment_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -13732,9 +13872,9 @@ out:
 	unlink(snap1);
 }
 
-/* ---- 9. a rename in the root falls back to unjournaled ---------------- */
+/* ---- 9. a rename in the root journals (round 266) --------------------- */
 
-static void test_rename_in_root_unjournaled(void)
+static void test_rename_in_root_journaled(void)
 {
 	char orig[1024], snap[1024];
 	struct ntfs_bdev *dev;
@@ -13743,11 +13883,11 @@ static void test_rename_in_root_unjournaled(void)
 	struct rec_seen s;
 	int err, i;
 
-	printf("test_rename_in_root_unjournaled\n");
+	printf("test_rename_in_root_journaled\n");
 	scratch_path(orig, sizeof(orig), "rrorig");
 	scratch_path(snap, sizeof(snap), "rrsnap");
 	if (make_image(orig) != 0) {
-		fprintf(stderr, "SKIP test_rename_in_root_unjournaled: mkntfs unavailable\n");
+		fprintf(stderr, "SKIP test_rename_in_root_journaled: mkntfs unavailable\n");
 		return;
 	}
 
@@ -13762,9 +13902,9 @@ static void test_rename_in_root_unjournaled(void)
 
 	/* Create in the root (journaled since round 53 — see test 3),
 	 * then rename it in the root: both entries live in the
-	 * root's $INDEX_ALLOCATION block, which the rename
-	 * transaction cannot describe, so it aborts and the rename
-	 * proceeds unjournaled instead of failing. */
+	 * root's $INDEX_ALLOCATION block. Round 266 (R261 phase 1)
+	 * journals the link's plain AddIndexEntryAllocation, so the
+	 * whole rename commits. */
 	err = ntfs_create(root, "r.txt", 0100644, &f);
 	CHECK_EQ(err, 0);
 	if (err) { goto out; }
@@ -13782,58 +13922,58 @@ out:
 	ntfs_bdev_close(dev);
 	if (err) { unlink(orig); unlink(snap); return; }
 
-	/* Round 53: the create in the root now journals (its entry
-	 * lands in the root's $INDEX_ALLOCATION block, staged as
-	 * AddIndexEntryAllocation), so the walk holds the create's 21
-	 * transaction records (4 opens, the $MFT extension
-	 * UpdateMappingPairs + size record, the new record + 5
-	 * attributes, the allocation index entry, the bitmap SetBits,
-	 * Commit, 4 dumps and Forget) plus the create's sync's five
-	 * DeleteDirtyClusters records. The rename itself still
-	 * proceeds unjournaled: both entries live in the root's
-	 * $INDEX_ALLOCATION block, which the rename transaction
-	 * cannot describe, so it aborts and writes no records.
-	 * Round 58: the rename's aborted transaction used to stage a
-	 * dirty-page entry the second sync then notified away as a
-	 * sixth DeleteDirtyClusters record; the abort now drops the
-	 * entry, so the walk holds five, not six. */
+	/* The walk holds the create's transaction (21 records, as
+	 * before) plus the rename's: CreateAttribute (new $FILE_NAME),
+	 * AddIndexEntryAllocation (new entry),
+	 * DeleteIndexEntryAllocation (old entry), DeleteAttribute
+	 * (old $FILE_NAME), Commit — in live order.
+	 * DeleteDirtyClusters counts vary with flush timing, so pin
+	 * the data records and their order, not the absolute walk
+	 * length (36 when measured). Pre-round-266 the rename aborted
+	 * and the walk held only the create's records: one
+	 * AddIndexEntryAllocation, no DeleteIndexEntryAllocation,
+	 * one Commit. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 26);
-	if (s.n == 26) {
-				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[0], 0x18u);
-		CHECK_EQ(s.redo_op[1], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[1], 0x68u);
-		CHECK_EQ(s.redo_op[2], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[2], 0x90u);
-		CHECK_EQ(s.redo_op[3], LOP_OpenNonresidentAttribute);
-		CHECK_EQ(s.target_attr[3], 0x40u);
-		CHECK_EQ(s.redo_op[4], LOP_UpdateMappingPairs);
-		CHECK_EQ(s.target_attr[4], 0x18u);
-		CHECK_EQ(s.redo_op[5], LOP_SetNewAttributeSizes);
-		CHECK_EQ(s.redo_op[6], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.target_attr[6], 0x68u);
-		CHECK_EQ(s.redo_op[7], LOP_InitializeFileRecordSegment);
-		CHECK_EQ(s.target_vcn[7], 6u);
-		for (i = 8; i < 13; i++) {
-			CHECK_EQ(s.redo_op[i], LOP_CreateAttribute);
-			CHECK_EQ(s.target_attr[i], 0x18u);
-			CHECK_EQ(s.target_vcn[i], 6u);
+	{
+		int n_add_ia = 0, n_del_ia = 0, n_create_attr = 0;
+		int n_del_attr = 0, n_commit = 0;
+		int i_create_attr = -1, i_add_ia = -1, i_del_ia = -1;
+		int i_del_attr = -1, i_commit = -1;
+
+		for (i = 0; i < s.n; i++) {
+			switch (s.redo_op[i]) {
+			case LOP_AddIndexEntryAllocation:
+				n_add_ia++;
+				i_add_ia = i;
+				break;
+			case LOP_DeleteIndexEntryAllocation:
+				n_del_ia++;
+				i_del_ia = i;
+				break;
+			case LOP_CreateAttribute:
+				n_create_attr++;
+				i_create_attr = i;
+				break;
+			case LOP_DeleteAttribute:
+				n_del_attr++;
+				i_del_attr = i;
+				break;
+			case LOP_CommitTransaction:
+				n_commit++;
+				i_commit = i;
+				break;
+			default:
+				break;
+			}
 		}
-		CHECK_EQ(s.redo_op[13], LOP_AddIndexEntryAllocation);
-		CHECK_EQ(s.target_attr[13], 0x90u);
-		CHECK_EQ(s.target_vcn[13], 0u);
-		CHECK_EQ(s.redo_op[14], LOP_SetBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[15], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[16], LOP_TransactionTableDump);
-		CHECK_EQ(s.redo_op[17], LOP_DirtyPageTableDump);
-		CHECK_EQ(s.redo_op[18], LOP_AttributeNamesDump);
-		CHECK_EQ(s.redo_op[19], LOP_OpenAttributeTableDump);
-		CHECK_EQ(s.redo_op[20], LOP_ForgetTransaction);
-		for (i = 21; i < 26; i++) {
-			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
-			CHECK_EQ(s.target_attr[i], 0u);
-		}
+		CHECK_EQ(n_add_ia, 2);
+		CHECK_EQ(n_del_ia, 1);
+		CHECK_EQ(n_create_attr, 6);
+		CHECK_EQ(n_del_attr, 1);
+		CHECK_EQ(n_commit, 2);
+		CHECK(i_create_attr >= 0 && i_create_attr < i_add_ia &&
+		      i_add_ia < i_del_ia && i_del_ia < i_del_attr &&
+		      i_del_attr < i_commit);
 	}
 
 	CHECK_EQ(lookup_after_mount(snap, "s.txt"), 0);
@@ -31018,7 +31158,8 @@ static void run_journal_part3(void)
 	test_unlink_f27_no_resurrect();
 	test_rmdir_journaled();
 	test_rename_journaled();
-	test_rename_in_root_unjournaled();
+	test_rename_in_root_journaled();
+	test_r266_rename_extent_root_journaled();
 	test_rename_over_journaled();
 	test_rename_cross_dir_journaled();
 	test_truncate_shrink_journaled();

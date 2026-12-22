@@ -368,6 +368,14 @@ struct ntfs_index_stage_ctx {
 	uint32_t *mft_ext_nstaged;
 	int (*restage_mft)(void *arg);
 	void *restage_arg;
+	/* Round 266 (R261 phase 1): rename stages only a plain
+	 * $INDEX_ALLOCATION Add through this context. A spill or a
+	 * split is detected from the snapshot exactly as on the
+	 * create path, but fails closed (-ENOENT) instead of staging
+	 * the spill/split records — phases 2/3. The root fallback
+	 * below also fails closed: rename resolves the root itself
+	 * (base or extent) before calling here. */
+	bool plain_only;
 };
 
 struct ntfs_journal_txn {
@@ -970,6 +978,7 @@ static void create_index_ctx(struct ntfs_journal_txn *t,
 	ctx->mft_ext_nstaged = &t->mft_ext_nstaged;
 	ctx->restage_mft = create_restage_mft;
 	ctx->restage_arg = t;
+	ctx->plain_only = false;
 }
 
 /* Free every per-segment snapshot a create transaction holds. */
@@ -2931,6 +2940,16 @@ static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 		return err;
 	}
 	if (icx->is_in_root) {
+		if (ctx->plain_only) {
+			/* Rename already searched the resolved root
+			 * (base or extent) and missed; an entry the
+			 * lookup now finds in the root is a shape this
+			 * phase does not describe (and the fallback
+			 * below is base-record-only, with no extent
+			 * stamp). Fail closed. */
+			ntfs_index_ctx_put(icx);
+			return -ENOENT;
+		}
 		/* The mref search missed an entry that is in the root
 		 * (the stored mref differs, e.g. a stale sequence
 		 * number). Stage it through the root path, using the
@@ -2968,6 +2987,11 @@ static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 		return -ENOENT;
 	}
 	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	if (ctx->plain_only && ctx->snap->snap_root_ok && block_vcn == 0) {
+		/* Spill shape: phase 2. Fail closed before staging. */
+		ntfs_index_ctx_put(icx);
+		return -ENOENT;
+	}
 	if (ctx->snap->snap_root_ok && block_vcn == 0) {
 		/* Spill (round 63, F23): the parent had no
 		 * $INDEX_ALLOCATION before the add and the entry landed in
@@ -2982,6 +3006,12 @@ static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 					icx->block_size);
 		ntfs_index_ctx_put(icx);
 		return err;
+	}
+	if (ctx->plain_only && ctx->snap->snap_split_ok &&
+	    block_vcn != ctx->snap->snap_split_blk_vcn) {
+		/* Split shape: phase 3. Fail closed before staging. */
+		ntfs_index_ctx_put(icx);
+		return -ENOENT;
 	}
 	if (ctx->snap->snap_split_ok && block_vcn != ctx->snap->snap_split_blk_vcn) {
 		/* Split (round 88, G33): the add split the snapshot's
@@ -3020,6 +3050,11 @@ static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 			return -ENOENT;
 		}
 		if (grew > 0 || shrank > 0) {
+			if (ctx->plain_only) {
+				/* Split shape: phase 3. */
+				ntfs_index_ctx_put(icx);
+				return -ENOENT;
+			}
 			err = stage_index_split(ctx, dir_ni, dir_mrec, icx);
 			ntfs_index_ctx_put(icx);
 			return err;
@@ -11014,10 +11049,11 @@ struct ntfs_journal_unlink {
 	 * onto the flushed block and excising the wrong entry. The
 	 * bound is unified with the create carrier's R145_MAX_STAMP
 	 * (was 8, sized for delete-only shapes, round 110): a rename
-	 * journaling its link add (phase 1) touches the link's blocks
-	 * plus both deletes' blocks. The snapshot fields are unused
-	 * until phase 1; initialised at begin, freed at carrier end
-	 * regardless (kmalloc does not zero). */
+	 * journaling its link add (round 266, phase 1) touches the
+	 * link's blocks plus both deletes' blocks. The snapshot
+	 * fields carry the rename destination's pre-link index state
+	 * (ntfs_journal_rename_snapshot_link); initialised at begin,
+	 * freed at carrier end regardless (kmalloc does not zero). */
 	struct ntfs_index_snap idx;
 	/* Round 141 (Shape-B): full mft references (number +
 	 * sequence) of $INDEX_ROOT extent records, when staged
@@ -11083,6 +11119,57 @@ static void record_root_stamp(struct ntfs_journal_unlink *u,
 		u->root_stamp[u->n_root_stamp].mref = mref;
 		u->n_root_stamp++;
 	}
+}
+
+/* Round 266 (R261 phase 1): the rename carrier's staging context.
+ * Plain-only: a spill or split detected against the snapshot fails
+ * closed in stage_index_entry_allocation (phases 2/3). No $MFT
+ * snapshot/restage hooks — the r94/r95 shapes fail closed here. */
+static void rename_index_ctx(struct ntfs_journal_unlink *u,
+			     struct ntfs_index_stage_ctx *ctx)
+{
+	ctx->vol = u->vol;
+	ctx->t = u->t;
+	ctx->snap = &u->idx;
+	ctx->snap_data = NULL;
+	ctx->n_data = 0;
+	ctx->mft_ext_nstaged = NULL;
+	ctx->restage_mft = NULL;
+	ctx->restage_arg = NULL;
+	ctx->plain_only = true;
+}
+
+/*
+ * Snapshot the rename destination's index state before the link add
+ * (round 266, R261 phase 1). Called from __ntfs_link after any
+ * replaced target has been deleted and before
+ * ntfs_index_add_filename, so the baseline is post-target-delete /
+ * pre-link and the new name is absent — the split snapshot's lookup
+ * expects exactly that miss. Both snapshots run; each no-ops when
+ * its shape cannot occur (root snapshot only with no
+ * $INDEX_ALLOCATION, split snapshot only with one). The snapshot
+ * exists so stage time can tell a plain Add from a spill/split;
+ * phase 1 stages only the plain Add (and a root Add, base or
+ * extent), so spill/split shapes fail closed at stage time and the
+ * rename proceeds unjournaled behind the round-257 force-write.
+ * A snapshot failure returns an error; the caller aborts the
+ * transaction and proceeds unjournaled — it never fails the rename.
+ */
+int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *dir_ni,
+				      const struct file_name_attr *fn,
+				      u32 fn_len)
+{
+	struct ntfs_index_stage_ctx ctx;
+	int err;
+
+	if (!u)
+		return -EINVAL;
+	rename_index_ctx(u, &ctx);
+	err = snapshot_index_root_ctx(&ctx, dir_ni);
+	if (err)
+		return err;
+	return snapshot_index_split_ctx(&ctx, dir_ni, fn, fn_len);
 }
 
 /* Stamp every index target this carrier staged offset-based
@@ -13602,11 +13689,14 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 				    u32 fn_len)
 {
 	struct mft_record *dir_mrec;
+	const struct mft_record *root_mrec;
+	const struct attr_record *a_root = NULL;
+	struct ntfs_attr_search_ctx *root_ctx = NULL;
 	const struct index_entry *e = NULL;
 	u16 attr_off = 0;
 	u8 *copy;
 	u32 len = 0;
-	u64 vcn, page_lcn;
+	u64 vcn, page_lcn, root_mft_no = 0;
 	u16 cluster_off, entry_off = 0;
 	int err;
 
@@ -13615,9 +13705,25 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 	dir_mrec = map_mft_record(dir_ni);
 	if (IS_ERR(dir_mrec))
 		return -ENOENT;
-	err = find_index_entry_by_key(dir_mrec, fn, fn_len, &attr_off,
+	/* Round 266 (R261 phase 1): resolve the $INDEX_ROOT through
+	 * the $ATTRIBUTE_LIST — it may live in an extent record, and
+	 * the plain-entry delete below must address that record (and
+	 * stamp it at commit), not the directory's base record. The
+	 * separator path (r142_stage_root_sep) resolves the root
+	 * itself; this resolution only decides which shape the
+	 * entry is. */
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &attr_off,
+				 &root_mft_no, &root_ctx);
+	if (err)
+		goto out;
+	root_mrec = root_ctx ? root_ctx->mrec : dir_mrec;
+	err = find_index_entry_by_key(root_mrec, fn, fn_len, &attr_off,
 				      &entry_off, &len, &e);
 	if (err == -ENOENT) {
+		if (root_ctx) {
+			ntfs_attr_put_search_ctx(root_ctx);
+			root_ctx = NULL;
+		}
 		/* Round 109: the entry is not in the root — it lives
 		 * in an $INDEX_ALLOCATION block. Stage the delete
 		 * against that block. Any failure here aborts the
@@ -13644,6 +13750,10 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 		 * ntfs_error, which remounts the volume read-only. */
 		struct ntfs_index_context *icx;
 
+		if (root_ctx) {
+			ntfs_attr_put_search_ctx(root_ctx);
+			root_ctx = NULL;
+		}
 		if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
 				 fn, fn_len, fn, fn_len) == -EINVAL) {
 			err = -ENOENT;
@@ -13673,8 +13783,18 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 		goto out;
 	}
 	memcpy(copy, e, len);
-	err = mft_coords(u->vol, dir_ni->mft_no, &vcn, &cluster_off,
+	err = mft_coords(u->vol, root_mft_no, &vcn, &cluster_off,
 			 &page_lcn);
+	if (!err && root_ctx) {
+		/* Extent root: stamp its MR_LSN at commit (round
+		 * 263 slots); without a full mref the delete would
+		 * be unstamped, so fail closed instead. */
+		if (!root_ctx->al_entry)
+			err = -ENOENT;
+		else
+			record_root_stamp(u, dir_ni->mft_no,
+				le64_to_cpu(root_ctx->al_entry->mft_reference));
+	}
 	if (!err)
 		err = ntfs_log_txn_delete_index_root(u->t,
 						     u->vol->log_mft_data_attr,
@@ -13683,6 +13803,8 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 						     copy, len);
 	kfree(copy);
 out:
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
 	unmap_mft_record(dir_ni);
 	return err;
 }
@@ -14081,14 +14203,16 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 				   const __le16 *name, u8 name_len)
 {
 	struct mft_record *ni_mrec, *dir_mrec;
-	const struct attr_record *a;
+	const struct attr_record *a, *a_root = NULL;
+	const struct mft_record *root_mrec;
+	struct ntfs_attr_search_ctx *root_ctx = NULL;
 	const struct index_entry *e = NULL;
 	const struct file_name_attr *fn;
 	u32 fn_len;
 	u16 off = 0, attr_off = 0, entry_off = 0;
 	u32 len = 0;
-	u8 *copy;
-	u64 vcn, page_lcn;
+	u8 *copy = NULL;
+	u64 vcn, page_lcn, root_mft_no = 0, root_mref = 0;
 	u16 cluster_off;
 	int err;
 
@@ -14158,35 +14282,98 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 			goto out_ni;
 	}
 	/*
-	 * The index half: the entry whose key is that $FILE_NAME value,
-	 * in the new parent's $INDEX_ROOT. The moved record stays
-	 * mapped while the entry is found, so @fn stays valid.
+	 * The index half (round 266, R261 phase 1): the entry whose
+	 * key is that $FILE_NAME value, in the new parent's index.
+	 * The moved record stays mapped while the entry is found, so
+	 * @fn stays valid. Resolve the $INDEX_ROOT through the
+	 * $ATTRIBUTE_LIST first — it may live in an extent record —
+	 * and search the holding record. A root hit stages
+	 * AddIndexEntryRoot against that record (recording the
+	 * extent stamp when it is not the base); a miss stages a
+	 * plain AddIndexEntryAllocation through the create path's
+	 * snapshot-diff staging in plain-only mode, so a spill or
+	 * split the snapshot detects fails closed here (phases 2/3)
+	 * and the caller aborts to the round-257 force-write.
 	 */
 	dir_mrec = map_mft_record(dir_ni);
 	if (IS_ERR(dir_mrec)) {
 		err = -ENOENT;
 		goto out_ni;
 	}
-	err = find_index_entry_by_key(dir_mrec, fn, fn_len, &attr_off,
-				      &entry_off, &len, &e);
+	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &attr_off,
+				 &root_mft_no, &root_ctx);
 	if (err)
 		goto out_dir;
-	copy = kmalloc(len, GFP_NOFS);
-	if (!copy) {
-		err = -ENOMEM;
+	root_mrec = root_ctx ? root_ctx->mrec : dir_mrec;
+	if (root_ctx && root_ctx->al_entry)
+		root_mref = le64_to_cpu(root_ctx->al_entry->mft_reference);
+	err = find_index_entry_by_key(root_mrec, fn, fn_len, &attr_off,
+				      &entry_off, &len, &e);
+	if (!err && u->idx.snap_split_ok) {
+		/* The destination had an $INDEX_ALLOCATION at snapshot
+		 * time, so its root holds separators, not leaf
+		 * entries: a root hit for the new name is the split
+		 * median/separator the add just promoted. Staging a
+		 * plain root Add would miss the split. Phase 3. */
+		err = -ENOENT;
 		goto out_dir;
 	}
-	memcpy(copy, e, len);
-	err = mft_coords(u->vol, dir_ni->mft_no, &vcn, &cluster_off,
-			 &page_lcn);
-	if (!err)
-		err = ntfs_log_txn_add_index_root(u->t,
-						  u->vol->log_mft_data_attr,
-						  vcn, cluster_off, page_lcn,
-						  attr_off, entry_off,
-						  copy, len);
-	kfree(copy);
+	if (!err) {
+		if (root_mft_no != dir_ni->mft_no && !root_mref) {
+			/* Extent root with no full reference to stamp:
+			 * staging unstamped would let replay re-apply
+			 * the Add onto the flushed extent. Fail closed. */
+			err = -ENOENT;
+			goto out_dir;
+		}
+		copy = kmalloc(len, GFP_NOFS);
+		if (!copy) {
+			err = -ENOMEM;
+			goto out_dir;
+		}
+		memcpy(copy, e, len);
+		if (root_ctx) {
+			ntfs_attr_put_search_ctx(root_ctx);
+			root_ctx = NULL;
+		}
+		err = mft_coords(u->vol, root_mft_no, &vcn, &cluster_off,
+				 &page_lcn);
+		if (!err)
+			err = ntfs_log_txn_add_index_root(u->t,
+							  u->vol->log_mft_data_attr,
+							  vcn, cluster_off,
+							  page_lcn,
+							  attr_off, entry_off,
+							  copy, len);
+		if (!err && root_mref)
+			record_root_stamp(u, dir_ni->mft_no, root_mref);
+		kfree(copy);
+		goto out_dir;
+	}
+	if (err != -ENOENT)
+		goto out_dir;
+	/* Not in the root: a plain $INDEX_ALLOCATION Add, or a
+	 * spill/split. Without the split snapshot there is no way
+	 * to tell a plain Add from a split (and a spill has the
+	 * root snapshot instead), so fail closed. */
+	if (!u->idx.snap_split_ok) {
+		err = -ENOENT;
+		goto out_dir;
+	}
+	if (root_ctx) {
+		ntfs_attr_put_search_ctx(root_ctx);
+		root_ctx = NULL;
+	}
+	{
+		struct ntfs_index_stage_ctx ictx;
+
+		rename_index_ctx(u, &ictx);
+		err = stage_index_entry_allocation(&ictx, dir_ni, dir_mrec,
+						   fn, fn_len);
+	}
 out_dir:
+	if (root_ctx)
+		ntfs_attr_put_search_ctx(root_ctx);
 	unmap_mft_record(dir_ni);
 out_ni:
 	unmap_mft_record(ni);
@@ -14248,11 +14435,11 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 		 * old name's last link) also touched $Reparse's
 		 * record. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
-		/* Round 263: the delete halves staged IA offset
-		 * deletes and possibly extent-root records through
-		 * this carrier; stamp those targets too, as the
-		 * unlink commit does, or a flushed block/root is
-		 * re-deleted at replay. */
+		/* Round 263/266: the delete halves and (phase 1) the
+		 * link half staged IA offset records and possibly
+		 * extent-root records through this carrier; stamp
+		 * those targets too, as the unlink commit does, or a
+		 * flushed block/root is re-applied at replay. */
 		stamp_unlink_index_targets(u, last_lsn, &err);
 	}
 	/* Round 203, abort-undo step 5: snapshot the ledger to

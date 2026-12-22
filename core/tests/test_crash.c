@@ -16331,29 +16331,30 @@ static int r249_craft_pair_sole(const char *path, uint64_t base_no,
 /* ---- round 257: rename-overwrite unjournaled crash tear ------------ */
 
 /* Rounds 253/256 triage: a rename whose new entry lands in an
- * $INDEX_ALLOCATION block (the root, any big directory) cannot
- * journal its link half — stage_link stages only $INDEX_ROOT
- * entries — so the transaction aborts and the rename proceeds
+ * $INDEX_ALLOCATION block (the root, any big directory) could not
+ * journal its link half — stage_link staged only $INDEX_ROOT
+ * entries — so the transaction aborted and the rename proceeded
  * unjournaled. The round-203 force-write gate fired only on
  * allocation/extent growth, so a plain overwrite allocated
  * nothing and nothing landed: the replaced target's evict free
  * (synchronous) reached disk while the index block, records
  * and bitmaps stayed dirty, and a crash copy after the rename
  * returned replayed to ntfsck 4 with the new name pointing at
- * the freed record (lookup -ENOENT). The gate now also fires
- * whenever the rename mutated anything and stands unjournaled
- * (the round-236-239 shape), and ntfs_vfs_rename flushes the
- * bitmaps again after the iputs so the evict free's clears
- * land too. The in-mutation crash window remains, as in that
- * family; a target still open elsewhere evicts outside the
- * flush (orphan/bitmap-leak window until writeback).
+ * the freed record (lookup -ENOENT). Round 257 made the gate
+ * fire whenever the rename mutated anything and stands
+ * unjournaled (the round-236-239 shape), with a second bitmap
+ * flush after the iputs. Round 266 (R261 phase 1) journals the
+ * plain $INDEX_ALLOCATION Add itself, so both shapes below now
+ * commit and the gate stays down; the gate remains for the
+ * spill/split/listed shapes (see the round-266 test).
  *
- * Shapes: root overwrite (unjournaled, force-write fires) and
- * subdirectory overwrite (journaled, gate stays down). Pins
- * per shape: hook count, crash copy taken the moment the
- * rename returns replays clean, STRICT ntfsck clean, new name
- * holds the moved file's bytes, old name gone. Pre-fix the
- * root shape: hook 0, ntfsck 4, lookup -ENOENT. */
+ * Shapes: root overwrite and subdirectory overwrite, both
+ * journaled. Pins per shape: force-write hook silent, crash
+ * copy taken the moment the rename returns replays clean,
+ * second replay redoes 0, STRICT ntfsck clean, new name holds
+ * the moved file's bytes, old name gone. Pre-round-266 the
+ * root shape fired the hook once; pre-round-257 it tore
+ * (ntfsck 4, lookup -ENOENT). */
 static int r257_fw_fired;
 static void r257_fw_hook(void)
 {
@@ -16380,7 +16381,7 @@ static void r257_shape(int subdir)
 		return;
 	}
 	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
-		fprintf(stderr, "SKIP test_rename_unjournaled_force_write "
+		fprintf(stderr, "SKIP test_rename_overwrite_journaled "
 				"%s: ntfsck unavailable\n",
 				subdir ? "sub" : "root");
 		unlink(work);
@@ -16431,13 +16432,12 @@ static void r257_shape(int subdir)
 				"want 0\n", subdir ? "sub" : "root", err);
 	}
 	checks++;
-	if (r257_fw_fired != (subdir ? 0 : 1)) {
+	if (r257_fw_fired != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: r257 %s force-write fired %d "
-				"times, want %d — the %s rename gate "
-				"is wrong\n", subdir ? "sub" : "root",
-				r257_fw_fired, subdir ? 0 : 1,
-				subdir ? "journaled" : "unjournaled");
+				"times, want 0 — the plain IA/root "
+				"overwrite rename did not journal\n",
+				subdir ? "sub" : "root", r257_fw_fired);
 	}
 	/* Crash copy: the moment the rename returns, no sync. */
 	if (copy_file(work, crash) != 0) {
@@ -16463,13 +16463,21 @@ static void r257_shape(int subdir)
 				subdir ? "sub" : "root", err,
 				an.needs_chkdsk);
 	}
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r257 %s second replay err=%d "
+				"redone=%u, want 0/0\n",
+				subdir ? "sub" : "root", err,
+				an.records_redone);
+	}
 	checks++;
 	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
 		failures++;
 		fprintf(stderr, "FAIL: r257 %s crash copy does not "
-				"pass STRICT ntfsck — the unjournaled "
-				"rename tear is back\n",
-				subdir ? "sub" : "root");
+				"pass STRICT ntfsck — the rename tear "
+				"is back\n", subdir ? "sub" : "root");
 	}
 	if (lc_mount(crash, &dev, &vol) != 0) {
 		FAILF("post-replay mount failed\n");
@@ -16532,11 +16540,11 @@ out_unmount:
 	unlink(crash);
 }
 
-static void test_rename_unjournaled_force_write(void)
+static void test_rename_overwrite_journaled(void)
 {
 	r257_shape(0);
 	r257_shape(1);
-	printf("test_rename_unjournaled_force_write\n");
+	printf("test_rename_overwrite_journaled\n");
 }
 
 /* ---- round 263: rename IA-block stamp + replay identity ---------- */
@@ -17054,6 +17062,542 @@ out_unmount:
 	unlink(work);
 	unlink(crash);
 	printf("test_rename_listed_moved_force_write\n");
+}
+
+/* ---- round 266: R261 phase 1 plain IA Add + extent root ---------- */
+
+/* Phase 1 journals the rename link half when the new entry lands
+ * as a plain $INDEX_ALLOCATION Add (snapshot inside __ntfs_link,
+ * post-target-delete/pre-link; plain-only staging) or in an
+ * extent-record $INDEX_ROOT (pinned in test_journal.c, which has
+ * the g138 surgery). Shapes here: big-directory IA overwrite,
+ * cross-directory subdir->root IA overwrite, held-target root
+ * overwrite (held + post-iput copies), same-directory same-block
+ * add+delete in both offset orders (new entry sorts before /
+ * after the old entry in the same leaf), and the fail-closed
+ * spill (k=3) and split (root, 28 dirs, rename in g99999)
+ * fixtures from the phase-0 probe — those still abort to the
+ * round-257 force-write (phases 2/3). Pins per shape:
+ * force-write hook count (0 journaled, 1 fail-closed), crash
+ * copy at rename return replays clean, second replay redoes 0,
+ * STRICT ntfsck clean, new name holds the moved bytes, old name
+ * gone. Pre-fix the journaled shapes fired the hook once. */
+static void r266_replay_clean(const char *crash, const char *tag)
+{
+	struct ntfs_logfile_analysis an;
+	int err = replay_image(crash, &an);
+
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s crash-copy replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+				tag, err, an.needs_chkdsk);
+	}
+	err = replay_image(crash, &an);
+	checks++;
+	if (err != 0 || an.records_redone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s second replay err=%d "
+				"redone=%u, want 0/0\n",
+				tag, err, an.records_redone);
+	}
+	checks++;
+	if (run_ntfsck(crash, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s crash copy does not pass "
+				"STRICT ntfsck\n", tag);
+	}
+}
+
+/* Mount @path, look @name up under @dir (NULL: root); returns the
+ * lookup error and the file's first byte (0 when empty). */
+static int r266_lookup_first(const char *path, const char *dir,
+			     const char *name, char *first_out)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	char buf[8];
+	int err;
+
+	*first_out = 0;
+	if (lc_mount(path, &dev, &vol) != 0)
+		return -EIO;
+	if (ntfs_volume_root(vol, &root) != 0) {
+		lc_umount(dev, vol);
+		return -EIO;
+	}
+	d = root;
+	if (dir) {
+		err = ntfs_lookup(root, dir, &d);
+		if (err) {
+			ntfs_inode_put(root);
+			lc_umount(dev, vol);
+			return err;
+		}
+	}
+	err = ntfs_lookup(d, name, &f);
+	if (!err && f && ntfs_read(f, buf, 1, 0) == 1)
+		*first_out = buf[0];
+	if (f)
+		ntfs_inode_put(f);
+	if (d && d != root)
+		ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	return err;
+}
+
+static void r266_check_lookup(const char *crash, const char *tag,
+			      const char *dir, const char *name,
+			      int want_err, char want_first)
+{
+	char first = 0;
+	int err = r266_lookup_first(crash, dir, name, &first);
+
+	checks++;
+	if (err != want_err || (want_first && first != want_first)) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s lookup %s/%s err=%d "
+				"first=%c, want %d/%c\n", tag,
+				dir ? dir : ".", name, err,
+				first ? first : '?', want_err,
+				want_first ? want_first : '-');
+	}
+}
+
+static void r266_check_fw(const char *tag, int want)
+{
+	checks++;
+	if (r257_fw_fired != want) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s force-write fired %d "
+				"times, want %d\n", tag, r257_fw_fired,
+				want);
+	}
+}
+
+/* Big directory "big": n0000..n0299 plus successor n0150zzzzzzzz
+ * (the round-263 fixture; IA leaves around VCN 8). n0100/n0150
+ * carry 'F', n0200 carries 'G'. Mounted on return. */
+static int r266_make_big(const char *work, struct ntfs_bdev **dev,
+			 ntfs_volume_t **vol, ntfs_inode_t **root,
+			 ntfs_inode_t **big)
+{
+	ntfs_inode_t *f = NULL;
+	char wbuf[64];
+	int i;
+
+	if (make_image_mb(work, 64) != 0)
+		return -EIO;
+	if (lc_mount(work, dev, vol) != 0)
+		return -EIO;
+	if (ntfs_volume_root(*vol, root) != 0 ||
+	    ntfs_mkdir(*root, "big", 0100755, big) != 0)
+		return -EIO;
+	for (i = 0; i < 300; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "n%04d", i);
+		if (ntfs_create(*big, nm, 0100644, &f) != 0)
+			return -EIO;
+		if (i == 100 || i == 150 || i == 200) {
+			memset(wbuf, i == 200 ? 'G' : 'F', sizeof(wbuf));
+			if (ntfs_write(f, wbuf, sizeof(wbuf), 0) !=
+			    (s64)sizeof(wbuf))
+				return -EIO;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	if (ntfs_create(*big, "n0150zzzzzzzz", 0100644, &f) != 0)
+		return -EIO;
+	ntfs_inode_put(f);
+	ntfs_volume_sync(*vol);
+	return 0;
+}
+
+static void r266_big_overwrite(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *big = NULL;
+	int err;
+
+	scratch_path(work, sizeof(work), "r266-big-work");
+	scratch_path(crash, sizeof(crash), "r266-big-crash");
+	if (r266_make_big(work, &dev, &vol, &root, &big) != 0) {
+		FAILF("r266 big fixture failed\n");
+		unlink(work);
+		return;
+	}
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(big, "n0100", big, "n0200");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 big-overwrite rename err=%d\n",
+			err);
+	}
+	r266_check_fw("big-overwrite", 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r266 big copy failed\n");
+	ntfs_inode_put(big);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "big-overwrite");
+	r266_check_lookup(crash, "big-overwrite", "big", "n0200", 0, 'F');
+	r266_check_lookup(crash, "big-overwrite", "big", "n0100",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void r266_same_block(int after)
+{
+	char work[1024], crash[1024], tag[64];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *big = NULL;
+	const char *new_name = after ? "n0150zz" : "n0149zzzz";
+	int err;
+
+	snprintf(tag, sizeof(tag), "same-block-%s",
+		 after ? "after" : "before");
+	scratch_path(work, sizeof(work),
+		     after ? "r266-sba-work" : "r266-sbb-work");
+	scratch_path(crash, sizeof(crash),
+		     after ? "r266-sba-crash" : "r266-sbb-crash");
+	if (r266_make_big(work, &dev, &vol, &root, &big) != 0) {
+		FAILF("r266 same-block fixture failed\n");
+		unlink(work);
+		return;
+	}
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(big, "n0150", big, new_name);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 %s rename err=%d\n", tag, err);
+	}
+	r266_check_fw(tag, 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r266 same-block copy failed\n");
+	ntfs_inode_put(big);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, tag);
+	r266_check_lookup(crash, tag, "big", new_name, 0, 'F');
+	r266_check_lookup(crash, tag, "big", "n0150", -ENOENT, 0);
+	r266_check_lookup(crash, tag, "big", "n0150zzzzzzzz", 0, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void r266_cross_dir(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	char wbuf[64];
+	int err;
+
+	scratch_path(work, sizeof(work), "r266-cross-work");
+	scratch_path(crash, sizeof(crash), "r266-cross-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r266 cross fixture failed\n");
+		unlink(work);
+		return;
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(sub, "src.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r266 cross create src failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	memset(wbuf, 'G', sizeof(wbuf));
+	if (ntfs_create(root, "dst.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r266 cross create dst failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(sub, "src.txt", root, "dst.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 cross rename err=%d\n", err);
+	}
+	r266_check_fw("cross-sub-root", 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r266 cross copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "cross-sub-root");
+	r266_check_lookup(crash, "cross-sub-root", NULL, "dst.txt", 0, 'F');
+	r266_check_lookup(crash, "cross-sub-root", "sub", "src.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void r266_held_target(void)
+{
+	char work[1024], held[1024], iputc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL;
+	char wbuf[64];
+	int err;
+
+	scratch_path(work, sizeof(work), "r266-held-work");
+	scratch_path(held, sizeof(held), "r266-held-crash");
+	scratch_path(iputc, sizeof(iputc), "r266-held-iput");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0) {
+		FAILF("r266 held fixture failed\n");
+		unlink(work);
+		return;
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r266 held create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	memset(wbuf, 'G', sizeof(wbuf));
+	if (ntfs_create(root, "g.txt", 0100644, &g) != 0 ||
+	    ntfs_write(g, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r266 held create g failed\n");
+		goto out;
+	}
+	/* g stays held across the rename: its evict free lands only
+	 * at the iput below, outside the rename. */
+	ntfs_volume_sync(vol);
+	snprintf(r254_mut_work, sizeof(r254_mut_work), "%s", work);
+	snprintf(r254_mut_crash, sizeof(r254_mut_crash), "%s", held);
+	r254_mut_fired = 0;
+	r257_fw_fired = 0;
+	ntfs_test_record_free_hook = r254_mut_hook;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(root, "f.txt", root, "g.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	ntfs_test_record_free_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 held rename err=%d\n", err);
+	}
+	r266_check_fw("held-target", 0);
+	checks++;
+	if (r254_mut_fired != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 held target record freed "
+				"%d times during the rename, want 0 "
+				"(fixture not held)\n", r254_mut_fired);
+	}
+	if (copy_file(work, held) != 0)
+		FAILF("r266 held copy failed\n");
+	ntfs_inode_put(g);
+	g = NULL;
+	usleep(100000);
+	if (copy_file(work, iputc) != 0)
+		FAILF("r266 held iput copy failed\n");
+out:
+	if (g)
+		ntfs_inode_put(g);
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(held, "held-target");
+	r266_check_lookup(held, "held-target", NULL, "g.txt", 0, 'F');
+	r266_check_lookup(held, "held-target", NULL, "f.txt", -ENOENT, 0);
+	r266_replay_clean(iputc, "held-target-iput");
+	r266_check_lookup(iputc, "held-target-iput", NULL, "g.txt", 0, 'F');
+	unlink(work);
+	unlink(held);
+	unlink(iputc);
+}
+
+static void r266_spill_fail_closed(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r266-spill-work");
+	scratch_path(crash, sizeof(crash), "r266-spill-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r266 spill fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < 3; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "s%02d", i);
+		if (ntfs_create(sub, nm, 0100644, &f) != 0) {
+			FAILF("r266 spill create %s failed\n", nm);
+			goto out;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("r266 spill create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(root, "f.txt", sub,
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 spill rename err=%d\n", err);
+	}
+	r266_check_fw("spill-fail-closed", 1);
+	if (copy_file(work, crash) != 0)
+		FAILF("r266 spill copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "spill-fail-closed");
+	r266_check_lookup(crash, "spill-fail-closed", "sub",
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 0);
+	r266_check_lookup(crash, "spill-fail-closed", NULL, "f.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void r266_split_fail_closed(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r266-split-work");
+	scratch_path(crash, sizeof(crash), "r266-split-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r266 split fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < 28; i++) {
+		char nm[32];
+		ntfs_inode_t *d = NULL;
+
+		snprintf(nm, sizeof(nm), "g%05d", i);
+		if (ntfs_mkdir(root, nm, 0100755, &d) != 0) {
+			FAILF("r266 split mkdir %s failed\n", nm);
+			goto out;
+		}
+		ntfs_inode_put(d);
+	}
+	if (ntfs_create(sub, "f.txt", 0100644, &f) != 0) {
+		FAILF("r266 split create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(sub, "f.txt", root, "g99999");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r266 split rename err=%d\n", err);
+	}
+	r266_check_fw("split-fail-closed", 1);
+	if (copy_file(work, crash) != 0)
+		FAILF("r266 split copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "split-fail-closed");
+	r266_check_lookup(crash, "split-fail-closed", NULL, "g99999", 0, 0);
+	r266_check_lookup(crash, "split-fail-closed", "sub", "f.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void test_rename_ia_link_journaled(void)
+{
+	char probe[1024];
+
+	scratch_path(probe, sizeof(probe), "r266-probe");
+	if (make_image_mb(probe, 16) != 0 ||
+	    run_ntfsck(probe, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_ia_link_journaled: "
+				"mkntfs/ntfsck unavailable\n");
+		unlink(probe);
+		return;
+	}
+	unlink(probe);
+	r266_big_overwrite();
+	r266_same_block(0);
+	r266_same_block(1);
+	r266_cross_dir();
+	r266_held_target();
+	r266_spill_fail_closed();
+	r266_split_fail_closed();
+	printf("test_rename_ia_link_journaled\n");
 }
 
 /* ---- round 258: listed-file unlink evict crash --------------------- */
@@ -24712,9 +25256,10 @@ int main(void)
 	test_journaled_ads_extent_sole_remove_seq();
 	test_record_free_deferral();
 	test_record_free_deferral_phase2();
-	test_rename_unjournaled_force_write();
+	test_rename_overwrite_journaled();
 	test_rename_ia_stamp_replay();
 	test_rename_listed_moved_force_write();
+	test_rename_ia_link_journaled();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();

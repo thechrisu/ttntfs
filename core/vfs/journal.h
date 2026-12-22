@@ -27,6 +27,7 @@
 
 #include <linux/stat.h>
 
+struct file_name_attr;
 struct mft_record;
 struct ntfs_attr_search_ctx;
 struct ntfs_inode;
@@ -433,8 +434,11 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * renaming over an existing file — the unlink records, including the
  * record free when its link count hits 0, staged by ntfs_delete
  * itself), then the link (a CreateAttribute for the new $FILE_NAME
- * plus an AddIndexEntryRoot for the new entry in the new parent's
- * $INDEX_ROOT), then the old name's removal (the unlink records
+ * plus an AddIndexEntryRoot/AddIndexEntryAllocation for the new
+ * entry in the new parent's index — round 266, R261 phase 1: a
+ * plain $INDEX_ALLOCATION Add and an extent-root destination
+ * journal; a spill or split still fails closed), then the old
+ * name's removal (the unlink records
  * again). The replay's CreateAttribute bumps the link count on the
  * $FILE_NAME's INDEXED flag and its DeleteAttribute decrements it,
  * so the count goes 1 -> 2 -> 1 across the transaction and no
@@ -443,10 +447,11 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * The transaction reuses the unlink carrier (ntfs_journal_unlink
  * begin/abort) — it is just a log transaction with a WAL gate, and
  * the rename's delete steps ARE unlink steps, staged by ntfs_delete
- * through the same jtp. Only the link staging and the commit are
- * rename-specific: the commit stamps MR_LSN into every record the
- * rename touched (moved inode, old parent, new parent, replaced
- * target when there is one).
+ * through the same jtp. Only the link snapshot/staging and the
+ * commit are rename-specific: the commit stamps MR_LSN into every
+ * record the rename touched (moved inode, old parent, new parent,
+ * replaced target when there is one) plus the index targets the
+ * carrier recorded (extent roots, $INDEX_ALLOCATION blocks).
  *
  * The link staging matches by name and parent, not by first match:
  * a hard-linked inode carries several $FILE_NAME attributes, and a
@@ -455,20 +460,24 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * one is the one with this name AND this parent. The $FILE_NAME is
  * found by its value's file_name and parent, and the index entry
  * by its key (the whole $FILE_NAME value), the same match the
- * unlink stage_index uses. Staging order is live order: the link
- * is staged after __ntfs_link, so its offsets are post-add
+ * unlink stage_index uses. The destination index is snapshotted
+ * inside __ntfs_link, after the target delete and before the add
+ * (ntfs_journal_rename_snapshot_link), so stage time can tell a
+ * plain Add from a spill/split. Staging order is live order: the
+ * link is staged after __ntfs_link, so its offsets are post-add
  * offsets, and the old-name delete is staged after that, so its
  * offsets are post-add too. The replay applies the records in log
- * order (add, then delete) and its Add/DeleteIndexEntryRoot apply
+ * order (add, then delete) and its Add/DeleteIndexEntry* apply
  * at the staged offset, so a same-directory rename replays to the
  * exact live layout — verified by the crash test, which sweeps the
- * same-directory case.
+ * same-directory case in both same-block offset orders.
  *
  * Not journaled, by design: any step whose staging fails (-ENOENT
- * from a lookup miss — an entry in an $INDEX_ALLOCATION block, a
- * $FILE_NAME outside the base record, an object ID on either deleted
- * name, via ntfs_delete's check, or a $R entry that cannot be
- * staged) aborts the transaction and the rename proceeds
+ * from a lookup miss — a spill or split of the destination index,
+ * a listed moved file, a $FILE_NAME outside the base record, an
+ * object ID on either deleted name, via ntfs_delete's check, or a
+ * $R entry that cannot be staged) aborts the transaction and the
+ * rename proceeds
  * unjournaled, exactly as the driver did before Phase 2. A rename
  * of a reparse point is journaled since the reparse class: the $R
  * entry's key is (tag, file_id), which a rename does not change. The $SI mtime/ctime updates the
@@ -486,11 +495,23 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * is atomic; the two-step case is not yet one atomic rename.
  */
 
+/* Snapshot the rename destination @dir_ni's index state before the
+ * link add (round 266, R261 phase 1): call from __ntfs_link with
+ * the new $FILE_NAME value @fn/@fn_len fully built, after any
+ * replaced target was deleted and before ntfs_index_add_filename.
+ * On error the caller aborts the transaction and proceeds
+ * unjournaled; the snapshot never fails the rename. */
+int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *dir_ni,
+				      const struct file_name_attr *fn,
+				      u32 fn_len);
+
 /* Stage the link half of a rename: a CreateAttribute for the new
  * $FILE_NAME (found by name in @ni's record) and an
- * AddIndexEntryRoot for the new entry (found by key in @dir_ni's
- * $INDEX_ROOT). Call after __ntfs_link succeeds. Returns -ENOENT
- * when either half cannot be found in the base record / root. */
+ * AddIndexEntryRoot (base or extent root) or plain
+ * AddIndexEntryAllocation for the new entry in @dir_ni's index.
+ * Call after __ntfs_link succeeds. Returns -ENOENT when either
+ * half cannot be described (listed moved file, spill, split). */
 int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   struct ntfs_inode *dir_ni,

@@ -1482,10 +1482,23 @@ err_out:
  * Create a new hard link. This involves adding an entry to the directory
  * index and adding a new FILE_NAME attribute to the target inode.
  *
+ * PORT (round 266, R261 phase 1): @jtp is the rename transaction
+ * when called from __ntfs_vfs_rename, NULL for a plain hard link
+ * (hard-link journaling is out of scope). With a transaction open,
+ * the destination index is snapshotted after the $FILE_NAME value
+ * is built and before the index add — the baseline is
+ * post-target-delete / pre-link, so stage time can tell a plain
+ * $INDEX_ALLOCATION Add from a spill/split. A snapshot failure
+ * aborts the transaction (*jtp = NULL) and the link proceeds
+ * unjournaled; it never fails the rename. A listed moved file
+ * skips the snapshot: stage_link fails it closed anyway
+ * (round 264).
+ *
  * Return 0 on success and -errno on error.
  */
 static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
-		__le16 *name, u8 name_len)
+		__le16 *name, u8 name_len,
+		struct ntfs_journal_unlink **jtp)
 {
 	struct super_block *sb;
 	struct inode *vi = VFS_I(ni);
@@ -1550,6 +1563,14 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	fn->last_mft_change_time = utc2ntfs(inode_get_ctime(vi));
 	fn->last_access_time = utc2ntfs(inode_get_atime(vi));
 	memcpy(fn->file_name, name, name_len * sizeof(__le16));
+
+	/* PORT (round 266): snapshot the destination index for the
+	 * rename transaction (see the function comment). */
+	if (jtp && *jtp && !NInoAttrList(ni) && !ni->attr_list &&
+	    ntfs_journal_rename_snapshot_link(*jtp, dir_ni, fn, fn_len)) {
+		ntfs_journal_unlink_abort(*jtp);
+		*jtp = NULL;
+	}
 
 	/* Add FILE_NAME attribute to index. */
 	err = ntfs_index_add_filename(dir_ni, fn, MK_MREF(ni->mft_no,
@@ -1946,7 +1967,7 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	ntfs_parent_mrec_lock(dir_ni, NTFS_INODE_MUTEX_PARENT);
-	err = __ntfs_link(ni, dir_ni, uname, uname_len);
+	err = __ntfs_link(ni, dir_ni, uname, uname_len, NULL);
 	if (err) {
 		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
@@ -2024,11 +2045,12 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	/* Round 257: whether the rename mutated anything (target
 	 * deleted or link added) and whether it stands journaled
 	 * (transaction committed). A mutated rename that stands
-	 * unjournaled — begin failed, a staging failure aborted
-	 * the transaction (the new entry lives in an
-	 * $INDEX_ALLOCATION block, which stage_link cannot
-	 * describe: the root and any big directory), or the
-	 * commit failed — force-writes at op end below, the
+	 * unjournaled — begin failed, a snapshot/staging failure
+	 * aborted the transaction (a spill/split of the
+	 * destination index, a listed moved file — round 266
+	 * journals the plain $INDEX_ALLOCATION Add and the
+	 * extent-root destination), or the commit failed —
+	 * force-writes at op end below, the
 	 * round-236-239 gate shape. Without it the dirty index
 	 * block, records and bitmaps flush in writeback order,
 	 * and the replaced target's evict free (synchronous)
@@ -2167,7 +2189,8 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 			goto err_out;
 	}
 
-	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
+	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len,
+			  &ut);
 	if (err)
 		goto err_out;
 	mutated = true;
@@ -2176,7 +2199,9 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	 * the old-name delete below is removal-only (round 202) — so
 	 * this is the count at abort. It must be captured here, not only
 	 * at err_out: the stage_link abort path ends the ledger before
-	 * err_out runs. */
+	 * err_out runs. (The round-266 snapshot abort inside
+	 * __ntfs_link ends it earlier still; the mutated-and-
+	 * unjournaled gate below covers that shape.) */
 	if (ut)
 		op_allocated = ntfs_alloc_ledger_count(vol) > 0;
 
