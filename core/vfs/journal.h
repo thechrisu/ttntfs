@@ -437,7 +437,8 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * plus an AddIndexEntryRoot/AddIndexEntryAllocation for the new
  * entry in the new parent's index — round 266, R261 phase 1: a
  * plain $INDEX_ALLOCATION Add and an extent-root destination
- * journal; a spill or split still fails closed), then the old
+ * journal; round 267 phase 2 adds the spill, round 268 phase 3
+ * the split/cascade/reparent shapes), then the old
  * name's removal (the unlink records
  * again). The replay's CreateAttribute bumps the link count on the
  * $FILE_NAME's INDEXED flag and its DeleteAttribute decrements it,
@@ -473,8 +474,9 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * same-directory case in both same-block offset orders.
  *
  * Not journaled, by design: any step whose staging fails (-ENOENT
- * from a lookup miss — a split of the destination index (the
- * spill shape journals since round 267, R261 phase 2),
+ * from a lookup miss — a destination-index shape the split
+ * staging validators reject (plain/spill/split journal since
+ * rounds 266-268, R261 phases 1-3),
  * a listed moved file, a $FILE_NAME outside the base record, an
  * object ID on either deleted name, via ntfs_delete's check, or a
  * $R entry that cannot be staged) aborts the transaction and the
@@ -510,10 +512,12 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 /* Stage the link half of a rename: a CreateAttribute for the new
  * $FILE_NAME (found by name in @ni's record) and an
  * AddIndexEntryRoot (base or extent root), a plain
- * AddIndexEntryAllocation, or the spill records (round 267) for
+ * AddIndexEntryAllocation, the spill records (round 267), or
+ * the split/cascade/reparent records (round 268) for
  * the new entry in @dir_ni's index. Call after __ntfs_link
  * succeeds. Returns -ENOENT when either half cannot be described
- * (listed moved file, split, resident-list spill). */
+ * (listed moved file, validator-rejected split shape,
+ * resident-list spill). */
 int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   struct ntfs_inode *dir_ni,

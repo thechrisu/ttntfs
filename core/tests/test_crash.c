@@ -17078,9 +17078,10 @@ out_unmount:
  * from the phase-0 probe (k=3; fail-closed in phase 1,
  * journaled since round 267 phase 2, cross- and same-directory,
  * plus the resident-list destination that still aborts), and
- * the fail-closed split fixture (root, 28 dirs, rename in
- * g99999) — that still aborts to the round-257 force-write
- * (phase 3). Pins per shape:
+ * the split fixtures (root, 28 dirs; round 268 phase 3:
+ * entry-in-new g99999, entry-stays a99999, same-directory
+ * split, root reparent) — journaled through
+ * stage_index_split. Pins per shape:
  * force-write hook count (0 journaled, 1 fail-closed), crash
  * copy at rename return replays clean, second replay redoes 0,
  * STRICT ntfsck clean, new name holds the moved bytes, old name
@@ -17766,21 +17767,36 @@ out:
 	unlink(snap);
 }
 
-static void r266_split_fail_closed(void)
+/* Round 268 (R261 phase 3): split rename journaling. The
+ * destination root holds 28 dirs; its single IA leaf is full
+ * enough that the rename link add splits it (phase-0 fixture:
+ * IA 4096 -> 8192). A journaled split still fires the
+ * round-203 allocation force-write gate once, so the pin is
+ * the pre-force-write hook copy (the round-267 spill shape):
+ * taken after commit, before the force-write lands anything,
+ * it replays to the post-rename state only when the split
+ * records committed. An aborted split replays the hook copy
+ * to the pre-rename state; a plain Add (fixture not split)
+ * never fires the hook. Entry-in-new sorts after every dir,
+ * entry-stays before them (the tail moves out, the entry
+ * stays in the old half). */
+static void r268_split_journaled(const char *new_name, const char *tag)
 {
-	char work[1024], crash[1024];
+	char work[1024], crash[1024], hookc[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
 	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	char wbuf[64];
 	int err, i;
 
-	scratch_path(work, sizeof(work), "r266-split-work");
-	scratch_path(crash, sizeof(crash), "r266-split-crash");
+	scratch_path(work, sizeof(work), "r268-split-work");
+	scratch_path(crash, sizeof(crash), "r268-split-crash");
+	scratch_path(hookc, sizeof(hookc), "r268-split-hook");
 	if (make_image_mb(work, 64) != 0 ||
 	    lc_mount(work, &dev, &vol) != 0 ||
 	    ntfs_volume_root(vol, &root) != 0 ||
 	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
-		FAILF("r266 split fixture failed\n");
+		FAILF("r268 split fixture failed\n");
 		unlink(work);
 		return;
 	}
@@ -17790,30 +17806,41 @@ static void r266_split_fail_closed(void)
 
 		snprintf(nm, sizeof(nm), "g%05d", i);
 		if (ntfs_mkdir(root, nm, 0100755, &d) != 0) {
-			FAILF("r266 split mkdir %s failed\n", nm);
+			FAILF("r268 split mkdir %s failed\n", nm);
 			goto out;
 		}
 		ntfs_inode_put(d);
 	}
-	if (ntfs_create(sub, "f.txt", 0100644, &f) != 0) {
-		FAILF("r266 split create f failed\n");
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(sub, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r268 split create f failed\n");
 		goto out;
 	}
 	ntfs_inode_put(f);
 	f = NULL;
 	ntfs_volume_sync(vol);
-	r257_fw_fired = 0;
-	ntfs_test_pre_force_write_hook = r257_fw_hook;
-	err = ntfs_rename(sub, "f.txt", root, "g99999");
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_rename(sub, "f.txt", root, new_name);
 	ntfs_test_pre_force_write_hook = NULL;
 	checks++;
 	if (err != 0) {
 		failures++;
-		fprintf(stderr, "FAIL: r266 split rename err=%d\n", err);
+		fprintf(stderr, "FAIL: r268 split %s rename err=%d\n",
+			tag, err);
 	}
-	r266_check_fw("split-fail-closed", 1);
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r268 split %s hook fired %d, "
+			"want 1 (fixture did not split, or split "
+			"allocated nothing)\n", tag, r267_hook_fired);
+	}
 	if (copy_file(work, crash) != 0)
-		FAILF("r266 split copy failed\n");
+		FAILF("r268 split copy failed\n");
 out:
 	if (f)
 		ntfs_inode_put(f);
@@ -17822,12 +17849,195 @@ out:
 	if (root)
 		ntfs_inode_put(root);
 	lc_umount(dev, vol);
-	r266_replay_clean(crash, "split-fail-closed");
-	r266_check_lookup(crash, "split-fail-closed", NULL, "g99999", 0, 0);
-	r266_check_lookup(crash, "split-fail-closed", "sub", "f.txt",
+	r266_replay_clean(crash, tag);
+	r266_check_lookup(crash, tag, NULL, new_name, 0, 'F');
+	r266_check_lookup(crash, tag, "sub", "f.txt", -ENOENT, 0);
+	r266_check_lookup(crash, tag, NULL, "g00000", 0, 0);
+	r266_check_lookup(crash, tag, NULL, "g00027", 0, 0);
+	/* Hook copy (post-commit, pre-force-write): replays to the
+	 * post-rename state only if the split committed. */
+	r266_replay_clean(hookc, tag);
+	r266_check_lookup(hookc, tag, NULL, new_name, 0, 'F');
+	r266_check_lookup(hookc, tag, "sub", "f.txt", -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	unlink(hookc);
+}
+
+/* Round 268 (R261 phase 3): same-directory split — the old-name
+ * delete stages against the post-split block layout, after the
+ * split records in the same transaction. The moved file starts
+ * in the destination root, so the fixture carries one more
+ * entry than the cross-directory shape; the dir count is the
+ * phase-0 count and the hook pins fail loudly if the shape
+ * stops splitting. */
+static void r268_split_same_dir(void)
+{
+	char work[1024], crash[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char wbuf[64];
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r268-splitsd-work");
+	scratch_path(crash, sizeof(crash), "r268-splitsd-crash");
+	scratch_path(hookc, sizeof(hookc), "r268-splitsd-hook");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0) {
+		FAILF("r268 split same-dir fixture failed\n");
+		unlink(work);
+		return;
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r268 split same-dir create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	for (i = 0; i < 28; i++) {
+		char nm[32];
+		ntfs_inode_t *d = NULL;
+
+		snprintf(nm, sizeof(nm), "g%05d", i);
+		if (ntfs_mkdir(root, nm, 0100755, &d) != 0) {
+			FAILF("r268 split same-dir mkdir %s failed\n", nm);
+			goto out;
+		}
+		ntfs_inode_put(d);
+	}
+	ntfs_volume_sync(vol);
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_rename(root, "f.txt", root, "g99999");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r268 split same-dir rename "
+			"err=%d\n", err);
+	}
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r268 split same-dir hook fired "
+			"%d, want 1\n", r267_hook_fired);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r268 split same-dir copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "split-same-dir");
+	r266_check_lookup(crash, "split-same-dir", NULL, "g99999",
+			  0, 'F');
+	r266_check_lookup(crash, "split-same-dir", NULL, "f.txt",
+			  -ENOENT, 0);
+	r266_replay_clean(hookc, "split-same-dir-hook");
+	r266_check_lookup(hookc, "split-same-dir-hook", NULL,
+			  "g99999", 0, 'F');
+	r266_check_lookup(hookc, "split-same-dir-hook", NULL,
+			  "f.txt", -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	unlink(hookc);
+}
+
+/* Round 268 (R261 phase 3): root-reparent rename. "sub" holds
+ * 44 dirs with 27-char names; its root separators leave the
+ * root record too full to grow, so the leaf split the rename
+ * link add triggers cannot insert its median into the root —
+ * the root evacuates into a new IA block and shrinks to the
+ * reparent stub (measured with driver instrumentation during
+ * the round: root_reparented on the rename staging, at this
+ * dir count and not at 74, where the root is already a stub).
+ * Same hook-copy pin as the split shapes. */
+static void r268_reparent_journaled(void)
+{
+	char work[1024], crash[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r268rep-work");
+	scratch_path(crash, sizeof(crash), "r268rep-crash");
+	scratch_path(hookc, sizeof(hookc), "r268rep-hook");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r268 reparent fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < 44; i++) {
+		char nm[64];
+		ntfs_inode_t *d = NULL;
+
+		snprintf(nm, sizeof(nm), "g%05d_xxxxxxxxxxxxxxxxxxxx", i);
+		if (ntfs_mkdir(sub, nm, 0100755, &d) != 0) {
+			FAILF("r268 reparent mkdir %s failed\n", nm);
+			goto out;
+		}
+		ntfs_inode_put(d);
+	}
+	if (ntfs_create(root, "s", 0100644, &f) != 0) {
+		FAILF("r268 reparent create s failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_rename(root, "s", sub,
+			  "g99999_xxxxxxxxxxxxxxxxxxxx");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r268 reparent rename err=%d\n",
+			err);
+	}
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r268 reparent hook fired %d, "
+			"want 1\n", r267_hook_fired);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r268 reparent copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "reparent");
+	r266_check_lookup(crash, "reparent", "sub",
+			  "g99999_xxxxxxxxxxxxxxxxxxxx", 0, 0);
+	r266_check_lookup(crash, "reparent", NULL, "s", -ENOENT, 0);
+	r266_replay_clean(hookc, "reparent-hook");
+	r266_check_lookup(hookc, "reparent-hook", "sub",
+			  "g99999_xxxxxxxxxxxxxxxxxxxx", 0, 0);
+	r266_check_lookup(hookc, "reparent-hook", NULL, "s",
 			  -ENOENT, 0);
 	unlink(work);
 	unlink(crash);
+	unlink(hookc);
 }
 
 static void test_rename_ia_link_journaled(void)
@@ -17851,7 +18061,10 @@ static void test_rename_ia_link_journaled(void)
 	r266_spill_journaled();
 	r266_spill_same_dir();
 	r266_spill_resident_list_abort();
-	r266_split_fail_closed();
+	r268_split_journaled("g99999", "split-entry-in-new");
+	r268_split_journaled("a99999", "split-entry-stays");
+	r268_split_same_dir();
+	r268_reparent_journaled();
 	printf("test_rename_ia_link_journaled\n");
 }
 

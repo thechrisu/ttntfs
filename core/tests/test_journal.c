@@ -12937,6 +12937,20 @@ static void r266_fw_hook(void)
 	r266_fw_fired++;
 }
 
+/* Round 268: pre-force-write hook copy (the round-267 crash
+ * shape). The rename force-write checkpoints the log, so a
+ * log-tail walk after the rename sees only the checkpoint
+ * dumps; the hook copy, taken after commit and before the
+ * force-write lands, replays to the post-rename state only
+ * when the rename records committed. */
+static char r268_hook_work[1024], r268_hook_crash[1024];
+static void r268_snap_hook(void)
+{
+	r266_fw_fired++;
+	if (copy_file(r268_hook_work, r268_hook_crash) != 0)
+		fprintf(stderr, "r268 hook copy failed\n");
+}
+
 static void test_r266_rename_extent_root_journaled(void)
 {
 	char orig[1024], snap[1024];
@@ -13053,6 +13067,162 @@ out2:
 
 	unlink(orig);
 	unlink(snap);
+}
+
+/* Round 268 (R261 phase 3): rename link add cascading three
+ * levels. Same fixture prefix as the round-145 create cascade
+ * (k=0..2642 of the 6000-file shuffled build in "big"); the
+ * targeted op is a rename of root/s into big under the
+ * probe's k=2643 name, whose index add splits the leaf, its
+ * parent and its grandparent. Post-fix the trailing
+ * transaction holds the whole cascade and the renamed file
+ * survives replay under the new name with the old name gone.
+ * The pin is the pre-force-write hook copy: the rename
+ * force-write checkpoints the log (a tail walk afterwards
+ * sees only the checkpoint dumps), but the hook copy replays
+ * to the post-rename state only when the cascade committed.
+ * Pre-fix (allow_split off) the staging aborts at the split
+ * detection, the rename proceeds unjournaled behind the
+ * force-write, and the hook copy replays to the pre-rename
+ * state. */
+static void test_r268_rename_cascade_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err, k;
+	uint8_t wbuf[8192];
+
+	printf("test_r268_rename_cascade_journaled\n");
+	scratch_path(orig, sizeof(orig), "r268casc-orig");
+	scratch_path(snap, sizeof(snap), "r268casc-snap");
+	scratch_path(snap1, sizeof(snap1), "r268casc-snap1");
+	scratch_path(hookc, sizeof(hookc), "r268casc-hook");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_r268_rename_cascade_journaled: mkntfs unavailable\n");
+		return;
+	}
+
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 2643; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			char stem[16];
+			int m;
+
+			snprintf(stem, sizeof(stem), "d%05d_", idx);
+			snprintf(name, sizeof(name), "%s", stem);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* The moved file, in the root so its old-name delete is a
+	 * root delete after the cascade records. Empty with a
+	 * one-char name: the 207-char $FILE_NAME the link adds
+	 * must stay in the base record beside the old one, or
+	 * the file goes listed and round 264 fails the rename
+	 * closed before the cascade staging is reached. */
+	err = ntfs_create(root, "s", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The cascade trigger name: the probe's k=2643 name. */
+	{
+		int m;
+
+		snprintf(target, sizeof(target), "d00747_");
+		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+			strcat(target, "x");
+	}
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	r266_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r268_snap_hook;
+	err = ntfs_rename(root, "s", d, target);
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	/* The round-203 allocation gate fires once even journaled
+	 * (the cascade allocates blocks). */
+	CHECK_EQ(r266_fw_fired, 1);
+	if (err) { goto out; }
+
+	/* Crash snapshot: create a root file first (the create
+	 * cascade test's bitmap-lag shape), then copy with no
+	 * sync, replay, and check both names. */
+	err = ntfs_create(root, "r268after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); unlink(hookc); return; }
+
+	/* Hook copy (post-commit, pre-force-write): replays to the
+	 * post-rename state only if the cascade committed. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(hookc, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(hookc, NULL, "s"),
+		 -ENOENT);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "s"),
+		 -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r268after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	/* Second replay is a no-op. */
+	CHECK_EQ(copy_file(snap1, snap), 0);
+	CHECK_EQ(replay_path(snap, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
 }
 
 static void test_g66_create_split_first_segment_journaled(void)
@@ -31160,6 +31330,7 @@ static void run_journal_part3(void)
 	test_rename_journaled();
 	test_rename_in_root_journaled();
 	test_r266_rename_extent_root_journaled();
+	test_r268_rename_cascade_journaled();
 	test_rename_over_journaled();
 	test_rename_cross_dir_journaled();
 	test_truncate_shrink_journaled();
