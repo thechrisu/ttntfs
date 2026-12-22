@@ -2251,9 +2251,24 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 						uint16_t ulen =
 							lf_get16(a->lr + NR_UNDO_LENGTH);
 
-						if (ulen && ulen == esize &&
-						    uoff + ulen <= a->rec_len &&
-						    index_entry_differs(e, a->lr + uoff, ulen)) {
+						/* Round 263: a different-size
+						 * entry at the offset is also a
+						 * different entry: the deleted
+						 * entry's length is the undo
+						 * length, so if the delete has
+						 * not been applied the entry at
+						 * the offset has exactly that
+						 * length. The size-equality
+						 * precondition left the
+						 * different-size successor
+						 * unprotected when the IB_LSN
+						 * stamp was missing or clobbered
+						 * (rename delete halves, round
+						 * 263 probe: successor excised,
+						 * ntfsck 4). */
+						if (ulen && uoff + ulen <= a->rec_len &&
+						    (ulen != esize ||
+						     index_entry_differs(e, a->lr + uoff, ulen))) {
 							free(buf);
 							return plan_skip(r, a->lsn,
 									 op, a->undo,

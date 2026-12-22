@@ -16539,6 +16539,338 @@ static void test_rename_unjournaled_force_write(void)
 	printf("test_rename_unjournaled_force_write\n");
 }
 
+/* ---- round 263: rename IA-block stamp + replay identity ---------- */
+
+/* R261 phase 0 (§5.3 stamp probe): a journaled rename whose
+ * old-name delete half stages a DeleteIndexEntryAllocation
+ * (big directory -> small directory) committed without stamping
+ * the IA block's IB_LSN (or an extent root's MR_LSN) — the
+ * unlink commit stamped both, the rename commit neither. A
+ * crash after the block flushed but before DeleteDirtyClusters
+ * retired the dirty-page entry replayed the offset delete onto
+ * the flushed block; the successor entry was a different size
+ * than the deleted one, so the replay's size-equality identity
+ * compare never ran and the successor was excised (lookup
+ * -ENOENT, STRICT ntfsck 4). Fixes: shared commit stamp helper
+ * for both carriers (root stamps now carry their owning
+ * directory; up to four extent roots), and the replay treats a
+ * different-size entry at the delete offset as a different
+ * entry. Either layer alone saves the craft below; the stamp
+ * pin (flushed IB_LSN advances past the after-op copy) pins
+ * the stamp layer, and the negative controls in REPORT.md
+ * round 263 pin each layer separately.
+ *
+ * Craft: after-op copy (log carries the rename, block on disk
+ * still pre-delete) with the post-delete block bytes patched
+ * in from the flushed copy — the flush/DDC crash window. */
+static int r263_find_ia_block(const char *path, uint64_t *off_out,
+			      uint64_t *lsn_out, uint8_t *blk,
+			      uint32_t blk_cap)
+{
+	struct geometry g;
+	uint8_t rec[4096];
+	struct ntfs_img_run *runs = NULL;
+	uint32_t n = 0, i;
+	u64 data_size = 0, no, nrec;
+	int err = -1;
+
+	if (geometry_open(&g, path) != 0)
+		return -1;
+	if (g.img.mft_record_size > sizeof(rec) ||
+	    g.img.index_block_size > blk_cap)
+		goto out;
+	nrec = g.img.mft_data_size / g.img.mft_record_size;
+	if (nrec > 8192)
+		nrec = 8192;
+	for (no = 16; no < nrec && err; no++) {
+		uint32_t off;
+		bool is_big = false;
+
+		if (read_record(&g, no, rec) != 0)
+			continue;
+		for (off = (uint32_t)(rec[0x14] | (rec[0x15] << 8));
+		     off + 8 <= g.img.mft_record_size;) {
+			uint32_t t = (uint32_t)rec[off] |
+				((uint32_t)rec[off + 1] << 8) |
+				((uint32_t)rec[off + 2] << 16) |
+				((uint32_t)rec[off + 3] << 24);
+			uint32_t len = (uint32_t)rec[off + 4] |
+				((uint32_t)rec[off + 5] << 8) |
+				((uint32_t)rec[off + 6] << 16) |
+				((uint32_t)rec[off + 7] << 24);
+
+			if (t == 0xffffffffu || !len ||
+			    off + len > g.img.mft_record_size)
+				break;
+			if (t == 0x30 && !rec[off + 8]) {
+				uint32_t voff = (uint32_t)rec[off + 0x14] |
+					((uint32_t)rec[off + 0x15] << 8);
+				const uint8_t *fn = rec + off + voff;
+
+				/* $FILE_NAME: name_len at 64, name at 66 */
+				if (voff + 66 + 6 <= len && fn[64] == 3 &&
+				    fn[66] == 'b' && fn[68] == 'i' &&
+				    fn[70] == 'g')
+					is_big = true;
+			}
+			off += len;
+		}
+		if (!is_big)
+			continue;
+		if (attr_runs(rec, g.img.mft_record_size, 0xa0,
+			      &runs, &n, &data_size) != 0)
+			goto out;
+		{
+			u64 vcn;
+			static const char succ[] = "n0150zzzzzzzz";
+			uint8_t needle[sizeof(succ) * 2];
+			size_t k;
+
+			for (k = 0; succ[k]; k++) {
+				needle[2 * k] = (uint8_t)succ[k];
+				needle[2 * k + 1] = 0;
+			}
+			for (vcn = 0; vcn * g.img.cluster_size < data_size;
+			     vcn += g.img.index_block_size /
+				     g.img.cluster_size) {
+				u64 phys = ntfs_image_map(
+					runs, n, g.img.cluster_size,
+					vcn * g.img.cluster_size);
+				uint32_t j;
+				bool hit = false;
+
+				if (phys == UINT64_MAX)
+					continue;
+				if (pread(g.img.fd, blk,
+					  g.img.index_block_size,
+					  (off_t)phys) !=
+				    (ssize_t)g.img.index_block_size)
+					continue;
+				if (memcmp(blk, "INDX", 4) != 0)
+					continue;
+				for (j = 0; j + 2 * (sizeof(succ) - 1) <=
+				     g.img.index_block_size; j++)
+					if (memcmp(blk + j, needle,
+						   2 * (sizeof(succ) - 1)) == 0) {
+						hit = true;
+						break;
+					}
+				if (!hit)
+					continue;
+				*off_out = phys;
+				*lsn_out = 0;
+				for (i = 0; i < 8; i++)
+					*lsn_out |= (uint64_t)blk[8 + i] <<
+						(8 * i);
+				err = 0;
+				break;
+			}
+		}
+		break;
+	}
+out:
+	free(runs);
+	geometry_close(&g);
+	return err;
+}
+
+static void test_rename_ia_stamp_replay(void)
+{
+	char work[1024], after[1024], flushed[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *big = NULL, *sub = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	static uint8_t blk[8192], blk_after[8192];
+	uint64_t blk_off = 0, lsn_flushed = 0, lsn_after = 0, off2 = 0;
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r263-work");
+	scratch_path(after, sizeof(after), "r263-after");
+	scratch_path(flushed, sizeof(flushed), "r263-flushed");
+	if (make_image_mb(work, 64) != 0) {
+		FAILF("make_image_mb failed\n");
+		return;
+	}
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_ia_stamp_replay: "
+				"ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("mount failed\n");
+		unlink(work);
+		return;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "big", 0100755, &big) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("mkdir big/sub failed\n");
+		goto out_unmount;
+	}
+	for (i = 0; i < 300; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "n%04d", i);
+		if (ntfs_create(big, nm, 0100644, &f) != 0) {
+			FAILF("create %s failed\n", nm);
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	if (ntfs_create(big, "n0150zzzzzzzz", 0100644, &f) != 0) {
+		FAILF("create successor failed\n");
+		goto out_unmount;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	err = ntfs_rename(big, "n0150", sub, "moved.txt");
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 rename err=%d, want 0\n", err);
+	}
+	if (copy_file(work, after) != 0) {
+		FAILF("copy after failed\n");
+		goto out_unmount;
+	}
+	ntfs_volume_sync(vol);
+	if (copy_file(work, flushed) != 0) {
+		FAILF("copy flushed failed\n");
+		goto out_unmount;
+	}
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (big)
+		ntfs_inode_put(big);
+	big = NULL;
+	if (sub)
+		ntfs_inode_put(sub);
+	sub = NULL;
+	if (root)
+		ntfs_inode_put(root);
+	root = NULL;
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+	}
+	/* Stamp pin: the flushed block's IB_LSN advanced past the
+	 * after-op copy's (the rename commit stamped it). */
+	checks++;
+	if (r263_find_ia_block(flushed, &blk_off, &lsn_flushed,
+			       blk, sizeof(blk)) != 0 ||
+	    r263_find_ia_block(after, &off2, &lsn_after,
+			       blk_after, sizeof(blk_after)) != 0 ||
+	    off2 != blk_off) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 IA block not found "
+				"(flushed/after)\n");
+		goto out_unlink;
+	}
+	checks++;
+	if (lsn_flushed <= lsn_after) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 flushed IB_LSN %llu <= "
+				"after-op %llu — rename commit did not "
+				"stamp the IA block\n",
+			(unsigned long long)lsn_flushed,
+			(unsigned long long)lsn_after);
+	}
+	/* Craft the flush/DDC window: post-delete block bytes in
+	 * the after-op image, log untouched. */
+	{
+		int fd = open(after, O_RDWR);
+
+		checks++;
+		if (fd < 0 || pwrite(fd, blk, 4096, (off_t)blk_off) != 4096) {
+			failures++;
+			fprintf(stderr, "FAIL: r263 craft patch failed\n");
+		}
+		if (fd >= 0)
+			close(fd);
+	}
+	err = replay_image(after, &an);
+	checks++;
+	if (err != 0 || an.needs_chkdsk) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 craft replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+			err, an.needs_chkdsk);
+	}
+	checks++;
+	if (run_ntfsck(after, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 craft does not pass STRICT "
+				"ntfsck — successor excised at replay\n");
+	}
+	if (lc_mount(after, &dev, &vol) != 0) {
+		FAILF("post-replay mount failed\n");
+		goto out_unlink;
+	}
+	if (ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_lookup(root, "big", &big) != 0 ||
+	    ntfs_lookup(root, "sub", &sub) != 0) {
+		FAILF("post-replay lookup big/sub failed\n");
+		goto out_unmount2;
+	}
+	err = ntfs_lookup(big, "n0150zzzzzzzz", &f);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 successor lookup err=%d, "
+				"want 0 — replay excised it\n", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_lookup(big, "n0150", &f);
+	checks++;
+	if (err != -ENOENT) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 old name lookup err=%d, "
+				"want -ENOENT\n", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_lookup(sub, "moved.txt", &f);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r263 moved lookup err=%d, "
+				"want 0\n", err);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+out_unmount2:
+	if (f)
+		ntfs_inode_put(f);
+	if (big)
+		ntfs_inode_put(big);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol) {
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+	}
+out_unlink:
+	unlink(work);
+	unlink(after);
+	unlink(flushed);
+	printf("test_rename_ia_stamp_replay\n");
+}
+
 /* ---- round 258: listed-file unlink evict crash --------------------- */
 
 /* Round 256 shape E triage: unlinking a listed file (EA pair in
@@ -24196,6 +24528,7 @@ int main(void)
 	test_record_free_deferral();
 	test_record_free_deferral_phase2();
 	test_rename_unjournaled_force_write();
+	test_rename_ia_stamp_replay();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();

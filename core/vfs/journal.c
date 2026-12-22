@@ -10875,17 +10875,24 @@ struct ntfs_journal_unlink {
 	 * Initialized at begin. */
 	struct { u64 mft_no; u64 vcn; u32 block_size; } stamp_ib[8];
 	int n_stamp_ib;
-	/* Round 141 (Shape-B): the full mft reference (number +
-	 * sequence) of the $INDEX_ROOT's extent record, when the
-	 * unlink staged root Delete/Add records against an extent
-	 * root: the commit stamps that record's MR_LSN too, so a
+	/* Round 141 (Shape-B): full mft references (number +
+	 * sequence) of $INDEX_ROOT extent records, when staged
+	 * root Delete/Add records targeted an extent root: the
+	 * commit stamps those records' MR_LSN too, so a
 	 * post-commit flush + crash skips the offset-based root
 	 * records instead of re-applying them onto the
-	 * already-promoted root. 0 when no root records were staged
-	 * against an extent (the base record's stamp covers a base
-	 * root). Initialized at begin: kmalloc does not zero
-	 * (round 25). */
-	u64 root_stamp_mref;
+	 * already-promoted root. The owning directory is recorded
+	 * with each reference: a rename can stage root records in
+	 * two directories, and map_extent_mft_record must attach
+	 * the extent to its real base. Four slots cover the
+	 * rename's target-delete and old-name-delete halves with
+	 * room to spare; a full list drops the extra stamp
+	 * (best-effort, as for stamp_ib). Empty when no root
+	 * records were staged against an extent (the base
+	 * record's stamp covers a base root). Initialized at
+	 * begin: kmalloc does not zero (round 25). */
+	struct { u64 dir_mft_no; u64 mref; } root_stamp[4];
+	int n_root_stamp;
 };
 
 /* Record one $INDEX_ALLOCATION block for the commit-time IB_LSN
@@ -10910,6 +10917,64 @@ static void record_unlink_stamp_ib(struct ntfs_journal_unlink *u,
 	}
 }
 
+/* Record one $INDEX_ROOT extent record for the commit-time
+ * MR_LSN stamp (round 263: shared by unlink and rename; the
+ * rename commit previously stamped neither these nor stamp_ib,
+ * so a flushed IA block could be re-deleted at replay).
+ * Deduped by extent reference. */
+static void record_root_stamp(struct ntfs_journal_unlink *u,
+			      u64 dir_mft_no, u64 mref)
+{
+	int i;
+
+	if (!mref)
+		return;
+	for (i = 0; i < u->n_root_stamp; i++)
+		if (u->root_stamp[i].mref == mref)
+			return;
+	if (u->n_root_stamp < 4) {
+		u->root_stamp[u->n_root_stamp].dir_mft_no = dir_mft_no;
+		u->root_stamp[u->n_root_stamp].mref = mref;
+		u->n_root_stamp++;
+	}
+}
+
+/* Stamp every index target this carrier staged offset-based
+ * records against: $INDEX_ROOT extent records (MR_LSN, round
+ * 141) and $INDEX_ALLOCATION blocks (IB_LSN, round 109).
+ * Shared by the unlink and rename commits (round 263: rename
+ * staged the same IA/root deletes through its delete halves
+ * but stamped neither, so a post-commit flush + crash could
+ * re-apply a DeleteIndexEntryAllocation onto the flushed
+ * block and excise the successor entry). Root stamps are
+ * skipped once @err is set and report map failures through
+ * it, as the unlink commit always did; IB stamps are
+ * best-effort and always attempted. */
+static void stamp_unlink_index_targets(struct ntfs_journal_unlink *u,
+				       u64 last_lsn, int *err)
+{
+	int i;
+
+	for (i = 0; i < u->n_root_stamp && !*err; i++) {
+		struct inode *dir_vi = ntfs_iget(u->vol->sb,
+						u->root_stamp[i].dir_mft_no);
+
+		if (IS_ERR(dir_vi)) {
+			*err = PTR_ERR(dir_vi);
+			break;
+		}
+		*err = stamp_root_extent_mft_lsn(NTFS_I(dir_vi),
+						 u->root_stamp[i].mref,
+						 last_lsn);
+		iput(dir_vi);
+	}
+	for (i = 0; i < u->n_stamp_ib; i++)
+		stamp_index_block_lsn(u->vol, u->stamp_ib[i].mft_no,
+				      u->stamp_ib[i].vcn,
+				      u->stamp_ib[i].block_size,
+				      last_lsn);
+}
+
 int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 			      struct ntfs_journal_unlink **out)
 {
@@ -10925,7 +10990,7 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->vol = vol;
 	u->t = NULL;
 	u->reparse_mft_no = 0;
-	u->root_stamp_mref = 0;
+	u->n_root_stamp = 0;
 	u->n_stamp_ib = 0;
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
@@ -11053,31 +11118,9 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 		 * it would excise whatever bytes now sit at that
 		 * offset. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
-		/* Round 141 (Shape-B): the root's extent record, when
-		 * the unlink staged root Delete/Add records against
-		 * an extent root (the base record's stamp above does
-		 * not cover it). */
-		if (!err && u->root_stamp_mref)
-			err = stamp_root_extent_mft_lsn(dir_ni,
-							u->root_stamp_mref,
-							last_lsn);
-		/* An $INDEX_ALLOCATION block the unlink staged a
-		 * DeleteIndexEntryAllocation against (round 109): stamp
-		 * its IB_LSN too, or a post-commit flush + crash
-		 * replays the offset-based delete onto the flushed
-		 * block and excises whatever entry now sits at that
-		 * offset — the same reason the create path stamps
-		 * AddIndexEntryAllocation blocks. */
-		{
-			int i;
-
-			for (i = 0; i < u->n_stamp_ib; i++)
-				stamp_index_block_lsn(u->vol,
-						      u->stamp_ib[i].mft_no,
-						      u->stamp_ib[i].vcn,
-						      u->stamp_ib[i].block_size,
-						      last_lsn);
-		}
+		/* Round 263: root-extent MR_LSN and IA-block IB_LSN
+		 * stamps, shared with the rename commit. */
+		stamp_unlink_index_targets(u, last_lsn, &err);
 	}
 	/* Round 203, abort-undo step 5: snapshot the ledger to
 	 * the test hook and clear it (the EA commit's shape,
@@ -12334,8 +12377,8 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 	/* The root lives in an extent record: stamp its LSN at commit
 	 * (the base record's stamp does not cover it). */
 	if (root_ctx && root_ctx->al_entry)
-		u->root_stamp_mref =
-			le64_to_cpu(root_ctx->al_entry->mft_reference);
+		record_root_stamp(u, dir_ni->mft_no,
+			  le64_to_cpu(root_ctx->al_entry->mft_reference));
 	/* Round 166 (follow-up (a)): reparent_end on the root —
 	 * stage the demotion Add into C, the END repoint (an
 	 * UpdateResidentValue on the root's $INDEX_ROOT value) and
@@ -12443,7 +12486,7 @@ static int r141_stage_root_promotion(struct ntfs_journal_unlink *u,
 	}
 	/* The leaf's IB stamp (same as the IA path); the root is in
 	 * the dir's record (base) or its extent (stamped at commit
-	 * via root_stamp_mref), so no parent-block stamp is needed
+	 * via root_stamp[]), so no parent-block stamp is needed
 	 * here. The bitmap clear is staged BEFORE the root deletes
 	 * (round 169, above; round 166 for the reparent_end shape):
 	 * staging it after the deletes carried a stale offset and
@@ -12632,8 +12675,8 @@ static int stage_plain_root_parent(struct ntfs_journal_unlink *u,
 	if (err)
 		goto out_ctx;
 	if (root_ctx && root_ctx->al_entry)
-		u->root_stamp_mref =
-			le64_to_cpu(root_ctx->al_entry->mft_reference);
+		record_root_stamp(u, dir_ni->mft_no,
+			  le64_to_cpu(root_ctx->al_entry->mft_reference));
 	/* Round 166 lesson: stage the bitmap clear FIRST, while the
 	 * record layout is still pre-delete. */
 	err = stage_ia_bitmap_clear_leaf(u, dir_ni, dir_mrec, freed_vcn);
@@ -14031,6 +14074,12 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 		 * old name's last link) also touched $Reparse's
 		 * record. */
 		stamp_reparse_mft_lsn(u->vol, u->reparse_mft_no, last_lsn);
+		/* Round 263: the delete halves staged IA offset
+		 * deletes and possibly extent-root records through
+		 * this carrier; stamp those targets too, as the
+		 * unlink commit does, or a flushed block/root is
+		 * re-deleted at replay. */
+		stamp_unlink_index_targets(u, last_lsn, &err);
 	}
 	/* Round 203, abort-undo step 5: snapshot the ledger to
 	 * the test hook and clear it (the EA commit's shape,
