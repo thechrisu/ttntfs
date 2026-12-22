@@ -2046,10 +2046,11 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	 * deleted or link added) and whether it stands journaled
 	 * (transaction committed). A mutated rename that stands
 	 * unjournaled — begin failed, a snapshot/staging failure
-	 * aborted the transaction (a spill/split of the
-	 * destination index, a listed moved file — round 266
-	 * journals the plain $INDEX_ALLOCATION Add and the
-	 * extent-root destination), or the commit failed —
+	 * aborted the transaction (a split of the destination
+	 * index, a listed moved file, a resident-list spill —
+	 * round 266 journals the plain $INDEX_ALLOCATION Add and
+	 * the extent-root destination, round 267 the spill), or
+	 * the commit failed —
 	 * force-writes at op end below, the
 	 * round-236-239 gate shape. Without it the dirty index
 	 * block, records and bitmaps flush in writeback order,

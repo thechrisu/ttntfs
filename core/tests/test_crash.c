@@ -17074,10 +17074,13 @@ out_unmount:
  * cross-directory subdir->root IA overwrite, held-target root
  * overwrite (held + post-iput copies), same-directory same-block
  * add+delete in both offset orders (new entry sorts before /
- * after the old entry in the same leaf), and the fail-closed
- * spill (k=3) and split (root, 28 dirs, rename in g99999)
- * fixtures from the phase-0 probe — those still abort to the
- * round-257 force-write (phases 2/3). Pins per shape:
+ * after the old entry in the same leaf), the spill fixture
+ * from the phase-0 probe (k=3; fail-closed in phase 1,
+ * journaled since round 267 phase 2, cross- and same-directory,
+ * plus the resident-list destination that still aborts), and
+ * the fail-closed split fixture (root, 28 dirs, rename in
+ * g99999) — that still aborts to the round-257 force-write
+ * (phase 3). Pins per shape:
  * force-write hook count (0 journaled, 1 fail-closed), crash
  * copy at rename return replays clean, second replay redoes 0,
  * STRICT ntfsck clean, new name holds the moved bytes, old name
@@ -17447,9 +17450,25 @@ out:
 	unlink(iputc);
 }
 
-static void r266_spill_fail_closed(void)
+/* Round 267: pre-force-write hook copy. A journaled spill still
+ * fires the round-203 allocation force-write gate (the spill
+ * allocates the IA block), so the hook count alone cannot tell
+ * journaled from abort+force-write; the hook copy can — taken
+ * after commit, before the force-write lands anything, it
+ * replays to the post-rename state only when the spill records
+ * committed. */
+static char r267_hook_work[1024], r267_hook_crash[1024];
+static int r267_hook_fired;
+static void r267_snap_hook(void)
 {
-	char work[1024], crash[1024];
+	r267_hook_fired++;
+	if (r267_hook_work[0] && r267_hook_crash[0])
+		copy_file(r267_hook_work, r267_hook_crash);
+}
+
+static void r266_spill_journaled(void)
+{
+	char work[1024], crash[1024], hookc[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
 	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
@@ -17457,6 +17476,7 @@ static void r266_spill_fail_closed(void)
 
 	scratch_path(work, sizeof(work), "r266-spill-work");
 	scratch_path(crash, sizeof(crash), "r266-spill-crash");
+	scratch_path(hookc, sizeof(hookc), "r267-spill-hook");
 	if (make_image_mb(work, 64) != 0 ||
 	    lc_mount(work, &dev, &vol) != 0 ||
 	    ntfs_volume_root(vol, &root) != 0 ||
@@ -17476,15 +17496,24 @@ static void r266_spill_fail_closed(void)
 		ntfs_inode_put(f);
 		f = NULL;
 	}
-	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
-		FAILF("r266 spill create f failed\n");
-		goto out;
+	{
+		char wbuf[64];
+
+		memset(wbuf, 'F', sizeof(wbuf));
+		if (ntfs_create(root, "f.txt", 0100644, &f) != 0 ||
+		    ntfs_write(f, wbuf, sizeof(wbuf), 0) !=
+		    (s64)sizeof(wbuf)) {
+			FAILF("r266 spill create f failed\n");
+			goto out;
+		}
 	}
 	ntfs_inode_put(f);
 	f = NULL;
 	ntfs_volume_sync(vol);
-	r257_fw_fired = 0;
-	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
 	err = ntfs_rename(root, "f.txt", sub,
 			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
 	ntfs_test_pre_force_write_hook = NULL;
@@ -17493,7 +17522,13 @@ static void r266_spill_fail_closed(void)
 		failures++;
 		fprintf(stderr, "FAIL: r266 spill rename err=%d\n", err);
 	}
-	r266_check_fw("spill-fail-closed", 1);
+	/* The round-203 allocation gate fires once even journaled. */
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r267 spill hook fired %d, want 1\n",
+			r267_hook_fired);
+	}
 	if (copy_file(work, crash) != 0)
 		FAILF("r266 spill copy failed\n");
 out:
@@ -17504,13 +17539,231 @@ out:
 	if (root)
 		ntfs_inode_put(root);
 	lc_umount(dev, vol);
-	r266_replay_clean(crash, "spill-fail-closed");
-	r266_check_lookup(crash, "spill-fail-closed", "sub",
-			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 0);
-	r266_check_lookup(crash, "spill-fail-closed", NULL, "f.txt",
+	r266_replay_clean(crash, "spill");
+	r266_check_lookup(crash, "spill", "sub",
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 'F');
+	r266_check_lookup(crash, "spill", "sub", "s01", 0, 0);
+	r266_check_lookup(crash, "spill", NULL, "f.txt",
+			  -ENOENT, 0);
+	/* Hook copy (post-commit, pre-force-write): replays to the
+	 * post-rename state only if the spill committed. */
+	r266_replay_clean(hookc, "spill-hook");
+	r266_check_lookup(hookc, "spill-hook", "sub",
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 'F');
+	r266_check_lookup(hookc, "spill-hook", NULL, "f.txt",
 			  -ENOENT, 0);
 	unlink(work);
 	unlink(crash);
+	unlink(hookc);
+}
+
+/* Round 267 (R261 phase 2): same-directory spill — the old-name
+ * delete stages against the post-spill block layout, after the
+ * spill records in the same transaction. */
+static void r266_spill_same_dir(void)
+{
+	char work[1024], crash[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	char wbuf[64];
+	int err, i;
+
+	scratch_path(work, sizeof(work), "r267-spillsd-work");
+	scratch_path(crash, sizeof(crash), "r267-spillsd-crash");
+	scratch_path(hookc, sizeof(hookc), "r267-spillsd-hook");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r267 spill same-dir fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < 3; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "s%02d", i);
+		if (ntfs_create(sub, nm, 0100644, &f) != 0) {
+			FAILF("r267 spill same-dir create %s failed\n", nm);
+			goto out;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(sub, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r267 spill same-dir create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_volume_sync(vol);
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_rename(sub, "f.txt", sub,
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r267 spill same-dir rename err=%d\n",
+			err);
+	}
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r267 spill same-dir hook fired %d, "
+			"want 1\n", r267_hook_fired);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r267 spill same-dir copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "spill-same-dir");
+	r266_check_lookup(crash, "spill-same-dir", "sub",
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 'F');
+	r266_check_lookup(crash, "spill-same-dir", "sub", "f.txt",
+			  -ENOENT, 0);
+	r266_check_lookup(crash, "spill-same-dir", "sub", "s01", 0, 0);
+	r266_replay_clean(hookc, "spill-same-dir-hook");
+	r266_check_lookup(hookc, "spill-same-dir-hook", "sub",
+			  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", 0, 'F');
+	r266_check_lookup(hookc, "spill-same-dir-hook", "sub", "f.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	unlink(hookc);
+}
+
+/* $ATTRIBUTE_LIST state of record @no on the synced image @path:
+ * -1 absent/unreadable, 0 resident, 1 non-resident. */
+static int r267_list_state(const char *path, uint64_t no)
+{
+	uint8_t rec[1024];
+	uint32_t rec_size, off, len;
+
+	if (r244_read_record(path, no, rec, &rec_size))
+		return -1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20 && !rec[off + 9])
+			return rec[off + 8] ? 1 : 0;
+	}
+	return -1;
+}
+
+/* Round 267 (R261 phase 2): a listed destination whose
+ * $ATTRIBUTE_LIST is still resident cannot journal the spill —
+ * stage_index_spill cannot stage the resident list value update
+ * (the round-138 limit) — so the rename aborts to the round-257
+ * force-write. The fixture searches ADS counts for the
+ * listed-but-resident shape and fails loudly if it never occurs. */
+static void r266_spill_resident_list_abort(void)
+{
+	char work[1024], crash[1024], snap[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	uint8_t xbuf[256];
+	char longname[256];
+	uint64_t sub_no = 0;
+	int err, i, state = -1;
+
+	scratch_path(work, sizeof(work), "r267-spillrl-work");
+	scratch_path(crash, sizeof(crash), "r267-spillrl-crash");
+	scratch_path(snap, sizeof(snap), "r267-spillrl-snap");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r267 spill resident-list fixture failed\n");
+		unlink(work);
+		return;
+	}
+	/* Empty destination: the 255-char rename below spills the
+	 * root on its own, and the base record has room for a
+	 * resident list while the ADS accumulate. */
+	memset(longname, 'a', 255);
+	longname[255] = '\0';
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+		FAILF("r267 spill resident-list create f failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	sub_no = ntfs_inode_number(sub);
+	memset(xbuf, 0x41, sizeof(xbuf));
+	for (i = 0; i < 12 && state != 0; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "user.%c", 'a' + i);
+		if (ntfs_setxattr(sub, nm, xbuf, 200, 0) != 0) {
+			FAILF("r267 spill resident-list setxattr %s failed\n",
+			      nm);
+			goto out;
+		}
+		ntfs_volume_sync(vol);
+		if (copy_file(work, snap) != 0) {
+			FAILF("r267 spill resident-list snap failed\n");
+			goto out;
+		}
+		state = r267_list_state(snap, sub_no);
+	}
+	checks++;
+	if (state != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r267 resident-list shape never "
+			"occurred (final list state %d)\n", state);
+		goto out;
+	}
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(root, "f.txt", sub,
+			  longname);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r267 spill resident-list rename "
+			"err=%d\n", err);
+	}
+	r266_check_fw("spill-resident-list", 1);
+	if (copy_file(work, crash) != 0)
+		FAILF("r267 spill resident-list copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	if (state == 0) {
+		r266_replay_clean(crash, "spill-resident-list");
+		r266_check_lookup(crash, "spill-resident-list", "sub",
+				  longname,
+				  0, 0);
+		r266_check_lookup(crash, "spill-resident-list", NULL,
+				  "f.txt", -ENOENT, 0);
+	}
+	unlink(work);
+	unlink(crash);
+	unlink(snap);
 }
 
 static void r266_split_fail_closed(void)
@@ -17595,7 +17848,9 @@ static void test_rename_ia_link_journaled(void)
 	r266_same_block(1);
 	r266_cross_dir();
 	r266_held_target();
-	r266_spill_fail_closed();
+	r266_spill_journaled();
+	r266_spill_same_dir();
+	r266_spill_resident_list_abort();
 	r266_split_fail_closed();
 	printf("test_rename_ia_link_journaled\n");
 }
@@ -19921,33 +20176,29 @@ out_unmount:
  * (fresh $MFT growth, directory "d"), but the trigger is a rename that
  * allocates: "d" is filled with exactly 3 files — the probe
  * (probe_r203_split.c) measured that a driver-made directory's
- * $INDEX_ROOT holds 3 entries, so the 4th index-add splits — and a
+ * $INDEX_ROOT holds 3 entries, so the 4th index-add spills — and a
  * file with 64 resident bytes is renamed from root into "d" as the
- * 4th entry. The link succeeds live, the $INDEX_ALLOCATION split
- * allocates a cluster, stage_link cannot find the entry in
- * $INDEX_ROOT (-ENOENT) and aborts, and the rename proceeds
- * unjournaled and returns 0.
+ * 4th entry. Until round 267 the spill aborted staging and the
+ * rename proceeded unjournaled behind the abort-undo machinery;
+ * since R261 phase 2 the spill journals, so this shape now pins
+ * the absence of that machinery (the split shape that still aborts
+ * is pinned by the r266 split fixture).
  *
  * Pins: (a) the rename returns 0 and the file is under its new name
- * in-session with its content whole; (b) the abort appended a
- * compensating transaction (tid != 0); (c) the ledger snapshot holds
- * the split's cluster-run entry; (d) the op-end force-write forgot
- * that same tid once the layout was durable; (e) scenario B (the work
- * image after the force-write): replay undoes nothing, the rename
- * survives whole (new name present with content, old name absent),
- * and the image passes STRICT ntfsck; (f) scenario A (the
- * pre-force-write snapshot): replay undoes the compensating
- * transaction (exactly one active transaction, records undone > 0),
- * the replayed image passes STRICT ntfsck, and the file survives
- * under its OLD name with its content (no cross-link: the new name
- * is absent).
+ * in-session with its content whole; (b) no compensating
+ * transaction is appended (tid 0); (c) the ledger snapshot holds
+ * the spill's cluster-run entry; (d) the op-end force-write
+ * forgets nothing (tid 0); (e) scenario B (the work image after
+ * the force-write): replay undoes nothing, the rename survives
+ * whole (new name present with content, old name absent), and the
+ * image passes STRICT ntfsck; (f) scenario A (the pre-force-write
+ * snapshot): replay redoes the committed spill (0 active
+ * transactions, 0 records undone), the replayed image passes
+ * STRICT ntfsck, and the file is under its NEW name with its
+ * content (old name absent).
  *
- * The hook pins discriminate: pre-fix the abort appends nothing (both
- * tids read 0) and scenario A replays with 0 undone records and 0
- * active transactions. The setup files are synced and the volume
- * remounted before the rename, so the moved file exists on disk
- * beforehand — otherwise scenario A could not pin survival under the
- * old name. */
+ * The setup files are synced and the volume remounted before the
+ * rename, so the moved file exists on disk beforehand. */
 static void test_journaled_rename_abort_undo(void)
 {
 	char base[1024], work[1024], prebatch[1024], pre[1024];
@@ -20082,26 +20333,24 @@ static void test_journaled_rename_abort_undo(void)
 				"want 0 (the link must succeed live even "
 				"when staging aborts)\n", err);
 	}
-	/* The hook pins: the abort must have appended a compensating
-	 * transaction, and the op-end force-write must have forgotten
-	 * that same id once the layout was durable. */
+	/* The hook pins: the journaled spill appends no compensating
+	 * transaction, and the op-end force-write forgets nothing. */
 	append_tid = ntfs_test_abort_undo_tid();
 	forget_tid = ntfs_test_forget_comp_tid();
 	checks++;
-	if (append_tid == 0) {
+	if (append_tid != 0) {
 		failures++;
-		fprintf(stderr, "FAIL: the rename abort appended no "
-				"compensating transaction (tid 0) — the "
-				"aborted op's allocations are unjournaled\n");
+		fprintf(stderr, "FAIL: the journaled spill rename appended "
+				"a compensating transaction (tid %u) — "
+				"nothing aborted, so nothing is "
+				"unjournaled\n", append_tid);
 	}
 	checks++;
-	if (forget_tid != append_tid || forget_tid == 0) {
+	if (forget_tid != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: the op-end force-write forgot tid "
-				"%u, want the appended tid %u — the "
-				"compensating transaction would undo the "
-				"landed layout on replay\n",
-				forget_tid, append_tid);
+				"%u, want 0 (nothing was appended)\n",
+				forget_tid);
 	}
 	/* The ledger pin: the split's cluster-run entry must be there.
 	 * Read now — the next op's ledger end would overwrite it. */
@@ -20129,7 +20378,7 @@ static void test_journaled_rename_abort_undo(void)
 		if (!led_has_cluster) {
 			failures++;
 			fprintf(stderr, "FAIL: rename ledger holds no "
-					"cluster-run entry — the index split "
+					"cluster-run entry — the index spill "
 					"did not allocate (count %d)\n",
 					led_count);
 		}
@@ -20266,9 +20515,9 @@ static void test_journaled_rename_abort_undo(void)
 				"pass STRICT ntfsck\n");
 	}
 
-	/* Scenario A (the pre-force-write snapshot): the compensating
-	 * transaction is ACTIVE, so replay must undo it and clear the
-	 * leaked bits — and the file must survive under its old name. */
+	/* Scenario A (the pre-force-write snapshot): the spill
+	 * transaction committed before the hook, so replay redoes
+	 * it and the file is under its new name. */
 	err_rep = replay_image(pre, &an);
 	checks++;
 	if (err_rep != 0) {
@@ -20283,19 +20532,19 @@ static void test_journaled_rename_abort_undo(void)
 				"chkdsk\n");
 	}
 	checks++;
-	if (an.transactions_active != 1) {
+	if (an.transactions_active != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: scenario A replay saw %u active "
-				"transactions, want 1 (the compensating "
-				"transaction)\n",
+				"transactions, want 0 (the spill "
+				"committed)\n",
 				an.transactions_active);
 	}
 	checks++;
-	if (an.records_undone == 0) {
+	if (an.records_undone != 0) {
 		failures++;
-		fprintf(stderr, "FAIL: scenario A replay undid 0 records — "
-				"the compensating transaction's undo did "
-				"not run\n");
+		fprintf(stderr, "FAIL: scenario A replay undid %u records, "
+				"want 0 (nothing aborted)\n",
+				an.records_undone);
 	}
 	err_rep = replay_image(pre, &an);
 	checks++;
@@ -20310,8 +20559,8 @@ static void test_journaled_rename_abort_undo(void)
 		fprintf(stderr, "FAIL: scenario A replayed image does not "
 				"pass STRICT ntfsck — a leaked bit remains\n");
 	}
-	/* The file must survive under its old name with its content,
-	 * and the new name must be absent (no cross-link). */
+	/* The file must be under its new name with its content, and
+	 * the old name absent. */
 	checks++;
 	if (lc_mount(pre, &dev, &vol) != 0) {
 		failures++;
@@ -20320,11 +20569,15 @@ static void test_journaled_rename_abort_undo(void)
 		if (ntfs_volume_root(vol, &root) != 0) {
 			failures++;
 			fprintf(stderr, "FAIL: scenario A post-replay root?\n");
-		} else if (ntfs_lookup(root, "move.me", &g) != 0) {
+		} else if (ntfs_lookup(root, "d", &d) != 0) {
 			failures++;
 			fprintf(stderr, "FAIL: scenario A post-replay lookup "
-					"root/move.me failed — the file was "
-					"lost by the undo\n");
+					"d failed\n");
+		} else if (ntfs_lookup(d, "move.me", &g) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: scenario A post-replay lookup "
+					"d/move.me failed — the journaled "
+					"spill rename was lost\n");
 		} else {
 			memset(rbuf, 0, sizeof(rbuf));
 			err = ntfs_read(g, rbuf, sizeof(rbuf), 0);
@@ -20333,23 +20586,19 @@ static void test_journaled_rename_abort_undo(void)
 			    memcmp(rbuf, wbuf, sizeof(wbuf)) != 0) {
 				failures++;
 				fprintf(stderr, "FAIL: scenario A post-replay "
-						"read root/move.me: %d bytes, "
+						"read d/move.me: %d bytes, "
 						"want 64 'M'\n", err);
 			}
 			ntfs_inode_put(g);
 			g = NULL;
 		}
 		checks++;
-		if (root && ntfs_lookup(root, "d", &d) != 0) {
+		if (root && ntfs_lookup(root, "move.me", &g) == 0) {
 			failures++;
 			fprintf(stderr, "FAIL: scenario A post-replay lookup "
-					"d failed\n");
-		} else if (d && ntfs_lookup(d, "move.me", &g) == 0) {
-			failures++;
-			fprintf(stderr, "FAIL: scenario A post-replay lookup "
-					"d/move.me succeeded — the aborted "
-					"rename's new name survived the undo "
-					"(cross-link)\n");
+					"root/move.me succeeded — the old "
+					"name survived alongside the new "
+					"one\n");
 			ntfs_inode_put(g);
 			g = NULL;
 		}

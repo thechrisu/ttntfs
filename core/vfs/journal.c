@@ -374,8 +374,11 @@ struct ntfs_index_stage_ctx {
 	 * create path, but fails closed (-ENOENT) instead of staging
 	 * the spill/split records — phases 2/3. The root fallback
 	 * below also fails closed: rename resolves the root itself
-	 * (base or extent) before calling here. */
+	 * (base or extent) before calling here. Round 267 (phase 2):
+	 * allow_spill additionally stages the spill shape through
+	 * stage_index_spill; a split still fails closed (phase 3). */
 	bool plain_only;
+	bool allow_spill;
 };
 
 struct ntfs_journal_txn {
@@ -979,6 +982,7 @@ static void create_index_ctx(struct ntfs_journal_txn *t,
 	ctx->restage_mft = create_restage_mft;
 	ctx->restage_arg = t;
 	ctx->plain_only = false;
+	ctx->allow_spill = false;
 }
 
 /* Free every per-segment snapshot a create transaction holds. */
@@ -2987,8 +2991,9 @@ static int stage_index_entry_allocation(struct ntfs_index_stage_ctx *ctx,
 		return -ENOENT;
 	}
 	block_vcn = le64_to_cpu(icx->ib->index_block_vcn);
-	if (ctx->plain_only && ctx->snap->snap_root_ok && block_vcn == 0) {
-		/* Spill shape: phase 2. Fail closed before staging. */
+	if (ctx->plain_only && !ctx->allow_spill &&
+	    ctx->snap->snap_root_ok && block_vcn == 0) {
+		/* Spill shape without allow_spill. Fail closed. */
 		ntfs_index_ctx_put(icx);
 		return -ENOENT;
 	}
@@ -11122,8 +11127,9 @@ static void record_root_stamp(struct ntfs_journal_unlink *u,
 }
 
 /* Round 266 (R261 phase 1): the rename carrier's staging context.
- * Plain-only: a spill or split detected against the snapshot fails
- * closed in stage_index_entry_allocation (phases 2/3). No $MFT
+ * Plain-only plus, since round 267 (phase 2), the spill shape: a
+ * split detected against the snapshot still fails closed in
+ * stage_index_entry_allocation (phase 3). No $MFT
  * snapshot/restage hooks — the r94/r95 shapes fail closed here. */
 static void rename_index_ctx(struct ntfs_journal_unlink *u,
 			     struct ntfs_index_stage_ctx *ctx)
@@ -11137,6 +11143,7 @@ static void rename_index_ctx(struct ntfs_journal_unlink *u,
 	ctx->restage_mft = NULL;
 	ctx->restage_arg = NULL;
 	ctx->plain_only = true;
+	ctx->allow_spill = true;
 }
 
 /*
@@ -11150,8 +11157,9 @@ static void rename_index_ctx(struct ntfs_journal_unlink *u,
  * $INDEX_ALLOCATION, split snapshot only with one). The snapshot
  * exists so stage time can tell a plain Add from a spill/split;
  * phase 1 stages only the plain Add (and a root Add, base or
- * extent), so spill/split shapes fail closed at stage time and the
- * rename proceeds unjournaled behind the round-257 force-write.
+ * extent), phase 2 (round 267) adds the spill, and a split shape
+ * still fails closed at stage time, so the rename proceeds
+ * unjournaled behind the round-257 force-write.
  * A snapshot failure returns an error; the caller aborts the
  * transaction and proceeds unjournaled — it never fails the rename.
  */
@@ -14290,10 +14298,14 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	 * and search the holding record. A root hit stages
 	 * AddIndexEntryRoot against that record (recording the
 	 * extent stamp when it is not the base); a miss stages a
-	 * plain AddIndexEntryAllocation through the create path's
-	 * snapshot-diff staging in plain-only mode, so a spill or
-	 * split the snapshot detects fails closed here (phases 2/3)
-	 * and the caller aborts to the round-257 force-write.
+	 * plain AddIndexEntryAllocation — or, when the snapshot
+	 * says the destination had no $INDEX_ALLOCATION and the
+	 * entry landed in the fresh block 0, the spill records
+	 * (round 267, phase 2) — through the create path's
+	 * snapshot-diff staging in plain-only-plus-spill mode, so a
+	 * split the snapshot detects still fails closed here
+	 * (phase 3) and the caller aborts to the round-257
+	 * force-write.
 	 */
 	dir_mrec = map_mft_record(dir_ni);
 	if (IS_ERR(dir_mrec)) {
@@ -14317,6 +14329,19 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 		 * plain root Add would miss the split. Phase 3. */
 		err = -ENOENT;
 		goto out_dir;
+	}
+	if (!err && (e->flags & INDEX_ENTRY_NODE)) {
+		/* A separator hit in the root: the add spilled (or
+		 * split) and the root entry is not the leaf entry.
+		 * With the root snapshot this is the spill shape —
+		 * fall through to the allocation staging, which
+		 * stages the spill records. Without it there is no
+		 * baseline to describe the transformation. */
+		if (!u->idx.snap_root_ok) {
+			err = -ENOENT;
+			goto out_dir;
+		}
+		err = -ENOENT;
 	}
 	if (!err) {
 		if (root_mft_no != dir_ni->mft_no && !root_mref) {
@@ -14352,11 +14377,11 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	}
 	if (err != -ENOENT)
 		goto out_dir;
-	/* Not in the root: a plain $INDEX_ALLOCATION Add, or a
-	 * spill/split. Without the split snapshot there is no way
-	 * to tell a plain Add from a split (and a spill has the
-	 * root snapshot instead), so fail closed. */
-	if (!u->idx.snap_split_ok) {
+	/* Not in the root: a plain $INDEX_ALLOCATION Add, a spill
+	 * (root snapshot, entry in the fresh block 0), or a split.
+	 * With neither snapshot there is no way to tell the shapes
+	 * apart, so fail closed. */
+	if (!u->idx.snap_split_ok && !u->idx.snap_root_ok) {
 		err = -ENOENT;
 		goto out_dir;
 	}
