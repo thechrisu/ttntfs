@@ -520,6 +520,114 @@ static int find_identical_attr(const uint8_t *rec, uint32_t rs,
 	return -1;
 }
 
+/*
+ * Round 273: the UpdateResidentValue / WriteEndOfFileRecordSegment
+ * mirror of find_identical_attr. Those opcodes carry no attribute
+ * identity, but the opposite payload is the exact pre-image, so
+ * when the staged offset no longer points at the target (the
+ * round-269 abort-append + force-write compaction) a unique match
+ * of one side's payload identifies it: applied-side match means
+ * the flush already landed the update, pre-image match means
+ * apply there. Identity must be strong, because a wrong match
+ * writes into the wrong attribute where refusing would only lose
+ * the journal: resident attributes only, payload at least 8
+ * bytes, value bounds and attribute length exactly consistent,
+ * and the match unique in the record (ambiguity is reported and
+ * the caller keeps the plain path / refusal). A length-changing
+ * update additionally requires the payload to reach the end of
+ * the value, since the resize arithmetic derives the new length
+ * from the payload end. Short field updates (a 1-byte bitmap
+ * clear, a 4-byte security_id) stay fail-closed as before.
+ */
+static int find_resident_value(const uint8_t *rec, uint32_t rs,
+			       uint16_t aoff, const uint8_t *data,
+			       uint32_t dlen, bool tail_exact,
+			       uint16_t exclude, bool *ambiguous)
+{
+	uint32_t used, o;
+	int found = -1;
+
+	*ambiguous = false;
+	if (dlen < 8)
+		return -1;
+	used = lf_get32(rec + MR_BYTES_IN_USE);
+	if (used > rs)
+		used = rs;
+	o = lf_get16(rec + MR_ATTRS_OFFSET);
+	while (o + 8 <= used) {
+		uint32_t len = lf_get32(rec + o + AT_LENGTH);
+		const uint8_t *attr = rec + o;
+		uint32_t voff, vlen;
+
+		if (lf_get32(attr + AT_TYPE) == ATTR_TYPE_END)
+			break;
+		if ((len & 7) || len < AT_RESIDENT_SIZE || o + len > used)
+			break;
+		if (o != exclude && !attr[AT_NON_RESIDENT]) {
+			voff = lf_get16(attr + AT_VALUE_OFFSET);
+			vlen = lf_get32(attr + AT_VALUE_LENGTH);
+			if (voff >= AT_RESIDENT_SIZE && aoff >= voff &&
+			    aoff + dlen <= voff + vlen &&
+			    len == LF_ALIGN8(voff + vlen) &&
+			    (!tail_exact ||
+			     (aoff + dlen == voff + vlen &&
+			      len == LF_ALIGN8(aoff + dlen))) &&
+			    !memcmp(attr + aoff, data, dlen)) {
+				if (found >= 0) {
+					*ambiguous = true;
+					return -1;
+				}
+				found = (int)o;
+			}
+		}
+		o += len;
+	}
+	return found;
+}
+
+/*
+ * Round 273: WriteEndOfFileRecordSegment identity. The payload is
+ * the whole record tail from some attribute to the END marker, so
+ * a unique boundary whose tail to bytes_in_use equals one side's
+ * payload exactly (END marker included) identifies the target the
+ * same way. Our writer never stages this opcode; it arrives in
+ * foreign logs, where the same flush-then-pin shape applies.
+ */
+static int find_record_tail(const uint8_t *rec, uint32_t rs,
+			    const uint8_t *data, uint32_t dlen,
+			    uint16_t exclude, bool *ambiguous)
+{
+	uint32_t used, o;
+	int found = -1;
+
+	*ambiguous = false;
+	if (dlen < AT_RESIDENT_SIZE + 8 ||
+	    lf_get32(data + dlen - 8) != ATTR_TYPE_END)
+		return -1;
+	used = lf_get32(rec + MR_BYTES_IN_USE);
+	if (used > rs)
+		used = rs;
+	o = lf_get16(rec + MR_ATTRS_OFFSET);
+	while (o + 8 <= used) {
+		uint32_t len = lf_get32(rec + o + AT_LENGTH);
+
+		if (lf_get32(rec + o + AT_TYPE) == ATTR_TYPE_END)
+			break;
+		if ((len & 7) || len < AT_RESIDENT_SIZE || o + len > used)
+			break;
+		if (o != exclude && LF_ALIGN8(o + dlen) == used &&
+		    o + dlen <= rs && !memcmp(rec + o, data, dlen)) {
+			if (found >= 0) {
+				*ambiguous = true;
+				return -1;
+			}
+			found = (int)o;
+		}
+		o += len;
+	}
+	return found;
+}
+
 static bool check_if_index_root(const uint8_t *rec, uint32_t rs, uint16_t ro)
 {
 	return check_if_attr(rec, rs, ro) && ro + 8 <= rs &&
@@ -1722,12 +1830,68 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			lf_put16(rec + MR_FLAGS, lf_get16(rec + MR_FLAGS) & ~MFT_RECORD_IN_USE);
 			lf_put16(rec + MR_SEQUENCE, lf_get16(rec + MR_SEQUENCE) + 1);
 			break;
-		case LOP_WriteEndOfFileRecordSegment:
-			if (!check_if_attr(rec, rs, roff) || roff + dlen > rs)
+		case LOP_WriteEndOfFileRecordSegment: {
+			/*
+			 * Round 273: shifted-target tolerance, as
+			 * for CreateAttribute in round 269. When
+			 * the staged offset is not a boundary, or
+			 * the tail there matches neither side's
+			 * payload, a unique exact tail match
+			 * elsewhere identifies the target: applied
+			 * side already present -> skip, pre-image
+			 * side present -> write the tail there.
+			 * No unique match keeps the plain path /
+			 * refusal.
+			 */
+			const uint8_t *idp;
+			uint32_t idlen;
+			bool plain = check_if_attr(rec, rs, roff) &&
+				     roff + dlen <= rs;
+
+			if (a->undo) {
+				idlen = lf_get16(lr + NR_REDO_LENGTH);
+				idp = lf_get16(lr + NR_REDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_REDO_OFFSET) :
+					      NULL;
+			} else {
+				idlen = lf_get16(lr + NR_UNDO_LENGTH);
+				idp = lf_get16(lr + NR_UNDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_UNDO_OFFSET) :
+					      NULL;
+			}
+			if (!plain ||
+			    (memcmp(attr, data, dlen) &&
+			     (!idp || roff + idlen > rs ||
+			      memcmp(attr, idp, idlen)))) {
+				bool amb_a, amb_b;
+				int applied = find_record_tail(rec, rs, data,
+							       dlen, roff,
+							       &amb_a);
+				int pre = idp ? find_record_tail(rec, rs, idp,
+								 idlen, roff,
+								 &amb_b) :
+						-1;
+
+				if (!amb_a && !amb_b && applied >= 0 &&
+				    pre < 0)
+					return plan_skip(r, a->lsn, op,
+							 a->undo,
+							 "record tail already written");
+				if (!amb_a && !amb_b && pre >= 0 &&
+				    applied < 0) {
+					roff = (uint16_t)pre;
+					attr = rec + roff;
+					plain = true;
+				}
+			}
+			if (!plain)
 				return INCOHERENT(r, "WriteEndOfFileRecordSegment: bad offsets");
 			memmove(attr, data, dlen);
 			lf_put32(rec + MR_BYTES_IN_USE, LF_ALIGN8(roff + dlen));
 			break;
+		}
 		case LOP_CreateAttribute:
 		case LOP_CreateAttributeKeepLink:
 			if (dlen < AT_RESIDENT_SIZE)
@@ -1847,8 +2011,87 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 		}
 		case LOP_UpdateResidentValue: {
 			uint16_t data_off;
+			/*
+			 * Round 273: shifted-target tolerance, as
+			 * for CreateAttribute in round 269. When
+			 * the staged offset is not a boundary, or
+			 * the resident value there matches neither
+			 * side's payload (the staged offset landed
+			 * on a different attribute after the flush
+			 * compacted the record — the plain path
+			 * would write into it), a unique strong
+			 * match elsewhere identifies the target:
+			 * applied side -> skip, pre-image side ->
+			 * apply there. No unique match keeps the
+			 * plain path / refusal, so short field
+			 * updates and non-resident header updates
+			 * behave exactly as before.
+			 */
+			const uint8_t *idp;
+			uint32_t idlen;
+			bool resize, plain;
+
+			if (a->undo) {
+				idlen = lf_get16(lr + NR_REDO_LENGTH);
+				idp = lf_get16(lr + NR_REDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_REDO_OFFSET) :
+					      NULL;
+			} else {
+				idlen = lf_get16(lr + NR_UNDO_LENGTH);
+				idp = lf_get16(lr + NR_UNDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_UNDO_OFFSET) :
+					      NULL;
+			}
+			resize = lf_get16(lr + NR_REDO_LENGTH) !=
+				 lf_get16(lr + NR_UNDO_LENGTH);
+			plain = check_if_attr(rec, rs, roff) &&
+				roff + AT_RESIDENT_SIZE <= rs &&
+				lf_get32(attr + AT_TYPE) != ATTR_TYPE_END &&
+				aoff + dlen <= lf_get32(attr + AT_LENGTH);
+			if (plain && !attr[AT_NON_RESIDENT]) {
+				uint32_t voff = lf_get16(attr + AT_VALUE_OFFSET);
+				uint32_t vlen = lf_get32(attr + AT_VALUE_LENGTH);
+				bool applied = aoff >= voff &&
+					       aoff + dlen <= voff + vlen &&
+					       !memcmp(attr + aoff, data,
+						       dlen);
+				bool pre = idp && aoff >= voff &&
+					   aoff + idlen <= voff + vlen &&
+					   !memcmp(attr + aoff, idp, idlen);
+
+				if (!applied && !pre)
+					plain = false;
+			}
+			if (!plain) {
+				bool amb_a, amb_b;
+				int applied = find_resident_value(rec, rs,
+								  aoff, data,
+								  dlen, resize,
+								  roff, &amb_a);
+				int pre = idp ? find_resident_value(rec, rs,
+								    aoff, idp,
+								    idlen,
+								    resize,
+								    roff,
+								    &amb_b) :
+						-1;
+
+				if (!amb_a && !amb_b && applied >= 0 &&
+				    pre < 0)
+					return plan_skip(r, a->lsn, op,
+							 a->undo,
+							 "resident value already updated");
+				if (!amb_a && !amb_b && pre >= 0 &&
+				    applied < 0) {
+					roff = (uint16_t)pre;
+					attr = rec + roff;
+					plain = true;
+				}
+			}
 			nsize = aoff + dlen;
-			if (!check_if_attr(rec, rs, roff))
+			if (!plain && !check_if_attr(rec, rs, roff))
 				return INCOHERENT(r, "UpdateResidentValue: bad offset");
 			asize = lf_get32(attr + AT_LENGTH);
 			used = lf_get32(rec + MR_BYTES_IN_USE);

@@ -1563,6 +1563,244 @@ static void test_abort_append_flushed_attr_skip(void)
 	free(b.buf);
 }
 
+/* Round 273: the round-269 abort-append shape with the two
+ * update-type opcodes. The staged record was written against the
+ * pre-compaction layout (target $EA at 0xe0, after a since-deleted
+ * $FILE_NAME); the force-write flushed the record with the $EA at
+ * 0x80, MR_LSN unstamped, and the forget checkpoint's dirty-page
+ * table still pins redo at the staged record. UpdateResidentValue
+ * and WriteEndOfFileRecordSegment carry no attribute identity, but
+ * their opposite payload is the exact pre-image, so a unique
+ * resident attribute whose value tail matches one side exactly
+ * identifies the target: redo-side match = already flushed, skip;
+ * undo-side match = apply there. Without that, replay refuses the
+ * whole journal (-22, staged offset not a boundary) or, when the
+ * staged offset lands on a different attribute, writes the new
+ * value into it. */
+static uint8_t r273_ea_val[96];
+static uint32_t r273_ea_len;
+static bool r273_with_data;
+
+static void fill_r273_flushed(uint8_t *rec, uint32_t *off)
+{
+	static const uint8_t si[0x30] = { 1, 2, 3 };
+	uint8_t data[96];
+
+	put_res_attr(rec, off, ATTR_TYPE_STANDARD_INFORMATION, si,
+		     sizeof(si), 1);
+	put_res_attr(rec, off, ATTR_TYPE_EA, r273_ea_val, r273_ea_len, 2);
+	if (r273_with_data) {
+		memset(data, 'D', sizeof(data));
+		put_res_attr(rec, off, ATTR_TYPE_DATA, data, sizeof(data), 3);
+	}
+}
+
+/* One abort-appended record @c (tid 0x40, forgotten, DPT-pinned)
+ * plus a later committed $SI update (tid 0x68) on the same record.
+ * The flushed record carries the $EA at 0x80 with @ea_val/@ea_len.
+ * After replay the $EA value must be @want_val/@want_len and a
+ * trailing $DATA, when present, untouched. */
+static void r273_scenario(const uint8_t *ea_val, uint32_t ea_len,
+			  bool with_data, const struct crec *c,
+			  uint32_t want_redone, uint32_t want_skip,
+			  const uint8_t *want_val, uint32_t want_len)
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint8_t oat[256], dpt[RT_HEADER_SIZE + DP1_SIZE + 8];
+	uint8_t flushed[VRS], got[VRS];
+	uint32_t oatn = build_oatbl(oat, 6, ATTR_TYPE_DATA);
+	uint64_t start, staged_lsn, dpt_lsn, oa_lsn, restart_lsn;
+	struct crec lc;
+	static const uint8_t newsi[0x30] = { 9, 9, 9, 9 };
+	static const uint8_t oldsi[0x30] = { 1, 2, 3 };
+	uint32_t i, nskip;
+
+	memcpy(r273_ea_val, ea_val, ea_len);
+	r273_ea_len = ea_len;
+	r273_with_data = with_data;
+	/* SI (72) at 0x38, $EA at 0x80. */
+	build_record(flushed, 30, MFT_RECORD_IN_USE, fill_r273_flushed);
+
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	staged_lsn = lb_client(&b, 0x40, 0, c);
+	lb_simple(&b, 0x40, LOP_ForgetTransaction, LOP_Noop);
+	memset(dpt, 0, sizeof(dpt));
+	lf_put16(dpt + RT_ENTRY_SIZE, DP1_SIZE + 8);
+	lf_put16(dpt + RT_NUMBER_ENTRIES, 1);
+	lf_put16(dpt + RT_NUMBER_ALLOCATED, 1);
+	lf_put32(dpt + RT_FREE_GOAL, 0xffffffffu);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_NEXT, RT_ENTRY_ALLOCATED);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TARGET_ATTR, 0x18);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TRANSFER_LEN, VCS);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_LCNS_FOLLOW, 1);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_VCN, 7);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_OLDEST_LSN, staged_lsn);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_PAGE_LCNS, MFT_LCN + 7);
+	dpt_lsn = lb_table_dump(&b, LOP_DirtyPageTableDump, dpt, sizeof(dpt));
+	oa_lsn = lb_table_dump(&b, LOP_OpenAttributeTableDump, oat, oatn);
+	restart_lsn = lb_checkpoint(&b, dpt_lsn, oa_lsn, oatn,
+				    dpt_lsn, sizeof(dpt), 0, 0);
+	memset(&lc, 0, sizeof(lc));
+	lc.redo_op = LOP_UpdateResidentValue;
+	lc.undo_op = LOP_UpdateResidentValue;
+	lc.target_attr = 0x18;
+	lc.lcns = 1;
+	lc.lcn[0] = MFT_LCN + 7;
+	lc.target_vcn = 7;
+	lc.cluster_off = 2048 / 512;
+	lc.record_off = MR_FIXUP_OFFSET_3 + 8;
+	lc.attr_off = AT_RESIDENT_SIZE;
+	lc.redo = newsi;
+	lc.redo_len = sizeof(newsi);
+	lc.undo = oldsi;
+	lc.undo_len = sizeof(oldsi);
+	lb_client(&b, 0x68, 0, &lc);
+	lb_simple(&b, 0x68, LOP_CommitTransaction, LOP_Noop);
+	lb_simple(&b, 0x68, LOP_ForgetTransaction, LOP_Noop);
+	lb_restart(&b, b.last_lsn, b.last_len, staged_lsn, restart_lsn,
+		   0, false);
+	lb_protect(&b);
+	(void)start;
+
+	m.buf = b.buf;
+	m.size = LSIZE;
+	m.writes = 0;
+	log = open_log(&m, &io);
+	vol_init(&v);
+	vol_put_record(&v, 30, flushed);
+	vol_apply(&v, &ap);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK(!res.needs_chkdsk);
+	CHECK_EQ(res.redo_lsn, staged_lsn);
+	CHECK_EQ(res.records_redone, want_redone);
+	nskip = 0;
+	for (i = 0; i < res.plan_len; i++)
+		if (res.plan[i].kind == NTFS_PLAN_SKIPPED)
+			nskip++;
+	CHECK_EQ(nskip, want_skip);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, want_redone);
+	memcpy(got, v.disk + MFT_LCN * VCS + 30 * VRS, VRS);
+	CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+	/* Later transaction landed; $EA carries the wanted value. */
+	CHECK(!memcmp(got + MR_FIXUP_OFFSET_3 + 8 + AT_RESIDENT_SIZE,
+		      newsi, sizeof(newsi)));
+	CHECK_EQ(lf_get32(got + 0x80 + AT_TYPE), ATTR_TYPE_EA);
+	CHECK_EQ(lf_get32(got + 0x80 + AT_VALUE_LENGTH), want_len);
+	CHECK(!memcmp(got + 0x80 + AT_RESIDENT_SIZE, want_val, want_len));
+	if (with_data) {
+		uint32_t doff = 0x80 + lf_get32(got + 0x80 + AT_LENGTH);
+		uint8_t want_data[96];
+
+		memset(want_data, 'D', sizeof(want_data));
+		CHECK_EQ(lf_get32(got + doff + AT_TYPE), ATTR_TYPE_DATA);
+		CHECK(!memcmp(got + doff + AT_RESIDENT_SIZE, want_data,
+			      sizeof(want_data)));
+	}
+	/* Second replay: nothing left to redo. */
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK_EQ(res.records_redone, 0);
+	ntfs_logfile_close(log);
+	free(v.disk);
+	free(b.buf);
+}
+
+static void test_abort_append_flushed_update_skip(void)
+{
+	uint8_t old64[64], new64[64], new72[72], old72[72], new96[96];
+	uint8_t tail_new[96], tail_old[96];
+	uint32_t off;
+	struct crec c;
+
+	printf("test_abort_append_flushed_update_skip\n");
+	memset(old64, 'O', sizeof(old64));
+	memset(new64, 'N', sizeof(new64));
+	memset(old72, 'O', sizeof(old72));
+	memset(new72, 'N', sizeof(new72));
+	memset(new96, 'N', sizeof(new96));
+
+	/* UpdateResidentValue staged at 0xe0 (pre-compaction layout),
+	 * same length both sides. */
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_UpdateResidentValue;
+	c.undo_op = LOP_UpdateResidentValue;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.attr_off = AT_RESIDENT_SIZE;
+	c.redo = new64;
+	c.redo_len = sizeof(new64);
+	c.undo = old64;
+	c.undo_len = sizeof(old64);
+	/* Already flushed at 0x80: skip, later txn still redoes. */
+	r273_scenario(new64, sizeof(new64), false, &c, 1, 1,
+		      new64, sizeof(new64));
+	/* Not yet flushed, shifted: apply at 0x80. */
+	r273_scenario(old64, sizeof(old64), false, &c, 2, 0,
+		      new64, sizeof(new64));
+
+	/* Resize 64 -> 96, staged at 0xe0. */
+	c.redo = new96;
+	c.redo_len = sizeof(new96);
+	/* Already flushed grown: skip. */
+	r273_scenario(new96, sizeof(new96), false, &c, 1, 1,
+		      new96, sizeof(new96));
+	/* Not yet flushed: grow at 0x80. */
+	r273_scenario(old64, sizeof(old64), false, &c, 2, 0,
+		      new96, sizeof(new96));
+
+	/* Boundary collision: flushed $EA (72-byte value, 96-byte
+	 * attribute) at 0x80 puts a $DATA at the staged offset 0xe0.
+	 * The plain path would write the $EA value into the $DATA. */
+	c.redo = new72;
+	c.redo_len = sizeof(new72);
+	c.undo = old72;
+	c.undo_len = sizeof(old72);
+	r273_scenario(new72, sizeof(new72), true, &c, 1, 1,
+		      new72, sizeof(new72));
+
+	/* WriteEndOfFileRecordSegment: whole tail ($EA + END marker)
+	 * staged at 0xe0, flushed at 0x80. */
+	off = 0;
+	memset(tail_new, 0, sizeof(tail_new));
+	put_res_attr(tail_new, &off, ATTR_TYPE_EA, new64, sizeof(new64), 2);
+	lf_put32(tail_new + off, ATTR_TYPE_END);
+	off = 0;
+	memset(tail_old, 0, sizeof(tail_old));
+	put_res_attr(tail_old, &off, ATTR_TYPE_EA, old64, sizeof(old64), 2);
+	lf_put32(tail_old + off, ATTR_TYPE_END);
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_WriteEndOfFileRecordSegment;
+	c.undo_op = LOP_WriteEndOfFileRecordSegment;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.attr_off = 0;
+	c.redo = tail_new;
+	c.redo_len = sizeof(tail_new);
+	c.undo = tail_old;
+	c.undo_len = sizeof(tail_old);
+	/* Already flushed: skip. */
+	r273_scenario(new64, sizeof(new64), false, &c, 1, 1,
+		      new64, sizeof(new64));
+	/* Not yet flushed: apply the tail at 0x80. */
+	r273_scenario(old64, sizeof(old64), false, &c, 2, 0,
+		      new64, sizeof(new64));
+}
+
 static void test_tail_copy_and_torn(void)
 {
 	struct lb b;
@@ -5692,6 +5930,7 @@ int main(void)
 	test_refuse_incoherent();
 	test_mft_record_ops();
 	test_abort_append_flushed_attr_skip();
+	test_abort_append_flushed_update_skip();
 	test_tail_copy_and_torn();
 	test_tables_api();
 	test_v2_log();
