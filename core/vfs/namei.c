@@ -1483,8 +1483,9 @@ err_out:
  * index and adding a new FILE_NAME attribute to the target inode.
  *
  * PORT (round 266, R261 phase 1): @jtp is the rename transaction
- * when called from __ntfs_vfs_rename, NULL for a plain hard link
- * (hard-link journaling is out of scope). With a transaction open,
+ * when called from __ntfs_vfs_rename, and since round 270 the
+ * hard-link transaction when called from ntfs_vfs_link. With a
+ * transaction open,
  * the destination index is snapshotted after the $FILE_NAME value
  * is built and before the index add — the baseline is
  * post-target-delete / pre-link, so stage time can tell a plain
@@ -1941,13 +1942,30 @@ out:
  * ntfs_vfs_link - create a hard link @name in @dir to inode @vi
  *
  * Locking: caller holds @dir's i_rwsem.
+ *
+ * PORT (round 270, R261 phase 4): journal the link through the
+ * rename machinery — the unlink carrier, the destination-index
+ * snapshot inside __ntfs_link, stage_link, and the rename commit
+ * with the directory as both parents and no replaced target.
+ * Before this the link was wholly unjournaled with no force-write:
+ * a spill/split link whose directory side reached disk ahead of
+ * the file record (an fsync of the directory, writeback order)
+ * replayed to ntfsck errors with the new name -EIO. Shapes the
+ * staging cannot describe (listed file, validator-rejected split,
+ * resident-list spill) abort and proceed unjournaled behind the
+ * round-257/203 force-write gate shape, exactly as rename.
  */
 int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len)
 {
 	struct ntfs_volume *vol = NTFS_SB(vi->i_sb);
 	struct ntfs_inode *ni = NTFS_I(vi), *dir_ni = NTFS_I(dir);
+	struct ntfs_journal_unlink *ut = NULL;
 	__le16 *uname;
 	int uname_len, err;
+	int extents_before = 0, extents_dir_before = 0;
+	bool op_allocated = false;
+	bool mutated = false;
+	bool journaled_commit = false;
 
 	if (NVolShutdown(vol))
 		return -EIO;
@@ -1965,14 +1983,57 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	ntfs_vfs_set_dirty(vol);
 
+	/* Begin before the mrec locks: log_txn_lock then mrec_lock,
+	 * as in rename. A begin failure is not a link failure. */
+	err = ntfs_journal_unlink_begin(vol, &ut);
+	if (err)
+		ntfs_warning(vol->sb,
+			   "journal begin failed (%d); linking unjournaled.\n",
+			   err);
+	extents_before = ntfs_count_extents(ni);
+	extents_dir_before = ntfs_count_extents(dir_ni);
+
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	ntfs_parent_mrec_lock(dir_ni, NTFS_INODE_MUTEX_PARENT);
-	err = __ntfs_link(ni, dir_ni, uname, uname_len, NULL);
+	err = __ntfs_link(ni, dir_ni, uname, uname_len, &ut);
+	if (!err)
+		mutated = true;
+	/* Capture the ledger while it is still live: the snapshot
+	 * abort inside __ntfs_link ends it early, and that shape is
+	 * covered by the mutated-and-unjournaled gate below. */
+	if (ut)
+		op_allocated = ntfs_alloc_ledger_count(vol) > 0;
+	if (!err && ut) {
+		err = ntfs_journal_rename_stage_link(ut, ni, dir_ni,
+						     uname, uname_len);
+		if (err) {
+			ntfs_journal_unlink_abort(ut);
+			ut = NULL;
+			err = 0;
+		}
+	}
+	if (ut)
+		op_allocated = op_allocated ||
+			ntfs_alloc_ledger_count(vol) > 0;
+	if (ut) {
+		if (err) {
+			ntfs_journal_unlink_abort(ut);
+		} else {
+			err = ntfs_journal_rename_commit(ut, ni, dir_ni,
+							 dir_ni, NULL);
+			if (err)
+				NVolSetErrors(vol);
+			else
+				journaled_commit = true;
+		}
+		/* Commit consumed the transaction either way. */
+		ut = NULL;
+	}
 	if (err) {
 		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
 		pr_err("failed to create link, err = %d\n", err);
-		goto out;
+		goto out_fw;
 	}
 
 	inode_inc_iversion(dir);
@@ -1985,7 +2046,20 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	ntfs_parent_mrec_unlock(dir_ni);
 	mutex_unlock(&ni->mrec_lock);
-out:
+out_fw:
+	/* Round-257/203 gate shape (see __ntfs_vfs_rename): an
+	 * unjournaled mutated link, or one that allocated, lands
+	 * before the link returns and forgets any compensating
+	 * transaction the abort appended. A journaled plain link
+	 * does not fire it. */
+	if (ntfs_count_extents(ni) > extents_before ||
+	    ntfs_count_extents(dir_ni) > extents_dir_before ||
+	    op_allocated ||
+	    (mutated && !journaled_commit)) {
+		if (ntfs_test_pre_force_write_hook)
+			ntfs_test_pre_force_write_hook();
+		ntfs_rename_force_write(vol, vi, dir, NULL, NULL);
+	}
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
 }

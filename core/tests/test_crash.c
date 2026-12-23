@@ -18068,6 +18068,256 @@ static void test_rename_ia_link_journaled(void)
 	printf("test_rename_ia_link_journaled\n");
 }
 
+/* Round 270 (R261 phase 4): hard-link journaling. Before this
+ * ntfs_vfs_link was wholly unjournaled with no force-write: a
+ * plain link crash copy lost the link (consistent), but a
+ * spill/split link whose directory side reached disk first
+ * (fsync of the directory) replayed to ntfsck errors with the
+ * new name -EIO. The link now journals through the rename
+ * machinery; shapes staging cannot describe (listed file) fail
+ * closed to the force-write gate. Pins per shape: hook count
+ * (0 journaled plain, 1 allocating/fail-closed), crash copy at
+ * link return replays clean, STRICT ntfsck, both names hold
+ * the file; spill/split also pin the pre-force-write hook copy
+ * replaying to the post-link state (journaled, not merely
+ * force-written). */
+static void r270_link_root_big(int big)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *bigdir = NULL, *f = NULL;
+	char wbuf[64];
+	int err;
+	const char *tag = big ? "link-big" : "link-root";
+
+	scratch_path(work, sizeof(work), "r270-link-work");
+	scratch_path(crash, sizeof(crash), "r270-link-crash");
+	if (big) {
+		if (r266_make_big(work, &dev, &vol, &root,
+				  &bigdir) != 0) {
+			FAILF("r270 link big fixture failed\n");
+			unlink(work);
+			return;
+		}
+	} else if (make_image_mb(work, 64) != 0 ||
+		   lc_mount(work, &dev, &vol) != 0 ||
+		   ntfs_volume_root(vol, &root) != 0) {
+		FAILF("r270 link root fixture failed\n");
+		unlink(work);
+		return;
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(root, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r270 link create f failed\n");
+		goto out;
+	}
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_link(f, big ? bigdir : root,
+			big ? "n0150link" : "g.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r270 %s link err=%d\n", tag, err);
+	}
+	r266_check_fw(tag, 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r270 link copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (bigdir)
+		ntfs_inode_put(bigdir);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, tag);
+	r266_check_lookup(crash, tag, big ? "big" : NULL,
+			  big ? "n0150link" : "g.txt", 0, 'F');
+	r266_check_lookup(crash, tag, NULL, "f.txt", 0, 'F');
+	unlink(work);
+	unlink(crash);
+}
+
+static void r270_link_spill_split(int split)
+{
+	char work[1024], crash[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	char wbuf[64];
+	int err, i;
+	const char *tag = split ? "link-split" : "link-spill";
+	const char *newname = split ? "g99999" :
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt";
+
+	scratch_path(work, sizeof(work), "r270-linkss-work");
+	scratch_path(crash, sizeof(crash), "r270-linkss-crash");
+	scratch_path(hookc, sizeof(hookc), "r270-linkss-hook");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r270 link spill/split fixture failed\n");
+		unlink(work);
+		return;
+	}
+	if (split) {
+		for (i = 0; i < 28; i++) {
+			char nm[32];
+			ntfs_inode_t *d = NULL;
+
+			snprintf(nm, sizeof(nm), "g%05d", i);
+			if (ntfs_mkdir(root, nm, 0100755, &d) != 0) {
+				FAILF("r270 link split mkdir failed\n");
+				goto out;
+			}
+			ntfs_inode_put(d);
+		}
+	} else {
+		for (i = 0; i < 3; i++) {
+			char nm[32];
+
+			snprintf(nm, sizeof(nm), "s%02d", i);
+			if (ntfs_create(sub, nm, 0100644, &f) != 0) {
+				FAILF("r270 link spill create failed\n");
+				goto out;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	memset(wbuf, 'F', sizeof(wbuf));
+	if (ntfs_create(split ? sub : root, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_write(f, wbuf, sizeof(wbuf), 0) != (s64)sizeof(wbuf)) {
+		FAILF("r270 link spill/split create f failed\n");
+		goto out;
+	}
+	ntfs_volume_sync(vol);
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_link(f, split ? root : sub, newname);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r270 %s link err=%d\n", tag, err);
+	}
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r270 %s hook fired %d, want 1 "
+				"(fixture did not allocate)\n",
+			tag, r267_hook_fired);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r270 link spill/split copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, tag);
+	r266_check_lookup(crash, tag, split ? NULL : "sub", newname,
+			  0, 'F');
+	r266_check_lookup(crash, tag, split ? "sub" : NULL, "f.txt",
+			  0, 'F');
+	/* Hook copy (post-commit, pre-force-write): replays to the
+	 * post-link state only if the link journaled. */
+	r266_replay_clean(hookc, tag);
+	r266_check_lookup(hookc, tag, split ? NULL : "sub", newname,
+			  0, 'F');
+	unlink(work);
+	unlink(crash);
+	unlink(hookc);
+}
+
+static void r270_link_listed(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	static char ebuf[1536];
+	int err;
+
+	scratch_path(work, sizeof(work), "r270-linklisted-work");
+	scratch_path(crash, sizeof(crash), "r270-linklisted-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0 ||
+	    ntfs_create(root, "f.txt", 0100644, &f) != 0 ||
+	    ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0) {
+		FAILF("r270 link listed fixture failed\n");
+		unlink(work);
+		return;
+	}
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0 || !ntfs_test_file_has_list((struct inode *)f)) {
+		failures++;
+		fprintf(stderr, "FAIL: r270 link listed shape not "
+				"positioned err=%d\n", err);
+	}
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_link(f, sub, "g.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r270 link listed err=%d\n", err);
+	}
+	r266_check_fw("link-listed", 1);
+	if (copy_file(work, crash) != 0)
+		FAILF("r270 link listed copy failed\n");
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "link-listed");
+	r266_check_lookup(crash, "link-listed", "sub", "g.txt", 0, 0);
+	r266_check_lookup(crash, "link-listed", NULL, "f.txt", 0, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void test_hard_link_journaled(void)
+{
+	char probe[1024];
+
+	scratch_path(probe, sizeof(probe), "r270-probe");
+	if (make_image_mb(probe, 16) != 0 ||
+	    run_ntfsck(probe, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_hard_link_journaled: "
+				"mkntfs/ntfsck unavailable\n");
+		unlink(probe);
+		return;
+	}
+	unlink(probe);
+	r270_link_root_big(0);
+	r270_link_root_big(1);
+	r270_link_spill_split(0);
+	r270_link_spill_split(1);
+	r270_link_listed();
+	printf("test_hard_link_journaled\n");
+}
+
 /* ---- round 258: listed-file unlink evict crash --------------------- */
 
 /* Round 256 shape E triage: unlinking a listed file (EA pair in
@@ -25722,6 +25972,7 @@ int main(void)
 	test_rename_ia_stamp_replay();
 	test_rename_listed_moved_force_write();
 	test_rename_ia_link_journaled();
+	test_hard_link_journaled();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
