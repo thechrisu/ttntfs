@@ -1801,6 +1801,339 @@ static void test_abort_append_flushed_update_skip(void)
 		      new64, sizeof(new64));
 }
 
+/* Round 275: the round-269/273 abort-append shape with the two
+ * non-resident header opcodes. The staged UpdateMappingPairs /
+ * SetNewAttributeSizes was written against the pre-compaction
+ * layout (target $DATA at 0xe0, after a since-deleted $FILE_NAME);
+ * the force-write flushed the record with the $DATA at 0x80,
+ * MR_LSN unstamped, and the forget checkpoint's dirty-page table
+ * still pins redo at the staged record. Neither opcode carries
+ * attribute identity, but each payload is the exact state one
+ * side writes (mapping-pairs header + pairs; the four sizes), so
+ * a unique non-resident attribute matching one side exactly
+ * identifies the target: redo-side match = already flushed,
+ * skip; undo-side match = apply there. Without that, replay
+ * refuses the whole journal (-22, staged offset not a boundary)
+ * or, when the staged offset lands on a different non-resident
+ * attribute, writes the pairs/sizes into it. */
+static uint8_t r275_pairs[16];
+static uint32_t r275_pairs_len, r275_data_len;
+static uint16_t r275_poff, r275_flags;
+static uint64_t r275_highest, r275_sizes[4];
+static bool r275_with_second, r275_check_compressed;
+
+static void fill_r275_flushed(uint8_t *rec, uint32_t *off)
+{
+	static const uint8_t si[0x30] = { 1, 2, 3 };
+	uint8_t *a;
+
+	put_res_attr(rec, off, ATTR_TYPE_STANDARD_INFORMATION, si,
+		     sizeof(si), 1);
+	/* $DATA at 0x80, in the state the globals describe. */
+	a = rec + *off;
+	memset(a, 0, r275_data_len);
+	lf_put32(a + AT_TYPE, ATTR_TYPE_DATA);
+	lf_put32(a + AT_LENGTH, r275_data_len);
+	a[AT_NON_RESIDENT] = 1;
+	lf_put16(a + AT_NAME_OFFSET, r275_poff);
+	lf_put16(a + AT_FLAGS, r275_flags);
+	lf_put16(a + AT_INSTANCE, 2);
+	lf_put64(a + AT_HIGHEST_VCN, r275_highest);
+	lf_put16(a + AT_MAPPING_PAIRS_OFFSET, r275_poff);
+	lf_put64(a + AT_ALLOCATED_SIZE, r275_sizes[0]);
+	lf_put64(a + AT_DATA_SIZE, r275_sizes[2]);
+	lf_put64(a + AT_INITIALIZED_SIZE, r275_sizes[1]);
+	if (r275_poff >= AT_NONRESIDENT_EX_SIZE)
+		lf_put64(a + AT_COMPRESSED_SIZE, r275_sizes[3]);
+	memcpy(a + r275_poff, r275_pairs, r275_pairs_len);
+	*off += r275_data_len;
+	if (r275_with_second)
+		put_nonres_attr(rec, off, ATTR_TYPE_BITMAP, 50, 1, 3);
+}
+
+static uint32_t r275_find(const uint8_t *rec, uint32_t type, uint16_t id)
+{
+	uint32_t o = lf_get16(rec + MR_ATTRS_OFFSET);
+
+	while (o + 8 <= VRS && lf_get32(rec + o + AT_TYPE) != ATTR_TYPE_END) {
+		if (lf_get32(rec + o + AT_TYPE) == type &&
+		    lf_get16(rec + o + AT_INSTANCE) == id)
+			return o;
+		o += lf_get32(rec + o + AT_LENGTH);
+	}
+	return 0;
+}
+
+/* One abort-appended record @c (tid 0x40, forgotten, DPT-pinned)
+ * plus a later committed $SI update (tid 0x68) on the same record.
+ * The flushed $DATA sits at 0x80 in the state the r275_* globals
+ * describe; after replay it must carry @want_* and a trailing
+ * $BITMAP, when present, must be untouched. */
+static void r275_scenario(const struct crec *c, uint32_t want_redone,
+			  uint32_t want_skip, const uint8_t *want_pairs,
+			  uint32_t want_pairs_len, uint16_t want_poff,
+			  uint16_t want_flags, uint64_t want_highest,
+			  const uint64_t want_sizes[4])
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint8_t oat[256], dpt[RT_HEADER_SIZE + DP1_SIZE + 8];
+	uint8_t flushed[VRS], got[VRS];
+	uint32_t oatn = build_oatbl(oat, 6, ATTR_TYPE_DATA);
+	uint64_t start, staged_lsn, dpt_lsn, oa_lsn, restart_lsn;
+	struct crec lc;
+	static const uint8_t newsi[0x30] = { 9, 9, 9, 9 };
+	static const uint8_t oldsi[0x30] = { 1, 2, 3 };
+	static const uint8_t bmp_pairs[7] = { 0x41, 1, 50, 0, 0, 0, 0 };
+	uint32_t i, nskip, doff, boff;
+	const uint8_t *a;
+
+	/* SI (72) at 0x38, $DATA at 0x80. */
+	build_record(flushed, 30, MFT_RECORD_IN_USE, fill_r275_flushed);
+
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	staged_lsn = lb_client(&b, 0x40, 0, c);
+	lb_simple(&b, 0x40, LOP_ForgetTransaction, LOP_Noop);
+	memset(dpt, 0, sizeof(dpt));
+	lf_put16(dpt + RT_ENTRY_SIZE, DP1_SIZE + 8);
+	lf_put16(dpt + RT_NUMBER_ENTRIES, 1);
+	lf_put16(dpt + RT_NUMBER_ALLOCATED, 1);
+	lf_put32(dpt + RT_FREE_GOAL, 0xffffffffu);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_NEXT, RT_ENTRY_ALLOCATED);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TARGET_ATTR, 0x18);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TRANSFER_LEN, VCS);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_LCNS_FOLLOW, 1);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_VCN, 7);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_OLDEST_LSN, staged_lsn);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_PAGE_LCNS, MFT_LCN + 7);
+	dpt_lsn = lb_table_dump(&b, LOP_DirtyPageTableDump, dpt, sizeof(dpt));
+	oa_lsn = lb_table_dump(&b, LOP_OpenAttributeTableDump, oat, oatn);
+	restart_lsn = lb_checkpoint(&b, dpt_lsn, oa_lsn, oatn,
+				    dpt_lsn, sizeof(dpt), 0, 0);
+	memset(&lc, 0, sizeof(lc));
+	lc.redo_op = LOP_UpdateResidentValue;
+	lc.undo_op = LOP_UpdateResidentValue;
+	lc.target_attr = 0x18;
+	lc.lcns = 1;
+	lc.lcn[0] = MFT_LCN + 7;
+	lc.target_vcn = 7;
+	lc.cluster_off = 2048 / 512;
+	lc.record_off = MR_FIXUP_OFFSET_3 + 8;
+	lc.attr_off = AT_RESIDENT_SIZE;
+	lc.redo = newsi;
+	lc.redo_len = sizeof(newsi);
+	lc.undo = oldsi;
+	lc.undo_len = sizeof(oldsi);
+	lb_client(&b, 0x68, 0, &lc);
+	lb_simple(&b, 0x68, LOP_CommitTransaction, LOP_Noop);
+	lb_simple(&b, 0x68, LOP_ForgetTransaction, LOP_Noop);
+	lb_restart(&b, b.last_lsn, b.last_len, staged_lsn, restart_lsn,
+		   0, false);
+	lb_protect(&b);
+	(void)start;
+
+	m.buf = b.buf;
+	m.size = LSIZE;
+	m.writes = 0;
+	log = open_log(&m, &io);
+	vol_init(&v);
+	vol_put_record(&v, 30, flushed);
+	vol_apply(&v, &ap);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK(!res.needs_chkdsk);
+	CHECK_EQ(res.redo_lsn, staged_lsn);
+	CHECK_EQ(res.records_redone, want_redone);
+	nskip = 0;
+	for (i = 0; i < res.plan_len; i++)
+		if (res.plan[i].kind == NTFS_PLAN_SKIPPED)
+			nskip++;
+	CHECK_EQ(nskip, want_skip);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, want_redone);
+	memcpy(got, v.disk + MFT_LCN * VCS + 30 * VRS, VRS);
+	CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+	/* Later transaction landed; $DATA carries the wanted state. */
+	CHECK(!memcmp(got + MR_FIXUP_OFFSET_3 + 8 + AT_RESIDENT_SIZE,
+		      newsi, sizeof(newsi)));
+	doff = r275_find(got, ATTR_TYPE_DATA, 2);
+	CHECK(doff != 0);
+	a = got + doff;
+	CHECK_EQ(lf_get16(a + AT_FLAGS), want_flags);
+	CHECK_EQ(lf_get16(a + AT_NAME_OFFSET), want_poff);
+	CHECK_EQ(lf_get16(a + AT_MAPPING_PAIRS_OFFSET), want_poff);
+	CHECK_EQ(lf_get64(a + AT_HIGHEST_VCN), want_highest);
+	CHECK(!memcmp(a + want_poff, want_pairs, want_pairs_len));
+	CHECK_EQ(lf_get64(a + AT_ALLOCATED_SIZE), want_sizes[0]);
+	CHECK_EQ(lf_get64(a + AT_INITIALIZED_SIZE), want_sizes[1]);
+	CHECK_EQ(lf_get64(a + AT_DATA_SIZE), want_sizes[2]);
+	if (want_poff >= AT_NONRESIDENT_EX_SIZE && r275_check_compressed)
+		CHECK_EQ(lf_get64(a + AT_COMPRESSED_SIZE), want_sizes[3]);
+	if (r275_with_second) {
+		boff = r275_find(got, ATTR_TYPE_BITMAP, 3);
+		CHECK(boff != 0);
+		a = got + boff;
+		CHECK_EQ(lf_get16(a + AT_FLAGS), 0);
+		CHECK_EQ(lf_get16(a + AT_MAPPING_PAIRS_OFFSET),
+			 AT_NONRESIDENT_SIZE);
+		CHECK_EQ(lf_get64(a + AT_HIGHEST_VCN), 0);
+		CHECK(!memcmp(a + AT_NONRESIDENT_SIZE, bmp_pairs,
+			      sizeof(bmp_pairs)));
+		CHECK_EQ(lf_get64(a + AT_ALLOCATED_SIZE), VCS);
+		CHECK_EQ(lf_get64(a + AT_DATA_SIZE), VCS);
+		CHECK_EQ(lf_get64(a + AT_INITIALIZED_SIZE), VCS);
+	}
+	/* Second replay: nothing left to redo. */
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK_EQ(res.records_redone, 0);
+	ntfs_logfile_close(log);
+	free(v.disk);
+	free(b.buf);
+}
+
+static void r275_set_flushed(const uint8_t *pairs, uint32_t pairs_len,
+			     uint32_t data_len, uint16_t poff,
+			     uint16_t flags, uint64_t highest,
+			     const uint64_t sizes[4], bool with_second)
+{
+	memcpy(r275_pairs, pairs, pairs_len);
+	r275_pairs_len = pairs_len;
+	r275_data_len = data_len;
+	r275_poff = poff;
+	r275_flags = flags;
+	r275_highest = highest;
+	memcpy(r275_sizes, sizes, sizeof(r275_sizes));
+	r275_with_second = with_second;
+	r275_check_compressed = true;
+}
+
+static void test_abort_append_flushed_pairs_sizes_skip(void)
+{
+	static const uint8_t old_pairs[7] = { 0x41, 16, 48, 0, 0, 0, 0 };
+	static const uint8_t new_pairs[7] = { 0x41, 32, 48, 0, 0, 0, 0 };
+	static const uint8_t flip_pairs[6] = { 0x11, 16, 48, 0x01, 48, 0 };
+	static const uint64_t old_sizes[4] = { 65536, 65536, 65536, 0 };
+	static const uint64_t new_sizes[4] = { 131072, 100000, 100000, 0 };
+	uint8_t redo[MP_HDR_SIZE + 7], undo[MP_HDR_SIZE + 7];
+	uint8_t nas_redo[NAS_SIZE], nas_undo[NAS_SIZE];
+	struct crec c;
+
+	printf("test_abort_append_flushed_pairs_sizes_skip\n");
+
+	/* UpdateMappingPairs extend 16 -> 32 clusters, staged at
+	 * 0xe0 (pre-compaction layout), pairs at 0x40 both sides. */
+	lf_put16(redo + MP_HDR_FLAGS, 0);
+	lf_put16(redo + MP_HDR_NAME_OFF, AT_NONRESIDENT_SIZE);
+	lf_put16(redo + MP_HDR_PAIRS_OFF, AT_NONRESIDENT_SIZE);
+	lf_put16(redo + MP_HDR_PAIRS_OFF + 2, 0);
+	memcpy(redo + MP_HDR_SIZE, new_pairs, sizeof(new_pairs));
+	lf_put16(undo + MP_HDR_FLAGS, 0);
+	lf_put16(undo + MP_HDR_NAME_OFF, AT_NONRESIDENT_SIZE);
+	lf_put16(undo + MP_HDR_PAIRS_OFF, AT_NONRESIDENT_SIZE);
+	lf_put16(undo + MP_HDR_PAIRS_OFF + 2, 0);
+	memcpy(undo + MP_HDR_SIZE, old_pairs, sizeof(old_pairs));
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_UpdateMappingPairs;
+	c.undo_op = LOP_UpdateMappingPairs;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.attr_off = AT_NONRESIDENT_SIZE;
+	c.redo = redo;
+	c.redo_len = sizeof(redo);
+	c.undo = undo;
+	c.undo_len = sizeof(undo);
+	/* Already flushed at 0x80: skip, later txn still redoes. */
+	r275_set_flushed(new_pairs, sizeof(new_pairs), 72,
+			 AT_NONRESIDENT_SIZE, 0, 31, old_sizes, false);
+	r275_scenario(&c, 1, 1, new_pairs, sizeof(new_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 31, old_sizes);
+	/* Not yet flushed, shifted: apply at 0x80. */
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 72,
+			 AT_NONRESIDENT_SIZE, 0, 15, old_sizes, false);
+	r275_scenario(&c, 2, 0, new_pairs, sizeof(new_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 31, old_sizes);
+	/* Boundary collision: a 96-byte $DATA at 0x80 (pairs plus
+	 * zero slack) puts a $BITMAP at the staged offset 0xe0.
+	 * The plain path would write the pairs into the $BITMAP. */
+	r275_set_flushed(new_pairs, sizeof(new_pairs), 96,
+			 AT_NONRESIDENT_SIZE, 0, 31, old_sizes, true);
+	r275_scenario(&c, 1, 1, new_pairs, sizeof(new_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 31, old_sizes);
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 96,
+			 AT_NONRESIDENT_SIZE, 0, 15, old_sizes, true);
+	r275_scenario(&c, 2, 0, new_pairs, sizeof(new_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 31, old_sizes);
+
+	/* Sparse flip: header moves pairs 0x40 -> 0x48. */
+	lf_put16(redo + MP_HDR_FLAGS, 0x8000);
+	lf_put16(redo + MP_HDR_NAME_OFF, AT_NONRESIDENT_EX_SIZE);
+	lf_put16(redo + MP_HDR_PAIRS_OFF, AT_NONRESIDENT_EX_SIZE);
+	memcpy(redo + MP_HDR_SIZE, flip_pairs, sizeof(flip_pairs));
+	c.attr_off = AT_NONRESIDENT_EX_SIZE;
+	c.redo_len = MP_HDR_SIZE + sizeof(flip_pairs);
+	r275_set_flushed(flip_pairs, sizeof(flip_pairs), 88,
+			 AT_NONRESIDENT_EX_SIZE, 0x8000, 63, old_sizes,
+			 false);
+	r275_scenario(&c, 1, 1, flip_pairs, sizeof(flip_pairs),
+		      AT_NONRESIDENT_EX_SIZE, 0x8000, 63, old_sizes);
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 72,
+			 AT_NONRESIDENT_SIZE, 0, 15, old_sizes, false);
+	/* The flip apply leaves compressed_size to the sizes record
+	 * that follows it in real staging; do not assert it here. */
+	r275_check_compressed = false;
+	r275_scenario(&c, 2, 0, flip_pairs, sizeof(flip_pairs),
+		      AT_NONRESIDENT_EX_SIZE, 0x8000, 63, old_sizes);
+
+	/* SetNewAttributeSizes, staged at 0xe0. */
+	lf_put64(nas_redo + NAS_ALLOC, new_sizes[0]);
+	lf_put64(nas_redo + NAS_VALID, new_sizes[1]);
+	lf_put64(nas_redo + NAS_DATA, new_sizes[2]);
+	lf_put64(nas_redo + NAS_TOTAL, new_sizes[3]);
+	lf_put64(nas_undo + NAS_ALLOC, old_sizes[0]);
+	lf_put64(nas_undo + NAS_VALID, old_sizes[1]);
+	lf_put64(nas_undo + NAS_DATA, old_sizes[2]);
+	lf_put64(nas_undo + NAS_TOTAL, old_sizes[3]);
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_SetNewAttributeSizes;
+	c.undo_op = LOP_SetNewAttributeSizes;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.redo = nas_redo;
+	c.redo_len = sizeof(nas_redo);
+	c.undo = nas_undo;
+	c.undo_len = sizeof(nas_undo);
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 72,
+			 AT_NONRESIDENT_SIZE, 0, 15, new_sizes, false);
+	r275_scenario(&c, 1, 1, old_pairs, sizeof(old_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 15, new_sizes);
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 72,
+			 AT_NONRESIDENT_SIZE, 0, 15, old_sizes, false);
+	r275_scenario(&c, 2, 0, old_pairs, sizeof(old_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 15, new_sizes);
+	/* Boundary collision, as for the pairs above. */
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 96,
+			 AT_NONRESIDENT_SIZE, 0, 15, new_sizes, true);
+	r275_scenario(&c, 1, 1, old_pairs, sizeof(old_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 15, new_sizes);
+	r275_set_flushed(old_pairs, sizeof(old_pairs), 96,
+			 AT_NONRESIDENT_SIZE, 0, 15, old_sizes, true);
+	r275_scenario(&c, 2, 0, old_pairs, sizeof(old_pairs),
+		      AT_NONRESIDENT_SIZE, 0, 15, new_sizes);
+}
+
 static void test_tail_copy_and_torn(void)
 {
 	struct lb b;
@@ -5931,6 +6264,7 @@ int main(void)
 	test_mft_record_ops();
 	test_abort_append_flushed_attr_skip();
 	test_abort_append_flushed_update_skip();
+	test_abort_append_flushed_pairs_sizes_skip();
 	test_tail_copy_and_torn();
 	test_tables_api();
 	test_v2_log();

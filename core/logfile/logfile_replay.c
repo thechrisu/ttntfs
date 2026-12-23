@@ -628,6 +628,121 @@ static int find_record_tail(const uint8_t *rec, uint32_t rs,
 	return found;
 }
 
+/*
+ * Round 275: the UpdateMappingPairs / SetNewAttributeSizes mirror
+ * of find_resident_value. Neither opcode carries attribute
+ * identity, but each payload is the exact state one side writes:
+ * the mapping-pairs header (flags, name_off, pairs_off) plus the
+ * pairs, from which highest_vcn is derived; or the four sizes.
+ * When the staged offset no longer points at the target (the
+ * round-269 abort-append + force-write compaction) a unique
+ * non-resident attribute matching one side exactly identifies
+ * it: applied-side match means the flush already landed the
+ * update, pre-image match means apply there. Identity must be
+ * strong, because a wrong match writes into the wrong attribute
+ * where refusing would only lose the journal: every field the
+ * opcode writes must match, the pairs tail past the payload must
+ * be zero slack, highest_vcn must be the value the pairs derive,
+ * and the match must be unique in the record (ambiguity is
+ * reported and the caller keeps the plain path / refusal).
+ * Sizes are low-entropy, so a sizes update with an all-zero side
+ * (truncate to empty, extend from empty) is not recoverable and
+ * stays fail-closed as before.
+ */
+static int decode_mapping_pairs(struct open_attr *oa, const uint8_t *mp,
+				uint32_t mp_len, uint64_t svcn);
+
+static bool mapping_pairs_state_matches(const uint8_t *attr,
+					const uint8_t *data, uint32_t dlen)
+{
+	struct open_attr tmp;
+	uint16_t poff;
+	uint32_t pairs_len, len, i;
+	bool ok;
+
+	if (dlen < MP_HDR_SIZE + 1 || !attr[AT_NON_RESIDENT])
+		return false;
+	poff = lf_get16(data + MP_HDR_PAIRS_OFF);
+	pairs_len = dlen - MP_HDR_SIZE;
+	len = lf_get32(attr + AT_LENGTH);
+	if (poff < AT_NONRESIDENT_SIZE || len < poff + pairs_len ||
+	    lf_get16(attr + AT_FLAGS) != lf_get16(data + MP_HDR_FLAGS) ||
+	    lf_get16(attr + AT_NAME_OFFSET) !=
+		    lf_get16(data + MP_HDR_NAME_OFF) ||
+	    lf_get16(attr + AT_MAPPING_PAIRS_OFFSET) != poff ||
+	    memcmp(attr + poff, data + MP_HDR_SIZE, pairs_len))
+		return false;
+	for (i = poff + pairs_len; i < len; i++)
+		if (attr[i])
+			return false;
+	memset(&tmp, 0, sizeof(tmp));
+	if (decode_mapping_pairs(&tmp, data + MP_HDR_SIZE, pairs_len,
+				 lf_get64(attr + AT_LOWEST_VCN))) {
+		free(tmp.runs);
+		return false;
+	}
+	ok = tmp.nruns ?
+		     lf_get64(attr + AT_HIGHEST_VCN) ==
+			     tmp.runs[tmp.nruns - 1].vcn +
+				     tmp.runs[tmp.nruns - 1].len - 1 :
+		     lf_get64(attr + AT_HIGHEST_VCN) ==
+			     lf_get64(attr + AT_LOWEST_VCN) - 1;
+	free(tmp.runs);
+	return ok;
+}
+
+static bool attr_sizes_state_matches(const uint8_t *attr,
+				     const uint8_t *data, uint32_t dlen)
+{
+	if (dlen < 0x18 || !attr[AT_NON_RESIDENT])
+		return false;
+	if (lf_get64(attr + AT_ALLOCATED_SIZE) != lf_get64(data + NAS_ALLOC) ||
+	    lf_get64(attr + AT_INITIALIZED_SIZE) != lf_get64(data + NAS_VALID) ||
+	    lf_get64(attr + AT_DATA_SIZE) != lf_get64(data + NAS_DATA))
+		return false;
+	/* compressed_size is written only in the long form; a
+	 * short-form attribute cannot carry a nonzero total, so a
+	 * payload claiming one does not describe it. */
+	if (lf_get16(attr + AT_MAPPING_PAIRS_OFFSET) >= AT_NONRESIDENT_EX_SIZE)
+		return dlen < NAS_SIZE ||
+		       lf_get64(attr + AT_COMPRESSED_SIZE) ==
+			       lf_get64(data + NAS_TOTAL);
+	return dlen < NAS_SIZE || lf_get64(data + NAS_TOTAL) == 0;
+}
+
+static int find_nonresident_state(const uint8_t *rec, uint32_t rs,
+				  const uint8_t *data, uint32_t dlen,
+				  uint16_t exclude, bool *ambiguous,
+				  bool (*match)(const uint8_t *,
+						const uint8_t *, uint32_t))
+{
+	uint32_t used, o;
+	int found = -1;
+
+	*ambiguous = false;
+	used = lf_get32(rec + MR_BYTES_IN_USE);
+	if (used > rs)
+		used = rs;
+	o = lf_get16(rec + MR_ATTRS_OFFSET);
+	while (o + 8 <= used) {
+		uint32_t len = lf_get32(rec + o + AT_LENGTH);
+
+		if (lf_get32(rec + o + AT_TYPE) == ATTR_TYPE_END)
+			break;
+		if ((len & 7) || len < AT_RESIDENT_SIZE || o + len > used)
+			break;
+		if (o != exclude && match(rec + o, data, dlen)) {
+			if (found >= 0) {
+				*ambiguous = true;
+				return -1;
+			}
+			found = (int)o;
+		}
+		o += len;
+	}
+	return found;
+}
+
 static bool check_if_index_root(const uint8_t *rec, uint32_t rs, uint16_t ro)
 {
 	return check_if_attr(rec, rs, ro) && ro + 8 <= rs &&
@@ -2130,6 +2245,28 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			uint16_t poff;
 			const uint8_t *pairs;
 			uint32_t pairs_len;
+			/*
+			 * Round 275: shifted-target tolerance, as
+			 * for UpdateResidentValue in round 273.
+			 * When the staged offset is not a boundary,
+			 * or the non-resident attribute there
+			 * matches neither side's header + pairs
+			 * (the staged offset landed on a different
+			 * attribute after the flush compacted the
+			 * record — the plain path would write the
+			 * pairs into it), a unique exact match
+			 * elsewhere identifies the target: applied
+			 * side -> skip, pre-image side -> apply
+			 * there. No unique match keeps the plain
+			 * path / refusal. An attribute at the
+			 * staged offset matching either side is
+			 * the target even when the update then
+			 * fails the consistency checks below, so
+			 * recovery never second-guesses it.
+			 */
+			const uint8_t *idp;
+			uint32_t idlen;
+			bool at_target;
 
 			if (dlen < MP_HDR_SIZE)
 				return INCOHERENT(r, "UpdateMappingPairs: short data");
@@ -2139,6 +2276,51 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			nsize = poff + pairs_len;
 			asize = lf_get32(attr + AT_LENGTH);
 			used = lf_get32(rec + MR_BYTES_IN_USE);
+			if (a->undo) {
+				idlen = lf_get16(lr + NR_REDO_LENGTH);
+				idp = lf_get16(lr + NR_REDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_REDO_OFFSET) :
+					      NULL;
+			} else {
+				idlen = lf_get16(lr + NR_UNDO_LENGTH);
+				idp = lf_get16(lr + NR_UNDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_UNDO_OFFSET) :
+					      NULL;
+			}
+			at_target = check_if_attr(rec, rs, roff) &&
+				    roff + AT_NONRESIDENT_SIZE <= rs &&
+				    (mapping_pairs_state_matches(attr, data,
+								 dlen) ||
+				     (idp && mapping_pairs_state_matches(
+						     attr, idp, idlen)));
+			if (!at_target && idp) {
+				bool amb_a, amb_b;
+				int applied, pre;
+
+				if (idlen == dlen && !memcmp(data, idp, dlen))
+					return plan_skip(r, a->lsn, op,
+							 a->undo,
+							 "mapping pairs already updated");
+				applied = find_nonresident_state(
+					rec, rs, data, dlen, roff, &amb_a,
+					mapping_pairs_state_matches);
+				pre = find_nonresident_state(
+					rec, rs, idp, idlen, roff, &amb_b,
+					mapping_pairs_state_matches);
+				if (!amb_a && !amb_b && applied >= 0 &&
+				    pre < 0)
+					return plan_skip(r, a->lsn, op,
+							 a->undo,
+							 "mapping pairs already updated");
+				if (!amb_a && !amb_b && pre >= 0 &&
+				    applied < 0) {
+					roff = (uint16_t)pre;
+					attr = rec + roff;
+					asize = lf_get32(attr + AT_LENGTH);
+				}
+			}
 			if (!check_if_attr(rec, rs, roff) || !attr[AT_NON_RESIDENT] ||
 			    poff < AT_NONRESIDENT_SIZE || poff > asize ||
 			    (nsize > asize && nsize - asize > rs - used))
@@ -2262,7 +2444,78 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			}
 			break;
 		}
-		case LOP_SetNewAttributeSizes:
+		case LOP_SetNewAttributeSizes: {
+			/*
+			 * Round 275: shifted-target tolerance, as
+			 * for UpdateMappingPairs above. Sizes are
+			 * low-entropy, so recovery additionally
+			 * requires both sides to carry a nonzero
+			 * size: a truncate-to-empty or
+			 * extend-from-empty update stays
+			 * fail-closed. An attribute at the staged
+			 * offset matching either side is the
+			 * target, as above.
+			 */
+			const uint8_t *idp;
+			uint32_t idlen;
+			bool at_target;
+
+			if (a->undo) {
+				idlen = lf_get16(lr + NR_REDO_LENGTH);
+				idp = lf_get16(lr + NR_REDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_REDO_OFFSET) :
+					      NULL;
+			} else {
+				idlen = lf_get16(lr + NR_UNDO_LENGTH);
+				idp = lf_get16(lr + NR_UNDO_OFFSET) + idlen <=
+					      a->rec_len ?
+					      lr + lf_get16(lr + NR_UNDO_OFFSET) :
+					      NULL;
+			}
+			at_target = check_if_attr(rec, rs, roff) &&
+				    roff + AT_NONRESIDENT_SIZE <= rs &&
+				    (attr_sizes_state_matches(attr, data,
+							      dlen) ||
+				     (idp && attr_sizes_state_matches(
+						     attr, idp, idlen)));
+			if (!at_target && idp && dlen >= 0x18 &&
+			    idlen >= 0x18) {
+				bool amb_a, amb_b;
+				int applied, pre;
+				bool zero_side =
+					(!lf_get64(data + NAS_ALLOC) &&
+					 !lf_get64(data + NAS_VALID) &&
+					 !lf_get64(data + NAS_DATA)) ||
+					(!lf_get64(idp + NAS_ALLOC) &&
+					 !lf_get64(idp + NAS_VALID) &&
+					 !lf_get64(idp + NAS_DATA));
+
+				if (idlen == dlen && !memcmp(data, idp, dlen))
+					return plan_skip(r, a->lsn, op,
+							 a->undo,
+							 "attribute sizes already updated");
+				if (!zero_side) {
+					applied = find_nonresident_state(
+						rec, rs, data, dlen, roff,
+						&amb_a,
+						attr_sizes_state_matches);
+					pre = find_nonresident_state(
+						rec, rs, idp, idlen, roff,
+						&amb_b,
+						attr_sizes_state_matches);
+					if (!amb_a && !amb_b && applied >= 0 &&
+					    pre < 0)
+						return plan_skip(
+							r, a->lsn, op, a->undo,
+							"attribute sizes already updated");
+					if (!amb_a && !amb_b && pre >= 0 &&
+					    applied < 0) {
+						roff = (uint16_t)pre;
+						attr = rec + roff;
+					}
+				}
+			}
 			if (!check_if_attr(rec, rs, roff) || !attr[AT_NON_RESIDENT] || dlen < 0x18)
 				return INCOHERENT(r, "SetNewAttributeSizes: inconsistent");
 			lf_put64(attr + AT_ALLOCATED_SIZE, lf_get64(data + NAS_ALLOC));
@@ -2275,6 +2528,7 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			if (dlen >= NAS_SIZE && lf_get16(attr + AT_MAPPING_PAIRS_OFFSET) >= AT_NONRESIDENT_EX_SIZE)
 				lf_put64(attr + AT_COMPRESSED_SIZE, lf_get64(data + NAS_TOTAL));
 			break;
+		}
 		case LOP_AddIndexEntryRoot: {
 			uint8_t *hdr, *e1;
 			if (dlen < IE_MIN_SIZE)
