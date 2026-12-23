@@ -11644,6 +11644,7 @@ out:
 extern unsigned long ntfs_test_split_aborts;
 extern unsigned long ntfs_test_split_aborts_root_moved;
 extern unsigned long ntfs_test_split_aborts_ia_segment;
+extern unsigned long ntfs_test_split_aborts_ia_bitmap;
 
 /* Round 151 (shape (i), round-148 follow-up (a)): r94 check (2)
  * rejected a root relocation where the root also grew by the
@@ -13543,6 +13544,229 @@ out:
 	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "s"), -ENOENT);
 	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r272after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
+}
+
+/* Round 276: G40c rename positioning. The $INDEX_ALLOCATION
+ * $BITMAP non-resident shape (round 96) was staged for create
+ * and code-read as journaling for rename too, but never
+ * positioned (round-272 follow-up (c)). Fixture mirrors the
+ * round-96 fragmented shape at root: 32 MiB, src/ with 60
+ * moved files, 3000 root data files of 8 KiB with every other
+ * deleted (2-cluster holes), then empty root creates until
+ * record 5's $I30 $BITMAP is non-resident with a non-resident
+ * $ATTRIBUTE_LIST (probe: ~4700 creates). Renaming moved
+ * files into root sequentially, the first split rename must
+ * journal: no split abort, no IA-bitmap abort, force-write
+ * once (the round-203 allocation gate), and the
+ * pre-force-write hook copy replays to the post-rename state.
+ * Measured residuals (probe, not pinned): without an
+ * $ATTRIBUTE_LIST the same shape fails closed for create and
+ * rename alike (the r96 validator requires the list snapshot;
+ * 64 MiB fixture, bitmap non-resident at ~11100 creates,
+ * every split aborting ia_bitmap behind the force-write,
+ * replay clean); the conversion crossing during a rename was
+ * not positioned in 60 renames from just before conversion. */
+static int r276_root_bitmap_form(const char *path, int *list_form)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0, off, len;
+	int bmp = 0;
+
+	*list_form = 0;
+	if (read_mft_record_raw(path, 5, &rec, &rec_size))
+		return -1;
+	for (off = g66_get16(rec + 0x14);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = g66_get32(rec + off);
+
+		len = g66_get32(rec + off + 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20)
+			*list_form = rec[off + 8] ? 2 : 1;
+		if (t == 0xB0 && rec[off + 9] == 4)
+			bmp = rec[off + 8] ? 2 : 1;
+	}
+	free(rec);
+	return bmp;
+}
+
+static void r276_moved_name(char *out, size_t n, int i)
+{
+	int m;
+
+	snprintf(out, n, "m%05d_", i);
+	for (m = 0; m < 50 && strlen(out) < n - 2; m++)
+		strcat(out, "x");
+}
+
+static void test_r276_rename_ia_bitmap_nonresident_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024];
+	char hit_name[128] = "";
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *src = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int err = 0, k, bmp = 0, list_form = 0, hit = -1;
+	unsigned long ab_before, bmp_before, rm_before, seg_before;
+	uint8_t wbuf[8192];
+
+	printf("test_r276_rename_ia_bitmap_nonresident_journaled\n");
+	scratch_path(orig, sizeof(orig), "r276g40corig");
+	scratch_path(snap, sizeof(snap), "r276g40csnap");
+	scratch_path(snap1, sizeof(snap1), "r276g40csnap1");
+	scratch_path(hookc, sizeof(hookc), "r276g40chook");
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP test_r276_rename_ia_bitmap_nonresident_journaled: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "src", 0100755, &src);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (k = 0; k < 60; k++) {
+		char name[128];
+
+		r276_moved_name(name, sizeof(name), k);
+		err = ntfs_create(src, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 3000; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "d%05d", k);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		ntfs_inode_put(f);
+		f = NULL;
+		if (err) { goto out; }
+	}
+	for (k = 0; k < 3000; k += 2) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "d%05d", k);
+		ntfs_unlink(root, name);
+	}
+	for (k = 0; k < 8000; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "e%05d", k);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+		if ((k + 1) % 100 == 0) {
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			bmp = r276_root_bitmap_form(orig, &list_form);
+			if (bmp == 2 && list_form == 2)
+				break;
+		}
+	}
+	/* The shape must be reached, not silently skipped. */
+	CHECK_EQ(bmp, 2);
+	CHECK_EQ(list_form, 2);
+	if (bmp != 2 || list_form != 2) { err = -ENOENT; goto out; }
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	ab_before = ntfs_test_split_aborts;
+	bmp_before = ntfs_test_split_aborts_ia_bitmap;
+	rm_before = ntfs_test_split_aborts_root_moved;
+	seg_before = ntfs_test_split_aborts_ia_segment;
+	for (k = 0; k < 60 && hit < 0; k++) {
+		char name[128];
+		unsigned long ab_k = ntfs_test_split_aborts;
+		unsigned long bmp_k = ntfs_test_split_aborts_ia_bitmap;
+
+		r276_moved_name(name, sizeof(name), k);
+		r266_fw_fired = 0;
+		ntfs_test_pre_force_write_hook = r268_snap_hook;
+		err = ntfs_rename(src, name, root, name);
+		ntfs_test_pre_force_write_hook = NULL;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		/* Skip fail-closed split renames (e.g. a G40b
+		 * segment append can come first); the hit is the
+		 * first force-written rename with no abort, i.e.
+		 * a journaled split behind the allocation gate. */
+		if (r266_fw_fired &&
+		    ntfs_test_split_aborts == ab_k &&
+		    ntfs_test_split_aborts_ia_bitmap == bmp_k) {
+			hit = k;
+			snprintf(hit_name, sizeof(hit_name), "%s", name);
+		}
+	}
+	/* A split rename occurred and journaled: the force-write
+	 * is the round-203 allocation gate, with no split abort
+	 * and no IA-bitmap abort across the window. */
+	printf("r276 hit=%d aborts_delta=%lu ia_bitmap_delta=%lu "
+	       "root_moved_delta=%lu ia_segment_delta=%lu\n",
+	       hit, ntfs_test_split_aborts - ab_before,
+	       ntfs_test_split_aborts_ia_bitmap - bmp_before,
+	       ntfs_test_split_aborts_root_moved - rm_before,
+	       ntfs_test_split_aborts_ia_segment - seg_before);
+	CHECK(hit >= 0);
+	CHECK_EQ(r266_fw_fired, 1);
+	/* No IA-bitmap abort anywhere in the window: every
+	 * split rename either journaled the non-resident bitmap
+	 * or failed closed on another validator. */
+	CHECK_EQ(ntfs_test_split_aborts_ia_bitmap, bmp_before);
+	if (hit < 0) { err = -ENOENT; goto out; }
+	err = ntfs_create(root, "r276after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (src) { ntfs_inode_put(src); src = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); unlink(hookc); return; }
+
+	/* Hook copy (pre-force-write): the split committed, so it
+	 * replays to the post-rename state. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(hookc, NULL, hit_name), 0);
+	CHECK_EQ(lookup_nested_after_mount(hookc, "src", hit_name),
+		 -ENOENT);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, hit_name), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "src", hit_name),
+		 -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r276after"), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
 	CHECK_EQ(replay_path(snap1, &an), 0);
 	CHECK_EQ(an.records_redone, 0u);
@@ -31644,6 +31868,7 @@ static void run_journal_part2(void)
 	test_r152_create_ia_last_segment_split_journaled();
 	test_r272_rename_root_relocation_fail_closed();
 	test_r272_rename_ia_segment_append_fail_closed();
+	test_r276_rename_ia_bitmap_nonresident_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
