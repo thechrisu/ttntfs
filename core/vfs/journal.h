@@ -384,10 +384,22 @@ int ntfs_journal_unlink_stage_index(struct ntfs_journal_unlink *u,
 				    u32 fn_len);
 
 /* Stage the DeleteAttribute record for the attribute @actx points at
- * in @ni's record. Returns -ENOENT when it is not in the base record. */
+ * in @ni's record. Returns -ENOENT when it is not in the base record.
+ * Round 274: also snapshots a listed target's $ATTRIBUTE_LIST
+ * before the removal (unless the carrier holds the moved-file
+ * snapshot for @ni), for the shrink stage below. */
 int ntfs_journal_unlink_stage_attr(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   struct ntfs_attr_search_ctx *actx);
+
+/* Round 274: stage the delete target's $ATTRIBUTE_LIST shrink
+ * after the $FILE_NAME removal, when the link count stays
+ * above 0. No-ops without a delete snapshot. Returns -ENOENT
+ * when the shrink cannot be described (collapsed list, form
+ * or pairs change); the caller then aborts and proceeds
+ * unjournaled behind the force-write gate. */
+int ntfs_journal_unlink_stage_list_shrink(struct ntfs_journal_unlink *u,
+					  struct ntfs_inode *ni);
 
 /* Commit: append the staged records, the Commit record, a checkpoint
  * and the Forget record; stamp MR_LSN = the last LSN into the target

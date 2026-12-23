@@ -1371,6 +1371,26 @@ search:
 		drop_nlink(VFS_I(ni));
 
 	mark_mft_record_dirty(ni);
+	/*
+	 * PORT: journal the $ATTRIBUTE_LIST shrink (round 274).
+	 * The removal above shrank a listed target's list by
+	 * one entry; stage that shrink after the
+	 * DeleteAttribute, while the file survives. At link
+	 * count 0 the record free below describes the end
+	 * state and the list dies with the record. A staging
+	 * failure aborts the transaction and the delete
+	 * proceeds unjournaled behind the force-write gate.
+	 */
+	if (jt && ni_mrec->link_count) {
+		err = ntfs_journal_unlink_stage_list_shrink(jt, ni);
+		if (err) {
+			ntfs_journal_unlink_abort(jt);
+			jt = NULL;
+			if (jtp)
+				*jtp = NULL;
+			err = 0;
+		}
+	}
 	if (looking_for_dos_name) {
 		looking_for_dos_name = false;
 		looking_for_win32_name = true;

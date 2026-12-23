@@ -11104,6 +11104,31 @@ struct ntfs_journal_unlink {
 	u8 *list_mid;
 	u32 list_mid_len;
 	u64 list_mft_no;
+	/* Round 274: the delete target's $ATTRIBUTE_LIST
+	 * snapshot for an unlink / rename target-delete that
+	 * removes one $FILE_NAME from a listed file that
+	 * survives (link count stays above 0). The live delete
+	 * shrinks the list by one entry
+	 * (ntfs_attrlist_entry_rm); before this round the
+	 * shrink was unstaged, so a crash replay left a stale
+	 * $FILE_NAME entry in the list — tolerated by ntfsck
+	 * and ntfsfix, but the replayed record differed from
+	 * the live one. del_list_old / del_list_la_old are
+	 * the pre-delete list value and header bytes,
+	 * snapshotted in stage_attr before the removal;
+	 * ntfs_journal_unlink_stage_list_shrink stages the
+	 * shrink after the DeleteAttribute. Separate from
+	 * the moved-file snapshot above: a rename can delete
+	 * a listed target and move a listed file in one
+	 * transaction. The old-name delete of the moved file
+	 * itself is covered by stage_list_final and takes no
+	 * delete snapshot. Initialised at begin, freed at
+	 * carrier end (kmalloc does not zero). */
+	u8 *del_list_old;
+	u32 del_list_old_len;
+	u8 *del_list_la_old;
+	u32 del_list_la_old_len;
+	u64 del_list_mft_no;
 };
 
 static void free_unlink_list_snap(struct ntfs_journal_unlink *u)
@@ -11118,6 +11143,13 @@ static void free_unlink_list_snap(struct ntfs_journal_unlink *u)
 	u->list_mid = NULL;
 	u->list_mid_len = 0;
 	u->list_mft_no = 0;
+	kfree(u->del_list_old);
+	u->del_list_old = NULL;
+	u->del_list_old_len = 0;
+	kfree(u->del_list_la_old);
+	u->del_list_la_old = NULL;
+	u->del_list_la_old_len = 0;
+	u->del_list_mft_no = 0;
 }
 
 /* Defined with the xattr class below (round 111, G58): stage
@@ -11220,6 +11252,53 @@ static void rename_index_ctx(struct ntfs_journal_unlink *u,
  * A snapshot failure returns an error; the caller aborts the
  * transaction and proceeds unjournaled — it never fails the rename.
  */
+/*
+ * Snapshot a listed file's $ATTRIBUTE_LIST value and header
+ * bytes from its base record @mrec (round 271 for the moved
+ * file, round 274 for a delete target). The caller owns the
+ * copies. A listed file whose list is not loaded, or whose
+ * list attribute is not in the base record, fails -ENOENT
+ * and the caller aborts to the force-write gate.
+ */
+static int snapshot_attr_list(struct ntfs_inode *ni,
+			      const struct mft_record *mrec,
+			      u8 **old_out, u32 *old_len_out,
+			      u8 **la_old_out, u32 *la_old_len_out)
+{
+	const struct attr_record *la;
+	u16 la_off = 0;
+	u32 la_len;
+
+	*old_out = NULL;
+	*old_len_out = 0;
+	*la_old_out = NULL;
+	*la_old_len_out = 0;
+	if (!ni->attr_list || !ni->attr_list_size ||
+	    ni->attr_list_size > 0xffff)
+		return -ENOENT;
+	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+	if (!la)
+		return -ENOENT;
+	la_len = le32_to_cpu(la->length);
+	if (la_len < sizeof(*la) ||
+	    (u32)la_off + la_len > le32_to_cpu(mrec->bytes_in_use))
+		return -ENOENT;
+	*la_old_out = kmemdup(la, la_len, GFP_NOFS);
+	if (!*la_old_out)
+		return -ENOMEM;
+	*la_old_len_out = la_len;
+	*old_out = kmemdup(ni->attr_list, ni->attr_list_size,
+			   GFP_NOFS);
+	if (!*old_out) {
+		kfree(*la_old_out);
+		*la_old_out = NULL;
+		*la_old_len_out = 0;
+		return -ENOMEM;
+	}
+	*old_len_out = ni->attr_list_size;
+	return 0;
+}
+
 int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 				      struct ntfs_inode *ni,
 				      struct ntfs_inode *dir_ni,
@@ -11246,39 +11325,17 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 	 */
 	if (NInoAttrList(ni) || ni->attr_list) {
 		struct mft_record *mrec;
-		const struct attr_record *la;
-		u16 la_off = 0;
-		u32 la_len;
 
-		if (!ni->attr_list || !ni->attr_list_size ||
-		    ni->attr_list_size > 0xffff)
-			return -ENOENT;
 		mrec = map_mft_record(ni);
 		if (IS_ERR(mrec))
 			return -ENOENT;
-		la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0,
-			       &la_off);
-		if (!la) {
-			unmap_mft_record(ni);
-			return -ENOENT;
-		}
-		la_len = le32_to_cpu(la->length);
-		if (la_len < sizeof(*la) ||
-		    (u32)la_off + la_len >
-			    le32_to_cpu(mrec->bytes_in_use)) {
-			unmap_mft_record(ni);
-			return -ENOENT;
-		}
-		u->list_la_old = kmemdup(la, la_len, GFP_NOFS);
+		err = snapshot_attr_list(ni, mrec, &u->list_old,
+					 &u->list_old_len,
+					 &u->list_la_old,
+					 &u->list_la_old_len);
 		unmap_mft_record(ni);
-		if (!u->list_la_old)
-			return -ENOMEM;
-		u->list_la_old_len = la_len;
-		u->list_old = kmemdup(ni->attr_list,
-				      ni->attr_list_size, GFP_NOFS);
-		if (!u->list_old)
-			return -ENOMEM;
-		u->list_old_len = ni->attr_list_size;
+		if (err)
+			return err;
 		u->list_mft_no = ni->mft_no;
 	}
 	rename_index_ctx(u, &ctx);
@@ -11289,8 +11346,9 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 }
 
 /*
- * Round 271: the moved file's list attribute must keep the
- * form it had at snapshot time across the op. A resident ->
+ * Round 271 (round 274: delete targets too): the list
+ * attribute must keep the form it had at snapshot time
+ * across the op. A resident ->
  * non-resident conversion (the grown list no longer fits the
  * base record), a non-resident -> resident collapse, a
  * mapping-pairs change (new clusters, repack) or an
@@ -11301,11 +11359,11 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
  * and name_offset must match the snapshot. Returns 0 when
  * the live header @la is describable, -ENOENT otherwise.
  */
-static int rename_list_header_ok(struct ntfs_journal_unlink *u,
-				 const struct attr_record *la)
+static int list_header_ok(const u8 *la_old, u32 la_old_len,
+			  const struct attr_record *la)
 {
 	const struct attr_record *old =
-		(const struct attr_record *)u->list_la_old;
+		(const struct attr_record *)la_old;
 
 	if (!old || !la || old->non_resident != la->non_resident)
 		return -ENOENT;
@@ -11322,10 +11380,10 @@ static int rename_list_header_ok(struct ntfs_journal_unlink *u,
 			la->data.non_resident.mapping_pairs_offset);
 		u32 plen_old, plen_live;
 
-		if (poff_old > u->list_la_old_len ||
+		if (poff_old > la_old_len ||
 		    poff_live > le32_to_cpu(la->length))
 			return -ENOENT;
-		plen_old = u->list_la_old_len - poff_old;
+		plen_old = la_old_len - poff_old;
 		plen_live = le32_to_cpu(la->length) - poff_live;
 		if (plen_old != plen_live ||
 		    memcmp((const u8 *)old + poff_old,
@@ -11398,6 +11456,11 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->list_mid = NULL;
 	u->list_mid_len = 0;
 	u->list_mft_no = 0;
+	u->del_list_old = NULL;
+	u->del_list_old_len = 0;
+	u->del_list_la_old = NULL;
+	u->del_list_la_old_len = 0;
+	u->del_list_mft_no = 0;
 	init_index_snap(&u->idx);
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
@@ -14019,6 +14082,38 @@ int ntfs_journal_unlink_stage_attr(struct ntfs_journal_unlink *u,
 	 */
 	if (actx->ntfs_ino != ni)
 		return -ENOENT;
+	/*
+	 * Round 274: snapshot a listed delete target's
+	 * $ATTRIBUTE_LIST before the removal shrinks it, so
+	 * ntfs_journal_unlink_stage_list_shrink can stage the
+	 * shrink after this DeleteAttribute. Skipped when the
+	 * carrier already holds the moved-file snapshot for
+	 * this inode (the rename old-name delete: stage_link /
+	 * stage_list_final describe that list). A snapshot
+	 * failure fails closed here, before anything is
+	 * staged for this attribute: the caller aborts and
+	 * the force-write gate lands the delete.
+	 */
+	if ((NInoAttrList(ni) || ni->attr_list) &&
+	    u->list_mft_no != ni->mft_no) {
+		int serr;
+
+		kfree(u->del_list_old);
+		u->del_list_old = NULL;
+		u->del_list_old_len = 0;
+		kfree(u->del_list_la_old);
+		u->del_list_la_old = NULL;
+		u->del_list_la_old_len = 0;
+		u->del_list_mft_no = 0;
+		serr = snapshot_attr_list(ni, actx->mrec,
+					  &u->del_list_old,
+					  &u->del_list_old_len,
+					  &u->del_list_la_old,
+					  &u->del_list_la_old_len);
+		if (serr)
+			return serr;
+		u->del_list_mft_no = ni->mft_no;
+	}
 	a = actx->attr;
 	off = (u16)((const u8 *)a - (const u8 *)actx->mrec);
 	len = le32_to_cpu(a->length);
@@ -14036,6 +14131,69 @@ int ntfs_journal_unlink_stage_attr(struct ntfs_journal_unlink *u,
 					       vcn, cluster_off, page_lcn,
 					       off, copy, len);
 	kfree(copy);
+	return err;
+}
+
+/*
+ * Round 274: stage the delete target's $ATTRIBUTE_LIST
+ * shrink (pre-delete snapshot from stage_attr -> live list)
+ * after the $FILE_NAME DeleteAttribute, whose offset is
+ * valid only against the pre-shrink layout
+ * (stage_xattr_list_update's ordering rule, as in
+ * stage_list_final). Call from ntfs_delete after the
+ * removal, only when the link count stays above 0: at 0
+ * the record free is staged instead and the list dies
+ * with the record. No snapshot (unlisted target, or the
+ * moved file's old-name delete) no-ops. A collapsed list
+ * (the removal dropped the list attribute entirely), a
+ * form/pairs change, or a different inode fails closed:
+ * the caller aborts the transaction and the force-write
+ * gate lands the delete.
+ */
+int ntfs_journal_unlink_stage_list_shrink(struct ntfs_journal_unlink *u,
+					  struct ntfs_inode *ni)
+{
+	struct mft_record *mrec;
+	const struct attr_record *la;
+	u16 la_off = 0;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (!u)
+		return -EINVAL;
+	if (!u->del_list_old)
+		return 0;
+	if (u->del_list_mft_no != ni->mft_no || !ni->attr_list)
+		return -ENOENT;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return -ENOENT;
+	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+	if (list_header_ok(u->del_list_la_old,
+			   u->del_list_la_old_len, la)) {
+		unmap_mft_record(ni);
+		return -ENOENT;
+	}
+	err = mft_coords(u->vol, ni->mft_no, &vcn, &cluster_off,
+			 &page_lcn);
+	if (!err)
+		err = stage_xattr_list_update(u->vol, u->t, ni, mrec,
+					      vcn, cluster_off,
+					      page_lcn, u->del_list_old,
+					      u->del_list_old_len);
+	unmap_mft_record(ni);
+	if (!err) {
+		/* Consumed: a DOS+WIN32 pair re-snapshots in
+		 * stage_attr for the second removal. */
+		kfree(u->del_list_old);
+		u->del_list_old = NULL;
+		u->del_list_old_len = 0;
+		kfree(u->del_list_la_old);
+		u->del_list_la_old = NULL;
+		u->del_list_la_old_len = 0;
+		u->del_list_mft_no = 0;
+	}
 	return err;
 }
 
@@ -14430,7 +14588,7 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 
 		la = find_attr(ni_mrec, AT_ATTRIBUTE_LIST, NULL, 0,
 			       &la_off);
-		if (rename_list_header_ok(u, la)) {
+		if (list_header_ok(u->list_la_old, u->list_la_old_len, la)) {
 			err = -ENOENT;
 			goto out_ni;
 		}
@@ -14644,7 +14802,7 @@ int ntfs_journal_rename_stage_list_final(struct ntfs_journal_unlink *u,
 	if (IS_ERR(mrec))
 		return -ENOENT;
 	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
-	if (rename_list_header_ok(u, la)) {
+	if (list_header_ok(u->list_la_old, u->list_la_old_len, la)) {
 		unmap_mft_record(ni);
 		return -ENOENT;
 	}

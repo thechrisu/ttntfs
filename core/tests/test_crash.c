@@ -18699,6 +18699,220 @@ static void test_rename_listed_journaled(void)
 	printf("test_rename_listed_journaled\n");
 }
 
+/* ---- round 274: unlink/target-delete list shrink journaled -------- */
+
+/* Round 271 observation: unlinking one of two links of a
+ * listed file, and renaming a plain file over one link of a
+ * listed file, journaled fw=0 and replayed clean — but the
+ * $ATTRIBUTE_LIST shrink was unstaged, so the replayed
+ * record kept a stale $FILE_NAME list entry for the deleted
+ * link (instance 8 in the probe) that the live record no
+ * longer had. ntfsck STRICT and ntfsfix both tolerate it;
+ * the replayed volume still differed from the live one.
+ * The delete now snapshots the target's list in stage_attr
+ * and stages the shrink after the DeleteAttribute
+ * (stage_list_final's shape for the moved file). Pins:
+ * fw=0, crash replay/second/STRICT ntfsck clean, EA intact
+ * through the list, and the raw list on the replayed image
+ * carries exactly as many $FILE_NAME entries as the record
+ * carries $FILE_NAME attributes. Pre-fix the raw pin fails
+ * (2 list entries, 1 attribute) in every shape. */
+static int r274_list_fn_counts(const char *path, const char *name,
+			       int *fn_attrs, int *list_fn)
+{
+	struct geometry g;
+	uint8_t rec[1024];
+	u64 no;
+	int found = 0;
+
+	*fn_attrs = 0;
+	*list_fn = 0;
+	if (geometry_open(&g, path) != 0)
+		return -1;
+	for (no = 16; no < 1024 && !found; no++) {
+		uint32_t off, len;
+		int this_fn = 0, this_list_fn = 0, match = 0;
+
+		if (read_record(&g, no, rec) != 0)
+			continue;
+		if (!(rec[0x16] & 1))	/* not in use */
+			continue;
+		for (off = (uint32_t)r185_le(rec + 0x14, 2);
+		     off + 0x18 <= g.img.mft_record_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+			len = (uint32_t)r185_le(rec + off + 4, 4);
+			if (t == 0xffffffffu || len < 0x18 ||
+			    off + len > g.img.mft_record_size)
+				break;
+			if (t == 0x30 && !rec[off + 8]) {
+				uint32_t voff = (uint32_t)r185_le(
+					rec + off + 0x14, 2);
+				const uint8_t *v = rec + off + voff;
+				uint32_t i, nlen = v[64];
+				int eq = nlen == strlen(name);
+
+				for (i = 0; eq && i < nlen; i++)
+					eq = v[66 + 2 * i] ==
+						     (uint8_t)name[i] &&
+					     v[67 + 2 * i] == 0;
+				this_fn++;
+				if (eq)
+					match = 1;
+			} else if (t == 0x20 && !rec[off + 8]) {
+				uint32_t voff = (uint32_t)r185_le(
+					rec + off + 0x14, 2);
+				uint32_t vlen = (uint32_t)r185_le(
+					rec + off + 0x10, 4);
+				uint32_t p = 0;
+
+				while (p + 26 <= vlen) {
+					uint32_t et = (uint32_t)r185_le(
+						rec + off + voff + p, 4);
+					uint32_t el = (uint32_t)r185_le(
+						rec + off + voff + p + 4,
+						2);
+
+					if (et == 0x30)
+						this_list_fn++;
+					if (!el)
+						break;
+					p += el;
+				}
+			}
+		}
+		if (match) {
+			*fn_attrs = this_fn;
+			*list_fn = this_list_fn;
+			found = 1;
+		}
+	}
+	geometry_close(&g);
+	return found ? 0 : -1;
+}
+
+static void r274_check_list_exact(const char *crash, const char *tag,
+				  const char *name)
+{
+	int fn_attrs = -1, list_fn = -1, err;
+
+	err = r274_list_fn_counts(crash, name, &fn_attrs, &list_fn);
+	checks++;
+	if (err != 0 || fn_attrs != 1 || list_fn != fn_attrs) {
+		failures++;
+		fprintf(stderr, "FAIL: r274 %s %s raw list: err=%d "
+				"fn_attrs=%d list_fn_entries=%d, want "
+				"0/1/1 (stale $FILE_NAME list entry)\n",
+			tag, name, err, fn_attrs, list_fn);
+	}
+}
+
+/* mode 0: unlink one link. mode 1: rename plain over one
+ * link. mode 2: rename listed over one link of another
+ * listed file (both list snapshots in one transaction). */
+static void r274_shape(int mode)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	const char *tag = mode == 0 ? "unlink-one-link" :
+		mode == 1 ? "rename-over-one-link" :
+			    "listed-over-one-link";
+	int err;
+
+	scratch_path(work, sizeof(work), "r274-work");
+	scratch_path(crash, sizeof(crash), "r274-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r274 fixture failed\n");
+		unlink(work);
+		return;
+	}
+	/* Target: listed, two links f.txt + g.txt. */
+	if (r271_make_listed(root, "f.txt") != 0)
+		goto out;
+	if (ntfs_lookup(root, "f.txt", &f) != 0 ||
+	    ntfs_link(f, root, "g.txt") != 0) {
+		FAILF("r274 link g.txt failed\n");
+		goto out;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	if (mode == 1) {
+		if (ntfs_create(root, "p.txt", 0100644, &f) != 0) {
+			FAILF("r274 create p.txt failed\n");
+			goto out;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	} else if (mode == 2) {
+		if (r271_make_listed(sub, "m.txt") != 0)
+			goto out;
+	}
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	if (mode == 0)
+		err = ntfs_unlink(root, "g.txt");
+	else if (mode == 1)
+		err = ntfs_rename(root, "p.txt", root, "g.txt");
+	else
+		err = ntfs_rename(sub, "m.txt", root, "g.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r274 %s err=%d\n", tag, err);
+	}
+	r266_check_fw(tag, 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r274 copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, tag);
+	r271_check_ea(crash, tag, NULL, "f.txt");
+	r274_check_list_exact(crash, tag, "f.txt");
+	if (mode == 0)
+		r266_check_lookup(crash, tag, NULL, "g.txt",
+				  -ENOENT, 0);
+	if (mode == 2) {
+		r271_check_ea(crash, tag, NULL, "g.txt");
+		r274_check_list_exact(crash, tag, "g.txt");
+		r266_check_lookup(crash, tag, "sub", "m.txt",
+				  -ENOENT, 0);
+	}
+	unlink(work);
+	unlink(crash);
+}
+
+static void test_unlink_listed_shrink_journaled(void)
+{
+	char probe[1024];
+
+	scratch_path(probe, sizeof(probe), "r274-probe");
+	if (make_image_mb(probe, 16) != 0 ||
+	    run_ntfsck(probe, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_unlink_listed_shrink_"
+				"journaled: mkntfs/ntfsck unavailable\n");
+		unlink(probe);
+		return;
+	}
+	unlink(probe);
+	r274_shape(0);
+	r274_shape(1);
+	r274_shape(2);
+	printf("test_unlink_listed_shrink_journaled\n");
+}
+
 /* ---- round 258: listed-file unlink evict crash --------------------- */
 
 /* Round 256 shape E triage: unlinking a listed file (EA pair in
@@ -26355,6 +26569,7 @@ int main(void)
 	test_rename_ia_link_journaled();
 	test_hard_link_journaled();
 	test_rename_listed_journaled();
+	test_unlink_listed_shrink_journaled();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
