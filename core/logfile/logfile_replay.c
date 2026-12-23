@@ -473,6 +473,53 @@ static bool check_if_attr(const uint8_t *rec, uint32_t rs, uint16_t ro)
 	return o == ro;
 }
 
+/*
+ * Round 269: find an attribute in @rec byte-identical to the
+ * CreateAttribute payload @data (the resident INDEXED flag aside:
+ * the staging copy carries it to key the link-count bump, the
+ * on-disk attribute does not). Returns its offset, or -1 when no
+ * such attribute is present or the payload is not a well-formed
+ * attribute. The instance id is part of the comparison, so a
+ * same-type/same-value attribute from another incarnation never
+ * matches.
+ */
+static int find_identical_attr(const uint8_t *rec, uint32_t rs,
+			       const uint8_t *data, uint32_t dlen)
+{
+	uint32_t asize, used, o;
+
+	if (dlen < AT_RESIDENT_SIZE)
+		return -1;
+	asize = lf_get32(data + AT_LENGTH);
+	if ((asize & 7) || asize < AT_RESIDENT_SIZE || asize > dlen ||
+	    asize > rs)
+		return -1;
+	used = lf_get32(rec + MR_BYTES_IN_USE);
+	if (used > rs)
+		used = rs;
+	o = lf_get16(rec + MR_ATTRS_OFFSET);
+	while (o + 8 <= used) {
+		uint32_t len = lf_get32(rec + o + AT_LENGTH);
+
+		if (lf_get32(rec + o + AT_TYPE) == ATTR_TYPE_END)
+			break;
+		if ((len & 7) || len < AT_RESIDENT_SIZE || o + len > used)
+			break;
+		if (len == asize &&
+		    !memcmp(rec + o, data, AT_RES_FLAGS) &&
+		    (rec[o + AT_RES_FLAGS] == data[AT_RES_FLAGS] ||
+		     (!data[AT_NON_RESIDENT] &&
+		      ((rec[o + AT_RES_FLAGS] ^ data[AT_RES_FLAGS]) &
+		       ~ATTR_RES_FLAG_INDEXED) == 0)) &&
+		    !memcmp(rec + o + AT_RES_FLAGS + 1,
+			    data + AT_RES_FLAGS + 1,
+			    asize - AT_RES_FLAGS - 1))
+			return (int)o;
+		o += len;
+	}
+	return -1;
+}
+
 static bool check_if_index_root(const uint8_t *rec, uint32_t rs, uint16_t ro)
 {
 	return check_if_attr(rec, rs, ro) && ro + 8 <= rs &&
@@ -1687,6 +1734,34 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				return INCOHERENT(r, "CreateAttribute: short data");
 			asize = lf_get32(data + AT_LENGTH);
 			used = lf_get32(rec + MR_BYTES_IN_USE);
+			/*
+			 * Round 269: the effect is already in the
+			 * record — skip instead of refusing the
+			 * whole journal. The shape is an aborted
+			 * operation's staged records appended as a
+			 * compensating transaction (abort-append,
+			 * round 200), then force-written and
+			 * forgotten: the flush landed the attribute
+			 * (at a shifted offset, once the old
+			 * $FILE_NAME delete that followed it
+			 * compacted the record) without stamping
+			 * MR_LSN, and the forget checkpoint's
+			 * dirty-page table still pins redo at this
+			 * record when the flush notification was
+			 * suppressed or blocked (retirement is
+			 * best-effort by design). The staged offset
+			 * is then not an attribute boundary in the
+			 * flushed record and the size check below
+			 * refused replay (-22), losing every later
+			 * committed transaction with it. An
+			 * identical attribute (instance included)
+			 * already present can only be this create's
+			 * own effect, so skipping is exact; the
+			 * link count was already counted live.
+			 */
+			if (find_identical_attr(rec, rs, data, dlen) >= 0)
+				return plan_skip(r, a->lsn, op, a->undo,
+						 "attribute already present");
 			if (!check_if_attr(rec, rs, roff) || (asize & 7) || asize > dlen || asize < AT_RESIDENT_SIZE ||
 			    asize > rs - used || roff > used)
 				return INCOHERENT(r, "CreateAttribute: inconsistent sizes");
@@ -1704,7 +1779,53 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				lf_put16(rec + MR_LINK_COUNT, lf_get16(rec + MR_LINK_COUNT) + 1);
 			break;
 		case LOP_DeleteAttribute:
-		case LOP_DeleteAttributeKeepLink:
+		case LOP_DeleteAttributeKeepLink: {
+			/*
+			 * Round 269, the CreateAttribute mirror: the
+			 * opposite side of the record carries the
+			 * deleted attribute's bytes (the undo of a
+			 * redo Delete, the redo of an undo Delete).
+			 * When the flush already landed the delete,
+			 * the attribute is absent and the staged
+			 * offset points into its successor — skip
+			 * instead of refusing the journal. When it
+			 * is present at a shifted offset, delete it
+			 * there. A boundary at the staged offset
+			 * carrying the same type and instance is
+			 * this delete's target even if its value
+			 * moved since staging, so that case keeps
+			 * the plain path below.
+			 */
+			const uint8_t *idp;
+			uint32_t idlen, idoff;
+			int found;
+
+			if (a->undo) {
+				idoff = lf_get16(lr + NR_REDO_OFFSET);
+				idlen = lf_get16(lr + NR_REDO_LENGTH);
+			} else {
+				idoff = lf_get16(lr + NR_UNDO_OFFSET);
+				idlen = lf_get16(lr + NR_UNDO_LENGTH);
+			}
+			idp = (idoff + idlen <= a->rec_len) ? lr + idoff : NULL;
+			found = idp ? find_identical_attr(rec, rs, idp, idlen)
+				    : -1;
+			if (idp && idlen >= AT_RESIDENT_SIZE &&
+			    !(lf_get32(idp + AT_LENGTH) & 7) &&
+			    lf_get32(idp + AT_LENGTH) >= AT_RESIDENT_SIZE &&
+			    lf_get32(idp + AT_LENGTH) <= idlen &&
+			    !(check_if_attr(rec, rs, roff) &&
+			      roff + AT_RESIDENT_SIZE <= rs &&
+			      lf_get32(rec + roff + AT_TYPE) ==
+				      lf_get32(idp + AT_TYPE) &&
+			      lf_get16(rec + roff + AT_INSTANCE) ==
+				      lf_get16(idp + AT_INSTANCE))) {
+				if (found < 0)
+					return plan_skip(r, a->lsn, op, a->undo,
+							 "attribute already absent");
+				roff = (uint16_t)found;
+				attr = rec + roff;
+			}
 			if (!check_if_attr(rec, rs, roff))
 				return INCOHERENT(r, "DeleteAttribute: bad offset");
 			asize = lf_get32(attr + AT_LENGTH);
@@ -1723,6 +1844,7 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 			memmove(attr, attr + asize, used - asize - roff);
 			lf_put32(rec + MR_BYTES_IN_USE, used - asize);
 			break;
+		}
 		case LOP_UpdateResidentValue: {
 			uint16_t data_off;
 			nsize = aoff + dlen;

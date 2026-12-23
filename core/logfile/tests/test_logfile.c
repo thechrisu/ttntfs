@@ -1406,6 +1406,163 @@ static void test_mft_record_ops(void)
 	free(b.buf);
 }
 
+/* Round 269: an aborted operation's staged CreateAttribute /
+ * DeleteAttribute, appended as a compensating transaction, then
+ * force-written and forgotten. The flush landed both effects (the
+ * new $FILE_NAME at a shifted offset, the old one gone) without
+ * stamping MR_LSN, and the forget checkpoint's dirty-page table
+ * still pins redo at the staged CreateAttribute. Replay must skip
+ * both records by identity and still redo the later committed
+ * transaction, not refuse the whole journal (-22) and lose it. */
+static uint8_t r269_fn_value[480];
+static void fill_r269_flushed(uint8_t *rec, uint32_t *off)
+{
+	static const uint8_t si[0x30] = { 1, 2, 3 };
+
+	put_res_attr(rec, off, ATTR_TYPE_STANDARD_INFORMATION, si,
+		     sizeof(si), 1);
+	put_res_attr(rec, off, ATTR_TYPE_FILE_NAME, r269_fn_value,
+		     sizeof(r269_fn_value), 2);
+}
+
+static void test_abort_append_flushed_attr_skip(void)
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	struct vol v;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_replay_result res;
+	uint8_t oat[256], dpt[RT_HEADER_SIZE + DP1_SIZE + 8];
+	uint8_t flushed[VRS], fn_payload[504], old_fn[96], got[VRS];
+	uint32_t oatn = build_oatbl(oat, 6, ATTR_TYPE_DATA);
+	uint64_t start, create_lsn, delete_lsn, dpt_lsn, oa_lsn, restart_lsn;
+	struct crec c;
+	static const uint8_t newsi[0x30] = { 9, 9, 9, 9 };
+	uint32_t i, nskip;
+
+	printf("test_abort_append_flushed_attr_skip\n");
+	memset(r269_fn_value, 'x', sizeof(r269_fn_value));
+	/* The flushed record: SI (72) at 0x38, new FN (504) at 0x80. */
+	build_record(flushed, 30, MFT_RECORD_IN_USE, fill_r269_flushed);
+	memcpy(fn_payload, flushed + 0x80, sizeof(fn_payload));
+	fn_payload[AT_RES_FLAGS] |= ATTR_RES_FLAG_INDEXED;
+	/* The old FN the delete staged against: absent on disk. */
+	memset(old_fn, 0, sizeof(old_fn));
+	lf_put32(old_fn + AT_TYPE, ATTR_TYPE_FILE_NAME);
+	lf_put32(old_fn + AT_LENGTH, sizeof(old_fn));
+	lf_put16(old_fn + AT_NAME_OFFSET, AT_RESIDENT_SIZE);
+	lf_put16(old_fn + AT_INSTANCE, 3);
+	lf_put32(old_fn + AT_VALUE_LENGTH, sizeof(old_fn) - AT_RESIDENT_SIZE);
+	lf_put16(old_fn + AT_VALUE_OFFSET, AT_RESIDENT_SIZE);
+	memset(old_fn + AT_RESIDENT_SIZE, 's',
+	       sizeof(old_fn) - AT_RESIDENT_SIZE);
+
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	/* Staged against the pre-rename layout: new FN at 0xe0,
+	 * after the old FN; the flushed record has it at 0x80. */
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_CreateAttribute;
+	c.undo_op = LOP_DeleteAttribute;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.redo = fn_payload;
+	c.redo_len = sizeof(fn_payload);
+	create_lsn = lb_client(&b, 0x40, 0, &c);
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_DeleteAttribute;
+	c.undo_op = LOP_CreateAttribute;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = 0xe0;
+	c.undo = old_fn;
+	c.undo_len = sizeof(old_fn);
+	delete_lsn = lb_client(&b, 0x40, create_lsn, &c);
+	(void)delete_lsn;
+	lb_simple(&b, 0x40, LOP_ForgetTransaction, LOP_Noop);
+	/* Forget checkpoint: dirty-page table still pins the page. */
+	memset(dpt, 0, sizeof(dpt));
+	lf_put16(dpt + RT_ENTRY_SIZE, DP1_SIZE + 8);
+	lf_put16(dpt + RT_NUMBER_ENTRIES, 1);
+	lf_put16(dpt + RT_NUMBER_ALLOCATED, 1);
+	lf_put32(dpt + RT_FREE_GOAL, 0xffffffffu);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_NEXT, RT_ENTRY_ALLOCATED);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TARGET_ATTR, 0x18);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_TRANSFER_LEN, VCS);
+	lf_put32(dpt + RT_HEADER_SIZE + DP1_LCNS_FOLLOW, 1);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_VCN, 7);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_OLDEST_LSN, create_lsn);
+	lf_put64(dpt + RT_HEADER_SIZE + DP1_PAGE_LCNS, MFT_LCN + 7);
+	dpt_lsn = lb_table_dump(&b, LOP_DirtyPageTableDump, dpt, sizeof(dpt));
+	oa_lsn = lb_table_dump(&b, LOP_OpenAttributeTableDump, oat, oatn);
+	restart_lsn = lb_checkpoint(&b, dpt_lsn, oa_lsn, oatn,
+				    dpt_lsn, sizeof(dpt), 0, 0);
+	/* A later committed transaction on the same record. */
+	memset(&c, 0, sizeof(c));
+	c.redo_op = LOP_UpdateResidentValue;
+	c.undo_op = LOP_UpdateResidentValue;
+	c.target_attr = 0x18;
+	c.lcns = 1;
+	c.lcn[0] = MFT_LCN + 7;
+	c.target_vcn = 7;
+	c.cluster_off = 2048 / 512;
+	c.record_off = MR_FIXUP_OFFSET_3 + 8;
+	c.attr_off = AT_RESIDENT_SIZE;
+	c.redo = newsi;
+	c.redo_len = sizeof(newsi);
+	c.undo = newsi;
+	c.undo_len = sizeof(newsi);
+	lb_client(&b, 0x68, 0, &c);
+	lb_simple(&b, 0x68, LOP_CommitTransaction, LOP_Noop);
+	lb_simple(&b, 0x68, LOP_ForgetTransaction, LOP_Noop);
+	lb_restart(&b, b.last_lsn, b.last_len, create_lsn, restart_lsn,
+		   0, false);
+	lb_protect(&b);
+	(void)start;
+
+	m.buf = b.buf;
+	m.size = LSIZE;
+	m.writes = 0;
+	log = open_log(&m, &io);
+	vol_init(&v);
+	vol_put_record(&v, 30, flushed);
+	vol_apply(&v, &ap);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK(!res.needs_chkdsk);
+	CHECK_EQ(res.redo_lsn, create_lsn);
+	CHECK_EQ(res.records_redone, 1);
+	nskip = 0;
+	for (i = 0; i < res.plan_len; i++)
+		if (res.plan[i].kind == NTFS_PLAN_SKIPPED)
+			nskip++;
+	CHECK_EQ(nskip, 2);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, 1);
+	memcpy(got, v.disk + MFT_LCN * VCS + 30 * VRS, VRS);
+	CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+	/* Later transaction landed; FN not duplicated, link count 1. */
+	CHECK(!memcmp(got + MR_FIXUP_OFFSET_3 + 8 + AT_RESIDENT_SIZE,
+		      newsi, sizeof(newsi)));
+	CHECK_EQ(lf_get32(got + MR_BYTES_IN_USE),
+		 lf_get32(flushed + MR_BYTES_IN_USE));
+	CHECK_EQ(lf_get16(got + MR_LINK_COUNT), 1);
+	/* Second replay: identity skips again, update already stamped. */
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, true, &res), 0);
+	CHECK_EQ(res.records_redone, 0);
+	ntfs_logfile_close(log);
+	free(v.disk);
+	free(b.buf);
+}
+
 static void test_tail_copy_and_torn(void)
 {
 	struct lb b;
@@ -5436,10 +5593,16 @@ static void test_journal_unlink_abort(void)
 	free(buf);
 }
 
-/* Negative control: an unlink whose DeleteAttribute names an offset 8
- * past the $FILE_NAME attribute commits fine — the writer does not
- * validate — but replay refuses the whole log (the offset is not an
- * attribute start) and writes nothing. */
+/* An unlink whose DeleteAttribute names an offset 8 past the
+ * $FILE_NAME attribute commits fine — the writer does not validate.
+ * Round 269: replay no longer refuses the whole log for this; the
+ * record's undo payload identifies the attribute byte-for-byte
+ * (instance included), so the delete applies at the attribute's
+ * true offset — the same identity recovery that lets an aborted
+ * operation's staged records replay against a record the
+ * force-write already flushed at shifted offsets. A delete whose
+ * payload matches nothing in the record is the already-absent
+ * skip, covered by test_abort_append_flushed_attr_skip. */
 static void test_journal_unlink_bad_offset(void)
 {
 	uint8_t *buf = malloc(LSIZE);
@@ -5451,7 +5614,7 @@ static void test_journal_unlink_bad_offset(void)
 	struct vol v, v2;
 	struct ntfs_log_apply ap;
 	struct ntfs_log_replay_result res;
-	uint8_t init_rec[VRS], sd_attr[64], data_attr[32], fn_attr[256];
+	uint8_t init_rec[VRS], sd_attr[64], data_attr[32], fn_attr[256], got[VRS];
 	uint8_t fn_val[128];
 	uint32_t init_len, sd_len, data_len, fn_len, fn_vlen;
 	uint32_t sd_off, data_off, fn_off;
@@ -5506,11 +5669,13 @@ static void test_journal_unlink_bad_offset(void)
 	vol_apply(&v, &ap);
 	log = open_log(&m, &io);
 	err = ntfs_logfile_replay(log, &ap, false, &res);
-	CHECK_EQ(err, -EINVAL);
-	CHECK(res.needs_chkdsk);
-	CHECK_EQ(res.mft_records_written, 0);
-	CHECK_EQ(res.clusters_written, 0);
-	CHECK(memcmp(v.disk, v2.disk, VOL_CLUSTERS * VCS) == 0);
+	CHECK_EQ(err, 0);
+	CHECK(!res.needs_chkdsk);
+	CHECK(res.mft_records_written > 0);
+	CHECK(memcmp(v.disk, v2.disk, VOL_CLUSTERS * VCS) != 0);
+	CHECK_EQ(v_read_mft(&v, NEW_REC, got), 0);
+	CHECK_EQ(ntfs_log_fixup_post_read(got, VRS, 512, NULL), 0);
+	CHECK(find_attr_off(got, ATTR_TYPE_FILE_NAME) < 0);
 	ntfs_logfile_close(log);
 	free(v.disk);
 	free(v2.disk);
@@ -5526,6 +5691,7 @@ int main(void)
 	test_update_mapping_pairs_sparse_flip();
 	test_refuse_incoherent();
 	test_mft_record_ops();
+	test_abort_append_flushed_attr_skip();
 	test_tail_copy_and_torn();
 	test_tables_api();
 	test_v2_log();
