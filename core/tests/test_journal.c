@@ -13069,6 +13069,56 @@ out2:
 	unlink(snap);
 }
 
+/* Round 272: $INDEX_ALLOCATION segment count of record @no on
+ * the synced image @path, from its resident $ATTRIBUTE_LIST
+ * (1 when there is no list, -1 unreadable, -2 non-resident
+ * list). */
+static int r272_ia_segments(const char *path, uint64_t no)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0, off, len;
+	int n = 0, err;
+
+	err = read_mft_record_raw(path, no, &rec, &rec_size);
+	if (err)
+		return -1;
+	for (off = g66_get16(rec + 0x14);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = g66_get32(rec + off);
+
+		len = g66_get32(rec + off + 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20 && !rec[off + 9]) {
+			const uint8_t *v;
+			uint32_t vlen, eo = 0;
+
+			if (rec[off + 8]) {
+				free(rec);
+				return -2;
+			}
+			vlen = g66_get32(rec + off + 0x10);
+			v = rec + off + g66_get16(rec + off + 0x14);
+			while (eo + 26 <= vlen) {
+				uint32_t et = g66_get32(v + eo);
+				uint16_t el = g66_get16(v + eo + 4);
+
+				if (et == 0 || el < 26 || eo + el > vlen)
+					break;
+				if (et == 0xA0)
+					n++;
+				eo += el;
+			}
+			free(rec);
+			return n;
+		}
+		if (t == 0xA0)
+			n = 1;
+	}
+	free(rec);
+	return n ? n : -1;
+}
+
 /* Round 268 (R261 phase 3): rename link add cascading three
  * levels. Same fixture prefix as the round-145 create cascade
  * (k=0..2642 of the 6000-file shuffled build in "big"); the
@@ -13162,12 +13212,26 @@ static void test_r268_rename_cascade_journaled(void)
 		for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
 			strcat(target, "x");
 	}
-	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
-	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
-	r266_fw_fired = 0;
-	ntfs_test_pre_force_write_hook = r268_snap_hook;
-	err = ntfs_rename(root, "s", d, target);
-	ntfs_test_pre_force_write_hook = NULL;
+	/* Round 272: this fixture's $IA is multi-segment (2
+	 * segments, resident list — measured), and the cascade
+	 * split changes no segment, so the rename journals the
+	 * multi-segment shape: segment count pinned here, zero
+	 * split aborts across the rename below, hook copy pins
+	 * the commit. */
+	CHECK_EQ(r272_ia_segments(orig, ntfs_inode_number(d)), 2);
+	{
+		unsigned long ab_before = ntfs_test_split_aborts;
+
+		snprintf(r268_hook_work, sizeof(r268_hook_work), "%s",
+			 orig);
+		snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s",
+			 hookc);
+		r266_fw_fired = 0;
+		ntfs_test_pre_force_write_hook = r268_snap_hook;
+		err = ntfs_rename(root, "s", d, target);
+		ntfs_test_pre_force_write_hook = NULL;
+		CHECK_EQ(ntfs_test_split_aborts, ab_before);
+	}
 	CHECK_EQ(err, 0);
 	/* The round-203 allocation gate fires once even journaled
 	 * (the cascade allocates blocks). */
@@ -13218,6 +13282,270 @@ out:
 	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(lookup_nested_after_mount(snap, "big", target), 0);
 	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
+}
+
+/* Round 272: G40a root-relocation rename fails closed. Same
+ * prefix as the round-151 create test (k=0..778 in "big"), but
+ * the trigger add is a rename of root/s into big as 'd00901':
+ * the link add relocates $INDEX_ROOT to a fresh extent record
+ * mid-transaction. Create stages that (round 94) using its
+ * $MFT snapshot + re-staging hooks; the rename carrier has
+ * neither (snap_data NULL, restage_mft NULL), so the validator
+ * rejects and the rename aborts to the round-257 force-write.
+ * Pins: root_moved abort +1, force-write once, the
+ * pre-force-write hook copy replays to the pre-rename state
+ * (nothing committed), the crash copy replays clean to the
+ * post-rename state (force-write landed it), STRICT-ish
+ * ntfsck via the bitmap-lag allowance the create test uses. */
+static void test_r272_rename_root_relocation_fail_closed(void)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int err = 0, k;
+	unsigned long ab_before, rm_before;
+	uint8_t wbuf[8192];
+
+	printf("test_r272_rename_root_relocation_fail_closed\n");
+	scratch_path(orig, sizeof(orig), "r272g40aorig");
+	scratch_path(snap, sizeof(snap), "r272g40asnap");
+	scratch_path(snap1, sizeof(snap1), "r272g40asnap1");
+	scratch_path(hookc, sizeof(hookc), "r272g40ahook");
+	if (make_image_mb(orig, 1024) != 0) {
+		fprintf(stderr, "SKIP test_r272_rename_root_relocation_fail_closed: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 779; k++) {
+		int idx = (int)(((long)k * 7919) % 12000);
+		char name[256];
+
+		if (idx % 5 == 4) {
+			int m;
+
+			snprintf(name, sizeof(name), "d%05d_", idx);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	err = ntfs_create(root, "s", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	ab_before = ntfs_test_split_aborts;
+	rm_before = ntfs_test_split_aborts_root_moved;
+	r266_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r268_snap_hook;
+	err = ntfs_rename(root, "s", d, "d00901");
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	/* Fail-closed: exactly one split abort, the root-moved
+	 * validator, and the force-write net fires once. */
+	CHECK_EQ(ntfs_test_split_aborts, ab_before + 1);
+	CHECK_EQ(ntfs_test_split_aborts_root_moved, rm_before + 1);
+	CHECK_EQ(r266_fw_fired, 1);
+	if (err) { goto out; }
+	err = ntfs_create(root, "r272after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); unlink(hookc); return; }
+
+	/* Hook copy (pre-force-write): nothing committed, so it
+	 * replays to the pre-rename state. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(hookc, "big", "d00901"),
+		 -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(hookc, NULL, "s"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", "d00901"), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "s"), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r272after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
+}
+
+/* Round 272: G40b IA segment-append rename fails closed. Same
+ * prefix as the round-147 third-segment create test
+ * (k=0..4564 in "big", $IA 2 segments), but the trigger add is
+ * a rename of root/s into big under the k=4565 name: the link
+ * add appends a third $IA segment mid-transaction. Create
+ * stages that (round 95) using its $MFT snapshot + re-staging
+ * hooks; the rename carrier has neither, so the append
+ * validator rejects (n_data == 0) and the rename aborts to
+ * the round-257 force-write. Pins as in the G40a test, plus
+ * the segment count 2 -> 3 across the rename. */
+static void test_r272_rename_ia_segment_append_fail_closed(void)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	char target[256];
+	int err = 0, k, m;
+	unsigned long ab_before, seg_before;
+	uint64_t dir_mft_no = 0;
+	uint8_t wbuf[8192];
+
+	printf("test_r272_rename_ia_segment_append_fail_closed\n");
+	scratch_path(orig, sizeof(orig), "r272g40borig");
+	scratch_path(snap, sizeof(snap), "r272g40bsnap");
+	scratch_path(snap1, sizeof(snap1), "r272g40bsnap1");
+	scratch_path(hookc, sizeof(hookc), "r272g40bhook");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_r272_rename_ia_segment_append_fail_closed: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 4565; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			snprintf(name, sizeof(name), "d%05d_", idx);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	err = ntfs_create(root, "s", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	dir_mft_no = ntfs_inode_number(d);
+	CHECK_EQ(r272_ia_segments(orig, dir_mft_no), 2);
+	snprintf(target, sizeof(target), "d01885_");
+	for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+		strcat(target, "x");
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	ab_before = ntfs_test_split_aborts;
+	seg_before = ntfs_test_split_aborts_ia_segment;
+	r266_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r268_snap_hook;
+	err = ntfs_rename(root, "s", d, target);
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	/* Fail-closed: exactly one split abort, the IA-segment
+	 * validator, and the force-write net fires once. */
+	CHECK_EQ(ntfs_test_split_aborts, ab_before + 1);
+	CHECK_EQ(ntfs_test_split_aborts_ia_segment, seg_before + 1);
+	CHECK_EQ(r266_fw_fired, 1);
+	if (err) { goto out; }
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	CHECK_EQ(r272_ia_segments(orig, dir_mft_no), 3);
+	err = ntfs_create(root, "r272after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(d);
+	d = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); unlink(hookc); return; }
+
+	/* Hook copy (pre-force-write): nothing committed, so it
+	 * replays to the pre-rename state. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(hookc, "big", target),
+		 -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(hookc, NULL, "s"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "s"), -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r272after"), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
 
 	unlink(orig);
 	unlink(snap);
@@ -31314,6 +31642,8 @@ static void run_journal_part2(void)
 	test_g147_create_ia_third_segment_journaled();
 	test_r151_create_root_relocation_root_growth_journaled();
 	test_r152_create_ia_last_segment_split_journaled();
+	test_r272_rename_root_relocation_fail_closed();
+	test_r272_rename_ia_segment_append_fail_closed();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();

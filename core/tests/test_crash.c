@@ -18045,6 +18045,144 @@ out:
 	unlink(hookc);
 }
 
+/* Round 272: repack-reuse rename split. "big" holds 140 files;
+ * unlinking a middle leaf's range frees its index block (the
+ * $IA $BITMAP bit clears, the clusters stay mapped), so a later
+ * split reuses the freed vcn with no IA growth (round-177 pure
+ * re-pack shape). Renaming files in from "src" one by one, the
+ * split that reuses the block must journal through the rename
+ * staging: the repack counter moves, no split abort, and no
+ * force-write at all (nothing allocated, nothing unjournaled —
+ * measured fw=0 at the hit). The crash copy then replays to
+ * the post-rename state on the journal alone. */
+extern unsigned long ntfs_test_split_repack_journaled;
+extern unsigned long ntfs_test_split_aborts;
+
+static void r272_repack_rename_journaled(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *big = NULL, *src = NULL, *f = NULL;
+	char hit_name[32] = "";
+	int err = 0, i, k, hit = -1, hit_fw = -1;
+	unsigned long ab0;
+
+	scratch_path(work, sizeof(work), "r272-repack-work");
+	scratch_path(crash, sizeof(crash), "r272-repack-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "big", 0100755, &big) != 0 ||
+	    ntfs_mkdir(root, "src", 0100755, &src) != 0) {
+		FAILF("r272 repack fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < 140 && !err; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "g%05d", i);
+		err = ntfs_create(big, nm, 0100644, &f);
+		if (f) {
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	for (i = 0; i < 80 && !err; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "g%05d", 140 + i);
+		err = ntfs_create(src, nm, 0100644, &f);
+		if (f) {
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	checks++;
+	if (err) {
+		failures++;
+		fprintf(stderr, "FAIL: r272 repack creates err=%d\n", err);
+		goto out;
+	}
+	/* Free a middle leaf range, then rename in until a split
+	 * reuses the freed block. */
+	for (i = 56; i < 84; i++) {
+		char nm[32];
+
+		snprintf(nm, sizeof(nm), "g%05d", i);
+		ntfs_unlink(big, nm);
+	}
+	ntfs_volume_sync(vol);
+	ab0 = ntfs_test_split_aborts;
+	for (k = 0; k < 80 && hit < 0; k++) {
+		char nm[32];
+		unsigned long rp_before =
+			ntfs_test_split_repack_journaled;
+
+		snprintf(nm, sizeof(nm), "g%05d", 140 + k);
+		r257_fw_fired = 0;
+		ntfs_test_pre_force_write_hook = r257_fw_hook;
+		err = ntfs_rename(src, nm, big, nm);
+		ntfs_test_pre_force_write_hook = NULL;
+		checks++;
+		if (err) {
+			failures++;
+			fprintf(stderr, "FAIL: r272 repack rename %s "
+					"err=%d\n", nm, err);
+			break;
+		}
+		if (ntfs_test_split_repack_journaled != rp_before) {
+			hit = k;
+			hit_fw = r257_fw_fired;
+			snprintf(hit_name, sizeof(hit_name), "%s", nm);
+		}
+	}
+	checks++;
+	if (hit < 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r272 repack shape never occurred "
+				"in 80 renames\n");
+	}
+	checks++;
+	if (hit >= 0 && hit_fw != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r272 repack rename force-write "
+				"fired %d, want 0 (journaled, nothing "
+				"allocated)\n", hit_fw);
+	}
+	checks++;
+	if (ntfs_test_split_aborts != ab0) {
+		failures++;
+		fprintf(stderr, "FAIL: r272 repack split aborts +%lu, "
+				"want 0\n",
+			ntfs_test_split_aborts - ab0);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r272 repack copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (src)
+		ntfs_inode_put(src);
+	if (big)
+		ntfs_inode_put(big);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	if (hit >= 0) {
+		r266_replay_clean(crash, "repack-rename");
+		r266_check_lookup(crash, "repack-rename", "big",
+				  hit_name, 0, 0);
+		r266_check_lookup(crash, "repack-rename", "src",
+				  hit_name, -ENOENT, 0);
+		r266_check_lookup(crash, "repack-rename", "big",
+				  "g00000", 0, 0);
+	}
+	unlink(work);
+	unlink(crash);
+}
+
 static void test_rename_ia_link_journaled(void)
 {
 	char probe[1024];
@@ -18070,6 +18208,7 @@ static void test_rename_ia_link_journaled(void)
 	r268_split_journaled("a99999", "split-entry-stays");
 	r268_split_same_dir();
 	r268_reparent_journaled();
+	r272_repack_rename_journaled();
 	printf("test_rename_ia_link_journaled\n");
 }
 
