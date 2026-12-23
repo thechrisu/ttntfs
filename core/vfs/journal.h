@@ -476,8 +476,9 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * Not journaled, by design: any step whose staging fails (-ENOENT
  * from a lookup miss — a destination-index shape the split
  * staging validators reject (plain/spill/split journal since
- * rounds 266-268, R261 phases 1-3),
- * a listed moved file, a $FILE_NAME outside the base record, an
+ * rounds 266-268, R261 phases 1-3; a listed moved file journals
+ * since round 271),
+ * a $FILE_NAME outside the base record, an
  * object ID on either deleted name, via ntfs_delete's check, or a
  * $R entry that cannot be staged) aborts the transaction and the
  * rename proceeds
@@ -502,9 +503,13 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * link add (round 266, R261 phase 1): call from __ntfs_link with
  * the new $FILE_NAME value @fn/@fn_len fully built, after any
  * replaced target was deleted and before ntfs_index_add_filename.
- * On error the caller aborts the transaction and proceeds
- * unjournaled; the snapshot never fails the rename. */
+ * Round 271: also snapshot the moved file @ni's $ATTRIBUTE_LIST
+ * (value + header bytes) when it is listed, so stage_link can
+ * stage the list growth the link add causes. On error the caller
+ * aborts the transaction and proceeds unjournaled; the snapshot
+ * never fails the rename. */
 int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *ni,
 				      struct ntfs_inode *dir_ni,
 				      const struct file_name_attr *fn,
 				      u32 fn_len);
@@ -515,13 +520,25 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
  * AddIndexEntryAllocation, the spill records (round 267), or
  * the split/cascade/reparent records (round 268) for
  * the new entry in @dir_ni's index. Call after __ntfs_link
- * succeeds. Returns -ENOENT when either half cannot be described
- * (listed moved file, validator-rejected split shape,
- * resident-list spill). */
+ * succeeds. A listed moved file (round 271) also stages its
+ * $ATTRIBUTE_LIST growth from the snapshot, before the
+ * $FILE_NAME CreateAttribute. Returns -ENOENT when either half
+ * cannot be described (validator-rejected split shape,
+ * resident-list spill, list form/pairs change). */
 int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   struct ntfs_inode *dir_ni,
 				   const __le16 *name, u8 name_len);
+
+/* Stage the moved file's final $ATTRIBUTE_LIST state (round
+ * 271): the old-name delete's list shrink, post-link capture ->
+ * live. Call after the old-name delete succeeds, before the
+ * rename commit; no-ops for an unlisted moved file and for a
+ * hard link (no delete). Returns -ENOENT when the final list
+ * cannot be described — the caller aborts and proceeds
+ * unjournaled behind the round-257 force-write. */
+int ntfs_journal_rename_stage_list_final(struct ntfs_journal_unlink *u,
+					 struct ntfs_inode *ni);
 
 /* Commit: append the staged records, the Commit record, a checkpoint
  * and the Forget record; stamp MR_LSN = the last LSN into the moved

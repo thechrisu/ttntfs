@@ -1491,9 +1491,9 @@ err_out:
  * post-target-delete / pre-link, so stage time can tell a plain
  * $INDEX_ALLOCATION Add from a spill/split. A snapshot failure
  * aborts the transaction (*jtp = NULL) and the link proceeds
- * unjournaled; it never fails the rename. A listed moved file
- * skips the snapshot: stage_link fails it closed anyway
- * (round 264).
+ * unjournaled; it never fails the rename. Round 271: a listed
+ * moved file's $ATTRIBUTE_LIST is snapshotted here too, so
+ * stage_link can stage its growth.
  *
  * Return 0 on success and -errno on error.
  */
@@ -1566,9 +1566,12 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	memcpy(fn->file_name, name, name_len * sizeof(__le16));
 
 	/* PORT (round 266): snapshot the destination index for the
-	 * rename transaction (see the function comment). */
-	if (jtp && *jtp && !NInoAttrList(ni) && !ni->attr_list &&
-	    ntfs_journal_rename_snapshot_link(*jtp, dir_ni, fn, fn_len)) {
+	 * rename transaction (see the function comment). Round 271:
+	 * a listed moved file snapshots too — its $ATTRIBUTE_LIST
+	 * is captured for the grow/shrink staging. */
+	if (jtp && *jtp &&
+	    ntfs_journal_rename_snapshot_link(*jtp, ni, dir_ni, fn,
+					      fn_len)) {
 		ntfs_journal_unlink_abort(*jtp);
 		*jtp = NULL;
 	}
@@ -2012,6 +2015,18 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 			err = 0;
 		}
 	}
+	/* Round 271: no old-name delete follows a hard link, so
+	 * the final list stage no-ops; call it anyway so the
+	 * carrier's list state is always closed out the same
+	 * way. */
+	if (!err && ut) {
+		err = ntfs_journal_rename_stage_list_final(ut, ni);
+		if (err) {
+			ntfs_journal_unlink_abort(ut);
+			ut = NULL;
+			err = 0;
+		}
+	}
 	if (ut)
 		op_allocated = op_allocated ||
 			ntfs_alloc_ledger_count(vol) > 0;
@@ -2202,6 +2217,20 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	extents_old_dir_before = ntfs_count_extents(old_dir_ni);
 	extents_new_dir_before = ntfs_count_extents(new_dir_ni);
 
+	/* Round 271: renaming over another link of the same
+	 * listed file deletes a $FILE_NAME from the moved record
+	 * before the link snapshot, shrinking its
+	 * $ATTRIBUTE_LIST unstaged; the snapshot would then
+	 * describe a list state the on-disk record never held,
+	 * and the staged grow would replay against the wrong
+	 * layout. Fail closed to the round-257 force-write, as
+	 * every listed moved file did before this round. */
+	if (ut && new_ni == old_ni &&
+	    (NInoAttrList(old_ni) || old_ni->attr_list)) {
+		ntfs_journal_unlink_abort(ut);
+		ut = NULL;
+	}
+
 	/*
 	 * D15 lock order (upstream eb94f5a41a19): old inode, then the
 	 * existing target inode, then the directories — target parent
@@ -2311,6 +2340,20 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 			ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
 					err2);
 		goto err_out;
+	}
+
+	/* Round 271: stage the moved file's final
+	 * $ATTRIBUTE_LIST state — the old-name delete shrank it
+	 * after stage_link staged the growth. A staging failure
+	 * aborts and the rename proceeds unjournaled behind the
+	 * round-257 force-write. */
+	if (ut) {
+		err = ntfs_journal_rename_stage_list_final(ut, old_ni);
+		if (err) {
+			ntfs_journal_unlink_abort(ut);
+			ut = NULL;
+			err = 0;
+		}
 	}
 
 	/* simple_rename_timestamp() */

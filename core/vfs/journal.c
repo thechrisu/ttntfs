@@ -11084,7 +11084,55 @@ struct ntfs_journal_unlink {
 	 * begin: kmalloc does not zero (round 25). */
 	struct { u64 dir_mft_no; u64 mref; } root_stamp[4];
 	int n_root_stamp;
+	/* Round 271: the moved file's $ATTRIBUTE_LIST snapshot
+	 * for a listed moved-file rename/hard link (the round-264
+	 * fail-closed shape, now journaled). list_old is the list
+	 * value as it stood inside __ntfs_link before the link
+	 * add; list_la_old is the list attribute's header bytes
+	 * then (form/pairs/allocated_size must not change across
+	 * the op — a form change or pairs growth fails closed);
+	 * list_mid is the list value after the link add, captured
+	 * in stage_link, so the final stage can describe the
+	 * old-name delete's shrink as mid -> live. list_mft_no is
+	 * the moved file (0 when unlisted / no snapshot).
+	 * Initialised at begin, freed at carrier end (kmalloc
+	 * does not zero). */
+	u8 *list_old;
+	u32 list_old_len;
+	u8 *list_la_old;
+	u32 list_la_old_len;
+	u8 *list_mid;
+	u32 list_mid_len;
+	u64 list_mft_no;
 };
+
+static void free_unlink_list_snap(struct ntfs_journal_unlink *u)
+{
+	kfree(u->list_old);
+	u->list_old = NULL;
+	u->list_old_len = 0;
+	kfree(u->list_la_old);
+	u->list_la_old = NULL;
+	u->list_la_old_len = 0;
+	kfree(u->list_mid);
+	u->list_mid = NULL;
+	u->list_mid_len = 0;
+	u->list_mft_no = 0;
+}
+
+/* Defined with the xattr class below (round 111, G58): stage
+ * the $ATTRIBUTE_LIST value update old -> live for a file that
+ * already had a list. The rename link staging (round 271)
+ * reuses it for the grow (pre-link -> post-link, before the
+ * $FILE_NAME CreateAttribute) and the shrink (post-link ->
+ * final, after the old-name DeleteAttribute) — the ordering
+ * rule its comment records. */
+static int stage_xattr_list_update(struct ntfs_volume *vol,
+				   ntfs_log_txn_t *t,
+				   struct ntfs_inode *ni,
+				   const struct mft_record *mrec,
+				   u64 vcn, u16 cluster_off, u64 page_lcn,
+				   const u8 *old_list, u32 old_len);
 
 /* Record one $INDEX_ALLOCATION block for the commit-time IB_LSN
  * stamp (round 109): the unlink-carrier mirror of record_stamp_ib
@@ -11173,6 +11221,7 @@ static void rename_index_ctx(struct ntfs_journal_unlink *u,
  * transaction and proceeds unjournaled — it never fails the rename.
  */
 int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *ni,
 				      struct ntfs_inode *dir_ni,
 				      const struct file_name_attr *fn,
 				      u32 fn_len)
@@ -11182,11 +11231,112 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 
 	if (!u)
 		return -EINVAL;
+	/*
+	 * Round 271: snapshot the moved file's $ATTRIBUTE_LIST
+	 * before the link add grows it by one entry. The list
+	 * value bytes and the list attribute's header bytes are
+	 * the begin side of the grow staging in stage_link; a
+	 * listed file whose list is not loaded, or whose list
+	 * attribute is not in the base record, fails here and
+	 * the caller aborts to the round-257 force-write (the
+	 * round-264 behaviour). An unlisted file snapshots
+	 * nothing; if the link add converts it to listed form,
+	 * stage_link fails closed on the live list with no
+	 * snapshot.
+	 */
+	if (NInoAttrList(ni) || ni->attr_list) {
+		struct mft_record *mrec;
+		const struct attr_record *la;
+		u16 la_off = 0;
+		u32 la_len;
+
+		if (!ni->attr_list || !ni->attr_list_size ||
+		    ni->attr_list_size > 0xffff)
+			return -ENOENT;
+		mrec = map_mft_record(ni);
+		if (IS_ERR(mrec))
+			return -ENOENT;
+		la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0,
+			       &la_off);
+		if (!la) {
+			unmap_mft_record(ni);
+			return -ENOENT;
+		}
+		la_len = le32_to_cpu(la->length);
+		if (la_len < sizeof(*la) ||
+		    (u32)la_off + la_len >
+			    le32_to_cpu(mrec->bytes_in_use)) {
+			unmap_mft_record(ni);
+			return -ENOENT;
+		}
+		u->list_la_old = kmemdup(la, la_len, GFP_NOFS);
+		unmap_mft_record(ni);
+		if (!u->list_la_old)
+			return -ENOMEM;
+		u->list_la_old_len = la_len;
+		u->list_old = kmemdup(ni->attr_list,
+				      ni->attr_list_size, GFP_NOFS);
+		if (!u->list_old)
+			return -ENOMEM;
+		u->list_old_len = ni->attr_list_size;
+		u->list_mft_no = ni->mft_no;
+	}
 	rename_index_ctx(u, &ctx);
 	err = snapshot_index_root_ctx(&ctx, dir_ni);
 	if (err)
 		return err;
 	return snapshot_index_split_ctx(&ctx, dir_ni, fn, fn_len);
+}
+
+/*
+ * Round 271: the moved file's list attribute must keep the
+ * form it had at snapshot time across the op. A resident ->
+ * non-resident conversion (the grown list no longer fits the
+ * base record), a non-resident -> resident collapse, a
+ * mapping-pairs change (new clusters, repack) or an
+ * allocated_size change cannot be described by the value
+ * update alone — fail closed. Resident: only the value
+ * length may change. Non-resident: only data_size /
+ * initialized_size may change; pairs, allocated_size, flags
+ * and name_offset must match the snapshot. Returns 0 when
+ * the live header @la is describable, -ENOENT otherwise.
+ */
+static int rename_list_header_ok(struct ntfs_journal_unlink *u,
+				 const struct attr_record *la)
+{
+	const struct attr_record *old =
+		(const struct attr_record *)u->list_la_old;
+
+	if (!old || !la || old->non_resident != la->non_resident)
+		return -ENOENT;
+	if (!la->non_resident) {
+		if (le16_to_cpu(old->data.resident.value_offset) !=
+		    le16_to_cpu(la->data.resident.value_offset))
+			return -ENOENT;
+		return 0;
+	}
+	{
+		u16 poff_old = le16_to_cpu(
+			old->data.non_resident.mapping_pairs_offset);
+		u16 poff_live = le16_to_cpu(
+			la->data.non_resident.mapping_pairs_offset);
+		u32 plen_old, plen_live;
+
+		if (poff_old > u->list_la_old_len ||
+		    poff_live > le32_to_cpu(la->length))
+			return -ENOENT;
+		plen_old = u->list_la_old_len - poff_old;
+		plen_live = le32_to_cpu(la->length) - poff_live;
+		if (plen_old != plen_live ||
+		    memcmp((const u8 *)old + poff_old,
+			   (const u8 *)la + poff_live, plen_old) ||
+		    old->data.non_resident.allocated_size !=
+			    la->data.non_resident.allocated_size ||
+		    old->flags != la->flags ||
+		    old->name_offset != la->name_offset)
+			return -ENOENT;
+		return 0;
+	}
 }
 
 /* Stamp every index target this carrier staged offset-based
@@ -11241,12 +11391,20 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->t = NULL;
 	u->reparse_mft_no = 0;
 	u->n_root_stamp = 0;
+	u->list_old = NULL;
+	u->list_old_len = 0;
+	u->list_la_old = NULL;
+	u->list_la_old_len = 0;
+	u->list_mid = NULL;
+	u->list_mid_len = 0;
+	u->list_mft_no = 0;
 	init_index_snap(&u->idx);
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
 	if (err) {
 		mutex_unlock(&vol->log_txn_lock);
 		free_index_snap(&u->idx);
+		free_unlink_list_snap(u);
 	kfree(u);
 		return err;
 	}
@@ -11319,6 +11477,7 @@ void ntfs_journal_unlink_abort(struct ntfs_journal_unlink *u)
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	free_index_snap(&u->idx);
+	free_unlink_list_snap(u);
 	kfree(u);
 }
 
@@ -11381,6 +11540,7 @@ int ntfs_journal_unlink_commit(struct ntfs_journal_unlink *u,
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	free_index_snap(&u->idx);
+	free_unlink_list_snap(u);
 	kfree(u);
 	return err;
 }
@@ -14236,25 +14396,23 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	if (!u)
 		return -EINVAL;
 	/*
-	 * Round 264 (R261 phase 0 shape S7): a listed moved file
-	 * cannot journal its link half. The link added a
-	 * $FILE_NAME, so the $ATTRIBUTE_LIST value grew by one
-	 * entry live (resident list: every later attribute in
-	 * the base record shifted; non-resident list: the value
-	 * clusters changed), but nothing here stages the list
-	 * update — and the old-name delete that follows shrinks
-	 * it again, also unstaged. The CreateAttribute below
-	 * therefore carries a post-growth offset against the
-	 * pre-growth on-disk record, and replay refuses the
-	 * whole transaction (-22, CreateAttribute inconsistent
-	 * sizes), leaving the volume unmountable read-write
-	 * until chkdsk. Staging both list updates needs a
-	 * begin-time list snapshot threaded through the
-	 * old-name delete (the R261 snapshot machinery), so
-	 * fail closed here: the caller aborts the transaction
-	 * and the round-257 gate force-writes the rename.
+	 * Round 271 (the round-264 S7 shape, now journaled): a
+	 * listed moved file's $ATTRIBUTE_LIST grew by one entry
+	 * when the link added its $FILE_NAME. The snapshot taken
+	 * inside __ntfs_link (pre-link list bytes + header) is
+	 * the begin side; the grow is staged below, before the
+	 * $FILE_NAME CreateAttribute, whose live offset is valid
+	 * only against the post-growth layout (the ordering rule
+	 * stage_xattr_list_update records). The old-name delete's
+	 * shrink is staged after its DeleteAttribute by
+	 * ntfs_journal_rename_stage_list_final. Without a
+	 * snapshot — the file was unlisted at snapshot time and
+	 * the link add converted it, or the snapshot was never
+	 * taken — the shape is undescribable: fail closed, the
+	 * caller aborts and the round-257 gate force-writes.
 	 */
-	if (NInoAttrList(ni) || ni->attr_list)
+	if ((NInoAttrList(ni) || ni->attr_list) &&
+	    (!u->list_old || u->list_mft_no != ni->mft_no))
 		return -ENOENT;
 	/*
 	 * The $FILE_NAME half: find the new name's attribute in the
@@ -14266,6 +14424,39 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	ni_mrec = map_mft_record(ni);
 	if (IS_ERR(ni_mrec))
 		return -ENOENT;
+	if (u->list_old) {
+		const struct attr_record *la;
+		u16 la_off = 0;
+
+		la = find_attr(ni_mrec, AT_ATTRIBUTE_LIST, NULL, 0,
+			       &la_off);
+		if (rename_list_header_ok(u, la)) {
+			err = -ENOENT;
+			goto out_ni;
+		}
+		err = mft_coords(u->vol, ni->mft_no, &vcn,
+				 &cluster_off, &page_lcn);
+		if (!err)
+			err = stage_xattr_list_update(
+				u->vol, u->t, ni, ni_mrec, vcn,
+				cluster_off, page_lcn, u->list_old,
+				u->list_old_len);
+		if (err)
+			goto out_ni;
+		/* Capture the post-link list for the final
+		 * stage's shrink diff. */
+		if (!ni->attr_list || !ni->attr_list_size) {
+			err = -ENOENT;
+			goto out_ni;
+		}
+		u->list_mid = kmemdup(ni->attr_list,
+				      ni->attr_list_size, GFP_NOFS);
+		if (!u->list_mid) {
+			err = -ENOMEM;
+			goto out_ni;
+		}
+		u->list_mid_len = ni->attr_list_size;
+	}
 	a = find_file_name_attr(ni_mrec, name, name_len, dir_ni->mft_no,
 				&off);
 	if (!a) {
@@ -14419,6 +14610,55 @@ out_ni:
 	return err;
 }
 
+/*
+ * Round 271: stage the moved file's final $ATTRIBUTE_LIST
+ * state after the old-name delete shrank it (post-link list
+ * captured in stage_link -> live list). Call after
+ * ntfs_delete(old name) succeeds and before the rename
+ * commit; for a hard link there is no delete and the live
+ * list still equals the post-link capture, so this no-ops.
+ * The shrink stages after the old $FILE_NAME's
+ * DeleteAttribute, whose offset is valid only against the
+ * pre-shrink layout (stage_xattr_list_update's ordering
+ * rule). A collapsed list, a form/pairs change, or a
+ * different inode fails closed: the caller aborts the
+ * transaction and the round-257 gate force-writes.
+ */
+int ntfs_journal_rename_stage_list_final(struct ntfs_journal_unlink *u,
+					 struct ntfs_inode *ni)
+{
+	struct mft_record *mrec;
+	const struct attr_record *la;
+	u16 la_off = 0;
+	u64 vcn, page_lcn;
+	u16 cluster_off;
+	int err;
+
+	if (!u)
+		return -EINVAL;
+	if (!u->list_mid)
+		return 0;
+	if (u->list_mft_no != ni->mft_no || !ni->attr_list)
+		return -ENOENT;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return -ENOENT;
+	la = find_attr(mrec, AT_ATTRIBUTE_LIST, NULL, 0, &la_off);
+	if (rename_list_header_ok(u, la)) {
+		unmap_mft_record(ni);
+		return -ENOENT;
+	}
+	err = mft_coords(u->vol, ni->mft_no, &vcn, &cluster_off,
+			 &page_lcn);
+	if (!err)
+		err = stage_xattr_list_update(u->vol, u->t, ni, mrec,
+					      vcn, cluster_off,
+					      page_lcn, u->list_mid,
+					      u->list_mid_len);
+	unmap_mft_record(ni);
+	return err;
+}
+
 int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 			       struct ntfs_inode *old_ni,
 			       struct ntfs_inode *old_dir_ni,
@@ -14488,6 +14728,7 @@ int ntfs_journal_rename_commit(struct ntfs_journal_unlink *u,
 	atomic_dec(&u->vol->log_txn_open);
 	mutex_unlock(&u->vol->log_txn_lock);
 	free_index_snap(&u->idx);
+	free_unlink_list_snap(u);
 	kfree(u);
 	return err;
 }

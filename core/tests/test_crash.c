@@ -16879,7 +16879,7 @@ out_unlink:
 	printf("test_rename_ia_stamp_replay\n");
 }
 
-/* ---- round 264: listed moved-file rename (S7) ---------------------- */
+/* ---- round 264/271: listed moved-file rename (S7) ------------------ */
 
 /* R261 phase 0 shape S7: renaming a listed file ($EA pair in an
  * extent, $FILE_NAME in the base record) into a small directory
@@ -16890,15 +16890,19 @@ out_unlink:
  * staged the new $FILE_NAME at its post-growth offset without
  * staging the list update (the old-name delete's list shrink
  * is likewise unstaged). Replay refused the whole transaction
- * and the volume mounted read-only. Fix: stage_link fails
- * closed for a listed moved file, so the transaction aborts
- * and the round-257 gate force-writes the rename; journaling
- * the list updates needs the R261 begin-time snapshot.
- * Pins: fixture is listed, force-write fires once, crash copy
- * at rename return replays 0, second replay 0, STRICT ntfsck
- * clean, new name present with its EA, old name gone. Pre-fix:
- * hook 0, replay -22, second replay -22, new name -ENOENT. */
-static void test_rename_listed_moved_force_write(void)
+ * and the volume mounted read-only. Round 264 failed the shape
+ * closed to the round-257 force-write. Round 271 journals it:
+ * the list is snapshotted inside __ntfs_link, the growth is
+ * staged before the $FILE_NAME CreateAttribute and the
+ * old-name delete's shrink after its DeleteAttribute, both
+ * through stage_xattr_list_update.
+ * Pins: fixture is listed, force-write fires 0 times, crash
+ * copy at rename return replays 0 with records redone (the
+ * journal, not a flush, carries the rename), second replay 0,
+ * STRICT ntfsck clean, new name present with its EA, old name
+ * gone. Pre-round-271: hook 1. Pre-round-264: hook 0, replay
+ * -22, second replay -22, new name -ENOENT. */
+static void test_rename_listed_moved_journaled(void)
 {
 	char work[1024], crash[1024];
 	struct ntfs_bdev *dev;
@@ -16915,7 +16919,7 @@ static void test_rename_listed_moved_force_write(void)
 		return;
 	}
 	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
-		fprintf(stderr, "SKIP test_rename_listed_moved_force_write: "
+		fprintf(stderr, "SKIP test_rename_listed_moved_journaled: "
 				"ntfsck unavailable\n");
 		unlink(work);
 		return;
@@ -16965,11 +16969,11 @@ static void test_rename_listed_moved_force_write(void)
 		fprintf(stderr, "FAIL: r264 rename err=%d, want 0\n", err);
 	}
 	checks++;
-	if (r257_fw_fired != 1) {
+	if (r257_fw_fired != 0) {
 		failures++;
 		fprintf(stderr, "FAIL: r264 force-write fired %d times, "
-				"want 1 — a listed moved file must fail "
-				"closed to the force-write path\n",
+				"want 0 — a listed moved file must "
+				"journal since round 271\n",
 			r257_fw_fired);
 	}
 	/* Crash copy: the moment the rename returns, no sync. */
@@ -16989,12 +16993,13 @@ static void test_rename_listed_moved_force_write(void)
 
 	err = replay_image(crash, &an);
 	checks++;
-	if (err != 0 || an.needs_chkdsk) {
+	if (err != 0 || an.needs_chkdsk || an.records_redone == 0) {
 		failures++;
 		fprintf(stderr, "FAIL: r264 crash-copy replay err=%d "
-				"needs_chkdsk=%d, want 0/0 — the S7 "
-				"replay refusal is back\n",
-			err, an.needs_chkdsk);
+				"needs_chkdsk=%d redone=%u, want 0/0/>0 — "
+				"the S7 replay refusal is back, or the "
+				"rename was flushed, not journaled\n",
+			err, an.needs_chkdsk, an.records_redone);
 	}
 	err = replay_image(crash, &an);
 	checks++;
@@ -17061,7 +17066,7 @@ out_unmount:
 	}
 	unlink(work);
 	unlink(crash);
-	printf("test_rename_listed_moved_force_write\n");
+	printf("test_rename_listed_moved_journaled\n");
 }
 
 /* ---- round 266: R261 phase 1 plain IA Add + extent root ---------- */
@@ -18074,8 +18079,9 @@ static void test_rename_ia_link_journaled(void)
  * spill/split link whose directory side reached disk first
  * (fsync of the directory) replayed to ntfsck errors with the
  * new name -EIO. The link now journals through the rename
- * machinery; shapes staging cannot describe (listed file) fail
- * closed to the force-write gate. Pins per shape: hook count
+ * machinery; shapes staging cannot describe fail closed to
+ * the force-write gate (a listed file journals since round
+ * 271). Pins per shape: hook count
  * (0 journaled plain, 1 allocating/fail-closed), crash copy at
  * link return replays clean, STRICT ntfsck, both names hold
  * the file; spill/split also pin the pre-force-write hook copy
@@ -18280,7 +18286,8 @@ static void r270_link_listed(void)
 		failures++;
 		fprintf(stderr, "FAIL: r270 link listed err=%d\n", err);
 	}
-	r266_check_fw("link-listed", 1);
+	/* Round 271: a listed file's link journals too. */
+	r266_check_fw("link-listed", 0);
 	if (copy_file(work, crash) != 0)
 		FAILF("r270 link listed copy failed\n");
 	if (f)
@@ -18316,6 +18323,241 @@ static void test_hard_link_journaled(void)
 	r270_link_spill_split(1);
 	r270_link_listed();
 	printf("test_hard_link_journaled\n");
+}
+
+/* ---- round 271: listed moved-file rename, spill/split/overwrite -- */
+
+/* The round-264 S7 shape composed with the round-267 spill and
+ * round-268 split destinations and with a replaced target: the
+ * moved file's $ATTRIBUTE_LIST grow/shrink records ride the
+ * same transaction as the index records. Spill/split still
+ * fire the round-203 allocation force-write once, so the pin
+ * is the pre-force-write hook copy replaying to the
+ * post-rename state (journaled, not merely force-written);
+ * the overwrite shape is plain and must not fire it at all.
+ * The EA must survive replay through the list. */
+static int r271_make_listed(ntfs_inode_t *dir, const char *name)
+{
+	ntfs_inode_t *f = NULL;
+	static char ebuf[1536];
+	int err;
+
+	if (ntfs_create(dir, name, 0100644, &f) != 0 ||
+	    ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0)
+		return -EIO;
+	memset(ebuf, 'M', sizeof(ebuf));
+	err = ea_crash_set(f, "user.big", ebuf, sizeof(ebuf));
+	checks++;
+	if (err != 0 || !ntfs_test_file_has_list((struct inode *)f)) {
+		failures++;
+		fprintf(stderr, "FAIL: r271 listed shape not positioned "
+				"err=%d\n", err);
+	}
+	ntfs_inode_put(f);
+	return 0;
+}
+
+static void r271_check_ea(const char *crash, const char *tag,
+			  const char *dir, const char *name)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	static char ebuf[1536], gbuf[1536];
+	int err = -EIO, ea = -1;
+
+	memset(ebuf, 'M', sizeof(ebuf));
+	if (lc_mount(crash, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0)
+		goto out;
+	d = root;
+	if (dir && ntfs_lookup(root, dir, &d) != 0)
+		goto out;
+	err = ntfs_lookup(d, name, &f);
+	if (!err && f)
+		ea = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+out:
+	checks++;
+	if (err != 0 || ea != (int)sizeof(ebuf) ||
+	    memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r271 %s lookup %s/%s err=%d "
+				"ea=%d, want the listed file with its "
+				"EA intact\n",
+			tag, dir ? dir : ".", name, err, ea);
+	}
+	if (f)
+		ntfs_inode_put(f);
+	if (d && d != root)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	if (vol)
+		lc_umount(dev, vol);
+}
+
+static void r271_listed_spill_split(int split)
+{
+	char work[1024], crash[1024], hookc[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	int err, i;
+	const char *tag = split ? "listed-split" : "listed-spill";
+	const char *newname = split ? "g99999" :
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt";
+
+	scratch_path(work, sizeof(work), "r271-lss-work");
+	scratch_path(crash, sizeof(crash), "r271-lss-crash");
+	scratch_path(hookc, sizeof(hookc), "r271-lss-hook");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0) {
+		FAILF("r271 listed spill/split fixture failed\n");
+		unlink(work);
+		return;
+	}
+	if (split) {
+		for (i = 0; i < 28; i++) {
+			char nm[32];
+			ntfs_inode_t *d = NULL;
+
+			snprintf(nm, sizeof(nm), "g%05d", i);
+			if (ntfs_mkdir(root, nm, 0100755, &d) != 0) {
+				FAILF("r271 listed split mkdir failed\n");
+				goto out;
+			}
+			ntfs_inode_put(d);
+		}
+	} else {
+		for (i = 0; i < 3; i++) {
+			char nm[32];
+
+			snprintf(nm, sizeof(nm), "s%02d", i);
+			if (ntfs_create(sub, nm, 0100644, &f) != 0) {
+				FAILF("r271 listed spill create failed\n");
+				goto out;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	if (r271_make_listed(split ? sub : root, "f.txt") != 0)
+		goto out;
+	ntfs_volume_sync(vol);
+	snprintf(r267_hook_work, sizeof(r267_hook_work), "%s", work);
+	snprintf(r267_hook_crash, sizeof(r267_hook_crash), "%s", hookc);
+	r267_hook_fired = 0;
+	ntfs_test_pre_force_write_hook = r267_snap_hook;
+	err = ntfs_rename(split ? sub : root, "f.txt",
+			  split ? root : sub, newname);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r271 %s rename err=%d\n", tag, err);
+	}
+	checks++;
+	if (r267_hook_fired != 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r271 %s hook fired %d, want 1 "
+				"(fixture did not allocate)\n",
+			tag, r267_hook_fired);
+	}
+	if (copy_file(work, crash) != 0)
+		FAILF("r271 listed spill/split copy failed\n");
+out:
+	if (f)
+		ntfs_inode_put(f);
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, tag);
+	r271_check_ea(crash, tag, split ? NULL : "sub", newname);
+	r266_check_lookup(crash, tag, split ? "sub" : NULL, "f.txt",
+			  -ENOENT, 0);
+	/* Hook copy (post-commit, pre-force-write): replays to the
+	 * post-rename state only if the rename journaled. */
+	r266_replay_clean(hookc, tag);
+	r271_check_ea(hookc, tag, split ? NULL : "sub", newname);
+	r266_check_lookup(hookc, tag, split ? "sub" : NULL, "f.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	unlink(hookc);
+}
+
+static void r271_listed_overwrite(void)
+{
+	char work[1024], crash[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *sub = NULL, *f = NULL;
+	int err;
+
+	scratch_path(work, sizeof(work), "r271-lo-work");
+	scratch_path(crash, sizeof(crash), "r271-lo-crash");
+	if (make_image_mb(work, 64) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "sub", 0100755, &sub) != 0 ||
+	    ntfs_create(sub, "p.txt", 0100644, &f) != 0) {
+		FAILF("r271 listed overwrite fixture failed\n");
+		unlink(work);
+		return;
+	}
+	ntfs_inode_put(f);
+	f = NULL;
+	if (r271_make_listed(root, "f.txt") != 0)
+		goto out;
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	err = ntfs_rename(root, "f.txt", sub, "p.txt");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r271 listed overwrite rename "
+				"err=%d\n", err);
+	}
+	r266_check_fw("listed-overwrite", 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r271 listed overwrite copy failed\n");
+out:
+	if (sub)
+		ntfs_inode_put(sub);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "listed-overwrite");
+	r271_check_ea(crash, "listed-overwrite", "sub", "p.txt");
+	r266_check_lookup(crash, "listed-overwrite", NULL, "f.txt",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+}
+
+static void test_rename_listed_journaled(void)
+{
+	char probe[1024];
+
+	scratch_path(probe, sizeof(probe), "r271-probe");
+	if (make_image_mb(probe, 16) != 0 ||
+	    run_ntfsck(probe, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_listed_journaled: "
+				"mkntfs/ntfsck unavailable\n");
+		unlink(probe);
+		return;
+	}
+	unlink(probe);
+	r271_listed_spill_split(0);
+	r271_listed_spill_split(1);
+	r271_listed_overwrite();
+	printf("test_rename_listed_journaled\n");
 }
 
 /* ---- round 258: listed-file unlink evict crash --------------------- */
@@ -25970,9 +26212,10 @@ int main(void)
 	test_record_free_deferral_phase2();
 	test_rename_overwrite_journaled();
 	test_rename_ia_stamp_replay();
-	test_rename_listed_moved_force_write();
+	test_rename_listed_moved_journaled();
 	test_rename_ia_link_journaled();
 	test_hard_link_journaled();
+	test_rename_listed_journaled();
 	test_unlink_listed_evict_crash();
 	test_journaled_ea_pair_extent_remove_journaled();
 	test_journaled_ea_nonresident_second_name_commits();
