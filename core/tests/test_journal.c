@@ -30945,9 +30945,26 @@ out_umount:
  * post-sleep assertion would be vacuous — both passes run in the same
  * tick, so the window between them is only observable through the
  * hook. Whole-page writes go direct (do_write), so the test writes
- * 8 KiB to force the file non-resident and then overwrites the
- * first 100 bytes — the partial-page edge dirties data folio 0 via
- * cached_write, which is what the writer flushes. */
+ * 8 KiB to force the file non-resident, syncs, and then overwrites
+ * the first 100 bytes — the partial-page edge dirties data folio 0
+ * via cached_write, which is what the writer flushes.
+ *
+ * Round 278: the ages must be inverted for the pin to be
+ * deterministic. As first written, the asserted bit belonged to the
+ * same create that preceded the data write, so the bitmap folio was
+ * dirtied BEFORE the data folio; a tick whose cutoff fell between
+ * the two dirty times flushed the bitmap in pass 2 while the data
+ * was still too young for pass 1, and the snapshot then saw the
+ * bit set — the documented design window (§4: a content folio
+ * dirtied after the cutoff can lag a bitmap folio dirtied before
+ * it), not a pass-order break. It flaked gate runs in rounds 228,
+ * 234 and 260. Now the data folio is dirtied first (overwrite of
+ * the synced file) and the asserted bit's bitmap folio second
+ * (a fresh create), so the bitmap folio is strictly younger: no
+ * tick can flush it before the data is past the cutoff, and in
+ * the tick that does flush it, pass 1 has already run when the
+ * hook snapshots. The hook is armed before the overwrite so a
+ * stall anywhere after it cannot miss the cut. */
 static char r198_image_path[1024];
 static uint64_t r198_file_mft_no;
 static volatile int r198_hook_armed;
@@ -31003,6 +31020,12 @@ static void r198_writer_hook(void)
 
 	if (!r198_hook_armed || r198_snapshot_taken)
 		return;
+	/* Armed before the overwrite; the asserted record number is
+	 * only known once the second create returns. Until then there
+	 * is nothing to snapshot (the data cannot be durable yet in
+	 * any case — it is younger than the cutoff). */
+	if (r198_file_mft_no == UINT64_MAX)
+		return;
 	/* Pass 1 flushed the file data iff the 100 'C' bytes are on disk.
 	 * Not yet: wait for a later tick — the folios are still younger
 	 * than the cutoff. */
@@ -31025,7 +31048,7 @@ static void test_g198_writer_two_pass_orders_bitmaps_last(void)
 	char orig[1024];
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol = NULL;
-	ntfs_inode_t *root = NULL, *f = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *b = NULL;
 	uint8_t *wbuf = NULL;
 	const char *tmpdir = getenv("TMPDIR");
 	int err = 0, waited = 0;
@@ -31038,6 +31061,7 @@ static void test_g198_writer_two_pass_orders_bitmaps_last(void)
 	r198_snapshot_taken = 0;
 	r198_snap_data_durable = 0;
 	r198_snap_bit = -1;
+	r198_file_mft_no = UINT64_MAX;
 	if (make_image_mb(orig, 32) != 0) {
 		fprintf(stderr, "SKIP test_g198_writer_two_pass_orders_bitmaps_last: mkntfs unavailable\n");
 		return;
@@ -31059,23 +31083,33 @@ static void test_g198_writer_two_pass_orders_bitmaps_last(void)
 	if (!f)
 		goto out_umount;
 	CHECK_EQ(ntfs_write(f, wbuf, 8192, 0), 8192);
-	/* Partial-page edge: dirties data folio 0 via cached_write. */
-	memset(wbuf, 'C', 100);
-	CHECK_EQ(ntfs_write(f, wbuf, 100, 0), 100);
-	/* The $MFT record for a fresh create is not on disk yet (it
-	 * lands through writeback, replayed from the journal on crash),
-	 * so the record number comes from the live inode: i_ino is the
-	 * mft_no. The data-cluster LCN is not needed — the hook scans
-	 * the image for the 'C' run instead. */
-	r198_file_mft_no = (uint64_t)((struct inode *)f)->i_ino;
+	/* Sync: w.txt's record bit and data are durable and every
+	 * folio is clean, so the two dirty times below are the only
+	 * ages in play. */
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	snprintf(r198_image_path, sizeof(r198_image_path), "%s", orig);
-	ntfs_inode_put(f);
-	f = NULL;
-	/* Arm only now: no tick before the 1000 ms cutoff can flush
-	 * these folios, so the first tick that can flush is also the
-	 * first tick that can snapshot — the arming cannot miss it. */
+	/* Arm before the overwrite: the hook snapshots only once the
+	 * 'C' run is durable, which needs the data folio past the
+	 * 1000 ms cutoff, so arming early cannot snapshot early and
+	 * a stall after the overwrite cannot miss the cut. */
 	ntfs_test_writer_between_passes_hook = r198_writer_hook;
 	r198_hook_armed = 1;
+	/* Partial-page edge: dirties data folio 0 via cached_write.
+	 * This is the OLDER of the two folios. */
+	memset(wbuf, 'C', 100);
+	CHECK_EQ(ntfs_write(f, wbuf, 100, 0), 100);
+	ntfs_inode_put(f);
+	f = NULL;
+	/* The asserted bit: a fresh create dirties the $MFT:$BITMAP
+	 * folio strictly after the data folio, so no tick can flush
+	 * the bitmap before the data is past the cutoff. The record
+	 * number comes from the live inode: i_ino is the mft_no. */
+	CHECK_EQ(ntfs_create(root, "b.txt", 0100644, &b), 0);
+	if (!b)
+		goto out_umount;
+	r198_file_mft_no = (uint64_t)((struct inode *)b)->i_ino;
+	ntfs_inode_put(b);
+	b = NULL;
 	/* Wait for the snapshot: the first post-cutoff tick (200 ms
 	 * period, 1000 ms cutoff) takes it. 10 s is far past that;
 	 * a missing snapshot is a failure, not a skip. */
@@ -31099,6 +31133,8 @@ out_umount:
 	r198_hook_armed = 0;
 	if (f)
 		ntfs_inode_put(f);
+	if (b)
+		ntfs_inode_put(b);
 	if (root)
 		ntfs_inode_put(root);
 	if (vol)
