@@ -940,6 +940,64 @@ static uint64_t build_bitmap_scenario(struct lb *b, bool commit, bool bogus_attr
 	return l;
 }
 
+/* Round 279: the restart area's current_lsn record spans the file
+ * wrap. A checkpoint restart record (64 bytes of client data) whose
+ * 48-byte header exactly fills the last page, so its data lands on
+ * the first record page, with one more record after it; the restart
+ * area still points at the checkpoint record (the writer syncs it
+ * at checkpoint time, later appends do not). Positioning must use
+ * the record's END page: using its start page made the tail scan
+ * start on the last page expecting the wrapped sequence, stop at
+ * the first record page, regress last_lsn to the record before the
+ * checkpoint, and refuse the checkpoint as unreadable (-22 in
+ * test_unlink_f27_no_resurrect under gate load, round 278). */
+static void test_checkpoint_spanning_wrap(void)
+{
+	struct lb b;
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	struct ntfs_logfile_info info;
+	uint64_t filler_lsn, restart_lsn, last;
+	uint8_t pad[3936];
+
+	printf("test_checkpoint_spanning_wrap\n");
+	memset(pad, 0x5a, sizeof(pad));
+	lb_init(&b, LSIZE - PS, 15);
+	/* Filler ending exactly at offset 4048: the next record's
+	 * header fills the rest of the last page. */
+	filler_lsn = lb_append(&b, LFS_RECORD_TYPE_CLIENT, 0x18, 0,
+			       pad, sizeof(pad));
+	CHECK_EQ(b.off, PS - LR_HEADER_SIZE);
+	restart_lsn = lb_checkpoint(&b, filler_lsn, 0, 0, 0, 0, 0, 0);
+	CHECK(b.wrapped);
+	CHECK_EQ(b.page, FIRST_PAGE);
+	last = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	/* Restart area as the checkpoint sync left it. */
+	lb_restart(&b, restart_lsn, CRST_SIZE, filler_lsn, restart_lsn,
+		   0, false);
+	lb_protect(&b);
+	m.buf = b.buf; m.size = LSIZE; m.writes = 0;
+	log = open_log(&m, &io);
+	CHECK(log);
+	if (!log) {
+		free(b.buf);
+		return;
+	}
+	ntfs_logfile_get_info(log, &info);
+	CHECK_EQ(info.state, NTFS_LOG_DIRTY);
+	CHECK_EQ(info.current_lsn, restart_lsn);
+	CHECK_EQ(ntfs_logfile_load_checkpoint(log), 0);
+	ntfs_logfile_get_info(log, &info);
+	CHECK(info.tail_scanned);
+	CHECK_EQ(info.last_lsn, last);
+	CHECK_EQ(info.checkpoint_lsn, filler_lsn);
+	CHECK_EQ(info.next_page, FIRST_PAGE);
+	CHECK(info.reuse_tail);
+	ntfs_logfile_close(log);
+	free(b.buf);
+}
+
 static void test_redo_bitmap(void)
 {
 	struct lb b;
@@ -6257,6 +6315,7 @@ int main(void)
 {
 	test_states();
 	test_walk_wrap_multipage();
+	test_checkpoint_spanning_wrap();
 	test_redo_bitmap();
 	test_undo_bitmap();
 	test_update_mapping_pairs_sparse_flip();

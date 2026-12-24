@@ -410,7 +410,20 @@ static int setup_geometry(ntfs_logfile_t *log)
 				log->seq_num++;
 				log->wrapped = true;
 			}
-			vbo &= ~log->page_mask;
+			/*
+			 * Round 279: position on the page the record
+			 * ENDS on, not the page it starts on. A record
+			 * spanning the wrap (a checkpoint restart record
+			 * whose header exactly fills the last page) ends
+			 * on the first record page; starting the tail
+			 * scan on its start page expected the wrapped
+			 * sequence there, stopped at the first record
+			 * page, regressed last_lsn to the record before
+			 * the checkpoint, and refused the checkpoint as
+			 * unreadable. A reopened writer would also have
+			 * appended over the spanning record's header.
+			 */
+			vbo = end & ~log->page_mask;
 			tail = log->page_size - (end & log->page_mask) - 1;
 			if (tail >= log->record_header_len) {
 				log->reuse_tail = true;
