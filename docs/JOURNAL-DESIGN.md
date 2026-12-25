@@ -384,26 +384,46 @@ driver's transaction lock from writeback would invert against a
 commit blocked on a folio lock.
 
 The emitter. `ntfs_log_writer_delete_dirty_clusters(w, ranges, n)`
-appends one client record (redo op `LOP_DeleteDirtyClusters`, undo
+queues the ranges for deferred retirement (round 283; the record
+is a truncation point for every page class, so it must be ordered
+after a device flush barrier, and paying that barrier per
+notification is prohibitive — journal-1 measured 38,818 matched
+notifications against 576 checkpoints). The queue flushes at the
+next checkpoint, or early once it holds 2048 ranges: one barrier,
+then client records (redo op `LOP_DeleteDirtyClusters`, undo
 `LOP_Noop`, tid `0x18` — the log-client bookkeeping tid the table
 dumps use — target attribute 0, no page LCNs, redo payload the
-`{u64 lcn, u64 len}` ranges) and zeroes the matching slots in the
-writer's dirty-page table, dropping entries that become all-zero. It
-appends nothing when no slot matches, so the driver may call it
-without first consulting the table. It never checkpoints or
-retries: an `-ENOSPC` (log full) is returned to the caller, which
-drops the notification — the entry stays, and a later flush or
-commit retries. Retirement is best-effort; correctness never
-depends on it (an unretired entry only costs log space).
+`{u64 lcn, u64 len}` ranges, one record per queued range — the
+barrier is the cost being amortised, not the records, and keeping
+the record composition unchanged keeps the exact-walk pins
+meaningful), zeroing the matching slots in the writer's
+dirty-page table per appended record and dropping entries that
+become all-zero. Staging a page
+again cancels its clusters from the queue, so a stale range never
+retires a re-dirtied page. It queues nothing when no slot matches,
+so the driver may call it without first consulting the table. A
+failed barrier or refused append (`-ENOSPC`, log full) keeps the
+queue and the entries for a later retry; the checkpoint proceeds
+without advancing `first_lsn` past them. Retirement is
+best-effort; correctness never depends on it (an unretired entry
+only costs log space, and a crash before the flush redoes the
+page).
 
-The reader. One change: the analysis pass skips transaction-table
+The reader. Two changes: the analysis pass skips transaction-table
 upkeep for `DeleteDirtyClusters`, as it already does for the table
 dumps — the record is log-client bookkeeping, not transaction
 activity, and upkeep would otherwise allocate a phantom ACTIVE
 transaction at its tid (the same shape as the close-checkpoint fix
-in Phase 2 step 3). The redo pass already shortens records by
-zeroed clusters and skips the record as an action, so no other
-reader change is needed.
+in Phase 2 step 3); and a `DeleteDirtyClusters` that zeroes every
+slot of a dirty-page entry drops the entry, mirroring the writer.
+Retirement means the page was durable at that point, so a later
+record re-dirtying it starts a new epoch whose oldest_lsn is that
+record's. Keeping the entry would keep its ancient oldest_lsn and
+redo would re-apply every superseded record for the page —
+measured (round 283) tearing a bitmap: stale ClearBits redone
+after the clusters were reallocated unjournaled, clearing owned
+clusters' bits. The redo pass already shortens records by zeroed
+clusters and skips the record as an action.
 
 Driver hook. `ntfs_journal_notify_flushed(vol, attr_ni, byte_off,
 len)` (in `core/vfs/journal.c`, next to `attr_coords`): walks the
@@ -432,7 +452,7 @@ synchronous write and while the folio lock is held:
   record, which is gated at its `$MFT` folio; compressed data
   folios return early here (compress.c writes those blocks itself)
   — the compressed-data flush hook is a follow-up, not this step.
-A notification for ranges matching no entry appends nothing, so a
+A notification for ranges matching no entry queues nothing, so a
 stale or duplicate notify is harmless.
 
 What step 2 does not do. Entries for attributes that no longer

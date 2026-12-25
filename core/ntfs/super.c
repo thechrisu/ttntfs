@@ -2135,6 +2135,18 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 	if (ret && !err)
 		err = ret;
 
+	/* Round 283: flush queued DeleteDirtyClusters retirements
+	 * now that the writeback and the device flush above made
+	 * their pages durable. A sync is a retirement point: after
+	 * it, replay must not redo the records those pages carry,
+	 * or a later unjournaled mutation is torn by their
+	 * resurrection. The barrier is already paid, so this costs
+	 * no second flush. A failure is reported like the flush's:
+	 * the queue is kept for the next sync or checkpoint. */
+	ret = ntfs_journal_flush_retirements(vol);
+	if (ret && !err)
+		err = ret;
+
 	if (outermost) {
 		ret = errseq_check_and_advance(&sb->s_wb_err,
 					       &vol->sync_wb_err);

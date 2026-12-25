@@ -979,14 +979,18 @@ static void test_one_flush_per_sync(void)
 
 		/*
 		 * One volume sync must cost two device flushes: the
-		 * round-280 barrier before the bitmap page's
-		 * DeleteDirtyClusters retirement, plus the sync's own
-		 * final flush. It used to cost three before the
-		 * sync_blockdev()/blkdev_issue_flush() deduplication
-		 * (both mapped to ntfs_bdev_flush(), and
-		 * sync_filesystem() added a third of its own);
+		 * sync's own final flush, plus one retirement
+		 * barrier. Round 280 paid the barrier per bitmap
+		 * retirement; round 283 defers retirements to a
+		 * queue flushed behind one barrier at checkpoint,
+		 * at sync (reusing the sync's barrier) or when a
+		 * queued cluster is notified again — this shape's
+		 * writeback re-notifies a queued cluster, so the
+		 * queue flushes mid-sync and pays its barrier there.
+		 * (It used to cost three before the
+		 * sync_blockdev()/blkdev_issue_flush() deduplication;
 		 * sync_blockdev() is page-cache writeback in Linux
-		 * and issues no barrier.
+		 * and issues no barrier.)
 		 */
 		flush_count = 0;
 		CHECK(ntfs_volume_sync(vol) == 0);

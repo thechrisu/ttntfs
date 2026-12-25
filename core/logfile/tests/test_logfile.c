@@ -4744,6 +4744,7 @@ struct ddc_seen {
 	uint64_t ddc_lsn;
 	uint64_t ddc_lcn, ddc_len;
 	int ddc_n;
+	int ddc_nranges;
 	uint8_t dp_dump[4096];
 	uint32_t dp_dump_len;
 	uint64_t dp_dump_lsn;
@@ -4757,6 +4758,7 @@ static int collect_ddc(const struct ntfs_log_record *r, void *ctx)
 		return 0;
 	if (r->redo_op == LOP_DeleteDirtyClusters) {
 		s->ddc_n++;
+		s->ddc_nranges += (int)(r->redo_len / LR_RANGE_SIZE);
 		s->ddc_lsn = r->lsn;
 		if (r->redo_len >= LR_RANGE_SIZE && r->redo) {
 			const uint8_t *rg = r->redo;
@@ -4778,10 +4780,15 @@ static int collect_ddc(const struct ntfs_log_record *r, void *ctx)
  * replayed. Returns the replay counts and the volume facts the
  * caller asserts on: the parent's $INDEX_ROOT entry count, the
  * $MFT:$BITMAP byte for bit 40, and whether the new record is in
- * use. The control (notify = 0) redoes all 7 data records; with
- * the notification for the new record's $MFT:$DATA cluster (LCN
- * 26, vcn 10) the 4 records touching it are skipped and only the
- * 2 parent records + the SetBits redo. */
+ * use. The control (notify = 0) redoes all 7 data records.
+ * Round 283 deferred retirement: notify = 1 queues the new
+ * record's $MFT:$DATA cluster (LCN 26, vcn 10) but crashes
+ * before any checkpoint flushes the queue, so replay still
+ * redoes all 7 — the retirement never became durable, so the
+ * redo it would have skipped still runs. notify = 2 also
+ * checkpoints, flushing the queue behind its barrier: the 4
+ * records touching LCN 26 are then skipped and only the 2
+ * parent records + the SetBits redo. */
 static void run_ddc_case(int notify, int *redone_out, int *second_out,
 			 int *active_out, int *committed_out,
 			 int *parent_entries_out, int *bmp5_out,
@@ -4814,6 +4821,8 @@ static void run_ddc_case(int notify, int *redone_out, int *second_out,
 		range.lcn = MFT_LCN + NEW_REC * VRS / VCS;
 		range.len = 1;
 		CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+		if (notify == 2)
+			CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	}
 	/* Crash: no clean close, no final checkpoint. */
 	ntfs_log_writer_free(w);
@@ -4873,12 +4882,16 @@ static void run_ddc_case(int notify, int *redone_out, int *second_out,
 }
 
 /* Phase 4 step 2: the flush notification (docs/JOURNAL-DESIGN.md
- * §4.3). The emitter appends one DeleteDirtyClusters record and
- * retires the dirty-page entry, so the next checkpoint's dump
- * omits it and oldest_lsn advances past the records it pinned;
- * a replay from the older checkpoint then skips the retired
- * records (their clusters are on the volume) instead of redoing
- * them, and no phantom transaction appears at the record's tid.
+ * §4.3), deferred since round 283. The notification queues its
+ * ranges; the next checkpoint flushes the queue behind one
+ * device barrier — one DeleteDirtyClusters record, the entry
+ * retired — so its dump omits the entry and oldest_lsn advances
+ * past the records it pinned; a replay from the older checkpoint
+ * then skips the retired records (their clusters are on the
+ * volume) instead of redoing them, and no phantom transaction
+ * appears at the record's tid. A crash between the notification
+ * and the checkpoint redoes everything: the retirement never
+ * became durable.
  *
  * The create's 7 data records touch three pages: the new record's
  * $MFT:$DATA cluster (LCN 26, vcn 10 — Initialize + 3
@@ -4890,13 +4903,14 @@ static void run_ddc_case(int notify, int *redone_out, int *second_out,
  * omits (0x18, vcn 10) but keeps (0x18, vcn 8) and (0x40, vcn
  * 0), and oldest_lsn advances to the AddIndexEntryRoot record —
  * the earliest surviving entry's oldest LSN. The replay cases
- * prove the reader side: without the notification the create
- * redoes 7 records and the file exists; with it, 3 redo, the
- * parent entry and the bitmap bit are still applied, and the new
- * record is not created in the model (its bytes are on the
- * volume, not in the model — the emitter is the claim that they
- * are). A notification for a range matching no entry appends
- * nothing. */
+ * prove the reader side: without the notification, and with the
+ * notification but no checkpoint, the create redoes 7 records
+ * and the file exists; with notification + checkpoint, 3 redo,
+ * the parent entry and the bitmap bit are still applied, and the
+ * new record is not created in the model (its bytes are on the
+ * volume, not in the model — the checkpoint's barrier is the
+ * claim that they are). A notification for a range matching no
+ * entry queues nothing. */
 static void test_writer_delete_dirty_clusters(void)
 {
 	uint8_t *buf = malloc(LSIZE);
@@ -4933,10 +4947,18 @@ static void test_writer_delete_dirty_clusters(void)
 	CHECK_EQ(range.lcn, 26u);
 	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
 
-	/* The walk from the commit's first LSN sees exactly one
+	/* Round 283: the notification alone appends nothing — the
+	 * retirement is queued until the checkpoint. */
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
+	CHECK_EQ(s.ddc_n, 0);
+
+	/* The checkpoint flushes the queue: the walk from the
+	 * commit's first LSN then sees exactly one
 	 * DeleteDirtyClusters record, with range {26, 1}, and finds
 	 * the AddIndexEntryRoot record's LSN (the earliest surviving
 	 * entry's oldest LSN). */
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	memset(&s, 0, sizeof(s));
 	memset(&rs, 0, sizeof(rs));
 	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
@@ -4952,10 +4974,9 @@ static void test_writer_delete_dirty_clusters(void)
 	}
 	CHECK(add_index_lsn != 0);
 
-	/* The next checkpoint's DirtyPageTableDump omits the retired
+	/* That checkpoint's DirtyPageTableDump omits the retired
 	 * entry but keeps the parent's page and the bitmap page, and
 	 * oldest_lsn advances to the AddIndexEntryRoot record. */
-	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	ntfs_log_writer_free(w);
 	ntfs_logfile_close(log);
 	log = open_log(&m, &io);
@@ -4993,7 +5014,8 @@ static void test_writer_delete_dirty_clusters(void)
 	}
 	free(buf);
 
-	/* The replay cases: control redoes 7, the notification 3. */
+	/* The replay cases: control and queued-only redo 7, the
+	 * checkpoint-flushed retirement 3. */
 	run_ddc_case(0, &redone0, &second0, &active0, &committed0,
 		     &entries0, &bmp50, &in_use0);
 	CHECK_EQ(redone0, 7);
@@ -5005,6 +5027,15 @@ static void test_writer_delete_dirty_clusters(void)
 	CHECK(in_use0);
 	run_ddc_case(1, &redone, &second, &active, &committed,
 		     &entries, &bmp5, &in_use);
+	CHECK_EQ(redone, 7);
+	CHECK_EQ(second, 1);
+	CHECK_EQ(active, 0);
+	CHECK_EQ(committed, 0);
+	CHECK_EQ(entries, 1);
+	CHECK_EQ(bmp5, 0x01);
+	CHECK(in_use);
+	run_ddc_case(2, &redone, &second, &active, &committed,
+		     &entries, &bmp5, &in_use);
 	CHECK_EQ(redone, 3);
 	CHECK_EQ(second, 1);
 	CHECK_EQ(active, 0);
@@ -5014,16 +5045,22 @@ static void test_writer_delete_dirty_clusters(void)
 	CHECK(!in_use);
 }
 
-/* Round 280: a DeleteDirtyClusters retirement is preceded by a
- * device flush barrier. Measured direction of the bitmap lag was
- * the hazard one (post-replay $Bitmap/$MFT:$BITMAP bits clear for
- * owned clusters / in-use records): the retirement record survived
- * a crash snapshot whose bitmap bytes did not, and replay skipped
- * the SetBits. The barrier makes the flushed page durable before
- * the retirement can survive. Pins: a matching retirement flushes
- * exactly once before appending; a non-matching notification
- * flushes never and appends nothing; a failed flush refuses the
- * retirement (no record, entry stays for a later retry). */
+/* Rounds 280+283: retirement durability. A DeleteDirtyClusters
+ * record is a truncation point for every page class: if it
+ * survives a crash whose retired page bytes did not, replay
+ * skips the redo that page needed (round 280 measured the
+ * bitmap hazard direction; $MFT record pages, index blocks and
+ * UpdateNonresidentValue metadata tear the same way). Round 280
+ * paid a device flush barrier per bitmap retirement; round 283
+ * defers all retirements to a queue flushed at the next
+ * checkpoint behind one barrier. Pins: a non-matching
+ * notification queues nothing and flushes never; matching
+ * notifications (bitmap and $MFT page alike) queue without
+ * flushing or appending; a checkpoint whose barrier fails
+ * appends nothing, keeps the queue and still succeeds; staging
+ * a page again cancels its queued clusters, so the eventual
+ * record carries only the ranges still retired; the successful
+ * checkpoint pays exactly one barrier for the whole queue. */
 static void test_delete_dirty_clusters_flush_barrier(void)
 {
 	uint8_t *buf = malloc(LSIZE);
@@ -5048,30 +5085,55 @@ static void test_delete_dirty_clusters_flush_barrier(void)
 	CHECK_EQ(ntfs_log_txn_commit(t, &first_lsn, NULL), 0);
 	flushes0 = m.flushes;
 
-	/* Non-matching range: no flush, no record. */
+	/* Non-matching range: nothing queued, no flush. */
 	range.lcn = MFTBMP_LCN + 100;
 	range.len = 1;
 	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
 	CHECK_EQ(m.flushes, flushes0);
 
-	/* Failed flush: retirement refused, nothing appended. */
-	m.flush_err = -EIO;
+	/* Matching bitmap and $MFT-page ranges queue only: no
+	 * barrier, no record yet. */
 	range.lcn = MFTBMP_LCN;
 	range.len = 1;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1),
-		 -EIO);
-	CHECK_EQ(m.flushes, flushes0 + 1);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	range.lcn = MFT_LCN + NEW_REC * VRS / VCS;
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(m.flushes, flushes0);
 	memset(&s, 0, sizeof(s));
 	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
 	CHECK_EQ(s.ddc_n, 0);
 
-	/* Flush succeeds: exactly one more barrier, one record. */
+	/* Checkpoint with a failing barrier: the checkpoint
+	 * succeeds, one barrier was attempted, nothing was
+	 * appended and the queue is kept. */
+	m.flush_err = -EIO;
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
+	CHECK_EQ(m.flushes, flushes0 + 1);
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
+	CHECK_EQ(s.ddc_n, 0);
 	m.flush_err = 0;
+
+	/* Staging the same pages again (a second create in the
+	 * same $MFT cluster, touching the bitmap too) cancels
+	 * both queued clusters. */
+	CHECK_EQ(ntfs_log_txn_begin(w, &t), 0);
+	CHECK_EQ(stage_create(t, 0x18, 0x40, NEW_REC2, "u.txt", DIR_REC,
+			      (uint64_t)-1), 0);
+	CHECK_EQ(ntfs_log_txn_commit(t, NULL, NULL), 0);
+
+	/* Re-notify the bitmap page only; the checkpoint pays
+	 * exactly one barrier and appends one record carrying
+	 * only the still-retired range. */
+	range.lcn = MFTBMP_LCN;
+	range.len = 1;
 	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	CHECK_EQ(m.flushes, flushes0 + 2);
 	memset(&s, 0, sizeof(s));
 	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
 	CHECK_EQ(s.ddc_n, 1);
+	CHECK_EQ(s.ddc_nranges, 1);
 	CHECK_EQ(s.ddc_lcn, MFTBMP_LCN);
 	CHECK_EQ(s.ddc_len, 1u);
 

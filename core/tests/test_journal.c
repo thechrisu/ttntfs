@@ -2910,9 +2910,11 @@ out:
 	 * attributes, the root index entry, the bitmap SetBits, Commit
 	 * and Forget (no checkpoint of its own — the mkdir's already
 	 * wrote one). The sync then flushes the $MFT folios and the
-	 * bitmap folio, and the flush notification (Phase 4 step 2)
-	 * appends six DeleteDirtyClusters records after the Forget —
-	 * one per flushed cluster. */
+	 * bitmap folio; the flush notifications queue their ranges
+	 * (round 283 deferred retirement) and the sync flushes the
+	 * queue as six DeleteDirtyClusters records after the
+	 * Forget, one per flushed cluster, as prompt retirement
+	 * appended them. */
 	CHECK_EQ(walk_log(snap, &s), 0);
 	CHECK_EQ(s.n, 41);
 	if (s.n == 41) {
@@ -2976,10 +2978,10 @@ out:
 		}
 		CHECK_EQ(s.redo_op[33], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[34], LOP_ForgetTransaction);
-		/* The sync's flush notification: six
-		 * DeleteDirtyClusters records, one per flushed cluster,
-		 * all with target attribute 0 (the record names no
-		 * transaction). */
+		/* The sync's retirement flush: six
+		 * DeleteDirtyClusters records, one per flushed
+		 * cluster, all with target attribute 0 (the record
+		 * names no transaction). */
 		for (i = 35; i < 41; i++) {
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
@@ -3146,7 +3148,9 @@ out:
 
 	CHECK_EQ(walk_log(snap, &s), 0);
 	/* 87 records: the mkdir's 22, j1–j3's 13 each, the spill
-	 * create's 19, and the sync's 7 DeleteDirtyClusters. */
+	 * create's 19, and the sync's retirement flush as 7
+	 * DeleteDirtyClusters records, one per flushed cluster
+	 * (round 283 deferred retirement). */
 	CHECK_EQ(s.n, 87);
 	/* Count the index-entry records and find the spill run: five
 	 * consecutive records [UpdateResidentValue, CreateAttribute,
@@ -9057,8 +9061,13 @@ out:
 
 static void test_g66_general_root_promotion_bitmap_journaled(void)
 {
-	test_g66_general_root_promotion_bitmap_journaled_n(52, 113u);
-	test_g66_general_root_promotion_bitmap_journaled_n(65, 145u);
+	/* Round 283: replay drops a dirty-page entry whose slots a
+	 * DeleteDirtyClusters retired in full, so superseded
+	 * records for a re-dirtied page no longer redo — the redo
+	 * counts fall from 113/145 to 53/71, with every shape,
+	 * lookup and ntfsck assertion unchanged. */
+	test_g66_general_root_promotion_bitmap_journaled_n(52, 53u);
+	test_g66_general_root_promotion_bitmap_journaled_n(65, 71u);
 }
 
 /* ---- Round 177 (G48): pure re-pack split helpers ----
@@ -25476,10 +25485,15 @@ static void test_xattr_big_replace_remove_journaled(void)
 	 * so oldest_lsn stays at the mkdir's first open (its
 	 * first-commit checkpoint). No sync runs between the three
 	 * xattr calls, so the create-xattr's and the replace's
-	 * records stay live. */
+	 * records stay live. Round 283: deferred retirement queues
+	 * the force-writes' flush notifications instead of
+	 * appending them synchronously, so the 4 round-202
+	 * DeleteDirtyClusters records are not in the walked window
+	 * and the walk is back to 69 — the composition the guard
+	 * below pins. */
 	set_ads_name("user.big");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 73);
+	CHECK_EQ(s.n, 69);
 	if (s.n == 69) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */

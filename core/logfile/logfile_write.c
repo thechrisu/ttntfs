@@ -150,6 +150,17 @@ struct ntfs_log_writer {
 	 * empty. */
 	struct log_staged_key *skeys;
 	uint32_t nskeys, skeys_cap;
+	/* Round 283: pending DeleteDirtyClusters retirements.
+	 * Flush notifications queue their ranges here instead of
+	 * appending immediately; the queue is flushed (one device
+	 * barrier, then the records, then slot zeroing) at the
+	 * next checkpoint, or early when it grows past
+	 * LW_PEND_RETIRE_MAX ranges. Staging a page cancels its
+	 * clusters from the queue (txn_dirty_page), so a page
+	 * re-dirtied after its notification is never retired by
+	 * the stale range. Guarded by lock; writer is calloc'd. */
+	struct ntfs_log_range *pend_retire;
+	uint32_t npend_retire, pend_retire_cap;
 };
 
 /* ---- helpers ----------------------------------------------------------- */
@@ -522,6 +533,7 @@ void ntfs_log_writer_free(ntfs_log_writer_t *w)
 	lfs_table_free(&w->dptbl);
 	lfs_table_free(&w->oatbl);
 	free(w->skeys);
+	free(w->pend_retire);
 	free(w->attr_names);
 	free(w->ra);
 	free(w->page_buf);
@@ -1098,6 +1110,10 @@ static int lw_dump_table(ntfs_log_writer_t *w, uint16_t op,
  * updated, dumps durable). A crash mid-checkpoint leaves a partial
  * checkpoint that is never referenced — the reader loads the old one.
  */
+/* Forward declaration: defined in the flush-notification section. */
+static int lw_flush_pending_retire(ntfs_log_writer_t *w,
+				   bool barrier_done);
+
 static int lw_checkpoint_inner(ntfs_log_writer_t *w, uint64_t *lsn_out)
 {
 	uint64_t oa_lsn = 0, an_lsn = 0, dp_lsn = 0, tr_lsn = 0;
@@ -1106,6 +1122,17 @@ static int lw_checkpoint_inner(ntfs_log_writer_t *w, uint64_t *lsn_out)
 	uint8_t crst[CRST_SIZE];
 	uint8_t *e;
 	int err;
+
+	/* Round 283: flush queued retirements before the dumps,
+	 * so the dirty-page dump omits the retired entries and
+	 * first_lsn can advance past them — after the barrier
+	 * that makes their pages durable. Best-effort: a failed
+	 * barrier or refused append keeps the entries (first_lsn
+	 * simply does not advance past them) and the checkpoint
+	 * proceeds; only a failed writer stops it. */
+	(void)lw_flush_pending_retire(w, false);
+	if (w->failed)
+		return -EIO;
 	if (w->trtbl.buf && lfs_table_total(&w->trtbl)) {
 		err = lw_dump_table(w, LOP_TransactionTableDump,
 				    w->trtbl.buf, w->trtbl.bytes, &tr_lsn);
@@ -1305,148 +1332,120 @@ static int txn_build_crec(uint16_t redo_op, uint16_t undo_op,
 			  uint8_t **out, uint32_t *out_len);
 
 /*
- * Retire dirty pages whose clusters reached the volume (docs/
- * JOURNAL-DESIGN.md §4.3 step 2): append one DeleteDirtyClusters
- * record carrying the flushed {lcn, len} ranges, then zero those
- * slots in the writer's dirty-page table and drop entries that
- * become all-zero, so the next checkpoint's dump omits them and
- * first_lsn can advance past the records they pinned.
+ * Round 283: deferred retirement queue. A DeleteDirtyClusters
+ * record is a log truncation point for every page class, not
+ * just bitmaps: if it survives a crash/disconnect while the
+ * retired page's bytes are lost or reordered in a volatile
+ * device cache, replay skips the redo that page needed and the
+ * stale page stands (measured for bitmaps in round 280; the
+ * same skip tears $MFT record pages, index blocks and
+ * UpdateNonresidentValue metadata — the checkpoint's first_lsn
+ * advance only publishes a retirement, so ordering the
+ * retirement orders the advance too). The barrier that makes
+ * retirement safe is a device flush, and paying it per flush
+ * notification is prohibitive (journal-1 measurement: 38,818
+ * matched notifications, 3,961 of them bitmap, 576
+ * checkpoints). Notifications therefore queue their ranges;
+ * the queue flushes — one barrier, then the records, then the
+ * slot zeroing — at the next checkpoint, or early once it
+ * holds LW_PEND_RETIRE_MAX ranges. Retirement stays
+ * best-effort: a failed barrier or refused append keeps the
+ * queue (and the table entries) for a later retry, and a
+ * crash before the flush simply redoes the pages.
  *
- * The record is appended raw: no checkpoint, no retry. A refused
- * append (-ENOSPC when the log is full) leaves the table untouched
- * — the caller drops the notification and a later flush retries.
- * Retirement is best-effort; correctness never depends on it (an
- * unretired entry only costs log space). When no slot matches, the
- * function appends nothing and returns 0, so the driver may call
- * it without first consulting the table and a stale or duplicate
- * notification is harmless.
- *
- * Caller contract: the ranges are the clusters of one synchronous
- * write that has completed (the bytes are durable), and a range's
- * lcn + len does not overflow. The call runs under the folio lock
- * for the flushed page, so no mutation of that page can interleave
- * between the write and this call; any later mutation re-creates
- * or re-populates the entry via staging (txn_dirty_page), so the
- * zeroing can only ever retire changes already on the volume.
- * Takes only the writer lock, never log_txn_lock.
+ * A page re-dirtied after its notification must not be retired
+ * by the queued range: staging cancels the page's clusters
+ * from the queue (txn_dirty_page). Cancellation is by LCN, so
+ * it also covers a cluster re-staged under a different entry.
+ * All queue helpers assume the writer lock is held.
  */
-int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
-					  const struct ntfs_log_range *ranges,
-					  uint32_t nranges)
+#define LW_PEND_RETIRE_MAX 2048u
+/* One DeleteDirtyClusters record per queued range, as prompt
+ * retirement appended one per notification: the barrier is the
+ * cost being amortised, not the records, and keeping the record
+ * composition unchanged keeps every exact-walk pin meaningful. */
+#define LW_RETIRE_CHUNK 1u
+
+static int lw_pend_retire_reserve(ntfs_log_writer_t *w, uint32_t extra)
 {
-	uint8_t *payload, *c;
-	uint32_t i, n;
-	bool any = false, any_bitmap = false;
-	uint8_t *e;
-	int err = 0;
+	uint32_t cap;
+	struct ntfs_log_range *p;
 
-	if (!w || !ranges || !nranges || nranges > 0xffffu / LR_RANGE_SIZE)
-		return -EINVAL;
-	pthread_mutex_lock(&w->lock);
-	if (w->failed || w->closed) {
-		err = w->failed ? -EIO : -EINVAL;
-		goto out;
-	}
-	/* Does any slot match? And is a matching slot a bitmap
-	 * page ($MFT:$BITMAP, or $Bitmap's $DATA)? The round-280
-	 * barrier below is paid only for bitmap retirements: a
-	 * device flush per retirement of any page doubles the
-	 * journal suite's runtime, and the measured hazard is
-	 * the bitmap one. */
-	e = NULL;
-	while ((e = lfs_table_next(&w->dptbl, e))) {
-		uint32_t cnt = lf_get32(e + DP1_LCNS_FOLLOW), j;
-		bool match = false;
+	if (w->npend_retire + extra <= w->pend_retire_cap)
+		return 0;
+	cap = w->pend_retire_cap ? w->pend_retire_cap : 64;
+	while (cap < w->npend_retire + extra)
+		cap *= 2;
+	p = realloc(w->pend_retire, (size_t)cap * sizeof(*p));
+	if (!p)
+		return -ENOMEM;
+	w->pend_retire = p;
+	w->pend_retire_cap = cap;
+	return 0;
+}
 
-		for (j = 0; j < cnt && !match; j++) {
-			uint64_t l = lf_get64(e + DP1_PAGE_LCNS + 8 * j);
+static int lw_pend_retire_add(ntfs_log_writer_t *w, uint64_t lcn,
+			      uint64_t len)
+{
+	if (!len)
+		return 0;
+	/* No merging: one queued range per notification range, so
+	 * the flush appends the same DeleteDirtyClusters records
+	 * prompt retirement did (see LW_RETIRE_CHUNK). Overlap
+	 * cannot accumulate: a notification overlapping the queue
+	 * flushes it first (second-notify rule in
+	 * ntfs_log_writer_delete_dirty_clusters). */
+	if (lw_pend_retire_reserve(w, 1))
+		return -ENOMEM;
+	w->pend_retire[w->npend_retire].lcn = lcn;
+	w->pend_retire[w->npend_retire].len = len;
+	w->npend_retire++;
+	return 0;
+}
 
-			if (!l)
-				continue;
-			for (i = 0; i < nranges; i++) {
-				if (l >= ranges[i].lcn &&
-				    l < ranges[i].lcn + ranges[i].len) {
-					match = true;
-					break;
-				}
-			}
-		}
-		if (!match)
+/* Remove one cluster from the queue (staging re-dirtied it).
+ * Losing the rest of a split range to an allocation failure is
+ * safe: those clusters simply stay unretired. */
+static void lw_pend_retire_cancel(ntfs_log_writer_t *w, uint64_t lcn)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->npend_retire; i++) {
+		uint64_t s = w->pend_retire[i].lcn;
+		uint64_t e = s + w->pend_retire[i].len;
+
+		if (lcn < s || lcn >= e)
 			continue;
-		any = true;
-		if (!any_bitmap && w->oatbl.buf) {
-			uint32_t ta = lf_get32(e + DP1_TARGET_ATTR);
-
-			if (lfs_table_entry_ok(&w->oatbl, ta)) {
-				const uint8_t *oa = w->oatbl.buf + ta;
-				uint32_t type = lf_get32(oa + OA1_TYPE);
-				uint64_t mft_no =
-					lf_get64(oa + OA1_FILE_REF) &
-					0xffffffffffffull;
-
-				if (type == ATTR_TYPE_BITMAP ||
-				    (type == ATTR_TYPE_DATA && mft_no == 6))
-					any_bitmap = true;
-			}
+		if (e - s == 1) {
+			w->pend_retire[i] =
+				w->pend_retire[--w->npend_retire];
+		} else if (lcn == s) {
+			w->pend_retire[i].lcn = s + 1;
+			w->pend_retire[i].len--;
+		} else if (lcn == e - 1) {
+			w->pend_retire[i].len--;
+		} else if (!lw_pend_retire_reserve(w, 1)) {
+			w->pend_retire[i].len = lcn - s;
+			w->pend_retire[w->npend_retire].lcn = lcn + 1;
+			w->pend_retire[w->npend_retire].len = e - lcn - 1;
+			w->npend_retire++;
+		} else {
+			w->pend_retire[i] =
+				w->pend_retire[--w->npend_retire];
 		}
+		return;
 	}
-	if (!any)
-		goto out;
-	/* Round 280: durability barrier before the retirement
-	 * record. The caller contract says the flushed write has
-	 * completed, but completion is not durability on a device
-	 * with a volatile write cache: a crash/disconnect can keep
-	 * this DeleteDirtyClusters record while losing or
-	 * reordering the bitmap write it retires, and replay then
-	 * skips the SetBits — owned clusters and in-use records
-	 * marked free, the double-allocation hazard (measured
-	 * post-replay on crash snapshots). Flush the device first,
-	 * so any crash that keeps the retirement also keeps the
-	 * page it retired. A failed flush refuses the retirement
-	 * and leaves the table untouched, like a refused append:
-	 * retirement is best-effort, a later flush retries. Only
-	 * paid when a bitmap slot actually matches. */
-	if (any_bitmap && w->log->io.flush) {
-		err = w->log->io.flush(w->log->io.ctx);
-		if (err)
-			goto out;
-	}
-	/* Build the record: redo op DeleteDirtyClusters, no undo, no
-	 * target attribute and no page LCNs — the payload is the ranges
-	 * themselves. tid 0x18 is the log-client bookkeeping tid the
-	 * table dumps use; the record names no transaction, and the
-	 * analysis pass skips transaction-table upkeep for it. */
-	payload = malloc((size_t)nranges * LR_RANGE_SIZE);
-	if (!payload) {
-		err = -ENOMEM;
-		goto out;
-	}
-	for (i = 0; i < nranges; i++) {
-		lf_put64(payload + (size_t)i * LR_RANGE_SIZE, ranges[i].lcn);
-		lf_put64(payload + (size_t)i * LR_RANGE_SIZE + 8, ranges[i].len);
-	}
-	err = txn_build_crec(LOP_DeleteDirtyClusters, LOP_Noop, 0, 0, 0, 0,
-			     0, 0, NULL, payload,
-			     (uint16_t)(nranges * LR_RANGE_SIZE),
-			     NULL, 0, &c, &n);
-	free(payload);
-	if (err)
-		goto out;
-	/* Round 144: a retirement append is log maintenance, like a
-	 * checkpoint append — it is what lets the next checkpoint
-	 * advance first_lsn and free log space. Refusing it for the
-	 * checkpoint reserve is self-defeating: the reserve exists to
-	 * keep a checkpoint emittable, and a checkpoint that cannot
-	 * advance first_lsn frees nothing. The wrap check above still
-	 * bounds it: it can never overwrite the oldest live page. */
-	w->in_retire = true;
-	err = lw_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c, n, NULL);
-	w->in_retire = false;
-	free(c);
-	if (err)
-		goto out;
-	/* The record is durable: zero the matching slots, and drop
-	 * entries that become all-zero. */
+}
+
+/* Zero the slots @ranges cover and drop entries that become
+ * all-zero. The retirement record must already be appended. */
+static void lw_zero_retired(ntfs_log_writer_t *w,
+			    const struct ntfs_log_range *ranges,
+			    uint32_t nranges)
+{
+	uint8_t *e;
+	uint32_t i;
+
 	e = NULL;
 	while ((e = lfs_table_next(&w->dptbl, e))) {
 		uint32_t cnt = lf_get32(e + DP1_LCNS_FOLLOW), j;
@@ -1477,9 +1476,227 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 			}
 		}
 		if (empty)
-			lfs_table_free_idx(&w->dptbl, lfs_table_off(&w->dptbl, e));
+			lfs_table_free_idx(&w->dptbl,
+					   lfs_table_off(&w->dptbl, e));
 	}
+}
+
+/* Append one DeleteDirtyClusters record for @ranges and zero
+ * the slots it retires. tid 0x18 is the log-client bookkeeping
+ * tid the table dumps use; the record names no transaction.
+ * Reserve-exempt like a checkpoint append (round 144): it is
+ * what lets the next checkpoint advance first_lsn. A refused
+ * append writes nothing and leaves the table untouched. */
+static int lw_append_retire(ntfs_log_writer_t *w,
+			    const struct ntfs_log_range *ranges,
+			    uint32_t nranges)
+{
+	uint8_t *payload, *c;
+	uint32_t i, n;
+	int err;
+
+	payload = malloc((size_t)nranges * LR_RANGE_SIZE);
+	if (!payload)
+		return -ENOMEM;
+	for (i = 0; i < nranges; i++) {
+		lf_put64(payload + (size_t)i * LR_RANGE_SIZE, ranges[i].lcn);
+		lf_put64(payload + (size_t)i * LR_RANGE_SIZE + 8,
+			 ranges[i].len);
+	}
+	err = txn_build_crec(LOP_DeleteDirtyClusters, LOP_Noop, 0, 0, 0, 0,
+			     0, 0, NULL, payload,
+			     (uint16_t)(nranges * LR_RANGE_SIZE),
+			     NULL, 0, &c, &n);
+	free(payload);
+	if (err)
+		return err;
+	w->in_retire = true;
+	err = lw_append(w, LFS_RECORD_TYPE_CLIENT, 0x18, 0, c, n, NULL);
+	w->in_retire = false;
+	free(c);
+	if (err)
+		return err;
+	lw_zero_retired(w, ranges, nranges);
+	return 0;
+}
+
+/*
+ * Flush the pending retirement queue: one device barrier, then
+ * the DeleteDirtyClusters records, zeroing slots per appended
+ * chunk. The barrier makes every queued page durable before
+ * any retirement record can survive a crash, for all page
+ * classes (round 283; round 280 paid it for bitmaps only).
+ * A failed barrier appends nothing and keeps the queue; a
+ * refused append keeps the unappended remainder. Either way
+ * the table entries stay and a later flush retries.
+ */
+static int lw_flush_pending_retire(ntfs_log_writer_t *w, bool barrier_done)
+{
+	int err;
+
+	if (!w->npend_retire)
+		return 0;
+	if (!barrier_done && w->log->io.flush) {
+		err = w->log->io.flush(w->log->io.ctx);
+		if (err)
+			return err;
+	}
+	while (w->npend_retire) {
+		uint32_t chunk = w->npend_retire < LW_RETIRE_CHUNK ?
+			w->npend_retire : LW_RETIRE_CHUNK;
+
+		err = lw_append_retire(w, w->pend_retire, chunk);
+		if (err)
+			return err;
+		w->npend_retire -= chunk;
+		memmove(w->pend_retire, w->pend_retire + chunk,
+			(size_t)w->npend_retire * sizeof(*w->pend_retire));
+	}
+	return 0;
+}
+
+/*
+ * Retire dirty pages whose clusters reached the volume (docs/
+ * JOURNAL-DESIGN.md §4.3 step 2). Round 283: the notification
+ * only queues its ranges (see the deferred-retirement comment
+ * above); the DeleteDirtyClusters record, the device barrier
+ * before it and the slot zeroing happen when the queue flushes
+ * at the next checkpoint, or early once the queue is full.
+ * Retirement is best-effort; correctness never depends on it
+ * (an unretired entry only costs log space, and a crash before
+ * the flush redoes the page). When no slot matches, nothing is
+ * queued and 0 is returned, so the driver may call it without
+ * first consulting the table and a stale or duplicate
+ * notification is harmless. A queue-full flush can return the
+ * barrier's or append's error; the queue is kept for a retry.
+ *
+ * Caller contract: the ranges are the clusters of one synchronous
+ * write that has completed, and a range's lcn + len does not
+ * overflow. The call runs under the folio lock for the flushed
+ * page, so no mutation of that page can interleave between the
+ * write and this call; any later mutation re-stages the page,
+ * which cancels its clusters from the queue, so the zeroing can
+ * only ever retire changes already on the volume.
+ * Takes only the writer lock, never log_txn_lock.
+ */
+int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
+					  const struct ntfs_log_range *ranges,
+					  uint32_t nranges)
+{
+	uint32_t i;
+	bool any = false;
+	uint8_t *e;
+	int err = 0;
+
+	if (!w || !ranges || !nranges || nranges > 0xffffu / LR_RANGE_SIZE)
+		return -EINVAL;
+	pthread_mutex_lock(&w->lock);
+	if (w->failed || w->closed) {
+		err = w->failed ? -EIO : -EINVAL;
+		goto out;
+	}
+	/* A cluster already queued is being notified again: the
+	 * page was re-dirtied (unjournaled — staging would have
+	 * cancelled the queue entry) and written back since the
+	 * first notification. Flush the queue first, so the
+	 * retirement of the earlier state is durable before this
+	 * writeback's state can be torn against it by replay
+	 * redoing the earlier records onto it (the SetBits
+	 * resurrection shape: an unjournaled clear landing after
+	 * a queued retirement). */
+	{
+		uint32_t k;
+		bool again = false;
+
+		for (k = 0; k < w->npend_retire && !again; k++) {
+			uint64_t s = w->pend_retire[k].lcn;
+			uint64_t e = s + w->pend_retire[k].len;
+
+			for (i = 0; i < nranges; i++) {
+				if (ranges[i].lcn < e &&
+				    s < ranges[i].lcn + ranges[i].len) {
+					again = true;
+					break;
+				}
+			}
+		}
+		if (again) {
+			err = lw_flush_pending_retire(w, false);
+			if (err)
+				goto out;
+		}
+	}
+	/* Does any slot match? Unmatched ranges are not queued:
+	 * a queued range zeroes by LCN at flush time, and only
+	 * staging cancellation protects a cluster staged later —
+	 * queueing ranges that match nothing today would rely on
+	 * that alone. */
+	e = NULL;
+	while ((e = lfs_table_next(&w->dptbl, e)) && !any) {
+		uint32_t cnt = lf_get32(e + DP1_LCNS_FOLLOW), j;
+
+		for (j = 0; j < cnt && !any; j++) {
+			uint64_t l = lf_get64(e + DP1_PAGE_LCNS + 8 * j);
+
+			if (!l)
+				continue;
+			for (i = 0; i < nranges; i++) {
+				if (l >= ranges[i].lcn &&
+				    l < ranges[i].lcn + ranges[i].len) {
+					any = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!any)
+		goto out;
+	for (i = 0; i < nranges; i++) {
+		err = lw_pend_retire_add(w, ranges[i].lcn, ranges[i].len);
+		if (err) {
+			/* Queue allocation failed: flush what is
+			 * queued and retry once, rather than report
+			 * a writeback error for a best-effort
+			 * retirement. */
+			err = lw_flush_pending_retire(w, false);
+			if (err)
+				goto out;
+			err = lw_pend_retire_add(w, ranges[i].lcn,
+						 ranges[i].len);
+			if (err)
+				goto out;
+		}
+	}
+	if (w->npend_retire > LW_PEND_RETIRE_MAX)
+		err = lw_flush_pending_retire(w, false);
 out:
+	pthread_mutex_unlock(&w->lock);
+	return err;
+}
+
+/*
+ * Flush queued retirements now (round 283). The sync path calls
+ * this after its own device flush: a sync is a retirement point
+ * in the driver's semantics (after it, replay must not redo
+ * records whose pages the sync made durable — an unjournaled
+ * mutation after the sync would otherwise be torn by the
+ * resurrection of the records it superseded), and the sync's
+ * barrier already ordered the pages, so @barrier_done skips a
+ * second one. A failed barrier or refused append keeps the
+ * queue for a later retry.
+ */
+int ntfs_log_writer_flush_retirements(ntfs_log_writer_t *w,
+				      bool barrier_done)
+{
+	int err;
+
+	if (!w)
+		return -EINVAL;
+	pthread_mutex_lock(&w->lock);
+	if (w->failed || w->closed)
+		err = w->failed ? -EIO : -EINVAL;
+	else
+		err = lw_flush_pending_retire(w, barrier_done);
 	pthread_mutex_unlock(&w->lock);
 	return err;
 }
@@ -1788,6 +2005,11 @@ static int txn_dirty_page(ntfs_log_txn_t *t, uint32_t target_attr,
 
 		if (j < per_page)
 			lf_put64(e + DP1_PAGE_LCNS + 8 * j, page_lcns[i]);
+		/* Round 283: staging re-dirties this page, so a
+		 * retirement queued by an earlier flush
+		 * notification must not retire it. */
+		if (page_lcns[i] && w->npend_retire)
+			lw_pend_retire_cancel(w, page_lcns[i]);
 	}
 	/* Sweep B4: note the staged key (page-aligned vcn, the
 	 * dirty-page table's key) so an abort can drop exactly this

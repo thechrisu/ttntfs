@@ -551,18 +551,20 @@ static int cluster_bitmap_coords(struct ntfs_volume *vol, u64 bit,
  * reached the volume (docs/JOURNAL-DESIGN.md §4.3 step 2).
  *
  * Walks the byte range [@byte_off, @byte_off + @len) in @attr_ni's
- * runs, builds the (lcn, len) ranges and calls the writer's
- * DeleteDirtyClusters emitter, which zeroes those slots in the
- * writer's dirty-page table. The caller has just written those
- * bytes synchronously and still holds the folio lock, so the notify
+ * runs, builds the (lcn, len) ranges and queues them with the
+ * writer's deferred retirement (round 283): the
+ * DeleteDirtyClusters record, the one device barrier before it
+ * and the slot zeroing happen when the queue flushes at the next
+ * checkpoint. The caller has just written those bytes
+ * synchronously and still holds the folio lock, so the notify
  * can only ever retire changes already on the volume; any later
  * mutation must take the folio lock first and its staging
- * re-creates or re-populates the entry.
+ * cancels the queued clusters.
  *
  * A vcn with no LCN (a hole — the range runs past the attribute's
  * allocation, e.g. a folio tail beyond initialized_size) is skipped:
  * it was never written, so there is nothing to retire for it. A
- * notification for ranges matching no entry appends nothing, so a
+ * notification for ranges matching no entry queues nothing, so a
  * stale or duplicate notify is harmless. Retirement itself is
  * best-effort -- an unretired entry only costs log space -- but a
  * FAILED retirement append is not: the append writes a log record,
@@ -575,8 +577,9 @@ static int cluster_bitmap_coords(struct ntfs_volume *vol, u64 bit,
  * vbo 20480 during sync left the volume clean).
  *
  * PORT (finding 33): nothing is retired once the volume is read-only
- * or shut down. Retiring appends a DeleteDirtyClusters record to the
- * log, and the unmount of a volume an error took read-only must write
+ * or shut down. Retiring eventually appends a DeleteDirtyClusters
+ * record to the log, and the unmount of a volume an error took
+ * read-only must write
  * nothing but $Volume's record: the record write itself (in
  * ntfs_glue_stop_writes(), before shutdown is set) fires this through
  * ntfs_write_mft_block(), and the append is what the unmount would
@@ -639,6 +642,25 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 }
 
 /*
+ * ntfs_journal_flush_retirements - flush queued DeleteDirtyClusters
+ * retirements (round 283). The sync path calls this after its own
+ * writeback and device flush: the barrier is already paid, and a
+ * sync must remain a retirement point — after it, replay must not
+ * redo records whose pages the sync made durable, or a later
+ * unjournaled mutation is torn by their resurrection (the r255b
+ * SetBits-after-unjournaled-clear shape). Nothing is retired once
+ * read-only or shut down (finding 33, as the notify).
+ */
+int ntfs_journal_flush_retirements(struct ntfs_volume *vol)
+{
+	if (!vol || NVolShutdown(vol) || (vol->sb && sb_rdonly(vol->sb)))
+		return 0;
+	if (!vol->log_writer)
+		return 0;
+	return ntfs_log_writer_flush_retirements(vol->log_writer, true);
+}
+
+/*
  * ntfs_journal_set_checkpoint_every - set the checkpoint policy for
  * this mount's writer (docs/JOURNAL-DESIGN.md §4.3): how many commits
  * run between checkpoints. 0 clamps to 1 (every commit, the Phase 2
@@ -681,8 +703,10 @@ int ntfs_journal_set_checkpoint_every(struct ntfs_volume *vol, uint32_t n)
  *
  * Round 144: the fixed 32-page threshold does NOT leave room for
  * the flush itself once the dirty-page table grows. The sync's
- * flush notifications append one DeleteDirtyClusters record per
- * flushed dirty page, and the checkpoint dumps a table whose size
+ * flush notifications retire the flushed dirty pages (queued
+ * since round 283, appended as DeleteDirtyClusters records by
+ * the checkpoint below), and the checkpoint dumps a table whose
+ * size
  * grows with that table — on a 1024 MB image the table reached
  * ~800 entries, the retirement burst plus the dump needed ~33
  * pages against 31 free, the retirements of the oldest entries

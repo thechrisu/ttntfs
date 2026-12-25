@@ -3124,6 +3124,33 @@ static int analysis_pass(struct replay *r, uint64_t *rlsn_out)
 					}
 				}
 			}
+			/* Round 283: an entry whose slots are all retired
+			 * is dropped, mirroring the writer. Retirement
+			 * means the page was durable at that point; if a
+			 * later record re-dirties it, that starts a new
+			 * epoch and the recreated entry's oldest_lsn is
+			 * that record's. Keeping the entry would keep
+			 * its ancient oldest_lsn, and redo would re-apply
+			 * every superseded record for the page — measured
+			 * tearing a bitmap: stale ClearBits redone after
+			 * the clusters were reallocated unjournaled,
+			 * clearing owned clusters' bits. */
+			{
+				uint8_t *dp = NULL;
+				while ((dp = lfs_table_next(&log->dptbl, dp))) {
+					uint32_t cnt = lf_get32(dp + DP1_LCNS_FOLLOW), j;
+					bool empty = true;
+					for (j = 0; j < cnt; j++) {
+						if (lf_get64(dp + DP1_PAGE_LCNS + 8 * j)) {
+							empty = false;
+							break;
+						}
+					}
+					if (empty)
+						lfs_table_free_idx(&log->dptbl,
+							lfs_table_off(&log->dptbl, dp));
+				}
+			}
 			break;
 		}
 		case LOP_OpenNonresidentAttribute: {

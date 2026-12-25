@@ -397,18 +397,26 @@ int ntfs_log_writer_set_checkpoint_every(ntfs_log_writer_t *w, uint32_t n);
 /* A flushed cluster range for ntfs_log_writer_delete_dirty_clusters(). */
 struct ntfs_log_range { uint64_t lcn, len; };
 /* Phase 4 step 2: retire dirty pages whose clusters reached the volume
- * (the flush notification, docs/JOURNAL-DESIGN.md §4.3). Appends one
- * DeleteDirtyClusters record carrying @ranges and zeroes those slots in
- * the writer's dirty-page table, dropping entries that become all-zero,
- * so the next checkpoint's dump omits them and first_lsn can advance.
- * Appends nothing when no slot matches (returns 0); never checkpoints
- * or retries — a refused append (-ENOSPC) leaves the table untouched
- * and the caller drops the notification. Caller contract: the ranges
- * are the clusters of one synchronous write that has completed, and a
- * range's lcn + len does not overflow. Takes only the writer lock. */
+ * (the flush notification, docs/JOURNAL-DESIGN.md §4.3). Round 283:
+ * the notification queues @ranges; the DeleteDirtyClusters record —
+ * preceded by one device flush barrier for the whole queue, so a
+ * retirement can never survive a crash that loses the page it
+ * retires, for any page class — is appended and the slots zeroed
+ * when the queue flushes at the next checkpoint (or early once the
+ * queue is full), so that checkpoint's dump omits the retired
+ * entries and first_lsn can advance. Queues nothing when no slot
+ * matches (returns 0); a failed barrier or refused append keeps
+ * the queue and the table untouched for a later retry. Caller
+ * contract: the ranges are the clusters of one synchronous write
+ * that has completed, and a range's lcn + len does not overflow.
+ * Takes only the writer lock. */
 int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 					  const struct ntfs_log_range *ranges,
 					  uint32_t nranges);
+/* Flush queued retirements now (the sync path, after its own
+ * device flush: @barrier_done skips a second barrier). */
+int ntfs_log_writer_flush_retirements(ntfs_log_writer_t *w,
+				      bool barrier_done);
 int ntfs_log_writer_close(ntfs_log_writer_t *w, uint64_t *lsn_out);
 int ntfs_log_writer_sync(ntfs_log_writer_t *w);
 void ntfs_log_writer_free(ntfs_log_writer_t *w);
