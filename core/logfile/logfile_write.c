@@ -1336,7 +1336,7 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 {
 	uint8_t *payload, *c;
 	uint32_t i, n;
-	bool any = false;
+	bool any = false, any_bitmap = false;
 	uint8_t *e;
 	int err = 0;
 
@@ -1347,12 +1347,18 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 		err = w->failed ? -EIO : -EINVAL;
 		goto out;
 	}
-	/* Does any slot match? */
+	/* Does any slot match? And is a matching slot a bitmap
+	 * page ($MFT:$BITMAP, or $Bitmap's $DATA)? The round-280
+	 * barrier below is paid only for bitmap retirements: a
+	 * device flush per retirement of any page doubles the
+	 * journal suite's runtime, and the measured hazard is
+	 * the bitmap one. */
 	e = NULL;
-	while ((e = lfs_table_next(&w->dptbl, e)) && !any) {
+	while ((e = lfs_table_next(&w->dptbl, e))) {
 		uint32_t cnt = lf_get32(e + DP1_LCNS_FOLLOW), j;
+		bool match = false;
 
-		for (j = 0; j < cnt; j++) {
+		for (j = 0; j < cnt && !match; j++) {
 			uint64_t l = lf_get64(e + DP1_PAGE_LCNS + 8 * j);
 
 			if (!l)
@@ -1360,16 +1366,51 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 			for (i = 0; i < nranges; i++) {
 				if (l >= ranges[i].lcn &&
 				    l < ranges[i].lcn + ranges[i].len) {
-					any = true;
+					match = true;
 					break;
 				}
 			}
-			if (any)
-				break;
+		}
+		if (!match)
+			continue;
+		any = true;
+		if (!any_bitmap && w->oatbl.buf) {
+			uint32_t ta = lf_get32(e + DP1_TARGET_ATTR);
+
+			if (lfs_table_entry_ok(&w->oatbl, ta)) {
+				const uint8_t *oa = w->oatbl.buf + ta;
+				uint32_t type = lf_get32(oa + OA1_TYPE);
+				uint64_t mft_no =
+					lf_get64(oa + OA1_FILE_REF) &
+					0xffffffffffffull;
+
+				if (type == ATTR_TYPE_BITMAP ||
+				    (type == ATTR_TYPE_DATA && mft_no == 6))
+					any_bitmap = true;
+			}
 		}
 	}
 	if (!any)
 		goto out;
+	/* Round 280: durability barrier before the retirement
+	 * record. The caller contract says the flushed write has
+	 * completed, but completion is not durability on a device
+	 * with a volatile write cache: a crash/disconnect can keep
+	 * this DeleteDirtyClusters record while losing or
+	 * reordering the bitmap write it retires, and replay then
+	 * skips the SetBits — owned clusters and in-use records
+	 * marked free, the double-allocation hazard (measured
+	 * post-replay on crash snapshots). Flush the device first,
+	 * so any crash that keeps the retirement also keeps the
+	 * page it retired. A failed flush refuses the retirement
+	 * and leaves the table untouched, like a refused append:
+	 * retirement is best-effort, a later flush retries. Only
+	 * paid when a bitmap slot actually matches. */
+	if (any_bitmap && w->log->io.flush) {
+		err = w->log->io.flush(w->log->io.ctx);
+		if (err)
+			goto out;
+	}
 	/* Build the record: redo op DeleteDirtyClusters, no undo, no
 	 * target attribute and no page LCNs — the payload is the ranges
 	 * themselves. tid 0x18 is the log-client bookkeeping tid the

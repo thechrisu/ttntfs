@@ -7021,7 +7021,11 @@ static int g142_find_root_sep_candidate(const char *path,
  * are the pre-existing $Bitmap lag ("Cluster bitmap ... different")
  * that crash snapshots carry (also seen pre-fix, probe runs 20/21/24
  * — the $MFT:$BITMAP / volume $Bitmap on disk lags the log when
- * several $MFT records are freed in one dirty window). Any other
+ * several $MFT records are freed in one dirty window). Round 280:
+ * that freed-record lag is the leaked direction (set but unowned);
+ * the hazard direction (clear but owned, from a retired SetBits
+ * whose bitmap write did not survive) is fixed by the device
+ * flush barrier before the retirement record. Any other
  * ntfsck error (orphan, index, INDX) returns the exit code.
  *
  * Round 158: a "Fix it?" prompt used to skip the whole line, but

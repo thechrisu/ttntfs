@@ -194,7 +194,13 @@ static enum verdict run_ntfsck(const char *path, char *msg, size_t msglen)
  * test_journal.c's run_ntfsck_allow_bitmap_lag). After a replay the
  * on-disk $Bitmap can disagree with the MFT-derived allocation state:
  * bitmap data pages flush on a different schedule from the records
- * they describe. A "Cluster bitmap" line is that lag; any other
+ * they describe. Round 280 measured the direction and fixed the
+ * hazard half: a device flush barrier now precedes a
+ * bitmap page's DeleteDirtyClusters retirement, so a surviving retirement can
+ * no longer leave owned clusters / in-use records marked free;
+ * the lag excused here is the leaked
+ * direction (set but unowned), which chkdsk reclaims. A "Cluster
+ * bitmap" line is that lag; any other
  * diagnostic is a real error. Returns 0 if clean-or-only-bitmap-lag,
  * 1 if any other finding, -1 if ntfsck could not run. Round 191's
  * replayed image needs this allowance: the aborted EA op allocated

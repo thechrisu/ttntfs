@@ -1833,7 +1833,10 @@ static int g45_replay_path(const char *path, struct ntfs_logfile_analysis *out)
 
 /*
  * ntfsck -n, excusing only the known $Bitmap lag (the same rule as
- * test_journal.c run_ntfsck_allow_bitmap_lag): a "Fix it?" line is a
+ * test_journal.c run_ntfsck_allow_bitmap_lag; round 280: leaked-bit
+ * direction only; the clear-but-owned hazard is fixed by the
+ * device flush barrier before a DeleteDirtyClusters retirement):
+ * a "Fix it?" line is a
  * real error unless it names the cluster bitmap, and any other
  * diagnostic line is a real error. Returns 0 when clean-or-lag-only.
  */

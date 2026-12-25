@@ -23,13 +23,19 @@
  * its $LogFile-full mechanism was fixed in round 232 and 400 loaded
  * runs at head completed every burst. The residual load flake is
  * strict ntfsck on the crash snapshot reporting only $Bitmap /
- * $MFT:$BITMAP lag (bitmap pages flush on a different schedule from
- * the records they describe; same class the crash/journal/bigdir
- * suites excuse via run_ntfsck_allow_bitmap_lag). Here it is handled
- * by a bounded whole-test retry instead of an allowance: if the sole
- * failure is ntfsck with only "Cluster bitmap" diagnostics, the test
- * re-execs itself, at most 3 attempts total, logging each. Any other
- * failure, or bitmap lag on every attempt, still fails.
+ * $MFT:$BITMAP lag. Round 280 measured the direction: it was the
+ * hazard direction (bits clear for in-use records / owned clusters)
+ * when a DeleteDirtyClusters retirement survived a crash snapshot
+ * whose bitmap bytes did not, and replay skipped the SetBits.
+ * A device flush barrier now precedes a bitmap page's
+ * DeleteDirtyClusters retirement, so that state cannot survive a real crash; the
+ * remaining lag this retry can excuse is the leaked-bit direction
+ * (or a snapshot copy torn by the background writer).
+ * Here it is handled by a bounded whole-test retry instead of an
+ * allowance: if the sole failure is ntfsck with only "Cluster
+ * bitmap" diagnostics, the test re-execs itself, at most 3 attempts
+ * total, logging each. Any other failure, or bitmap lag on every
+ * attempt, still fails.
  *
  * Single-threaded; reads of nr_extents/extent_ntfs_inos are at
  * quiescent points (no concurrent op), so no extent_lock is taken.

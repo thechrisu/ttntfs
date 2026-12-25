@@ -374,6 +374,8 @@ struct memio {
 	uint64_t size;
 	int writes;
 	uint64_t bytes;		/* total bytes written through mem_write */
+	int flushes;		/* round 280: device flush barriers */
+	int flush_err;		/* when set, mem_flush fails with it */
 };
 
 static int mem_read(void *ctx, uint64_t off, void *buf, size_t len)
@@ -394,6 +396,14 @@ static int mem_write(void *ctx, uint64_t off, const void *buf, size_t len)
 	m->writes++;
 	m->bytes += len;
 	return 0;
+}
+
+static int mem_flush(void *ctx)
+{
+	struct memio *m = ctx;
+
+	m->flushes++;
+	return m->flush_err;
 }
 
 /* Fault-injecting wrapper around a memio: once the budget is set (>= 0),
@@ -447,6 +457,7 @@ static ntfs_logfile_t *open_log(struct memio *m, struct ntfs_log_io *io)
 	io->size = m->size;
 	io->read = mem_read;
 	io->write = mem_write;
+	io->flush = mem_flush;
 	return open_log_keep_io(io);
 }
 
@@ -4124,6 +4135,8 @@ static int journal_setup(struct memio *m, struct ntfs_log_io *io,
 	m->size = LSIZE;
 	m->writes = 0;
 	m->bytes = 0;
+	m->flushes = 0;
+	m->flush_err = 0;
 	memset(io, 0, sizeof(*io));
 	io->ctx = m;
 	io->size = LSIZE;
@@ -4999,6 +5012,72 @@ static void test_writer_delete_dirty_clusters(void)
 	CHECK_EQ(entries, 1);
 	CHECK_EQ(bmp5, 0x01);
 	CHECK(!in_use);
+}
+
+/* Round 280: a DeleteDirtyClusters retirement is preceded by a
+ * device flush barrier. Measured direction of the bitmap lag was
+ * the hazard one (post-replay $Bitmap/$MFT:$BITMAP bits clear for
+ * owned clusters / in-use records): the retirement record survived
+ * a crash snapshot whose bitmap bytes did not, and replay skipped
+ * the SetBits. The barrier makes the flushed page durable before
+ * the retirement can survive. Pins: a matching retirement flushes
+ * exactly once before appending; a non-matching notification
+ * flushes never and appends nothing; a failed flush refuses the
+ * retirement (no record, entry stays for a later retry). */
+static void test_delete_dirty_clusters_flush_barrier(void)
+{
+	uint8_t *buf = malloc(LSIZE);
+	struct memio m;
+	struct ntfs_log_io io;
+	ntfs_logfile_t *log;
+	ntfs_log_writer_t *w;
+	ntfs_log_txn_t *t;
+	struct ntfs_log_range range;
+	struct ddc_seen s;
+	uint64_t first_lsn;
+	int flushes0;
+
+	printf("test_delete_dirty_clusters_flush_barrier\n");
+	m.buf = buf;
+	m.flushes = 0;
+	m.flush_err = 0;
+	CHECK_EQ(journal_setup(&m, &io, &log, &w), 0);
+	CHECK_EQ(ntfs_log_txn_begin(w, &t), 0);
+	CHECK_EQ(stage_create(t, 0x18, 0x40, NEW_REC, "t.txt", DIR_REC,
+			      (uint64_t)-1), 0);
+	CHECK_EQ(ntfs_log_txn_commit(t, &first_lsn, NULL), 0);
+	flushes0 = m.flushes;
+
+	/* Non-matching range: no flush, no record. */
+	range.lcn = MFTBMP_LCN + 100;
+	range.len = 1;
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(m.flushes, flushes0);
+
+	/* Failed flush: retirement refused, nothing appended. */
+	m.flush_err = -EIO;
+	range.lcn = MFTBMP_LCN;
+	range.len = 1;
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1),
+		 -EIO);
+	CHECK_EQ(m.flushes, flushes0 + 1);
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
+	CHECK_EQ(s.ddc_n, 0);
+
+	/* Flush succeeds: exactly one more barrier, one record. */
+	m.flush_err = 0;
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(m.flushes, flushes0 + 2);
+	memset(&s, 0, sizeof(s));
+	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
+	CHECK_EQ(s.ddc_n, 1);
+	CHECK_EQ(s.ddc_lcn, MFTBMP_LCN);
+	CHECK_EQ(s.ddc_len, 1u);
+
+	ntfs_log_writer_free(w);
+	ntfs_logfile_close(log);
+	free(buf);
 }
 
 /* Sweep B4 (part 1, probe): an aborted transaction must not leak its
@@ -6347,6 +6426,7 @@ int main(void)
 	test_writer_periodic_checkpoint();
 	test_checkpoint_policy_amplification();
 	test_writer_delete_dirty_clusters();
+	test_delete_dirty_clusters_flush_barrier();
 	test_writer_abort_drops_dirty_pages();
 	test_writer_abort_shared_key_survives();
 	test_update_filename_root();

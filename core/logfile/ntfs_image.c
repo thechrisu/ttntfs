@@ -895,6 +895,13 @@ static int io_write(void *ctx, uint64_t off, const void *buf, size_t len)
 	return log_rw(ctx, off, (void *)buf, len, true);
 }
 
+static int io_flush(void *ctx)
+{
+	struct ntfs_image *img = ctx;
+
+	return img->io.sync ? img->io.sync(img->io.ctx) : 0;
+}
+
 void ntfs_image_log_io(struct ntfs_image *img, struct ntfs_log_io *io)
 {
 	memset(io, 0, sizeof(*io));
@@ -902,6 +909,7 @@ void ntfs_image_log_io(struct ntfs_image *img, struct ntfs_log_io *io)
 	io->size = img->log_size;
 	io->read = io_read;
 	io->write = img->writable ? io_write : NULL;
+	io->flush = img->writable ? io_flush : NULL;
 }
 
 void ntfs_image_geometry(const struct ntfs_image *img, struct ntfs_log_geometry *g)

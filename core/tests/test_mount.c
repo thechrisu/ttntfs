@@ -978,18 +978,22 @@ static void test_one_flush_per_sync(void)
 		CHECK(ntfs_write(f, buf, sizeof(buf), 0) == (ssize_t)sizeof(buf));
 
 		/*
-		 * One volume sync must cost one device flush. It used to cost
-		 * three: sync_blockdev() and blkdev_issue_flush() both mapped to
-		 * ntfs_bdev_flush(), and sync_filesystem() added a third of its
-		 * own. sync_blockdev() is page-cache writeback in Linux and
-		 * issues no barrier.
+		 * One volume sync must cost two device flushes: the
+		 * round-280 barrier before the bitmap page's
+		 * DeleteDirtyClusters retirement, plus the sync's own
+		 * final flush. It used to cost three before the
+		 * sync_blockdev()/blkdev_issue_flush() deduplication
+		 * (both mapped to ntfs_bdev_flush(), and
+		 * sync_filesystem() added a third of its own);
+		 * sync_blockdev() is page-cache writeback in Linux
+		 * and issues no barrier.
 		 */
 		flush_count = 0;
 		CHECK(ntfs_volume_sync(vol) == 0);
 		checks++;
-		if (flush_count != 1) {
+		if (flush_count != 2) {
 			failures++;
-			fprintf(stderr, "FAIL: ntfs_volume_sync issued %d device flushes, expected 1\n",
+			fprintf(stderr, "FAIL: ntfs_volume_sync issued %d device flushes, expected 2\n",
 				flush_count);
 		}
 

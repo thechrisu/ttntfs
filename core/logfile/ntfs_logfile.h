@@ -39,6 +39,14 @@ struct ntfs_log_io {
 	int (*read)(void *ctx, uint64_t off, void *buf, size_t len);
 	/* Optional; needed by ntfs_logfile_mark_clean(). */
 	int (*write)(void *ctx, uint64_t off, const void *buf, size_t len);
+	/* Optional device flush barrier. Round 280: the writer
+	 * calls it before appending a DeleteDirtyClusters record,
+	 * so the flushed page the record retires is durable before
+	 * the retirement itself can survive a crash/disconnect.
+	 * Without it, a surviving retirement whose bitmap write was
+	 * lost or reordered makes replay skip the SetBits and
+	 * leaves owned clusters / in-use records marked free. */
+	int (*flush)(void *ctx);
 };
 
 /* Volume geometry the log math depends on. */
