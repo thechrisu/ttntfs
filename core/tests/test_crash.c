@@ -21004,6 +21004,206 @@ static void test_journaled_ea_abort_forget_sites(void)
 	printf("test_journaled_ea_abort_forget_sites\n");
 }
 
+/* Round 282: same-file EA op after a value-flush failure.
+ *
+ * Round 281 follow-up (f), probe-confirmed live: on a volume
+ * filled to one free cluster, an 8192-byte EA set allocates one
+ * value cluster then fails; with the value flush also failing
+ * (ntfs_test_fail_ea_value_flush — a device writeback error on
+ * the $EA value folios), the op-end force-write is skipped and
+ * the extent record stands in memory only. The next EA op on
+ * the SAME file then began (layout sync forgetting the
+ * compensating transaction), staged records referencing the
+ * unwritten extent and committed; a crash replayed -22 and
+ * lost every later committed transaction. Other-file EA,
+ * ADS via api.c, rename, write and truncate second ops all
+ * replayed clean (probe r282-a..w); the tear is the EA
+ * handler staging against its own unwritten extent.
+ *
+ * Fix: NI_EaExtentUnwritten marks the inode at the failed
+ * flush; the next EA op on it lands the record (value flush,
+ * then force-write) before any mutation, or fails -EIO.
+ * Scenarios:
+ * A (land-retry): flush recovers, second EA set succeeds,
+ * crash replays clean, ntfsck bounded to bitmap lag.
+ * O (fail-closed): flush still failing, second EA set returns
+ * -EIO before mutation, compensating transaction still
+ * ACTIVE; crash undoes it, ntfsck clean.
+ * R (record-write failure at retry): the retry's force-write
+ * fails after its layout sync; the op returns -EIO, a third
+ * EA set then lands and succeeds; crash replays clean,
+ * ntfsck bounded to bitmap lag.
+ *
+ * Negative control: disabling the handler-entry retry fails A
+ * (replay -22) and O (second set succeeds, replay -22). */
+static void test_journaled_ea_same_file_after_flush_failure(void)
+{
+	char img[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an;
+	static char big[8192];
+	int err, err_rep;
+
+	memset(big, 'B', sizeof(big));
+	if (run_ntfsck("/nonexistent-r282", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_same_file_after_"
+				"flush_failure: ntfsck unavailable at '%s'\n",
+			ntfsck_path);
+		return;
+	}
+
+	/* A: land-retry at the next same-file EA op. */
+	scratch_path(img, sizeof(img), "r282-a");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r282 A setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	checks++;
+	if (err == 0 || ntfs_test_abort_undo_tid() == 0 ||
+	    ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 A op1 err=%d append=%u "
+				"forget=%u, want failure, appended, "
+				"not forgotten\n",
+			err, ntfs_test_abort_undo_tid(),
+			ntfs_test_forget_comp_tid());
+	}
+	err = ea_crash_set(f, "user.small", "abc", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 A op2 same-file EA set "
+				"err=%d, want 0 (land-retry)\n", err);
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 A replay err=%d active=%u, "
+				"want 0/0 (pre-fix: -22)\n",
+			err_rep, an.transactions_active);
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 A ntfsck beyond bitmap lag\n");
+	}
+	unlink(img);
+
+	/* O: fail-closed while the flush keeps failing. */
+	scratch_path(img, sizeof(img), "r282-o");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r282 O setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	checks++;
+	if (err == 0 || ntfs_test_abort_undo_tid() == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 O op1 err=%d append=%u, "
+				"want failure with a compensating "
+				"transaction\n",
+			err, ntfs_test_abort_undo_tid());
+	}
+	err = ea_crash_set(f, "user.small", "abc", 3);
+	ntfs_test_fail_ea_value_flush = 0;
+	checks++;
+	if (err != -EIO || ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 O op2 err=%d forget=%u, "
+				"want -EIO before mutation, comp txn "
+				"still ACTIVE\n",
+			err, ntfs_test_forget_comp_tid());
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 1 ||
+	    an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 O replay err=%d active=%u "
+				"undone=%u, want 0/1/>0 (clean undo)\n",
+			err_rep, an.transactions_active,
+			an.records_undone);
+	}
+	checks++;
+	if (run_ntfsck(img, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 O ntfsck not clean\n");
+	}
+	unlink(img);
+
+	/* R: record-write failure at the retry, then recovery. */
+	scratch_path(img, sizeof(img), "r282-r");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r282 R setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	ntfs_test_fail_force_write_records = 1;
+	err = ea_crash_set(f, "user.small", "abc", 3);
+	ntfs_test_fail_force_write_records = 0;
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 R op2 err=%d, want -EIO "
+				"(retry record write failed)\n", err);
+	}
+	err = ea_crash_set(f, "user.small", "abc", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 R op3 err=%d, want 0 "
+				"(retry lands)\n", err);
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 R replay err=%d active=%u, "
+				"want 0/0\n",
+			err_rep, an.transactions_active);
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r282 R ntfsck beyond bitmap lag\n");
+	}
+	unlink(img);
+	printf("test_journaled_ea_same_file_after_flush_failure\n");
+}
+
 
 /* Round 202, abort-undo step 5: the xattr carrier's wiring —
  * ledger install at begin, abort-append at abort, and the
@@ -26901,6 +27101,7 @@ int main(void)
 	test_journaled_alloc_ledger();
 	test_journaled_ea_growth_s2_no_comp_txn();
 	test_journaled_ea_abort_forget_sites();
+	test_journaled_ea_same_file_after_flush_failure();
 	test_journaled_xattr_abort_undo();
 	test_journaled_rename_abort_undo();
 	test_journaled_cwrite_abort_undo();

@@ -1366,6 +1366,28 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	if (NVolShutdown(ni->vol))
 		return -EIO;
 
+	/* Round 282: a previous EA op on this inode failed its
+	 * value flush, so its extent record was never force-written
+	 * (NI_EaExtentUnwritten). This op's finish would stage
+	 * records referencing that extent; a crash then replays
+	 * -22 (the extent is neither on disk nor in the log) and
+	 * loses every later committed transaction. Land the record
+	 * now — value flush first, as at op end — or fail closed
+	 * before any mutation. The compensating transaction from
+	 * the failed op is still ACTIVE until the force-write's
+	 * layout sync forgets it, so failing here leaves the
+	 * crash state exactly the clean undo. Runs before
+	 * inode_lock, like the op-end force-write. */
+	if (NInoEaExtentUnwritten(ni)) {
+		if (ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0) &&
+		    ntfs_ea_flush_value(inode) != 0)
+			return -EIO;
+		if (ntfs_setxattr_force_write_extent(ni->vol, inode) != 0)
+			return -EIO;
+		NInoClearEaExtentUnwritten(ni);
+	}
+
+
 	/* PORT: Phase 3 EA journaling — the whole handler runs under
 	 * inode_lock (the api.c ntfs_setxattr convention; no caller
 	 * holds it when entering the handler, which only the tests
@@ -1679,8 +1701,16 @@ out:
 			ntfs_test_pre_force_write_hook();
 		if (!ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
 			ntfs_setxattr_force_write_extent(ni->vol, inode);
-		else if (ntfs_ea_flush_value(inode) != 0)
+		else if (ntfs_ea_flush_value(inode) != 0) {
 			ni->vol->mft_ext_unjournaled = true;
+			/* Round 282: the extent record stands in
+			 * memory only, referenced by no commit yet.
+			 * Mark the inode so the next EA op on it
+			 * lands the record before staging — a commit
+			 * staging against the unwritten extent
+			 * replays -22 and loses later work. */
+			NInoSetEaExtentUnwritten(ni);
+		}
 		else
 			ntfs_setxattr_force_write_extent(ni->vol, inode);
 	}

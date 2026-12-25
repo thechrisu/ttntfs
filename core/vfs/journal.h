@@ -203,7 +203,7 @@ bool ntfs_journal_comp_txns_pending(struct ntfs_volume *vol);
  * the EA class calls it too, after flushing the $EA value (the
  * helper does not flush attribute values). The caller holds no
  * lock and no transaction is open. */
-void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
+int ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 				     struct inode *vi);
 
 /* Op-end rename force-write (round 203; defined in api.c): flush a

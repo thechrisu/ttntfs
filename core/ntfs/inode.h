@@ -259,6 +259,9 @@ static inline bool ntfs_parent_mrec_held_by_self(struct ntfs_inode *dir_ni)
  *				descriptor (docs/ACL-DESIGN.md §2.3); @sd_perm
  *				holds the perm bits.
  * NI_RunlistDirty		runlist need to be updated.
+ * NI_EaExtentUnwritten	Round 282: an EA op's value flush failed, so
+ *			its extent record was never force-written; the next
+ *			EA op on this inode must land it (or fail) first.
  */
 enum {
 	NI_Dirty,
@@ -283,6 +286,7 @@ enum {
 	NI_HasSDMode,
 	NI_DirRecord,		/* MFT_RECORD_IS_DIRECTORY, whatever i_mode says */
 	NI_RunlistDirty,
+	NI_EaExtentUnwritten,
 };
 
 /*
@@ -346,6 +350,7 @@ NINO_FNS(HasLXMOD)
 NINO_FNS(HasSDMode)
 NINO_FNS(DirRecord)
 NINO_FNS(RunlistDirty)
+NINO_FNS(EaExtentUnwritten)
 
 /*
  * The full structure containing a ntfs_inode and a vfs struct inode. Used for

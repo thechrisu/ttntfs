@@ -2410,8 +2410,8 @@ void (*ntfs_test_pre_force_write_hook)(void) = NULL;
  * behaviour change when unset. Defined in api.c. */
 int ntfs_test_fail_force_write_records = 0;
 
-void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
-				     struct inode *vi)
+int ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
+				    struct inode *vi)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	int err = 0;
@@ -2419,7 +2419,7 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 	ntfs_journal_sync_mft_list_layout(vol);
 	if (ntfs_test_fail_force_write_records) {
 		vol->mft_ext_unjournaled = true;
-		return;
+		return -EIO;
 	}
 	/* Round 107, G42 (D7 order): the file's $ATTRIBUTE_LIST
 	 * data pages first — a non-resident list's value lives in
@@ -2438,13 +2438,13 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 		attr_vi = ntfs_attr_iget(vi, AT_ATTRIBUTE_LIST, NULL, 0);
 		if (IS_ERR(attr_vi)) {
 			vol->mft_ext_unjournaled = true;
-			return;
+			return PTR_ERR(attr_vi);
 		}
 		err = filemap_write_and_wait(attr_vi->i_mapping);
 		iput(attr_vi);
 		if (err) {
 			vol->mft_ext_unjournaled = true;
-			return;
+			return err;
 		}
 	}
 	err = __ntfs_write_inode(vi, 1, false);
@@ -2477,6 +2477,10 @@ void ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 		 * the id recorded for the next forget site
 		 * (ntfs_sync_fs) to retry. */
 		ntfs_journal_forget_comp_txns(vol);
+	/* Round 282: report whether the records landed, so the EA
+	 * handler's land-or-fail retry can tell. Existing callers
+	 * ignore the result (best-effort, as before). */
+	return err;
 }
 
 static int ntfs_rename_flush_index_alloc(struct inode *dir_vi);
