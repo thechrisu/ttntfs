@@ -20688,6 +20688,323 @@ out_unmount:
 }
 
 
+/* Round 281: re-pin the EA carrier's forget sites. Round 201's
+ * test_journaled_ea_abort_forget_begin was deleted in round 229 when
+ * the S2 $MFT-growth EA op stopped aborting, leaving the layout-sync
+ * forget (journal.c, end of ntfs_journal_sync_mft_list_layout), the
+ * begin-path layout sync that reaches it, and the ntfs_sync_fs retry
+ * unpinned for the EA carrier (round-229 follow-up (c); round 230
+ * found no deterministic S3 abort trigger).
+ *
+ * The trigger that exists today is ENOSPC: on a volume filled to one
+ * free cluster, an 8192-byte EA set allocates one value cluster and
+ * then fails (-EIO, round-226 follow-up (i) — the truthful errno is
+ * -ENOSPC, a separate decision), so ntfs_journal_ea_abort appends
+ * the ledger's compensating transaction and records its tid. The
+ * op-end force-write gate fires on the allocation (round 202).
+ * Four scenarios on fresh copies of that shape:
+ *
+ * G0 (layout-sync forget): ntfs_test_fail_force_write_records makes
+ * the force-write fail right after the layout sync, skipping the
+ * record write and the end-of-force-write forget — so a forget tid
+ * equal to the append tid after the op can only have come from
+ * inside the layout sync. Crash: replay 0 active / 0 undone,
+ * ntfsck bounded to the over-claim bitmap lag (the allocated
+ * cluster's bit landed with the layout; nothing references it).
+ * F (begin-path forget): ntfs_test_fail_ea_value_flush skips the
+ * force-write entirely, so the tid is still pending after the op
+ * (forget 0, mft_ext_unjournaled set); the next EA op's begin syncs
+ * the layout and forgets it. Crash: replay 0 active / 0 undone,
+ * ntfsck bounded to the bitmap lag.
+ * F0 (control): value-flush failure, crash immediately — the
+ * compensating transaction is still ACTIVE, replay undoes it
+ * (1 active, undone > 0) and ntfsck is clean: the undo is harmless
+ * here, which is what makes the forget safe to pin by tids/replay
+ * counts rather than by damage.
+ * U (sync_fs retry): value-flush failure, clean unmount — the
+ * ntfs_sync_fs forget fires (forget tid == append tid after the
+ * unmount) and ntfsck is clean.
+ *
+ * Negative controls: disabling the layout-sync forget fails G0 and
+ * F (forget 0, replay 1 active with undone records); disabling the
+ * ntfs_sync_fs forget fails U. */
+extern int ntfs_test_fail_ea_value_flush;
+extern int ntfs_test_fail_force_write_records;
+
+static int r281_setup(const char *img, struct ntfs_bdev **dev,
+		      ntfs_volume_t **vol, ntfs_inode_t **root,
+		      ntfs_inode_t **f, ntfs_inode_t **g,
+		      ntfs_inode_t **fill)
+{
+	struct ntfs_volume *vcore;
+	u64 fill_size = 0;
+	int i, err = 0;
+
+	if (make_image_mb(img, 16) != 0)
+		return -1;
+	if (lc_mount(img, dev, vol) != 0)
+		return -1;
+	vcore = ((struct ntfs_volume_handle_test *)*vol)->vol;
+	if (ntfs_volume_root(*vol, root) != 0)
+		return -1;
+	if (ntfs_create(*root, "f.txt", 0100644, f) != 0 ||
+	    ntfs_create(*root, "g.txt", 0100644, g) != 0 ||
+	    ntfs_create(*root, "fill", 0100644, fill) != 0)
+		return -1;
+	/* Fill to exactly one free cluster: the trigger EA set
+	 * allocates that cluster, then fails for the second. */
+	for (i = 0; i < 64; i++) {
+		int free_c = ntfs_test_volume_free_clusters(vcore);
+		int step;
+
+		if (free_c <= 1)
+			break;
+		step = free_c - 1 < 1000 ? free_c - 1 : 1000;
+		fill_size += (u64)step * 4096;
+		ntfs_test_set_disable_sparse(vcore, 1);
+		err = ntfs_truncate(*fill, fill_size);
+		ntfs_test_set_disable_sparse(vcore, 0);
+		if (err)
+			break;
+	}
+	if (err || ntfs_test_volume_free_clusters(vcore) != 1)
+		return -1;
+	return 0;
+}
+
+static void r281_crash(const char *img, struct ntfs_bdev *dev,
+		       ntfs_volume_t *vol)
+{
+	ntfs_test_cancel_precalc(((struct ntfs_volume_handle_test *)vol)->vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	(void)img;
+}
+
+static void test_journaled_ea_abort_forget_sites(void)
+{
+	char img[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an;
+	static char big[8192];
+	int err, err_rep;
+	u32 append_tid, forget_tid;
+
+	memset(big, 'B', sizeof(big));
+	if (run_ntfsck("/nonexistent-r281", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_journaled_ea_abort_forget_sites: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		return;
+	}
+
+	/* G0: layout-sync forget inside the failed force-write. */
+	scratch_path(img, sizeof(img), "r281-g0");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r281 G0 setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_force_write_records = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_force_write_records = 0;
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (err == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 G0 EA set on full volume "
+				"succeeded, want failure\n");
+	}
+	checks++;
+	if (append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 G0 EA abort appended no "
+				"compensating transaction\n");
+	}
+	checks++;
+	if (forget_tid != append_tid) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 G0 forget tid %u, want append "
+				"tid %u (the layout-sync forget must fire "
+				"before the record-write failure)\n",
+			forget_tid, append_tid);
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 0 ||
+	    an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 G0 replay err=%d active=%u "
+				"undone=%u, want 0/0/0\n",
+			err_rep, an.transactions_active, an.records_undone);
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 G0 ntfsck beyond bitmap lag\n");
+	}
+	unlink(img);
+
+	/* F: begin-path forget at the next EA op. */
+	scratch_path(img, sizeof(img), "r281-f");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r281 F setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (err == 0 || append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F EA set err=%d append=%u, "
+				"want failure with a compensating "
+				"transaction\n", err, append_tid);
+	}
+	checks++;
+	if (forget_tid != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F forget tid %u after the "
+				"skipped force-write, want 0 (still "
+				"pending)\n", forget_tid);
+	}
+	err = ea_crash_set(g, "user.small", "abc", 3);
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F next EA set err=%d, want 0\n",
+			err);
+	}
+	checks++;
+	if (forget_tid != append_tid) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F forget tid %u after the next "
+				"EA begin, want append tid %u (the "
+				"begin-path layout sync must forget)\n",
+			forget_tid, append_tid);
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 0 ||
+	    an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F replay err=%d active=%u "
+				"undone=%u, want 0/0/0\n",
+			err_rep, an.transactions_active, an.records_undone);
+	}
+	checks++;
+	if (run_ntfsck_allow_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F ntfsck beyond bitmap lag\n");
+	}
+	unlink(img);
+
+	/* F0: control — crash with the compensating txn ACTIVE. */
+	scratch_path(img, sizeof(img), "r281-f0");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r281 F0 setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	append_tid = ntfs_test_abort_undo_tid();
+	checks++;
+	if (err == 0 || append_tid == 0 ||
+	    ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F0 err=%d append=%u forget=%u, "
+				"want failure, appended, not forgotten\n",
+			err, append_tid, ntfs_test_forget_comp_tid());
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0 || an.transactions_active != 1 ||
+	    an.records_undone == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F0 replay err=%d active=%u "
+				"undone=%u, want 0/1/>0 (the ACTIVE "
+				"compensating transaction undoes)\n",
+			err_rep, an.transactions_active, an.records_undone);
+	}
+	checks++;
+	if (run_ntfsck(img, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 F0 ntfsck not clean after undo\n");
+	}
+	unlink(img);
+
+	/* U: ntfs_sync_fs retry forget on clean unmount. */
+	scratch_path(img, sizeof(img), "r281-u");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r281 U setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	append_tid = ntfs_test_abort_undo_tid();
+	checks++;
+	if (err == 0 || append_tid == 0 ||
+	    ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 U err=%d append=%u forget=%u, "
+				"want failure, appended, not forgotten\n",
+			err, append_tid, ntfs_test_forget_comp_tid());
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	checks++;
+	if (ntfs_test_forget_comp_tid() != append_tid) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 U forget tid %u after unmount, "
+				"want append tid %u (the ntfs_sync_fs "
+				"forget must fire)\n",
+			ntfs_test_forget_comp_tid(), append_tid);
+	}
+	checks++;
+	if (run_ntfsck(img, NULL, 0) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL: r281 U ntfsck not clean\n");
+	}
+	unlink(img);
+	printf("test_journaled_ea_abort_forget_sites\n");
+}
+
+
 /* Round 202, abort-undo step 5: the xattr carrier's wiring —
  * ledger install at begin, abort-append at abort, and the
  * op-end force-write gate widened to fire on any allocation.
@@ -26583,6 +26900,7 @@ int main(void)
 	test_journaled_ea_listed_split_pair_create_commits();
 	test_journaled_alloc_ledger();
 	test_journaled_ea_growth_s2_no_comp_txn();
+	test_journaled_ea_abort_forget_sites();
 	test_journaled_xattr_abort_undo();
 	test_journaled_rename_abort_undo();
 	test_journaled_cwrite_abort_undo();
