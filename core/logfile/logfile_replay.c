@@ -113,6 +113,42 @@ struct replay {
 					 * followed in the same transaction */
 	} pend_dealloc[R150_MAX_PEND_DEALLOC];
 	uint32_t npend_dealloc;
+
+	/* Round 286: conditional ClearBits undo. A compensating
+	 * transaction (abort-append, rounds 199-206) stays ACTIVE
+	 * while its allocations are live-owned; the forget sites
+	 * (force-write, next begin, sync_fs) retire it once the
+	 * layout is durable, but the layout can also land via
+	 * fsync, eviction or sync_inodes — none of them forget —
+	 * and a crash in the original microsecond gap between
+	 * the layout flush and the Forget append has the same
+	 * shape. Replay then undoes ClearBits over owned bits:
+	 * hazard direction (double allocation). Volume-bitmap
+	 * ClearBits undos are therefore deferred past the undo
+	 * pass and applied conditional on ownership in the
+	 * FINAL post-undo state (bmp_apply_deferred_clears):
+	 * clear exactly the bits no in-use record references
+	 * once redo+undo have settled. Final ownership is the
+	 * discriminator pre-replay ownership is not — a normal
+	 * ACTIVE transaction whose flushed layout the undo
+	 * removes must still clear its bits (create cut points
+	 * leaked when this was tried pre-replay, gate run 1),
+	 * while a compensating layout that survives undo keeps
+	 * its bits. Worst case degrades to the leaked-bit
+	 * over-claim chkdsk reclaims. */
+	struct bmp_undo_target {
+		uint32_t tid;
+		uint32_t ta;		/* open-attribute offset */
+		uint64_t bit;		/* absolute bit in the bitmap */
+		uint32_t bits;
+	} *bmp_targets;
+	uint32_t nbmp_targets, cap_bmp_targets;
+	struct bmp_owned_range {
+		uint32_t ta;
+		uint64_t bit;
+		uint64_t bits;
+	} *bmp_owned;
+	uint32_t nbmp_owned, cap_bmp_owned;
 };
 
 static int ovl_clu_grow(struct replay *r);
@@ -2791,6 +2827,37 @@ static int do_action(struct replay *r, uint32_t target_attr, const struct action
 				free(buf);
 				return INCOHERENT(r, "bitmap op: range outside logged clusters");
 			}
+			if (a->undo && op == LOP_ClearBitsInNonresidentBitMap &&
+			    !oa->name_len &&
+			    ((oa->mft_no == 6 && oa->type == ATTR_TYPE_DATA) ||
+			     (oa->mft_no == 0 && oa->type == ATTR_TYPE_BITMAP))) {
+				/* Round 286: defer volume-bitmap ClearBits
+				 * undo to bmp_apply_deferred_clears, which
+				 * clears only bits unowned in the final
+				 * post-undo state. */
+				struct bmp_undo_target *t;
+
+				if (r->nbmp_targets == r->cap_bmp_targets) {
+					uint32_t ncap = r->cap_bmp_targets ?
+						r->cap_bmp_targets * 2 : 16;
+					struct bmp_undo_target *n = realloc(
+						r->bmp_targets, ncap * sizeof(*n));
+					if (!n) {
+						free(buf);
+						return -ENOMEM;
+					}
+					r->bmp_targets = n;
+					r->cap_bmp_targets = ncap;
+				}
+				t = &r->bmp_targets[r->nbmp_targets++];
+				t->tid = 0;
+				t->ta = target_attr;
+				t->bit = (tvo + cbo) * 8 + boff;
+				t->bits = bits;
+				free(buf);
+				return plan_skip(r, a->lsn, op, a->undo,
+						 "bitmap clear deferred to final ownership");
+			}
 			bitmap_op(buf + roff, boff, bits, op == LOP_SetBitsInNonresidentBitMap);
 			break;
 		}
@@ -2980,6 +3047,304 @@ static uint8_t *find_dp(ntfs_logfile_t *log, uint32_t target_attr, uint64_t vcn)
 }
 
 /* ---- Passes ------------------------------------------------------------ */
+
+/* Round 286: record one owned sub-range for the conditional
+ * ClearBits undo. */
+static int bmp_mark_owned(struct replay *r, uint32_t ta, uint64_t bit,
+			  uint64_t bits)
+{
+	struct bmp_owned_range *o;
+
+	if (!bits)
+		return 0;
+	if (r->nbmp_owned == r->cap_bmp_owned) {
+		uint32_t ncap = r->cap_bmp_owned ? r->cap_bmp_owned * 2 : 16;
+		struct bmp_owned_range *n = realloc(r->bmp_owned,
+						    ncap * sizeof(*n));
+		if (!n)
+			return -ENOMEM;
+		r->bmp_owned = n;
+		r->cap_bmp_owned = ncap;
+	}
+	o = &r->bmp_owned[r->nbmp_owned++];
+	o->ta = ta;
+	o->bit = bit;
+	o->bits = bits;
+	return 0;
+}
+
+/* Mark the intersection of [@bit, @bit+@bits) with target @t owned. */
+static int bmp_mark_intersection(struct replay *r,
+				 const struct bmp_undo_target *t,
+				 uint64_t bit, uint64_t bits)
+{
+	uint64_t lo = bit > t->bit ? bit : t->bit;
+	uint64_t hi = bit + bits < t->bit + t->bits ?
+		bit + bits : t->bit + t->bits;
+
+	if (hi <= lo)
+		return 0;
+	return bmp_mark_owned(r, t->ta, lo, hi - lo);
+}
+
+/* Final-state record @no: overlay if replay touched/loaded it,
+ * else disk. Returns malloc'd deprotected record or NULL with
+ * *@incomplete set when it might be an in-use record we cannot
+ * read (torn/BAAD/unreadable); a never-written record returns
+ * NULL with *@incomplete clear. */
+static uint8_t *bmp_final_record(struct replay *r, uint64_t no,
+				 bool *incomplete)
+{
+	struct ovl_mft *m = ovl_mft_lookup(r, no);
+	uint8_t *rec;
+
+	*incomplete = false;
+	if (m) {
+		if (m->bad) {
+			*incomplete = true;
+			return NULL;
+		}
+		rec = malloc(r->rs);
+		if (!rec) {
+			*incomplete = true;
+			return NULL;
+		}
+		memcpy(rec, m->rec, r->rs);
+		return rec;
+	}
+	rec = malloc(r->rs);
+	if (!rec) {
+		*incomplete = true;
+		return NULL;
+	}
+	if (r->ap->read_mft_record(r->ap->ctx, no, rec)) {
+		free(rec);
+		*incomplete = true;
+		return NULL;
+	}
+	if (lf_get32(rec) != LFS_MAGIC_FILE) {
+		free(rec);
+		return NULL;
+	}
+	if (lfs_fixup_post_read(rec, r->rs, LFS_SECTOR_SIZE, NULL)) {
+		free(rec);
+		*incomplete = true;
+		return NULL;
+	}
+	return rec;
+}
+
+/*
+ * Round 286: apply deferred ClearBits undos (volume bitmaps
+ * only; do_action defers them) conditional on ownership in
+ * the FINAL post-undo state. Pre-replay ownership cannot
+ * distinguish a compensating transaction whose layout is
+ * live-owned (fsync landed it; undo must not clear) from a
+ * normal ACTIVE transaction whose flushed layout the undo
+ * itself removes (create cut points; bits must clear or they
+ * leak). Final ownership distinguishes both: clear exactly
+ * the bits no in-use record references after redo+undo.
+ * Incomplete scan marks every cluster target owned (leak is
+ * the safe side).
+ */
+static int bmp_apply_deferred_clears(struct replay *r)
+{
+	uint32_t i;
+	bool any_cluster = false, scan_incomplete = false;
+	int err;
+
+	if (!r->nbmp_targets)
+		return 0;
+	for (i = 0; i < r->nbmp_targets; i++) {
+		struct bmp_undo_target *t = &r->bmp_targets[i];
+		struct open_attr *oa;
+
+		if (!t->bits || oa_load(r, t->ta, &oa) || oa->name_len)
+			continue;
+		if (oa->mft_no == 6 && oa->type == ATTR_TYPE_DATA) {
+			any_cluster = true;
+		} else if (oa->mft_no == 0 && oa->type == ATTR_TYPE_BITMAP) {
+			uint64_t b;
+
+			for (b = 0; b < t->bits; b++) {
+				bool incomplete;
+				uint8_t *rec = bmp_final_record(r, t->bit + b,
+								&incomplete);
+				bool owned = incomplete ||
+					(rec && (lf_get16(rec + MR_FLAGS) &
+						 MFT_RECORD_IN_USE));
+
+				free(rec);
+				if (owned) {
+					err = bmp_mark_owned(r, t->ta,
+							     t->bit + b, 1);
+					if (err)
+						return err;
+				}
+			}
+		}
+	}
+	if (any_cluster) {
+		err = mft_runs_load(r);
+		if (err) {
+			scan_incomplete = true;
+		} else {
+			uint64_t no, total = r->mftdata.data_size / r->rs;
+
+			for (no = 0; no < total; no++) {
+				bool incomplete;
+				uint8_t *rec = bmp_final_record(r, no,
+								&incomplete);
+				uint32_t o;
+
+				if (!rec) {
+					if (incomplete)
+						scan_incomplete = true;
+					continue;
+				}
+				if (!(lf_get16(rec + MR_FLAGS) &
+				      MFT_RECORD_IN_USE)) {
+					free(rec);
+					continue;
+				}
+				if (!check_file_record_struct(rec, r->rs)) {
+					scan_incomplete = true;
+					free(rec);
+					continue;
+				}
+				for (o = lf_get16(rec + MR_ATTRS_OFFSET);
+				     lf_get32(rec + o + AT_TYPE) !=
+					     ATTR_TYPE_END;
+				     o += lf_get32(rec + o + AT_LENGTH)) {
+					const uint8_t *attr = rec + o;
+					struct open_attr tmp;
+					uint32_t k;
+
+					if (!attr[AT_NON_RESIDENT])
+						continue;
+					memset(&tmp, 0, sizeof(tmp));
+					if (oa_load_extent(r, &tmp, attr)) {
+						scan_incomplete = true;
+						free(tmp.runs);
+						continue;
+					}
+					for (k = 0; k < tmp.nruns; k++) {
+						if (tmp.runs[k].lcn ==
+						    SPARSE_LCN)
+							continue;
+						for (i = 0;
+						     i < r->nbmp_targets;
+						     i++) {
+							struct bmp_undo_target *t =
+								&r->bmp_targets[i];
+							struct open_attr *oa;
+
+							if (!t->bits ||
+							    oa_load(r, t->ta,
+								    &oa) ||
+							    oa->name_len ||
+							    oa->mft_no != 6 ||
+							    oa->type !=
+								    ATTR_TYPE_DATA)
+								continue;
+							err = bmp_mark_intersection(
+								r, t,
+								tmp.runs[k].lcn,
+								tmp.runs[k].len);
+							if (err) {
+								free(tmp.runs);
+								free(rec);
+								return err;
+							}
+						}
+					}
+					free(tmp.runs);
+				}
+				free(rec);
+			}
+		}
+		if (scan_incomplete) {
+			for (i = 0; i < r->nbmp_targets; i++) {
+				struct bmp_undo_target *t = &r->bmp_targets[i];
+				struct open_attr *oa;
+
+				if (!t->bits || oa_load(r, t->ta, &oa) ||
+				    oa->name_len || oa->mft_no != 6 ||
+				    oa->type != ATTR_TYPE_DATA)
+					continue;
+				err = bmp_mark_owned(r, t->ta, t->bit,
+						     t->bits);
+				if (err)
+					return err;
+			}
+		}
+	}
+
+	/* Clear the non-owned subranges through the overlay. */
+	for (i = 0; i < r->nbmp_targets; i++) {
+		struct bmp_undo_target *t = &r->bmp_targets[i];
+		struct open_attr *oa;
+		uint64_t cur, end;
+		bool cleared_any = false;
+
+		if (!t->bits || oa_load(r, t->ta, &oa))
+			continue;
+		cur = t->bit;
+		end = t->bit + t->bits;
+		while (cur < end) {
+			uint64_t next = end;
+			uint32_t j;
+			bool owned = false;
+
+			for (j = 0; j < r->nbmp_owned; j++) {
+				struct bmp_owned_range *ow = &r->bmp_owned[j];
+				uint64_t oend = ow->bit + ow->bits;
+
+				if (ow->ta != t->ta || oend <= cur ||
+				    ow->bit >= end)
+					continue;
+				if (ow->bit <= cur) {
+					owned = true;
+					if (oend < next)
+						next = oend;
+				} else if (ow->bit < next) {
+					next = ow->bit;
+				}
+			}
+			if (!owned && cur / 8 < oa->data_size) {
+				uint64_t byte_lo = cur / 8;
+				uint64_t byte_hi = (next + 7) / 8;
+				uint32_t nbytes;
+				uint8_t *buf;
+
+				if (byte_hi > oa->data_size)
+					byte_hi = oa->data_size;
+				nbytes = (uint32_t)(byte_hi - byte_lo);
+				buf = malloc(nbytes ? nbytes : 1);
+				if (!buf)
+					return -ENOMEM;
+				err = attr_io(r, oa, byte_lo, buf, nbytes,
+					      false, NULL);
+				if (!err) {
+					bitmap_op(buf,
+						  (uint32_t)(cur - byte_lo * 8),
+						  (uint32_t)(next - cur),
+						  false);
+					err = attr_io(r, oa, byte_lo, buf,
+						      nbytes, true, NULL);
+				}
+				free(buf);
+				if (err)
+					return err;
+				cleared_any = true;
+			}
+			cur = next;
+		}
+		if (cleared_any)
+			r->res->records_undone++;
+	}
+	return 0;
+}
 
 static int analysis_pass(struct replay *r, uint64_t *rlsn_out)
 {
@@ -3770,6 +4135,8 @@ static void replay_free(struct replay *r)
 
 	free(r->mftdata.runs);
 	free(r->mftdata.ovr);
+	free(r->bmp_targets);
+	free(r->bmp_owned);
 
 	for (i = 0; i < r->nmft; i++)
 		free(r->mft[i].rec);
@@ -3859,6 +4226,9 @@ int ntfs_logfile_replay(ntfs_logfile_t *log, const struct ntfs_log_apply *apply,
 	if (err)
 		goto out;
 	err = undo_pass(&r);
+	if (err)
+		goto out;
+	err = bmp_apply_deferred_clears(&r);
 	if (err)
 		goto out;
 	err = check_overlay_aliasing(&r);

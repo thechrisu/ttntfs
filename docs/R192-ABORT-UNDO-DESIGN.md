@@ -315,6 +315,17 @@ the forget must wait for the bitmap flush.
 - The residual forget gap (§3.6): crash between the layout
   flush and the Forget append clears owned bits. Vanishingly
   small, non-zero, no atomic primitive available.
+  **Closed round 286:** the gap proved wider than microseconds
+  — fsync/eviction/sync_inodes land the layout with no forget
+  at all (measured tear: pending compensating transaction,
+  fsync, crash, undo cleared the owned EA cluster). Replay's
+  ClearBits undo is now conditional on pre-replay on-disk
+  ownership for the two volume bitmaps
+  (`bmp_apply_deferred_clears` in logfile_replay.c): owned bits are
+  not cleared, degrading to the leaked-bit over-claim. The
+  §4.3 conditional-undo alternative, scoped to ACTIVE
+  transactions' bitmap targets only, so the ownership scan
+  runs only when such a target exists.
 - Aborts in classes without a ledger: the net only covers
   carriers that were given one. A new allocating class that
   forgets to add a ledger leaks exactly as today — the ledger

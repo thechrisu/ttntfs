@@ -21288,7 +21288,6 @@ static void test_journaled_ea_same_file_after_flush_failure(void)
 	printf("test_journaled_ea_same_file_after_flush_failure\n");
 }
 
-
 /* Round 202, abort-undo step 5: the xattr carrier's wiring —
  * ledger install at begin, abort-append at abort, and the
  * op-end force-write gate widened to fire on any allocation.
@@ -27422,6 +27421,214 @@ static void test_bitmap_cluster_bits_replay(void)
 	printf("test_bitmap_cluster_bits_replay\n");
 }
 
+/* Round 286 helper: allocation_covered plus $EA (0xe0),
+ * $ATTRIBUTE_LIST (0x20) and $BITMAP (0xb0) runs — the EA value
+ * cluster is the round-286 hazard and allocation_covered does
+ * not look at it. Returns 0 covered, 1 hazard, -1 cannot tell. */
+static int r286_all_runs_covered(const char *path, u64 *bad_ino,
+				 u64 *bad_lcn)
+{
+	static const uint32_t types[] = { 0x80, 0xa0, 0xe0, 0x20, 0xb0 };
+	struct geometry g;
+	uint8_t rec[4096];
+	u64 no, total = 0;
+	uint32_t i, t;
+
+	*bad_ino = *bad_lcn = 0;
+	if (geometry_open(&g, path) != 0)
+		return -1;
+	if (g.img.mft_record_size > sizeof(rec) || !g.n_bitmap_runs) {
+		geometry_close(&g);
+		return -1;
+	}
+	for (i = 0; i < g.img.n_mft_runs; i++)
+		total += g.img.mft_runs[i].len;
+	total = total * g.img.cluster_size / g.img.mft_record_size;
+	for (no = 0; no < total; no++) {
+		if (read_record(&g, no, rec) != 0)
+			continue;
+		if (!(rec[0x16] & 1))
+			continue;
+		for (t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+			if (runs_covered(&g, rec, types[t], bad_lcn)) {
+				*bad_ino = no;
+				geometry_close(&g);
+				return 1;
+			}
+		}
+	}
+	geometry_close(&g);
+	return 0;
+}
+
+/* Count clusters referenced by $EA (0xe0) runs in in-use records. */
+static u64 r286_ea_clusters(const char *path)
+{
+	struct geometry g;
+	uint8_t rec[4096];
+	u64 no, total = 0, count = 0;
+	uint32_t i;
+
+	if (geometry_open(&g, path) != 0)
+		return 0;
+	if (g.img.mft_record_size > sizeof(rec)) {
+		geometry_close(&g);
+		return 0;
+	}
+	for (i = 0; i < g.img.n_mft_runs; i++)
+		total += g.img.mft_runs[i].len;
+	total = total * g.img.cluster_size / g.img.mft_record_size;
+	for (no = 0; no < total; no++) {
+		struct ntfs_img_run *runs = NULL;
+		uint32_t n = 0, k;
+
+		if (read_record(&g, no, rec) != 0 || !(rec[0x16] & 1))
+			continue;
+		if (attr_runs(rec, g.img.mft_record_size, 0xe0,
+			      &runs, &n, NULL) == 0) {
+			for (k = 0; k < n; k++)
+				if (runs[k].lcn != UINT64_MAX)
+					count += runs[k].len;
+		}
+		free(runs);
+	}
+	geometry_close(&g);
+	return count;
+}
+
+/* Round 286: the §3.6 forget gap, widened. A compensating
+ * transaction stays ACTIVE while its allocations are live-owned
+ * (the aborted op succeeded live; only journaling failed). The
+ * forget sites run at force-write / next begin / sync_fs, but
+ * fsync (and eviction, sync_inodes) lands the layout and both
+ * bitmaps with no forget — measured: pending tid, fsync, crash
+ * replayed the undo (ClearBits) over the owned EA cluster,
+ * ino 27 referencing cluster 3 marked free, hazard direction.
+ * The background writer alone does not land MFT records
+ * (measured: EA layout absent after 2.5 s); the original
+ * microsecond gap (crash between layout flush and Forget
+ * append) has the same shape. Fix is replay-side: ClearBits
+ * undo is conditional on final post-undo ownership
+ * (logfile_replay.c bmp_apply_deferred_clears). Same fixture as round
+ * 281 F0 (value-flush failure skips the force-write, tid
+ * pending), then fsync, snapshot-prove the layout landed,
+ * crash, replay: owned bits must survive (direct all-runs
+ * check including $EA, which allocation_covered misses), and
+ * ntfsck clean or leaked-direction lag only. Negative
+ * control: disabling the owned-range subtraction in do_action
+ * fails exactly the post-replay hazard check. */
+static void test_forget_gap_fsync_flush(void)
+{
+	char img[1024], snap[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an;
+	static char big[8192];
+	int err, err_rep;
+	u32 append_tid;
+	u64 bad_ino = 0, bad_lcn = 0;
+
+	memset(big, 'B', sizeof(big));
+	if (run_ntfsck("/nonexistent-r286", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_forget_gap_fsync_flush: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		return;
+	}
+	scratch_path(img, sizeof(img), "r286-w");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r286 W setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_abort_undo_reset();
+	ntfs_test_fail_ea_value_flush = 1;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	ntfs_test_fail_ea_value_flush = 0;
+	append_tid = ntfs_test_abort_undo_tid();
+	checks++;
+	if (err == 0 || append_tid == 0 ||
+	    ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W err=%d append=%u forget=%u, "
+				"want failure, appended, not forgotten\n",
+			err, append_tid, ntfs_test_forget_comp_tid());
+	}
+	/* fsync lands the layout and both bitmaps (file.c
+	 * ntfs_vfs_fsync) but is not a forget site: the
+	 * compensating transaction is still ACTIVE with its
+	 * allocations durable and owned. (The background writer
+	 * alone does not land MFT records — measured: EA layout
+	 * still absent after 2.5 s — records land via fsync,
+	 * eviction, sync_inodes and the force-writes.) */
+	err = ntfs_fsync(f, false);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W fsync err=%d, want 0\n",
+			err);
+	}
+	checks++;
+	if (ntfs_test_forget_comp_tid() != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W forget tid %u after "
+				"fsync, want 0 (still pending)\n",
+			ntfs_test_forget_comp_tid());
+	}
+	/* Snapshot while mounted: prove fsync landed the
+	 * layout (an in-use record references the EA cluster and
+	 * its bit is set on disk) before the crash, so the replay
+	 * below is the forget-gap shape and not F0's harmless
+	 * undo. */
+	scratch_path(snap, sizeof(snap), "r286-w-snap");
+	checks++;
+	if (copy_file(img, snap) != 0 || r286_ea_clusters(snap) == 0 ||
+	    r286_all_runs_covered(snap, &bad_ino, &bad_lcn) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W pre-crash snapshot not "
+				"covered (ino %llu lcn %llu): fsync "
+				"did not land layout+bitmaps\n",
+			(unsigned long long)bad_ino,
+			(unsigned long long)bad_lcn);
+	}
+	unlink(snap);
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err_rep = replay_image(img, &an);
+	checks++;
+	if (err_rep != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W replay err=%d active=%u "
+				"undone=%u, want err 0\n",
+			err_rep, an.transactions_active,
+			an.records_undone);
+	}
+	checks++;
+	if (r286_all_runs_covered(img, &bad_ino, &bad_lcn) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W post-replay hazard: ino "
+				"%llu references cluster %llu marked "
+				"free (compensating undo cleared owned "
+				"bits)\n",
+			(unsigned long long)bad_ino,
+			(unsigned long long)bad_lcn);
+	}
+	checks++;
+	if (run_ntfsck_allow_leaked_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r286 W ntfsck hazard-direction "
+				"bitmap lag (owned bits cleared by "
+				"compensating undo)\n");
+	}
+	unlink(img);
+	printf("test_forget_gap_fsync_flush\n");
+}
+
+
 int main(void)
 {
 	tool_paths();
@@ -27500,6 +27707,7 @@ int main(void)
 	test_journaled_ea_growth_s2_no_comp_txn();
 	test_journaled_ea_abort_forget_sites();
 	test_journaled_ea_same_file_after_flush_failure();
+	test_forget_gap_fsync_flush();
 	test_journaled_xattr_abort_undo();
 	test_journaled_rename_abort_undo();
 	test_journaled_cwrite_abort_undo();
