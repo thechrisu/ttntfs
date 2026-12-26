@@ -19,6 +19,21 @@
 #include "../vfs/journal.h"	/* PORT: Phase 4 step 2 flush notification */
 
 /*
+ * Round 292 test scaffolding: when set, the next
+ * ntfs_mft_record_alloc that takes mftbmp_lock first extends the
+ * $MFT:$BITMAP initialized/data sizes by 8 bytes through the
+ * natural extension path (mode 1), or extends its allocation by
+ * a cluster as well (mode 2), consumed on use. This positions
+ * the round-189 double boundary — repack eviction of $BITMAP
+ * and a $BITMAP content change in one operation — which needs
+ * an alignment no local fixture geometry reaches (measured:
+ * the bitmap capacity is always at least 5 records past the
+ * list-creation boundary, and a create/EA op allocates at most
+ * 2 records). Test-only; 0 in production use.
+ */
+int ntfs_test_force_mft_bmp_extend = 0;
+
+/*
  * ntfs_mft_record_check - Check the consistency of an MFT record
  *
  * Make sure its general fields are safe, then examine all its
@@ -2793,6 +2808,35 @@ search_free_rec:
 	candidate_reserve_end = -1;
 	if (!base_ni || base_ni->mft_no != FILE_MFT)
 		down_write(&vol->mftbmp_lock);
+	if (ntfs_test_force_mft_bmp_extend &&
+	    (!base_ni || base_ni->mft_no != FILE_MFT)) {
+		/* Round 292 test scaffolding (see the hook's
+		 * definition): extend $MFT:$BITMAP through the
+		 * natural path, under mftbmp_lock as the natural
+		 * extension runs. */
+		int mode = ntfs_test_force_mft_bmp_extend;
+
+		ntfs_test_force_mft_bmp_extend = 0;
+		read_lock_irqsave(&mftbmp_ni->size_lock, flags);
+		old_data_initialized = mftbmp_ni->initialized_size;
+		old_data_size = mftbmp_ni->allocated_size;
+		read_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+		if (mode == 2 || old_data_initialized + 8 > old_data_size) {
+			err = ntfs_mft_bitmap_extend_allocation_nolock(vol);
+			if (err == -EAGAIN)
+				err = ntfs_mft_bitmap_extend_allocation_nolock(
+					vol);
+			if (err) {
+				up_write(&vol->mftbmp_lock);
+				goto err_out;
+			}
+		}
+		err = ntfs_mft_bitmap_extend_initialized_nolock(vol);
+		if (err) {
+			up_write(&vol->mftbmp_lock);
+			goto err_out;
+		}
+	}
 	if (base_ni && base_ni->mft_no == FILE_MFT &&
 	    vol->mft_record_reserve_pos < vol->mft_record_reserve_end &&
 	    (max_mft_no < 0 || vol->mft_record_reserve_pos < max_mft_no)) {

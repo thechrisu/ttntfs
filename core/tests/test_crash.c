@@ -3441,8 +3441,9 @@ static int r186_list_wellformed(const char *path)
  * single-stepping the growth batch. Returns 0 with *growth_out set
  * to the growth create's e-file index, or -1.
  */
-static int make_base_mft_growth(const char *base, const char *prebatch,
-				int *growth_out)
+static int make_base_mft_growth_phase(const char *base,
+				      const char *prebatch, int phase_a,
+				      int *growth_out)
 {
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
@@ -3481,7 +3482,7 @@ static int make_base_mft_growth(const char *base, const char *prebatch,
 		return -1;
 	}
 	memset(wbuf, 0xAB, 8192);
-	for (i = 0; i < 3000; i++) {
+	for (i = 0; i < phase_a; i++) {
 		snprintf(name, sizeof(name), "d%05d", i);
 		if (ntfs_create(root, name, 0100644, &f) != 0)
 			break;
@@ -3494,7 +3495,7 @@ static int make_base_mft_growth(const char *base, const char *prebatch,
 		f = NULL;
 	}
 	free(wbuf);
-	for (i = 0; i < 3000; i += 2) {
+	for (i = 0; i < phase_a; i += 2) {
 		snprintf(name, sizeof(name), "d%05d", i);
 		ntfs_unlink(root, name);
 	}
@@ -3574,6 +3575,13 @@ static int make_base_mft_growth(const char *base, const char *prebatch,
 		return -1;
 	*growth_out = growth;
 	return 0;
+}
+
+static int make_base_mft_growth(const char *base, const char *prebatch,
+				int *growth_out)
+{
+	return make_base_mft_growth_phase(base, prebatch, 3000,
+					  growth_out);
 }
 
 /* Round 189 (phase 2 of the round-187 design): cut-point proof for
@@ -12235,6 +12243,287 @@ out_unmount:
 	unlink(prebatch);
 }
 
+
+
+
+/* Round 292: the round-189 moved-$BITMAP limitation. Creating
+ * $MFT's $ATTRIBUTE_LIST in a full record 0 repacks $FILE_NAME
+ * and $BITMAP out to an extent record; when $MFT:$BITMAP also
+ * grows in the same operation (initialized/data sizes, or pairs
+ * when its allocation grows), staging used to abort -ENOENT in
+ * stage_mft_attr_seg's moved-segment branch and the operation
+ * ran unjournaled behind the force-write fallback. The extent
+ * Initialize already carries the live $BITMAP header, so the
+ * moved segment needs no record of its own; the fix accepts the
+ * content change there, accepts the repack extent in
+ * stage_mft_extension_bitmap_for (the new bitmap clusters'
+ * volume-$Bitmap SetBits), and measures the D5 eviction length
+ * from the snapshot.
+ *
+ * Positioning: no local fixture geometry reaches the double
+ * boundary naturally — measured across phase-A counts, file
+ * sizes, delete patterns and volume sizes, the bitmap capacity
+ * is always at least 5 records past the list-creation boundary
+ * and a create/EA op allocates at most 2 records (the alignment
+ * residues step by the 16-record $MFT growth chunk). A foreign
+ * volume's alignment is not so constrained, so the shape is
+ * positioned with ntfs_test_force_mft_bmp_extend, which extends
+ * $MFT:$BITMAP through the natural allocator path on the
+ * boundary operation's first record allocation: mode 1 grows
+ * the sizes, mode 2 grows the allocation (pairs) as well.
+ * Fixture: the growth base with phase A 3200 (bitmap data 640,
+ * capacity 5120 records, $MFT initialized 5115 records — the
+ * closest alignment measured). Shape A is the EA class with
+ * mode 1; shape B is the create class with mode 2. Pre-fix
+ * shape A aborts (hook -11) and shape B aborts (s7 +1); the
+ * hook + redone pins are the discriminators, as in round 230. */
+extern int ntfs_test_force_mft_bmp_extend;
+
+static void test_mft_repack_moved_bitmap_growth_journaled(void)
+{
+	char base[1024], work[1024], prebatch[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an, an2;
+	char ebuf[1536], gbuf[1600];
+	unsigned long s7_before, s7_after;
+	int growth = -1, err, err_rep, shape;
+
+	scratch_path(base, sizeof(base), "r292-base");
+	scratch_path(work, sizeof(work), "r292-work");
+	scratch_path(prebatch, sizeof(prebatch), "r292-prebatch");
+	for (shape = 0; shape < 2; shape++) {
+		if (make_base_mft_growth_phase(base, prebatch, 3200,
+					       &growth) != 0) {
+			FAILF("r292 base build failed (shape %d)\n",
+			      shape);
+			return;
+		}
+		if (run_ntfsck(base, NULL, 0) == V_SKIPPED) {
+			fprintf(stderr, "SKIP "
+				"test_mft_repack_moved_bitmap_growth_"
+				"journaled: ntfsck unavailable at "
+				"'%s'\n", ntfsck_path);
+			unlink(base);
+			unlink(prebatch);
+			return;
+		}
+		checks++;
+		if (r185_list_state(base) != -1) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 base already holds "
+				"a list (state %d, shape %d)\n",
+				r185_list_state(base), shape);
+		}
+		if (copy_file(base, work) != 0) {
+			FAILF("r292 copy failed\n");
+			unlink(base);
+			unlink(prebatch);
+			return;
+		}
+		if (lc_mount(work, &dev, &vol) != 0) {
+			FAILF("r292 mount failed\n");
+			unlink(base);
+			unlink(work);
+			unlink(prebatch);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0) {
+			FAILF("r292 root?\n");
+			goto out_unmount;
+		}
+		s7_before = ntfs_test_s7_aborted_creates;
+		if (shape == 0) {
+			if (ntfs_lookup(root, "e00000", &f) != 0) {
+				FAILF("r292 lookup e00000 failed\n");
+				goto out_unmount;
+			}
+			if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+			    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+				FAILF("r292 strip did not leave e00000 "
+				      "pair-less\n");
+				goto out_unmount;
+			}
+			ntfs_volume_sync(vol);
+			memset(ebuf, 'B', sizeof(ebuf));
+			ntfs_test_ea_mft_ext_err = 0;
+			ntfs_test_force_mft_bmp_extend = 1;
+			err = ea_crash_set(f, "user.big", ebuf,
+					   sizeof(ebuf));
+			checks++;
+			if (ntfs_test_ea_mft_ext_err != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: EA $MFT-extension "
+					"staging returned %d, want 0 "
+					"(moved $BITMAP with grown "
+					"sizes must stage, not abort)\n",
+					ntfs_test_ea_mft_ext_err);
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		} else {
+			if (ntfs_lookup(root, "d", &d) != 0) {
+				FAILF("r292 lookup d failed\n");
+				goto out_unmount;
+			}
+			ntfs_test_force_mft_bmp_extend = 2;
+			err = ntfs_create(d, "j.txt", 0100644, &f);
+			if (f)
+				ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		s7_after = ntfs_test_s7_aborted_creates;
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 op shape %d: "
+				"err=%d, want 0\n", shape, err);
+		}
+		checks++;
+		if (s7_after != s7_before) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 create aborted "
+				"%lu time(s) — the moved $BITMAP with "
+				"grown pairs did not stage\n",
+				s7_after - s7_before);
+		}
+		checks++;
+		if (ntfs_test_force_mft_bmp_extend != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 force hook not "
+				"consumed (shape %d) — the bitmap "
+				"extension never ran\n", shape);
+			ntfs_test_force_mft_bmp_extend = 0;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		/* Crash: no sync, no unmount. */
+		ntfs_test_cancel_precalc(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		ntfs_bdev_close(dev);
+		ntfs_test_discard_mount(vol);
+		vol = NULL;
+
+		err_rep = replay_image(work, &an);
+		checks++;
+		if (err_rep != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 replay shape %d "
+				"failed: err=%d (want 0)\n",
+				shape, err_rep);
+		}
+		checks++;
+		if (an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 replayed image "
+				"needs chkdsk (shape %d)\n", shape);
+		}
+		checks++;
+		if (an.records_redone < 1) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 replay redid %u "
+				"records (shape %d), want >= 1 — the "
+				"transaction did not commit\n",
+				an.records_redone, shape);
+		}
+		err_rep = replay_image(work, &an2);
+		checks++;
+		if (err_rep != 0 || an2.records_redone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 second replay "
+				"shape %d: err=%d redone=%u (want "
+				"0/0)\n", shape, err_rep,
+				an2.records_redone);
+		}
+		checks++;
+		if (r185_list_state(work) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 replayed list is "
+				"not resident (state %d, shape %d)\n",
+				r185_list_state(work), shape);
+		}
+		/* The operation's result must survive replay. */
+		if (lc_mount(work, &dev, &vol) != 0) {
+			FAILF("r292 post-replay mount failed "
+			      "(shape %d)\n", shape);
+			unlink(base);
+			unlink(work);
+			unlink(prebatch);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0) {
+			FAILF("r292 post-replay root? (shape %d)\n",
+			      shape);
+			goto out_unmount;
+		}
+		if (shape == 0) {
+			if (ntfs_lookup(root, "e00000", &f) != 0) {
+				FAILF("r292 post-replay lookup "
+				      "e00000 failed\n");
+				goto out_unmount;
+			}
+			memset(gbuf, 0, sizeof(gbuf));
+			err = ea_crash_get(f, "user.big", gbuf,
+					   sizeof(gbuf));
+			checks++;
+			if (err != 1536 ||
+			    memcmp(gbuf, ebuf, sizeof(ebuf)) != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: r292 post-replay "
+					"ea_get: %d, want 1536 all "
+					"'B'\n", err);
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+		} else {
+			if (ntfs_lookup(root, "d", &d) != 0 ||
+			    ntfs_lookup(d, "j.txt", &f) != 0) {
+				FAILF("r292 post-replay lookup "
+				      "d/j.txt failed\n");
+				goto out_unmount;
+			}
+			ntfs_inode_put(f);
+			f = NULL;
+			ntfs_inode_put(d);
+			d = NULL;
+		}
+		ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+		checks++;
+		if (run_ntfsck(work, NULL, 0) != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL: r292 replayed image "
+				"does not pass STRICT ntfsck "
+				"(shape %d)\n", shape);
+		}
+		unlink(base);
+		unlink(work);
+		unlink(prebatch);
+	}
+	printf("test_mft_repack_moved_bitmap_growth_journaled\n");
+	return;
+
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (d)
+		ntfs_inode_put(d);
+	if (root)
+		ntfs_inode_put(root);
+	ntfs_volume_sync(vol);
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	unlink(base);
+	unlink(work);
+	unlink(prebatch);
+}
 
 
 /* ---- round 235: S3 list growth -------------------------------------- */
@@ -28726,6 +29015,7 @@ int main(void)
 	test_journaled_ea_mft_growth_alloc_journaled();
 	test_journaled_ea_mft_growth_list_conversion_journaled();
 	test_journaled_ea_mft_growth_list_creation_journaled();
+	test_mft_repack_moved_bitmap_growth_journaled();
 	test_journaled_ea_mft_growth_list_growth_journaled();
 	test_journaled_create_mft_tail_move_journaled();
 	test_setattr_listed_shrink_force_write();

@@ -4697,29 +4697,25 @@ static int stage_mft_attr_seg(struct ntfs_journal_txn *t, __le32 type,
 		t->data_len_delta = (int)len -
 			(int)(snap->pairs_off + snap->pairs_len);
 	/* A segment the repack moved to the eviction extent (round
-	 * 189, phase 2): its location changed, its content did not
-	 * — the pairs and sizes match the snapshot, so there is
-	 * nothing to stage (the move itself is carried by the list
-	 * Create and the extent Initialize staged before it). Any
-	 * content change in a moved segment cannot be described
-	 * here: abort to unjournaled. */
+	 * 189, phase 2): there is nothing to stage here — the move
+	 * is carried by the list Create and the extent Initialize
+	 * staged before it, and the Initialize carries the extent
+	 * record's live bytes, so a content change in the moved
+	 * segment (round 292: $MFT:$BITMAP grew in the same
+	 * operation that evicted it — sizes, or pairs when its
+	 * allocation grew) is already described exactly. The undo
+	 * composes in reverse: the list Delete, then the Delete's
+	 * undo Create restores the snapshot attribute in record 0,
+	 * then the Initialize's Deallocate drops the extent. The
+	 * volume-$Bitmap bits for any new bitmap clusters are
+	 * staged by stage_mft_extension_bitmap_for below, which
+	 * accepts the repack extent for this segment. A flags or
+	 * name change is still undescribable: abort. */
 	if (MREF(mref) != snap->mft_no) {
 		if (MREF(mref) != t->mft_repack_extent ||
 		    !t->mft_repack_extent || pairs_off >= len ||
 		    le16_to_cpu(a->flags) != snap->flags ||
-		    le16_to_cpu(a->name_offset) != snap->name_off ||
-		    len - pairs_off != snap->pairs_len ||
-		    memcmp((const u8 *)a + pairs_off, snap->pairs,
-			   snap->pairs_len) != 0) {
-			err = -ENOENT;
-			goto out;
-		}
-		total = pairs_off >= 0x48 ?
-			le64_to_cpu(a->data.non_resident.compressed_size) : 0;
-		if (le64_to_cpu(a->data.non_resident.allocated_size) != snap->alloc ||
-		    le64_to_cpu(a->data.non_resident.initialized_size) != snap->valid ||
-		    le64_to_cpu(a->data.non_resident.data_size) != snap->data ||
-		    total != snap->total) {
+		    le16_to_cpu(a->name_offset) != snap->name_off) {
 			err = -ENOENT;
 			goto out;
 		}
@@ -4872,7 +4868,7 @@ static int stage_mft_repack_eviction(struct ntfs_journal_txn *t)
 	} ev[2];
 	int n_ev = 0;
 	u16 si_end = 0, fn_snap_off = 0;
-	u32 fn_len = 0, bmp_len = 0;
+	u32 fn_len = 0;
 
 	if (t->n_data < 1 || t->n_bmp < 1)
 		return -ENOENT;
@@ -4963,7 +4959,6 @@ static int stage_mft_repack_eviction(struct ntfs_journal_txn *t)
 				if (saw_bmp)
 					goto out;
 				saw_bmp = true;
-				bmp_len = alen;
 			} else {
 				goto out;
 			}
@@ -5016,8 +5011,13 @@ static int stage_mft_repack_eviction(struct ntfs_journal_txn *t)
 			return -ENOENT;
 	}
 	if (bmp_evicted) {
+		/* Round 292: the live extent length may differ from
+		 * the snapshot length when $MFT:$BITMAP grew in this
+		 * operation (its pairs lengthened); the extent
+		 * Initialize carries the live bytes and the Delete
+		 * undo payload is the snapshot bytes, so only the
+		 * snapshot's identity is checked here. */
 		if (!t->snap_bmp_attr ||
-		    t->snap_bmp_attr_len != bmp_len ||
 		    ((const struct attr_record *)t->snap_bmp_attr)->type !=
 			    AT_BITMAP)
 			return -ENOENT;
@@ -5041,7 +5041,11 @@ static int stage_mft_repack_eviction(struct ntfs_journal_txn *t)
 	if (bmp_evicted) {
 		ev[n_ev].type = AT_BITMAP;
 		ev[n_ev].snap_off = t->snap_bmp[0].attr_off;
-		ev[n_ev].len = (u16)bmp_len;
+		/* The D5 allowance measures record 0's shift, so the
+		 * evicted length is the snapshot length, not the
+		 * live extent length (round 292: they differ when
+		 * the bitmap grew in this operation). */
+		ev[n_ev].len = (u16)t->snap_bmp_attr_len;
 		ev[n_ev].del_off = (u16)(t->snap_bmp[0].attr_off -
 					 (fn_evicted ? fn_len : 0));
 		ev[n_ev].undo_attr = t->snap_bmp_attr;
@@ -10378,8 +10382,14 @@ static int stage_mft_extension_bitmap_for(struct ntfs_journal_txn *t,
 		size_t count = 0, j;
 		u16 off = 0;
 
+		/* Round 292: a segment the repack moved to the
+		 * eviction extent is the same segment at a new
+		 * record; its runs are still scanned for new
+		 * clusters (the $BITMAP form after a double
+		 * boundary). Any other move aborts. */
 		if (i < n_snaps &&
-		    (MREF(mrefs[i]) != snaps[i].mft_no ||
+		    ((MREF(mrefs[i]) != snaps[i].mft_no &&
+		      MREF(mrefs[i]) != t->mft_repack_extent) ||
 		     lowest_vcns[i] != snaps[i].lowest_vcn))
 			return -ENOENT;
 		m = map_mft_seg_record(t->vol, mrefs[i], &ni);
@@ -11058,15 +11068,13 @@ int ntfs_journal_create_mft_sizes(struct ntfs_journal_txn *t)
 	 * replays onto a clear bit (ntfsck: cluster bitmap
 	 * mismatch; the cluster can be reallocated). Staged only
 	 * when the bitmap's own scalars moved, as in S3: when they
-	 * did not there are no new bitmap clusters, and calling it
-	 * anyway would fail closed spuriously on a repack-evicted
-	 * $BITMAP (its mref check compares against the begin
-	 * record, which the eviction moved). When the bitmap did
-	 * grow, its pairs changed, so a repack-evicted $BITMAP
-	 * with changed pairs would already have failed in
-	 * stage_mft_attr (the round-189 limitation) — this call
-	 * can only run when the bitmap grew without eviction,
-	 * where it is correct. */
+	 * did not there are no new bitmap clusters to stage.
+	 * Round 292: a repack-evicted $BITMAP that grew in the
+	 * same operation (the round-189 limitation) now stages
+	 * through here too — stage_mft_attr_seg accepts the moved
+	 * segment's new content (the extent Initialize carries
+	 * it) and stage_mft_extension_bitmap_for accepts the
+	 * repack extent for the segment. */
 	if (!err && t->n_bmp >= 1 &&
 	    (NTFS_I(t->vol->mftbmp_ino)->allocated_size !=
 	     (s64)t->snap_bmp[0].alloc ||
@@ -21970,16 +21978,11 @@ out:
  *
  * The $BITMAP extension bitmap is staged only when the bitmap's
  * own scalars moved: when they did not, there are no new bitmap
- * clusters to stage, and calling it anyway would fail closed
- * spuriously on a repack-evicted $BITMAP (its mref check compares
- * against the begin record, which the eviction moved — the create
- * class guards its $BITMAP-form call the same way since round
- * 233). When
- * the bitmap did grow, its pairs changed, so a repack-evicted
- * $BITMAP with changed pairs would already have failed in
- * stage_mft_attr (the round-189 limitation) — the call here can
- * only run when the bitmap grew without eviction, where it is
- * correct. Any shape the snapshots cannot describe fails closed
+ * clusters to stage (the create class guards its $BITMAP-form
+ * call the same way since round 233). Round 292: a
+ * repack-evicted $BITMAP that grew in the same operation (the
+ * round-189 limitation) stages through here too. Any shape the
+ * snapshots cannot describe fails closed
  * (-ENOENT/-EAGAIN), and the caller aborts to unjournaled.
  * Returns 0 or -errno.
  */
