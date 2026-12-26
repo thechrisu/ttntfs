@@ -84,10 +84,45 @@ usage() {
 	exit 2
 }
 
+# Build cmake targets in a build dir, configuring it first if it has
+# never been configured. The build is invoked unconditionally: cmake's
+# own dependency check rebuilds exactly what is stale and no-ops when
+# everything is current. Building only when the binary is missing (the
+# old behaviour) let `check` exercise a stale standalone runner after
+# any source change -- a silent pass on old code, the same trap as a
+# ctest run reporting 0 checks.
+ensure_cmake_targets() {
+	local dir="$1"; shift
+	ensure_cmake || return 1
+	if [ ! -f "$dir/CMakeCache.txt" ]; then
+		cmake -S "$NTFS_ROOT" -B "$dir" >/dev/null || return 1
+	fi
+	cmake --build "$dir" --target "$@" -j"$(nproc 2>/dev/null || echo 4)"
+}
+
+# Same staleness rule for the libFuzzer binaries: rebuild iff stale
+# when build-fuzz/ is already configured; a fresh configure (Clang,
+# -DNTFS_FUZZ=ON) only when it is not.
+ensure_fuzz_binaries() {
+	if [ -f "$FUZZ_BUILD/CMakeCache.txt" ]; then
+		ensure_cmake || return 1
+		cmake --build "$FUZZ_BUILD" --target ntfs_fuzz ntfs_fuzz_ro \
+			-j"$(nproc 2>/dev/null || echo 4)" || return 1
+	else
+		cmd_build || return 1
+	fi
+}
+
 ensure_mkseeds() {
-	if [ ! -x "$FUZZ_DIR/mkseeds" ]; then
-		need_tool make || return 1
+	# Always run make: it rebuilds mkseeds iff its sources are newer.
+	# Without make, a present binary's freshness is unverifiable --
+	# say so loudly rather than silently trusting it.
+	if command -v make >/dev/null 2>&1; then
 		(cd "$FUZZ_DIR" && make mkseeds) || return 1
+	elif [ ! -x "$FUZZ_DIR/mkseeds" ]; then
+		need_tool make || return 1
+	else
+		echo "warning: make not found; cannot verify $FUZZ_DIR/mkseeds is current" >&2
 	fi
 }
 
@@ -155,16 +190,9 @@ cmd_check() {
 	ensure_cmake || return 1
 	ensure_seeds || return 1
 	ensure_regression || return 1
-	if [ ! -x "$NTFS_ROOT/build/ntfs_fuzz_standalone" ]; then
-		echo "==> building standalone fuzz runner"
-		cmake -S "$NTFS_ROOT" -B "$NTFS_ROOT/build" >/dev/null || return 1
-		cmake --build "$NTFS_ROOT/build" --target ntfs_fuzz_standalone -j"$(nproc 2>/dev/null || echo 4)" || return 1
-	fi
-	if [ ! -x "$NTFS_ROOT/build/ntfs_fuzz_standalone_ro" ]; then
-		echo "==> building read-only standalone fuzz runner"
-		cmake -S "$NTFS_ROOT" -B "$NTFS_ROOT/build" >/dev/null || return 1
-		cmake --build "$NTFS_ROOT/build" --target ntfs_fuzz_standalone_ro -j"$(nproc 2>/dev/null || echo 4)" || return 1
-	fi
+	echo "==> building standalone fuzz runners (rebuilds iff stale)"
+	ensure_cmake_targets "$NTFS_ROOT/build" \
+		ntfs_fuzz_standalone ntfs_fuzz_standalone_ro || return 1
 	echo "==> corpus check: $(ls "$CORPUS"/*.img | wc -l) seeds"
 	# shellcheck disable=SC2086
 	TMPDIR="${TMPDIR:-/tmp}" "$NTFS_ROOT/build/ntfs_fuzz_standalone" "$CORPUS"/*.img || return 1
@@ -205,9 +233,7 @@ cmd_check() {
 cmd_regression() {
 	ensure_seeds || return 1
 	ensure_regression || return 1
-	if [ ! -x "$FUZZ_BUILD/ntfs_fuzz" ] || [ ! -x "$FUZZ_BUILD/ntfs_fuzz_ro" ]; then
-		cmd_build || return 1
-	fi
+	ensure_fuzz_binaries || return 1
 	local img rc=0 bin
 	for bin in "$FUZZ_BUILD/ntfs_fuzz" "$FUZZ_BUILD/ntfs_fuzz_ro"; do
 		for img in "$REGRESSION"/*.img; do
@@ -230,9 +256,7 @@ cmd_build() {
 cmd_run() {
 	local seconds="${1:-600}" bin="${2:-$FUZZ_BUILD/ntfs_fuzz}" prefix="${3:-$CRASHES/}"
 	ensure_seeds || return 1
-	if [ ! -x "$bin" ]; then
-		cmd_build || return 1
-	fi
+	ensure_fuzz_binaries || return 1
 	mkdir -p "$CRASHES"
 	echo "==> libFuzzer ($(basename "$bin")) for ${seconds}s (0 = until killed), corpus $CORPUS"
 	echo "    crashes -> $CRASHES (non-empty after a run means findings)"
