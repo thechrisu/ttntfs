@@ -27121,6 +27121,307 @@ static void test_journaled_cwrite_two_block_cut_points(void)
 	sweep_cwrite_cut_points(CWRITE_TWO_BLOCK);
 }
 
+/*
+ * Round 285: volume-$Bitmap SetBits/ClearBits replay pin, both
+ * directions. The staging (cwrite allocation SetBits; round-258
+ * unlink cluster ClearBits) had probe evidence but no dedicated
+ * suite pin that a crash snapshot whose $Bitmap page never reached
+ * disk replays to a consistent bitmap. Craft, mirroring the
+ * round-263 stamp craft: copy the image while mounted right after
+ * the operation returns (log commit durable, no sync, so no
+ * checkpoint/DDC retirement of the bits records yet — rounds
+ * 280/283 retire only at checkpoint/sync/second-notify), then
+ * revert the copy's $Bitmap bytes to the pre-operation base,
+ * simulating the lost bitmap page. Replay must restore the bits
+ * from the log alone: allocated clusters set (hazard direction —
+ * a missing bit is a double allocation), freed clusters clear.
+ * Pre-replay bit assertions prove the craft actually removed the
+ * page; without them the pin could pass on a flushed bitmap.
+ */
+
+/* Copy $Bitmap bytes from @base over @snap (same volume layout). */
+static int r285_revert_bitmap(const char *snap, const char *base)
+{
+	struct geometry gs, gb;
+	uint32_t i;
+	int rc = -1, sfd = open(snap, O_RDWR);
+
+	if (sfd < 0)
+		return -1;
+
+	if (geometry_open(&gs, snap) != 0) {
+		close(sfd);
+		return -1;
+	}
+	if (geometry_open(&gb, base) != 0) {
+		geometry_close(&gs);
+		close(sfd);
+		return -1;
+	}
+	if (gs.n_bitmap_runs && gs.n_bitmap_runs == gb.n_bitmap_runs) {
+		rc = 0;
+		for (i = 0; i < gs.n_bitmap_runs && rc == 0; i++) {
+			u64 len = gs.bitmap_runs[i].len * gs.img.cluster_size;
+			u64 soff = gs.bitmap_runs[i].lcn * gs.img.cluster_size;
+			u64 boff = gb.bitmap_runs[i].lcn * gb.img.cluster_size;
+			uint8_t buf[8192];
+
+			if (gs.bitmap_runs[i].len != gb.bitmap_runs[i].len)
+				rc = -1;
+			while (rc == 0 && len) {
+				size_t n = len > sizeof(buf) ?
+					sizeof(buf) : (size_t)len;
+
+				if (pread(gb.img.fd, buf, n, (off_t)boff) !=
+				    (ssize_t)n ||
+				    pwrite(sfd, buf, n, (off_t)soff) !=
+				    (ssize_t)n)
+					rc = -1;
+				boff += n;
+				soff += n;
+				len -= n;
+			}
+		}
+	}
+	geometry_close(&gb);
+	geometry_close(&gs);
+	close(sfd);
+	return rc;
+}
+
+/* $DATA runs of record @ino in @path. Caller frees. */
+static int r285_file_runs(const char *path, u64 ino, uint32_t type,
+			  struct ntfs_img_run **runs, uint32_t *n)
+{
+	struct geometry g;
+	uint8_t rec[4096];
+	int rc = -1;
+
+	if (geometry_open(&g, path) != 0)
+		return -1;
+	if (g.img.mft_record_size <= sizeof(rec) &&
+	    read_record(&g, ino, rec) == 0)
+		rc = attr_runs(rec, g.img.mft_record_size, type,
+			       runs, n, NULL);
+	geometry_close(&g);
+	return rc;
+}
+
+/* 1 if every cluster in @runs has $Bitmap bit == @want_set, else 0. */
+static int r285_bits_match(const char *path,
+			   const struct ntfs_img_run *runs, uint32_t n,
+			   int want_set)
+{
+	struct geometry g;
+	uint32_t i;
+	int ok = 1;
+
+	if (geometry_open(&g, path) != 0)
+		return 0;
+	for (i = 0; i < n && ok; i++) {
+		u64 c;
+
+		if (runs[i].lcn == UINT64_MAX)
+			continue;
+		for (c = 0; c < runs[i].len; c++)
+			if (cluster_is_marked_used(&g, runs[i].lcn + c) !=
+			    (bool)want_set) {
+				ok = 0;
+				break;
+			}
+	}
+	geometry_close(&g);
+	return ok;
+}
+
+static void r285_shape(int alloc)
+{
+	char base[1024], work[1024], snap[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_img_run *runs = NULL;
+	uint32_t n_runs = 0;
+	uint8_t *buf;
+	u64 ino = 0, bad_ino, bad_lcn;
+	struct geometry g;
+	int err;
+
+	scratch_path(base, sizeof(base), alloc ? "r285a-base" : "r285f-base");
+	scratch_path(work, sizeof(work), alloc ? "r285a-work" : "r285f-work");
+	scratch_path(snap, sizeof(snap), alloc ? "r285a-snap" : "r285f-snap");
+	buf = malloc(256 * 1024);
+	if (!buf || make_image(work) != 0) {
+		FAILF("r285 alloc=%d setup failed\n", alloc);
+		free(buf);
+		return;
+	}
+	memset(buf, 'B', 256 * 1024);
+	if (run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP r285 alloc=%d: ntfsck unavailable\n",
+			alloc);
+		free(buf);
+		unlink(work);
+		return;
+	}
+	/* Base: clean synced volume, with the file iff freeing. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("r285 alloc=%d base mount failed\n", alloc);
+		goto out_free;
+	}
+	{
+		if (ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_create(root, "f.bin", 0100644, &f) != 0 ||
+		    ntfs_write(f, buf, 256 * 1024, 0) != 256 * 1024) {
+			FAILF("r285 alloc=%d setup create/write failed\n",
+			      alloc);
+			goto out_unmount;
+		}
+		ino = ntfs_inode_number(f);
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+	}
+	lc_umount(dev, vol);
+	vol = NULL;
+	if (copy_file(work, base) != 0) {
+		FAILF("r285 alloc=%d base copy failed\n", alloc);
+		goto out_free;
+	}
+	/* Operation mount: mutate, snapshot while mounted, no sync. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("r285 alloc=%d op mount failed\n", alloc);
+		goto out_free;
+	}
+	if (ntfs_volume_root(vol, &root) != 0) {
+		FAILF("r285 alloc=%d root failed\n", alloc);
+		goto out_unmount;
+	}
+	if (alloc) {
+		/* EA value allocation is journaled and stages $Bitmap
+		 * SetBits for the value clusters. (Plain $DATA
+		 * allocation — write-from-empty, append, fallocate —
+		 * is unjournaled behind a force-write that flushes the
+		 * bitmap page by design; reverting it would simulate
+		 * loss the ordering never promised to survive.
+		 * Measured this round: no journal records at all.) */
+		if (ntfs_lookup(root, "f.bin", &f) != 0 ||
+		    ea_crash_set(f, "user.big", buf, 8192) != 0) {
+			FAILF("r285 alloc lookup/ea_set failed\n");
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	} else {
+		if (ntfs_lookup(root, "f.bin", &f) != 0 ||
+		    ntfs_unlink(root, "f.bin") != 0) {
+			FAILF("r285 free lookup/unlink failed\n");
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	err = copy_file(work, snap);
+	lc_umount(dev, vol);
+	vol = NULL;
+	if (err != 0) {
+		FAILF("r285 alloc=%d snapshot copy failed\n", alloc);
+		goto out_free;
+	}
+	/* Clusters under test: $EA value clusters (alloc, from the
+	 * post-sync work image; base has no $EA) or $DATA clusters
+	 * (free, from base). */
+	if (r285_file_runs(alloc ? work : base, ino, alloc ? 0xe0 : 0x80,
+			   &runs, &n_runs) != 0) {
+		FAILF("r285 alloc=%d runs read failed for ino %llu\n",
+		      alloc, (unsigned long long)ino);
+		goto out_free;
+	}
+	if (!n_runs) {
+		FAILF("r285 alloc=%d no clusters under test\n", alloc);
+		goto out_free;
+	}
+	checks++;
+	if (r285_revert_bitmap(snap, base) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: bitmap revert failed\n",
+			alloc);
+		goto out_free;
+	}
+	/* Craft proof: bits are in the pre-operation state. */
+	checks++;
+	if (!r285_bits_match(snap, runs, n_runs, !alloc)) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: pre-replay bits not "
+			"in pre-op state (craft did not lose the page)\n",
+			alloc);
+		goto out_free;
+	}
+	err = replay_image(snap, &an);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: replay err=%d\n",
+			alloc, err);
+		goto out_free;
+	}
+	checks++;
+	if (!r285_bits_match(snap, runs, n_runs, alloc)) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: post-replay bits not "
+			"%s (log did not restore $Bitmap)\n",
+			alloc, alloc ? "set" : "clear");
+	}
+	if (alloc) {
+		checks++;
+		if (geometry_open(&g, snap) != 0 ||
+		    allocation_covered(&g, &bad_ino, &bad_lcn) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL r285 alloc: allocation not "
+				"covered after replay\n");
+		} else {
+			geometry_close(&g);
+		}
+	}
+	checks++;
+	if (run_ntfsck_allow_leaked_bitmap_lag(snap) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: ntfsck beyond leaked "
+			"bitmap lag after replay\n", alloc);
+	}
+	err = replay_image(snap, &an);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL r285 alloc=%d: second replay err=%d\n",
+			alloc, err);
+	}
+	goto out_free;
+out_unmount:
+	if (f)
+		ntfs_inode_put(f);
+	if (root)
+		ntfs_inode_put(root);
+	lc_umount(dev, vol);
+out_free:
+	free(runs);
+	free(buf);
+	unlink(base);
+	unlink(work);
+	unlink(snap);
+}
+
+static void test_bitmap_cluster_bits_replay(void)
+{
+	r285_shape(1);
+	r285_shape(0);
+	printf("test_bitmap_cluster_bits_replay\n");
+}
+
 int main(void)
 {
 	tool_paths();
@@ -27215,6 +27516,7 @@ int main(void)
 	test_g69_crash_close_writer_race();
 	test_barrier_sds_flush_before_commit();
 	test_barrier_cwrite_flush_before_commit();
+	test_bitmap_cluster_bits_replay();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
