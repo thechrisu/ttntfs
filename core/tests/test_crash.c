@@ -25451,6 +25451,382 @@ out_unmount:
 }
 
 
+/* ---- round 291: mixed begin state (round-222 follow-up (d)) -------- */
+
+/* Round 222 left the mixed begin state unmeasured: one half of
+ * the $EA pair present at begin, the other created by the op,
+ * on a listed file whose pair ends up split across records.
+ * stage_ea_listed still fails that branch closed (-ENOENT),
+ * but the branch is unreachable today: ntfs_journal_ea_begin
+ * rejects a half-pair outright (round 111), so the op runs
+ * unjournaled, the handler tears the stale half down and
+ * recreates the pair (rounds 224/225), and the round-239
+ * op-end force-write gate lands it. This pin measures that
+ * whole path on the listed-split shape for both half-pairs:
+ * a bare $EA_INFORMATION (empty, the round-224 crash-window
+ * residue) and a bare $EA (stale/foreign volume). Pins: the
+ * force-write fires exactly once, the pair is whole live, a
+ * crash after the op replays clean with the new value whole
+ * (the force-write landed it), and the pre-force-write crash
+ * snapshot replays to old-or-new whole, never torn. */
+extern int ntfs_test_add_ea_only(struct inode *vi);
+
+static char r291_work[1024], r291_snap[1024];
+static int r291_fw_fired;
+
+static int r291_snap_err;
+
+static void r291_fw_hook(void)
+{
+	r291_fw_fired++;
+	r291_snap_err = copy_file(r291_work, r291_snap);
+}
+
+static void test_ea_mixed_begin_half_pair_listed(void)
+{
+	int shape;
+
+	for (shape = 0; shape < 2; shape++) {
+		struct ntfs_bdev *dev;
+		ntfs_volume_t *vol;
+		ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+		struct ntfs_logfile_analysis an;
+		char aval[16], gbuf[64];
+		char fill = shape ? 'C' : 'B';
+		int err, i, pair, want_pair = shape ? 1 : 2;
+
+		scratch_path(r291_work, sizeof(r291_work),
+			     shape ? "r291-eaonly" : "r291-infoonly");
+		scratch_path(r291_snap, sizeof(r291_snap),
+			     shape ? "r291-eaonly-snap" : "r291-infoonly-snap");
+		if (make_image(r291_work) != 0) {
+			fprintf(stderr, "SKIP test_ea_mixed_begin_half_pair_"
+				"listed: mkntfs unavailable\n");
+			return;
+		}
+		if (run_ntfsck(r291_work, NULL, 0) == V_SKIPPED) {
+			fprintf(stderr, "SKIP test_ea_mixed_begin_half_pair_"
+				"listed: ntfsck unavailable\n");
+			unlink(r291_work);
+			return;
+		}
+		if (lc_mount(r291_work, &dev, &vol) != 0) {
+			FAILF("mount failed\n");
+			unlink(r291_work);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_mkdir(root, "sub", 0100755, &d) != 0 ||
+		    ntfs_create(d, "f.txt", 0100644, &f) != 0) {
+			FAILF("setup create failed\n");
+			goto out_unmount;
+		}
+		if (ntfs_ea_strip_wsl_vfs((struct inode *)f) != 0 ||
+		    ntfs_ea_pair_exists_vfs((struct inode *)f) != 0) {
+			FAILF("strip did not leave f.txt pair-less\n");
+			goto out_unmount;
+		}
+		/* Pre-grow $MFT (round-222 fixture) so no $MFT
+		 * growth lands mid-op. */
+		{
+			ntfs_inode_t *gs[20];
+
+			for (i = 0; i < 20; i++) {
+				char gname[32];
+
+				snprintf(gname, sizeof(gname),
+					 "grow%02d.tmp", i);
+				if (ntfs_create(d, gname, 0100644,
+						&gs[i]) != 0) {
+					FAILF("pregrow create %s failed\n",
+					      gname);
+					goto out_unmount;
+				}
+			}
+			ntfs_volume_sync(vol);
+			for (i = 0; i < 20; i++) {
+				char gname[32];
+
+				snprintf(gname, sizeof(gname),
+					 "grow%02d.tmp", i);
+				ntfs_inode_put(gs[i]);
+				ntfs_unlink(d, gname);
+			}
+		}
+		ntfs_volume_sync(vol);
+		/* 25 ADS xattrs: listed file, base full, extent
+		 * holding ~120 bytes free (round-222 shape). */
+		memset(aval, 'A', sizeof(aval));
+		for (i = 0; i < 25; i++) {
+			char aname[32];
+
+			snprintf(aname, sizeof(aname), "user.a%d", i);
+			if (ntfs_setxattr(f, aname, aval, sizeof(aval),
+					  0) != 0) {
+				FAILF("ADS %s failed\n", aname);
+				goto out_unmount;
+			}
+		}
+		/* The stale half-pair, then sync + remount so it is
+		 * the on-disk state a later mount inherits. */
+		err = shape ? ntfs_test_add_ea_only((struct inode *)f)
+			    : ntfs_test_add_ea_info_only((struct inode *)f,
+							 0);
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d add half-pair: "
+				"err=%d, want 0\n", shape, err);
+			goto out_unmount;
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		if (lc_mount(r291_work, &dev, &vol) != 0) {
+			FAILF("remount failed\n");
+			unlink(r291_work);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_lookup(root, "sub", &d) != 0 ||
+		    ntfs_lookup(d, "f.txt", &f) != 0) {
+			FAILF("remount lookup failed\n");
+			goto out_unmount;
+		}
+		pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+		checks++;
+		if (pair != want_pair) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d pair on remount "
+				"is %d, want %d (half-pair on disk)\n",
+				shape, pair, want_pair);
+			goto out_unmount;
+		}
+		/* Old-state get on the half-pair: info-only reads
+		 * -ENOENT (the $EA read fails), $EA-only reads
+		 * -ENODATA (no info, no entries). The snapshot
+		 * old branch below must match this exactly. */
+		err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+		checks++;
+		if (err != (shape ? -ENODATA : -ENOENT)) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d pre-set ea_get "
+				"user.big: %d, want %d\n",
+				shape, err, shape ? -ENODATA : -ENOENT);
+		}
+		checks++;
+		if (ntfs_test_file_has_list((struct inode *)f) != 1) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d f.txt has no "
+				"attribute list\n", shape);
+			goto out_unmount;
+		}
+		/* The mixed-begin op: begin rejects the half-pair,
+		 * the handler recreates the pair, the op-end
+		 * force-write must fire and land it. */
+		memset(aval, fill, sizeof(aval));
+		r291_fw_fired = 0;
+		r291_snap_err = -EIO;
+		unlink(r291_snap);
+		ntfs_test_pre_force_write_hook = r291_fw_hook;
+		err = ea_crash_set(f, "user.big", aval, sizeof(aval));
+		ntfs_test_pre_force_write_hook = NULL;
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d ea_set user.big: "
+				"err=%d, want 0\n", shape, err);
+			goto out_unmount;
+		}
+		checks++;
+		if (r291_snap_err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d pre-force-write "
+				"snapshot copy err=%d, want 0\n",
+				shape, r291_snap_err);
+		}
+		checks++;
+		if (r291_fw_fired != 1) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d op-end force-write "
+				"fired %d times, want 1 — the mixed-begin "
+				"op stands unjournaled and must land\n",
+				shape, r291_fw_fired);
+		}
+		pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+		checks++;
+		if (pair != 3) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d pair after set is "
+				"%d, want 3\n", shape, pair);
+		}
+		err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+		checks++;
+		if (err != 16 || memcmp(gbuf, aval, 16) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d live ea_get "
+				"user.big: %d, want 16 '%c'\n",
+				shape, err, fill);
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		/* Crash after the op: no sync, no unmount. The
+		 * force-write is the only durability. */
+		ntfs_test_cancel_precalc(
+			((struct ntfs_volume_handle_test *)vol)->vol);
+		ntfs_bdev_close(dev);
+		ntfs_test_discard_mount(vol);
+		vol = NULL;
+		err = replay_image(r291_work, &an);
+		checks++;
+		if (err != 0 || an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d replay err=%d "
+				"needs_chkdsk=%d, want 0/0\n",
+				shape, err, an.needs_chkdsk);
+		}
+		checks++;
+		if (run_ntfsck_allow_leaked_bitmap_lag(r291_work) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d replayed image "
+				"fails ntfsck beyond leaked bitmap lag\n",
+				shape);
+		}
+		if (lc_mount(r291_work, &dev, &vol) != 0) {
+			FAILF("shape %d post-replay mount failed\n", shape);
+			unlink(r291_work);
+			unlink(r291_snap);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_lookup(root, "sub", &d) != 0 ||
+		    ntfs_lookup(d, "f.txt", &f) != 0) {
+			FAILF("shape %d post-replay lookup failed\n", shape);
+			goto out_unmount;
+		}
+		err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+		checks++;
+		if (err != 16 || memcmp(gbuf, aval, 16) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d post-replay ea_get "
+				"user.big: %d, want 16 '%c' — the "
+				"mixed-begin op was lost on crash\n",
+				shape, err, fill);
+		}
+		pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+		checks++;
+		if (pair != 3) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d post-replay pair "
+				"is %d, want 3\n", shape, pair);
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+		ntfs_volume_sync(vol);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		vol = NULL;
+		unlink(r291_work);
+		/* Pre-force-write snapshot: crash inside the op,
+		 * after the handler mutated, before the landing.
+		 * Replay must converge to old-or-new whole. */
+		err = replay_image(r291_snap, &an);
+		checks++;
+		if (err != 0 || an.needs_chkdsk) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d snapshot replay "
+				"err=%d needs_chkdsk=%d, want 0/0\n",
+				shape, err, an.needs_chkdsk);
+		}
+		checks++;
+		if (run_ntfsck_allow_leaked_bitmap_lag(r291_snap) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d snapshot fails "
+				"ntfsck beyond leaked bitmap lag\n", shape);
+		}
+		if (lc_mount(r291_snap, &dev, &vol) != 0) {
+			FAILF("shape %d snapshot mount failed\n", shape);
+			unlink(r291_snap);
+			return;
+		}
+		if (ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_lookup(root, "sub", &d) != 0 ||
+		    ntfs_lookup(d, "f.txt", &f) != 0) {
+			FAILF("shape %d snapshot lookup failed\n", shape);
+			goto out_unmount_snap;
+		}
+		err = ea_crash_get(f, "user.big", gbuf, sizeof(gbuf));
+		pair = ntfs_ea_pair_exists_vfs((struct inode *)f);
+		checks++;
+		if (!((err == (shape ? -ENODATA : -ENOENT) &&
+		       pair == want_pair) ||
+		      (err == 16 && memcmp(gbuf, aval, 16) == 0 &&
+		       pair == 3))) {
+			failures++;
+			fprintf(stderr, "FAIL: shape %d snapshot ea_get "
+				"user.big: %d pair %d, want old "
+				"(pre-set error, pair %d) or new (16 '%c', "
+				"pair 3) whole, never torn\n",
+				shape, err, pair, want_pair, fill);
+		}
+		ntfs_inode_put(f);
+		f = NULL;
+		ntfs_inode_put(d);
+		d = NULL;
+		ntfs_inode_put(root);
+		root = NULL;
+	out_unmount_snap:
+		if (f)
+			ntfs_inode_put(f);
+		if (d)
+			ntfs_inode_put(d);
+		if (root)
+			ntfs_inode_put(root);
+		f = NULL;
+		d = NULL;
+		root = NULL;
+		if (vol) {
+			ntfs_volume_sync(vol);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+			vol = NULL;
+		}
+		unlink(r291_snap);
+		continue;
+
+	out_unmount:
+		if (f)
+			ntfs_inode_put(f);
+		if (d)
+			ntfs_inode_put(d);
+		if (root)
+			ntfs_inode_put(root);
+		if (vol) {
+			ntfs_volume_sync(vol);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+		}
+		unlink(r291_work);
+		unlink(r291_snap);
+		return;
+	}
+	printf("test_ea_mixed_begin_half_pair_listed\n");
+}
+
 /* ---- round 199: abort-undo ledger -------------------------------------- */
 
 /* Round 199: is bit @bitno set in the bitmap snapshot @snap of length
@@ -28389,6 +28765,7 @@ int main(void)
 	test_ea_failed_big_set_stays_read_write();
 	test_ea_resident_add_no_remount_on_full_disk();
 	test_ea_empty_half_pair_on_disk_tolerated();
+	test_ea_mixed_begin_half_pair_listed();
 	test_journaled_cwrite_overwrite_cut_points();
 	test_journaled_cwrite_append_cut_points();
 	test_journaled_cwrite_two_block_cut_points();

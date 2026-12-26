@@ -23203,8 +23203,17 @@ static int stage_ea_listed(struct ntfs_journal_ea *et,
 		 * CreateAttribute against its own record, via the
 		 * same per-half helpers as the single-record
 		 * create). A mixed begin state (one half present
-		 * at begin, the other created by this op) still
-		 * fails closed: the mixed shape is unmeasured.
+		 * at begin, the other created by this op) fails
+		 * closed below, but is unreachable: begin rejects
+		 * a half-pair outright (round 111), so a live
+		 * carrier's present flags are always equal. The
+		 * mixed op itself runs unjournaled — the handler
+		 * tears the stale half down and recreates the
+		 * pair (rounds 224/225) and the round-239 op-end
+		 * force-write lands it; round 291 measured both
+		 * half-pair shapes on this listed-split fixture
+		 * (crash after the op and the pre-force-write
+		 * snapshot both converge old-or-new whole).
 		 * A split removal never reaches here — both
 		 * halves are absent live, so it stages in the
 		 * both-absent branch below (round 244). */

@@ -1339,6 +1339,27 @@ int ntfs_test_add_ea_info_only(struct inode *vi, u32 qlen)
 	return ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0, val, 8);
 }
 
+/* Round 291 test hook: add a bare $EA holding one packed entry
+ * (user.old = 16 'O' bytes) and no $EA_INFORMATION — the other
+ * on-disk half-pair shape, a stale/foreign volume artifact. The
+ * test builds the fixture with it, then remounts so the record
+ * on disk is the half-pair. Test-only; no production caller. */
+int ntfs_test_add_ea_only(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	/* struct ea_attr: next_entry_offset, flags, name_length,
+	 * value_length, name + NUL, value; 4-byte aligned. */
+	u8 val[40] = { 0 };
+	u32 size = ALIGN(8 + 8 + 1 + 16, 4);
+
+	*(__le32 *)val = cpu_to_le32(size);
+	val[5] = 8;			/* ea_name_length */
+	*(__le16 *)(val + 6) = cpu_to_le16(16);
+	memcpy(val + 8, "user.old", 9);
+	memset(val + 8 + 9, 'O', 16);
+	return ntfs_attr_add(ni, AT_EA, AT_UNNAMED, 0, val, size);
+}
+
 static int ntfs_setxattr(const struct xattr_handler *handler,
 		struct mnt_idmap *idmap, struct dentry *unused,
 		struct inode *inode, const char *name, const void *value,
