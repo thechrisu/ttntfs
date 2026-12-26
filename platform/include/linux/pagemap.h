@@ -180,6 +180,9 @@ void pagecache_writeback_stop(void);
  * by default; tests set and clear it. Called with no pagecache lock
  * held; the hook must not take registry_lock. */
 extern void (*ntfs_test_writer_between_passes_hook)(void);
+/* Round 289 (test hook): when set, the background writer skips
+ * its writeback passes. 0 by default; tests set and clear it. */
+extern int ntfs_test_writer_pause;
 /* Flush every dirty folio of every mapping belonging to @sb (NULL = all).
  * Ordering (platform review, see docs/progress/platform-review.md): mappings
  * whose host inode is not inode 0 are flushed first, in creation order; the

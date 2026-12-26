@@ -10911,6 +10911,29 @@ void ntfs_journal_sync_mft_list_layout(struct ntfs_volume *vol)
 	ntfs_journal_forget_comp_txns(vol);
 }
 
+/* Round 289 test hook: mark the $MFT:$BITMAP folio holding
+ * @mft_no's bit dirty without changing its contents. The G197
+ * pin crafts a lost bitmap page (bit clear in the image file,
+ * set in the folio); if the background writer already flushed
+ * the folio it is clean and the begin-sync's write_inode_now
+ * would write nothing, so the pin re-dirties it to restore
+ * the round-197 measured state (bit set in a dirty folio,
+ * clear on disk) deterministically. No behaviour change when
+ * not called. */
+void ntfs_test_dirty_mft_bitmap_folio(struct ntfs_volume *vol, u64 mft_no)
+{
+	struct folio *folio;
+
+	folio = read_mapping_folio(vol->mftbmp_ino->i_mapping,
+				   (mft_no >> 3) >> PAGE_SHIFT, NULL);
+	if (IS_ERR(folio))
+		return;
+	folio_lock(folio);
+	folio_mark_dirty(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+}
+
 /*
  * Stage a new trailing $MFT $DATA segment (round 188, phase 1):
  * $DATA gained exactly one segment since begin — an append whose

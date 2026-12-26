@@ -152,6 +152,24 @@ extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 extern void (*ntfs_test_pre_force_write_hook)(void);
 
 /*
+ * Create force-write layout-failure test hook (round 289). When
+ * set, ntfs_create_force_write fails closed after the file
+ * record and the parent's $INDEX_ALLOCATION pages are durable
+ * but before the $MFT layout sync, leaving mft_ext_unjournaled
+ * set for the next begin-sync. 0 by default: no behaviour
+ * change when unset. Defined in api.c.
+ */
+extern int ntfs_test_fail_create_force_write_layout;
+
+/*
+ * Dirty-bitmap-folio test hook (round 289): marks the
+ * $MFT:$BITMAP folio holding the record's bit dirty without
+ * changing its contents. Defined in journal.c.
+ */
+void ntfs_test_dirty_mft_bitmap_folio(struct ntfs_volume *vol,
+				      unsigned long long mft_no);
+
+/*
  * WAL-gate hold (round 137, G77). Test-only: raises / lowers
  * vol->log_txn_open directly, holding the WAL gate up without
  * opening a log transaction — so no log records are appended, no

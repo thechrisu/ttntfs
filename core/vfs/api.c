@@ -2410,6 +2410,17 @@ void (*ntfs_test_pre_force_write_hook)(void) = NULL;
  * behaviour change when unset. Defined in api.c. */
 int ntfs_test_fail_force_write_records = 0;
 
+/* Round 289 test hook: when set, ntfs_create_force_write fails
+ * closed after the file record and the parent's $INDEX_ALLOCATION
+ * pages are durable but BEFORE the $MFT layout sync (step 3) —
+ * modelling a layout-sync failure with the record already landed.
+ * The flag stays set, so the next journaled create's begin-sync
+ * is the only mechanism that can land the layout and both
+ * bitmaps; the G197 pin uses it to isolate the begin-sync flush
+ * from the op-end force-write (round-206 follow-up (b)). 0 by
+ * default: no behaviour change when unset. Defined in api.c. */
+int ntfs_test_fail_create_force_write_layout = 0;
+
 int ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 				    struct inode *vi)
 {
@@ -2936,7 +2947,14 @@ void ntfs_create_force_write(struct ntfs_volume *vol, struct inode *vi,
 		return;
 	}
 	/* Step 3: $MFT's layout (forgets the compensating transaction
-	 * at its end, round 201). */
+	 * at its end, round 201). The round-289 test hook fails
+	 * closed here, before the sync: the record is durable, the
+	 * layout and bitmaps are not, and the flag stays set for
+	 * the next begin-sync to retry. */
+	if (ntfs_test_fail_create_force_write_layout) {
+		vol->mft_ext_unjournaled = true;
+		return;
+	}
 	ntfs_journal_sync_mft_list_layout(vol);
 	if (ntfs_test_fail_force_write_records) {
 		vol->mft_ext_unjournaled = true;

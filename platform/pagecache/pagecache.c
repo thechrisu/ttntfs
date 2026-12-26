@@ -1204,6 +1204,14 @@ static bool mapping_syncs_last(const struct address_space *m);
 
 void (*ntfs_test_writer_between_passes_hook)(void) = NULL;
 
+/* Round 289 test hook: when set, the background writer skips its
+ * writeback passes (the tick loop keeps running). Lets a test
+ * hold a dirty folio unflushed across a window that load would
+ * otherwise stretch past the 200 ms tick, so the only flush in
+ * the window is the mechanism under test. 0 by default: no
+ * behaviour change when unset. */
+int ntfs_test_writer_pause = 0;
+
 static int writer_pass_fn(struct address_space *m, void *arg)
 {
 	struct writer_pass_arg *a = arg;
@@ -1270,6 +1278,10 @@ static void *writer_main(void *arg)
 		if (writer_state != 1)
 			break;
 		pthread_mutex_unlock(&writer_lock);
+		if (ntfs_test_writer_pause) {
+			pthread_mutex_lock(&writer_lock);
+			continue;
+		}
 		cutoff = now_ns() - (u64)NTFS_WRITEBACK_INTERVAL_MS * NSEC_PER_MSEC;
 		/* No pruning here: write_range() starts writeback but does not
 		 * wait for it, so "clean" would not yet mean "nothing in flight". */

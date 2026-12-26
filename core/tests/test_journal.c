@@ -242,10 +242,18 @@ extern int ntfs_test_evict_oldest(struct super_block *sb);
  * vfs.h). */
 extern void (*ntfs_test_pre_force_write_hook)(void);
 
+/* Round 289 create force-write layout-failure hook (api.c).
+ * Declared in core/vfs/vfs.h; re-declared here (the test TU does
+ * not include vfs.h). */
+extern int ntfs_test_fail_create_force_write_layout;
+extern void ntfs_test_dirty_mft_bitmap_folio(struct ntfs_volume *vol,
+					     unsigned long long mft_no);
+
 /* Round 198 writer between-passes hook (platform/pagecache/pagecache.c).
  * Declared in platform/include/linux/pagemap.h; re-declared here (the
  * test TU does not include it). */
 extern void (*ntfs_test_writer_between_passes_hook)(void);
+extern int ntfs_test_writer_pause;
 
 /* §2.2 ACL test hooks (security.c / ea.c): the SD for a
  * security_id, mapped to Unix mode bits, and the $LXMOD strip.
@@ -30567,13 +30575,26 @@ out_umount:
  * its own file's record, never for the aborted record's bit, and
  * does not flush bitmap folios. Round 206: the aborted
  * mkdir's op-end force-write now also flushes the bit
- * before the cut, so this pin no longer discriminates
- * the begin-sync flush alone -- it pins the bit durable
- * (via the force-write and/or the begin-sync). The
- * begin-sync flush remains the fallback when the
- * force-write fails partway; a dedicated pin for it
- * (e.g. via force-write failure injection) is a
- * follow-up. No timing dependence.
+ * before the cut, so the pin as landed no longer
+ * discriminated the begin-sync flush alone. Round 289
+ * closes that follow-up: phase N arms
+ * ntfs_test_fail_create_force_write_layout, so every
+ * aborted create's force-write fails closed after its
+ * record lands but before the layout sync. At the
+ * conjunction the on-disk layout provably does NOT cover
+ * the aborted record (checked on the live image before
+ * the referencing create), and its $MFT:$BITMAP bit is
+ * crafted CLEAR in the image file (a lost bitmap page —
+ * the folio itself may already have been writer-flushed,
+ * so a clear bit cannot be assumed). The layout covering
+ * the record and the bit being SET on the crash snapshot
+ * can then only be the referencing create's begin-sync
+ * flushing record 0 and the bitmap folio — the
+ * force-write never ran its
+ * layout/bitmap steps, the referencing create journals
+ * (asserted: it does not abort, so it runs no force-write
+ * of its own), and its commit flushes no bitmap folios.
+ * No timing dependence.
  *
  * The bit is also checked after replay: replay never journaled
  * the bit, so it must still be SET on the replayed image (with
@@ -30587,8 +30608,8 @@ out_umount:
  * reads as a clear bit (the bitmap's data_size lags $MFT growth).
  * Returns 0 on success (bit in *bit_out), -ENOENT if no $BITMAP
  * attribute is found, -EIO on a read error. */
-static int g197_mft_bitmap_bit(const char *path, uint64_t mft_no,
-			       int *bit_out)
+static int g197_mft_bitmap_bit_off(const char *path, uint64_t mft_no,
+				   int *bit_out, uint64_t *off_out)
 {
 	struct g66_run runs[2048];
 	int nruns = 0, i;
@@ -30681,6 +30702,43 @@ static int g197_mft_bitmap_bit(const char *path, uint64_t mft_no,
 	}
 	close(fd);
 	*bit_out = (byte >> (mft_no % 8)) & 1;
+	if (off_out)
+		*off_out = lcn * cluster_size + (byte_idx % cluster_size);
+	return 0;
+}
+
+static int g197_mft_bitmap_bit(const char *path, uint64_t mft_no,
+			       int *bit_out)
+{
+	return g197_mft_bitmap_bit_off(path, mft_no, bit_out, NULL);
+}
+
+/* Round 289: craft a lost bitmap page for @mft_no — clear its
+ * $MFT:$BITMAP bit in the image file at @path while the volume
+ * stays mounted (the in-memory folio keeps the bit set). The
+ * next flush of the bitmap folio is then the only mechanism
+ * that can set the on-disk bit again. Returns 0 on success. */
+static int g197_clear_mft_bitmap_bit(const char *path, uint64_t mft_no)
+{
+	uint64_t off = 0;
+	int bit = -1, fd;
+	uint8_t byte = 0;
+
+	if (g197_mft_bitmap_bit_off(path, mft_no, &bit, &off) != 0)
+		return -EIO;
+	fd = open(path, O_RDWR);
+	if (fd < 0)
+		return -EIO;
+	if (pread(fd, &byte, 1, (off_t)off) != 1) {
+		close(fd);
+		return -EIO;
+	}
+	byte &= (uint8_t)~(1u << (mft_no % 8));
+	if (pwrite(fd, &byte, 1, (off_t)off) != 1) {
+		close(fd);
+		return -EIO;
+	}
+	close(fd);
 	return 0;
 }
 
@@ -30696,6 +30754,7 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 	const char *tmpdir = getenv("TMPDIR");
 	int err = 0, i, batch, list_state = -1, nonres = 0;
 	int haveR = 0, haveConj = 0, abit = -1;
+	unsigned long aborted_t2 = 0;
 	uint64_t list_len_setup = 0, abmft = 0;
 	uint64_t dsize_before = 0, dsize_after = 0;
 	unsigned long aborted0, beginsync0;
@@ -30825,7 +30884,11 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
 	/* Phase N: find the first mkdir that aborts after staging an
 	 * $MFT extension (same bound and determinism as the G56
-	 * test). */
+	 * test). Round 289: arm the force-write layout failure for
+	 * the whole phase, so no aborted create's op-end
+	 * force-write can land the layout or the bitmaps — the
+	 * begin-sync is the only mechanism left that can. */
+	ntfs_test_fail_create_force_write_layout = 1;
 	for (i = 0; i < 4400 && !haveConj; i++) {
 		if (i > 0 && i % 100 == 0 && i < 1000)
 			CHECK_EQ(ntfs_volume_sync(vol), 0);
@@ -30843,23 +30906,67 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 			abmft = ntfs_inode_number(d);
 			beginsync0 = ntfs_test_s7_begin_syncs;
 			haveConj = 1;
-			/* Round 206: the on-disk layout MUST already
-			 * cover the aborted record. The aborted-but-
-			 * succeeded create's op-end force-write lands
-			 * the $MFT layout (with both bitmaps) before
-			 * returning -- the forget precondition (round
-			 * 201, section 3.5) -- so the record exists on
-			 * disk, not in memory only. The round-76 design
-			 * (layout deferred to the next begin-sync) is
-			 * superseded; the next create's begin still
-			 * consumes the flag (pinned below). */
+			/* Round 289: with the force-write layout
+			 * failure armed, the on-disk layout must NOT
+			 * yet cover the aborted record and its
+			 * $MFT:$BITMAP bit must still be CLEAR — the
+			 * force-write landed the record but never ran
+			 * its layout/bitmap steps. This is the
+			 * discrimination precondition: whatever lands
+			 * the layout and the bit by the crash snapshot
+			 * below is the referencing create's begin-sync
+			 * alone. */
 			CHECK_EQ(read_data_pairs(orig, 0, &pruns, &phvcn,
 						 &pdsize, &pplen), 0);
 			dsize_before = pdsize;
-			CHECK_MSG(dsize_before > abmft * 1024,
-				  "on-disk $MFT $DATA does not yet cover aborted record %llu before the next create (dsize %llu)",
+			CHECK_MSG(dsize_before <= abmft * 1024,
+				  "on-disk $MFT $DATA already covers aborted record %llu before the next create despite the armed force-write failure (dsize %llu)",
 				  (unsigned long long)abmft,
 				  (unsigned long long)dsize_before);
+			/* Pause the background writer for the
+			 * craft-to-snapshot window: the bitmap folio
+			 * is old and continuously dirty, so a writer
+			 * tick (200 ms, easily stretched past by
+			 * load) would flush it and set the crafted
+			 * bit before the referencing create. With
+			 * the writer paused, the begin-sync is the
+			 * only flush in the window. */
+			ntfs_test_writer_pause = 1;
+			/* Craft the lost bitmap page: the bitmap
+			 * folio may already have been flushed by
+			 * the background writer (it is old and
+			 * continuously dirty), so a clear on-disk
+			 * bit cannot be assumed — clear it in the
+			 * image file. The in-memory folio keeps it
+			 * set; only a bitmap-folio flush (the
+			 * begin-sync's, or the writer's) can set
+			 * the on-disk bit again. */
+			CHECK_EQ(g197_clear_mft_bitmap_bit(orig, abmft), 0);
+			abit = -1;
+			CHECK_EQ(g197_mft_bitmap_bit(orig, abmft, &abit), 0);
+			CHECK_MSG(abit == 0,
+				  "crafted clear of aborted record %llu $MFT:$BITMAP bit did not stick",
+				  (unsigned long long)abmft);
+			/* Re-dirty the bitmap folio: it may be clean
+			 * (the writer flushed it before the craft),
+			 * and write_inode_now on a clean inode writes
+			 * nothing, so the begin-sync would not heal
+			 * the crafted clear. Marking it dirty (the
+			 * round-289 hook, contents unchanged)
+			 * restores the round-197 measured state: bit
+			 * set in a dirty folio, clear on disk. The
+			 * crafted bit must still be CLEAR on disk
+			 * afterwards — dirtying writes nothing. */
+			ntfs_test_dirty_mft_bitmap_folio(
+				((struct ntfs_volume_handle_test *)vol)->vol,
+				abmft);
+			CHECK_EQ(ntfs_test_s7_begin_syncs, beginsync0);
+			abit = -1;
+			CHECK_EQ(g197_mft_bitmap_bit(orig, abmft, &abit), 0);
+			CHECK_MSG(abit == 0,
+				  "aborted record %llu $MFT:$BITMAP bit SET before the referencing create",
+				  (unsigned long long)abmft);
+			aborted_t2 = ntfs_test_s7_aborted_creates;
 			/* Checkpoint the log on the next commit, so
 			 * the referencing transaction's commit retires
 			 * the aborted Initialize. */
@@ -30880,9 +30987,15 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 		ntfs_inode_put(d);
 		d = NULL;
 	}
+	ntfs_test_fail_create_force_write_layout = 0;
 	CHECK_MSG(haveConj, "no §7 conjunction (abort staging $MFT extension) in %d pairs", i);
 	if (!haveConj)
 		goto out_umount;
+	/* Round 289: the referencing create journaled (it did not
+	 * abort), so it ran no op-end force-write of its own —
+	 * its begin-sync is the only flush that can have landed
+	 * the layout and the bit checked below. */
+	CHECK_EQ(ntfs_test_s7_aborted_creates, aborted_t2);
 	/* The next journaled create's begin consumed the flag. */
 	CHECK_EQ(ntfs_test_s7_begin_syncs, beginsync0 + 1);
 	/* The on-disk $MFT layout now covers the aborted record. */
@@ -30900,13 +31013,16 @@ static void test_g197_begin_sync_flushes_bitmaps(void)
 			  (unsigned long long)dsize_before);
 	}
 	/* Crash snapshot: copy the live image with no sync. The
-	 * aborted record's $MFT:$BITMAP bit must be durable in it:
-	 * the begin-sync flushed the bitmaps after the layout, and
-	 * no other mechanism could have made it durable (the bit
-	 * was dirtied during the aborted mkdir, milliseconds
-	 * before the cut). */
+	 * aborted record's $MFT:$BITMAP bit must be durable in it.
+	 * Round 289: it was crafted CLEAR on disk before the
+	 * referencing create and the force-write never ran its
+	 * bitmap steps, so only that create's begin-sync (which
+	 * flushes the bitmaps after the layout) could have made
+	 * it durable again. */
 	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_test_writer_pause = 0;
 out_umount:
+	ntfs_test_writer_pause = 0;
 	if (f)
 		ntfs_inode_put(f);
 	if (d)
