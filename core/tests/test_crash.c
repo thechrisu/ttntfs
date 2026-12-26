@@ -27947,6 +27947,359 @@ static void test_overclaim_leak_steady_state(void)
 	printf("test_overclaim_leak_steady_state\n");
 }
 
+/* Round 288: EA cluster-only + $Secure SD abort trigger tests.
+ *
+ * Round-205 follow-ups (b) and (e), the last two abort-undo shapes
+ * with no dedicated trigger:
+ *
+ * (e) EA cluster-only: round 202 widened both force-write gates
+ * from extent-growth-only to extent-growth OR any ledger
+ * allocation, because a cluster-only allocation (the $EA turning
+ * non-resident without a new extent record) that then aborts
+ * appends a compensating transaction no force-write would forget.
+ * The xattr half is pinned (test_journaled_xattr_abort_undo phase
+ * 2); the EA half was verified by code inspection only — the
+ * round-281 ENOSPC fixture allocates an extent record as well, so
+ * its gate fires via extents and cannot discriminate. Here the
+ * same one-free-cluster fixture is asserted cluster-only first
+ * (ledger entries all cluster runs, no $MFT record, no attribute
+ * list): the 8192-byte EA set allocates one value cluster, fails
+ * for the second, appends the compensating transaction, and the
+ * op-end force-write — which can only have fired via
+ * op_allocated — forgets it. Crash: replay 0 active / 0 undone,
+ * ntfsck at most leaked-direction bitmap lag.
+ *
+ * (b) $Secure SD half: a journaled chmod allocating a new SD in
+ * $SDS rides the setattr abort-append + op-end forget. Measured
+ * (probe_r288): the SD allocation itself allocates no clusters
+ * and no records — it appends inside the preallocated $SDS — so
+ * a pure chmod abort is a plain abort with an orphan SD entry,
+ * and only a chmod joined with an allocating resize appends a
+ * compensating transaction. No existing trigger aborts after the
+ * SD allocation (a failed mutation skips it: api.c runs it only
+ * on !err), so ntfs_test_fail_setattr_stage fails the finish
+ * stage instead. Two scenarios:
+ *  S-a pure chmod 0644 -> 0600 + stage failure: plain abort
+ *      (append 0), no force-write (nothing allocated, no size
+ *      change), crash replays to all-old (mode 0644) with the
+ *      orphan SD entry index-consistent and ntfsck clean; a
+ *      second chmod then succeeds (dedup to the orphan).
+ *  S-b chmod + extend (sparse disabled, real clusters) + stage
+ *      failure: the resize clusters are in the ledger, the abort
+ *      appends the compensating transaction and the op-end
+ *      force-write (op_allocated) forgets it; crash replays
+ *      0 active / 0 undone, ntfsck at most leaked lag, and the
+ *      landed record carries the new mode and size together.
+ *
+ * Negative controls: dropping op_allocated from the EA gate
+ * (ea.c) fails the EA forget/replay pins; dropping it from the
+ * setattr gate (api.c) fails S-b the same way. */
+extern int ntfs_test_fail_setattr_stage;
+
+static int r288_ledger_kinds(int *n_out, int *mft_out, int *clu_out)
+{
+	int count = -1, failed = -1, over = -1, i;
+
+	*n_out = *mft_out = *clu_out = 0;
+	if (ntfs_test_alloc_ledger_state(&count, &failed, &over) != 1)
+		return -1;
+	*n_out = count;
+	for (i = 0; i < count; i++) {
+		int kind = -1;
+		u64 id = 0, len = 0;
+
+		if (ntfs_test_alloc_ledger_entry(i, &kind, &id, &len) != 0)
+			return -1;
+		if (kind == 1)
+			(*mft_out)++;
+		else if (kind == 2)
+			(*clu_out)++;
+	}
+	return failed || over ? -1 : 0;
+}
+
+static void test_ea_cluster_only_abort_forget(void)
+{
+	char img[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an;
+	static char big[8192];
+	int err, n = 0, mft = 0, clu = 0;
+	u32 append_tid, forget_tid;
+
+	memset(big, 'B', sizeof(big));
+	if (run_ntfsck("/nonexistent-r288", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_ea_cluster_only_abort_forget: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		return;
+	}
+	scratch_path(img, sizeof(img), "r288-ea");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r288 EA setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_test_alloc_ledger_reset();
+	ntfs_test_abort_undo_reset();
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	append_tid = ntfs_test_abort_undo_tid();
+	forget_tid = ntfs_test_forget_comp_tid();
+	checks++;
+	if (err == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA set on full volume "
+				"succeeded, want failure\n");
+	}
+	checks++;
+	if (r288_ledger_kinds(&n, &mft, &clu) != 0 || clu == 0 ||
+	    mft != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA ledger n=%d mft=%d clu=%d, "
+				"want cluster-only (clu>0, mft=0) — the "
+				"fixture no longer discriminates the "
+				"op_allocated gate\n", n, mft, clu);
+	}
+	checks++;
+	if (ntfs_test_file_has_list((struct inode *)f) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA file gained an attribute "
+				"list — not cluster-only\n");
+	}
+	checks++;
+	if (append_tid == 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA abort appended no "
+				"compensating transaction\n");
+	}
+	checks++;
+	if (forget_tid != append_tid) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA forget tid %u, want append "
+				"tid %u — the op-end force-write did not "
+				"fire on the cluster-only allocation\n",
+			forget_tid, append_tid);
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	r281_crash(img, dev, vol);
+	err = replay_image(img, &an);
+	checks++;
+	if (err != 0 || an.transactions_active != 0 ||
+	    an.records_undone != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA replay err=%d active=%u "
+				"undone=%u, want 0/0/0\n",
+			err, an.transactions_active, an.records_undone);
+	}
+	checks++;
+	if (run_ntfsck_allow_leaked_bitmap_lag(img) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r288 EA ntfsck beyond leaked "
+				"bitmap lag\n");
+	}
+	unlink(img);
+	printf("test_ea_cluster_only_abort_forget\n");
+}
+
+static void test_setattr_sd_alloc_abort(void)
+{
+	char img[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	struct ntfs_attr sa, at;
+	struct sd_aftermath a;
+	int err, n = 0, mft = 0, clu = 0, scen;
+	u32 append_tid, forget_tid;
+
+	if (run_ntfsck("/nonexistent-r288", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_setattr_sd_alloc_abort: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		return;
+	}
+	for (scen = 0; scen < 2; scen++) {
+		scratch_path(img, sizeof(img), scen ? "r288-sdb" : "r288-sda");
+		if (make_image_mb(img, 32) != 0 ||
+		    lc_mount(img, &dev, &vol) != 0 ||
+		    ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_create(root, "f.txt", 0100644, &f) != 0) {
+			FAILF("r288 SD scenario %d setup failed\n", scen);
+			unlink(img);
+			return;
+		}
+		ntfs_volume_sync(vol);
+		ntfs_test_alloc_ledger_reset();
+		ntfs_test_abort_undo_reset();
+		memset(&sa, 0, sizeof(sa));
+		sa.mode = 0100600;
+		ntfs_test_fail_setattr_stage = 1;
+		if (scen) {
+			struct ntfs_volume *vcore =
+				((struct ntfs_volume_handle_test *)vol)->vol;
+
+			sa.size = 262144;
+			ntfs_test_set_disable_sparse(vcore, 1);
+			err = ntfs_setattr(f, &sa,
+					   NTFS_SETATTR_MODE |
+					   NTFS_SETATTR_SIZE);
+			ntfs_test_set_disable_sparse(vcore, 0);
+		} else {
+			err = ntfs_setattr(f, &sa, NTFS_SETATTR_MODE);
+		}
+		ntfs_test_fail_setattr_stage = 0;
+		append_tid = ntfs_test_abort_undo_tid();
+		forget_tid = ntfs_test_forget_comp_tid();
+		checks++;
+		if (err != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 SD scenario %d "
+					"setattr err=%d, want 0 (finish "
+					"abort returns 0)\n", scen, err);
+		}
+		checks++;
+		if (r288_ledger_kinds(&n, &mft, &clu) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 SD scenario %d ledger "
+					"state unreadable\n", scen);
+		}
+		if (!scen) {
+			checks++;
+			if (n != 0 || append_tid != 0) {
+				failures++;
+				fprintf(stderr, "FAIL: r288 S-a ledger n=%d "
+						"append=%u, want 0/0 — the "
+						"SD allocation allocated "
+						"something after all\n",
+					n, append_tid);
+			}
+		} else {
+			checks++;
+			if (clu == 0 || append_tid == 0) {
+				failures++;
+				fprintf(stderr, "FAIL: r288 S-b ledger clu=%d "
+						"append=%u, want clusters "
+						"and a compensating "
+						"transaction\n",
+					clu, append_tid);
+			}
+			checks++;
+			if (forget_tid != append_tid) {
+				failures++;
+				fprintf(stderr, "FAIL: r288 S-b forget tid "
+						"%u, want append tid %u — "
+						"the op-end force-write "
+						"did not forget\n",
+					forget_tid, append_tid);
+			}
+		}
+		ntfs_inode_put(f);
+		ntfs_inode_put(root);
+		root = f = NULL;
+		r281_crash(img, dev, vol);
+		err = replay_image(img, &an);
+		checks++;
+		if (err != 0 || an.transactions_active != 0 ||
+		    an.records_undone != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 SD scenario %d replay "
+					"err=%d active=%u undone=%u, want "
+					"0/0/0\n", scen, err,
+				an.transactions_active, an.records_undone);
+		}
+		checks++;
+		if (!scen && run_ntfsck(img, NULL, 0) != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 S-a ntfsck not clean "
+					"with the orphan SD entry\n");
+		}
+		checks++;
+		if (scen && run_ntfsck_allow_leaked_bitmap_lag(img) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 S-b ntfsck beyond "
+					"leaked bitmap lag\n");
+		}
+		a = remount_sd(img, NULL, "f.txt");
+		checks++;
+		if (!a.mounts || !a.file_present ||
+		    (a.mode & 0777) != (scen ? 0600 : 0644)) {
+			failures++;
+			fprintf(stderr, "FAIL: r288 SD scenario %d "
+					"post-replay mode %o, want %o "
+					"(mounts %d present %d)\n",
+				scen, a.mode & 0777, scen ? 0600 : 0644,
+				a.mounts, a.file_present);
+		}
+		if (scen) {
+			/* The landed record carries the new size too. */
+			if (lc_mount(img, &dev, &vol) == 0 &&
+			    ntfs_volume_root(vol, &root) == 0 &&
+			    ntfs_lookup(root, "f.txt", &f) == 0) {
+				memset(&at, 0, sizeof(at));
+				ntfs_getattr(f, &at);
+				checks++;
+				if (at.size != 262144) {
+					failures++;
+					fprintf(stderr, "FAIL: r288 S-b "
+							"post-replay size "
+							"%llu, want "
+							"262144\n",
+						(unsigned long long)
+						at.size);
+				}
+				ntfs_inode_put(f);
+				ntfs_inode_put(root);
+				root = f = NULL;
+				lc_umount(dev, vol);
+			} else {
+				FAILF("r288 S-b remount for size failed\n");
+			}
+		} else {
+			/* A second chmod succeeds, deduping to the
+			 * orphan SD entry. */
+			if (lc_mount(img, &dev, &vol) == 0 &&
+			    ntfs_volume_root(vol, &root) == 0 &&
+			    ntfs_lookup(root, "f.txt", &f) == 0) {
+				memset(&sa, 0, sizeof(sa));
+				sa.mode = 0100600;
+				err = ntfs_setattr(f, &sa,
+						   NTFS_SETATTR_MODE);
+				checks++;
+				if (err != 0) {
+					failures++;
+					fprintf(stderr, "FAIL: r288 S-a "
+							"second chmod "
+							"err=%d, want "
+							"0\n", err);
+				}
+				ntfs_inode_put(f);
+				ntfs_inode_put(root);
+				root = f = NULL;
+				lc_umount(dev, vol);
+				a = remount_sd(img, NULL, "f.txt");
+				checks++;
+				if (!a.mounts || (a.mode & 0777) != 0600) {
+					failures++;
+					fprintf(stderr, "FAIL: r288 S-a "
+							"mode after "
+							"second chmod "
+							"%o, want 600\n",
+						a.mode & 0777);
+				}
+			} else {
+				FAILF("r288 S-a remount failed\n");
+			}
+		}
+		unlink(img);
+	}
+	printf("test_setattr_sd_alloc_abort\n");
+}
+
 int main(void)
 {
 	tool_paths();
@@ -28044,6 +28397,8 @@ int main(void)
 	test_barrier_cwrite_flush_before_commit();
 	test_bitmap_cluster_bits_replay();
 	test_overclaim_leak_steady_state();
+	test_ea_cluster_only_abort_forget();
+	test_setattr_sd_alloc_abort();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

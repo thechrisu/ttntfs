@@ -148,6 +148,14 @@ int ntfs_test_cwrite_mft_ext_err = 0;
  * behaviour change. Defined here; declared in core/vfs/vfs.h. */
 int ntfs_test_truncate_mft_ext_err = 0;
 
+/* Round 288 test hook: when set, ntfs_journal_setattr_finish fails
+ * its stage step, aborting the transaction after the mutation (and
+ * after any $Secure SD allocation) has already happened live — the
+ * abort-after-SD-alloc shape no existing trigger reaches (a failed
+ * mutation skips the SD allocation entirely). Test-only, no
+ * behaviour change when unset. */
+int ntfs_test_fail_setattr_stage = 0;
+
 /* Round 145: bounds for the generalised split staging. The
  * ancestor chain a split can cascade through is bounded by the
  * lookup's own parent stack (MAX_PARENT_VCN, 32); the new blocks
@@ -17612,7 +17620,10 @@ int ntfs_journal_setattr_finish(struct ntfs_journal_setattr *st,
 	 * truncate class's $FILE_NAME fix closed. */
 	if (st->truncate_failed)
 		goto out_abort;
-	err = ntfs_journal_setattr_stage(st, ni, mrec);
+	if (ntfs_test_fail_setattr_stage)
+		err = -EIO;
+	else
+		err = ntfs_journal_setattr_stage(st, ni, mrec);
 	if (err)
 		goto out_abort;
 	/* Nothing staged — a no-op setattr, or a resize that moved
