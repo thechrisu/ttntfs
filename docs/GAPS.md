@@ -1954,6 +1954,22 @@ guarantee is structural; the test pins the image byte-identical
 before and after every run. §2.4 stays OPEN on (2-implementation:
 the Swift wiring), (3), (4).
 
+Round 287 (26 Dec 2026): the round-192 over-claim leak is unbounded
+per crash cycle (measured +1 volume cluster per failed-allocating-op
+/ forget / crash / replay cycle, 0 -> 8 over 8 cycles, never
+reclaimed), so replay now reclaims it: after a successful replay
+(or on an already-clean journal, when the user explicitly asked for
+repair) `ntfs_logfile_replay_device()` scans ownership — every
+non-resident attribute run of every in-use record, plus boot and
+backup-boot clusters — and clears set-but-unowned bits in both
+bitmaps, including `$MFT:$BITMAP` bits past the current record
+count. An incomplete scan (unreadable/torn/invalid in-use record,
+undecodable runs, missing bitmap) clears nothing; a resident
+`$MFT:$BITMAP` is not rewritten. Check B remains read-only and
+warn-only; it counts `$MFT` over-claims only, so it was never
+sufficient visibility for the volume-cluster half — the reclaim
+message is.
+
 Swift wiring landed, round 217 (15 Dec 2026): `startCheck` calls
 `ntfs_volume_verify` after the journal analysis unless `-q` and logs
 the C-side message verbatim in one `logMessage` call — one log line

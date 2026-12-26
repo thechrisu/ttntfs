@@ -34,6 +34,8 @@
 #include "ntfscore.h"
 #include "ntfs_logfile.h"
 #include "ntfs_image.h"
+#include "logfile_internal.h"
+#include "logfile_layout.h"
 #include "ntfsport/bdev.h"
 
 static int bdev_pread(void *ctx, uint64_t off, void *buf, size_t len)
@@ -331,6 +333,305 @@ void ntfs_log_writer_abandon_device(ntfs_log_handle_t *h)
 	free(h);
 }
 
+/*
+ * Round 287: reclaim set-but-unowned bitmap bits after replay.
+ *
+ * The over-claim leak (round 192) is unbounded per crash cycle:
+ * measured +1 volume cluster per failed-allocating-op / forget /
+ * crash / replay cycle, never reclaimed (8 cycles, 0 -> 8 leaked
+ * clusters). Replay is the one place the on-disk state is settled
+ * (redo+undo applied, journal about to be marked clean) and the
+ * caller has explicitly asked for repair, so it is where chkdsk's
+ * bitmap reclaim belongs.
+ *
+ * Safety: ownership is every non-resident attribute run of every
+ * in-use record (any type/name), plus boot/backup-boot clusters.
+ * The scan must be complete or nothing is cleared: an unreadable,
+ * torn (BAAD / USA failure) or structurally invalid in-use record,
+ * an undecodable run list, or a missing bitmap aborts the reclaim
+ * (leaked bits are the safe side; clearing an owned bit is the
+ * double-allocation hazard). A never-written / freed record is
+ * unowned, so its $MFT:$BITMAP bit is reclaimable. A resident
+ * $MFT:$BITMAP is not rewritten (record surgery for a shape
+ * Windows does not create); its bits stay leaked, volume bits
+ * still reclaim. Partial write failure is safe: every bit cleared
+ * was proven unowned. Returns 0 (counts may be zero), 1 when the
+ * scan was incomplete and nothing was cleared, or -errno.
+ */
+static int reclaim_decode_runs(const uint8_t *mp, uint32_t mp_len,
+			       uint64_t svcn, struct ntfs_img_run **out,
+			       uint32_t *n)
+{
+	uint64_t vcn = svcn;
+	int64_t lcn = 0;
+	uint32_t i = 0, cap = 0;
+
+	*out = NULL;
+	*n = 0;
+	while (i < mp_len && mp[i]) {
+		uint8_t h = mp[i++], ls = h & 0xf, os = h >> 4;
+		uint64_t len = 0;
+		int64_t d = 0;
+		uint32_t k;
+
+		if (!ls || ls > 8 || os > 8 || i + ls + os > mp_len)
+			return -EINVAL;
+		for (k = 0; k < ls; k++)
+			len |= (uint64_t)mp[i + k] << (8 * k);
+		i += ls;
+		if (os) {
+			for (k = 0; k < os; k++)
+				d |= (int64_t)mp[i + k] << (8 * k);
+			if (mp[i + os - 1] & 0x80)
+				d |= -((int64_t)1 << (8 * os));
+			i += os;
+			lcn += d;
+			if (lcn < 0)
+				return -EINVAL;
+		}
+		if (*n == cap) {
+			struct ntfs_img_run *nr;
+			cap = cap ? cap * 2 : 8;
+			nr = realloc(*out, cap * sizeof(*nr));
+			if (!nr)
+				return -ENOMEM;
+			*out = nr;
+		}
+		(*out)[*n].vcn = vcn;
+		(*out)[*n].lcn = os ? (uint64_t)lcn : UINT64_MAX;
+		(*out)[*n].len = len;
+		(*n)++;
+		vcn += len;
+	}
+	return 0;
+}
+
+/* Write @bytes (the new bitmap content) over the run list, only
+ * where they differ from @orig. */
+static int reclaim_write_bitmap(struct ntfs_image *img,
+				const struct ntfs_img_run *runs, uint32_t n,
+				const uint8_t *orig, const uint8_t *bytes,
+				uint64_t size)
+{
+	uint64_t off;
+	int err = 0;
+
+	for (off = 0; off < size; off++) {
+		uint64_t phys;
+
+		if (orig[off] == bytes[off])
+			continue;
+		phys = ntfs_image_map(runs, n, img->cluster_size, off);
+		if (phys == UINT64_MAX)
+			return -EIO;
+		err = img->io.pwrite(img->io.ctx, phys, bytes + off, 1);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static int reclaim_leaked_bits(struct ntfs_bdev *dev,
+			       uint64_t *vol_out, uint64_t *mft_out)
+{
+	struct ntfs_image_io io = { .ctx = dev, .pread = bdev_pread,
+				    .pwrite = bdev_pwrite, .sync = bdev_sync };
+	struct ntfs_image img;
+	struct ntfs_img_run *mft_bmp_runs = NULL;
+	uint32_t n_mft_bmp_runs = 0;
+	uint8_t *owned = NULL, *vol_bmp = NULL, *vol_new = NULL;
+	uint8_t *mft_new = NULL, *rec = NULL;
+	uint64_t total_clusters, total_recs, vol_size, no, c;
+	int err, rc = 1;
+
+	*vol_out = *mft_out = 0;
+	err = ntfs_image_open_io(&img, &io, dev->size_bytes, true);
+	if (err)
+		return err;
+	if (!img.bitmap_runs || !img.mft_bitmap || !img.mft_data_size ||
+	    img.mft_record_size > 4096)
+		goto out;
+	total_clusters = img.total_sectors * img.sector_size /
+			 img.cluster_size;
+	total_recs = img.mft_data_size / img.mft_record_size;
+	if (!total_clusters || total_recs > (1u << 24))
+		goto out;
+	vol_size = (total_clusters + 7) / 8;
+	if (img.bitmap_data_size < vol_size)
+		goto out;
+	owned = calloc((size_t)vol_size, 1);
+	vol_bmp = malloc((size_t)vol_size);
+	vol_new = malloc((size_t)vol_size);
+	mft_new = malloc((size_t)img.mft_bitmap_size);
+	rec = malloc(img.mft_record_size);
+	if (!owned || !vol_bmp || !vol_new || !mft_new || !rec) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	for (c = 0; c < vol_size; c++) {
+		uint64_t phys = ntfs_image_map(img.bitmap_runs,
+					       img.n_bitmap_runs,
+					       img.cluster_size, c);
+		if (phys == UINT64_MAX) {
+			vol_bmp[c] = 0;
+			continue;
+		}
+		if (io.pread(io.ctx, phys, vol_bmp + c, 1))
+			goto out;
+	}
+	memcpy(vol_new, vol_bmp, (size_t)vol_size);
+	memcpy(mft_new, img.mft_bitmap, (size_t)img.mft_bitmap_size);
+	owned[0] |= 1;	/* boot cluster */
+	owned[(total_clusters - 1) / 8] |=
+		(uint8_t)(1u << ((total_clusters - 1) % 8)); /* backup boot */
+
+	/* $MFT:$BITMAP run list (non-resident form only). */
+	if (ntfs_image_read_mft_record(&img, 0, rec) == 0) {
+		uint32_t o = lf_get16(rec + MR_ATTRS_OFFSET);
+
+		while (o + AT_RESIDENT_SIZE <= img.mft_record_size) {
+			uint32_t type = lf_get32(rec + o + AT_TYPE);
+			uint32_t len = lf_get32(rec + o + AT_LENGTH);
+
+			if (type == ATTR_TYPE_END || len < AT_RESIDENT_SIZE ||
+			    o + len > img.mft_record_size)
+				break;
+			if (type == ATTR_TYPE_BITMAP && rec[o + AT_NON_RESIDENT]) {
+				uint32_t mp = lf_get16(rec + o +
+						AT_MAPPING_PAIRS_OFFSET);
+
+				if (mp < len &&
+				    reclaim_decode_runs(rec + o + mp, len - mp,
+					lf_get64(rec + o + AT_LOWEST_VCN),
+					&mft_bmp_runs, &n_mft_bmp_runs))
+					goto out;
+				break;
+			}
+			o += len;
+		}
+	}
+
+	for (no = 0; no < total_recs; no++) {
+		uint32_t o;
+		bool in_use = false;
+
+		err = ntfs_image_read_mft_record_raw(&img, no, rec);
+		if (err)
+			goto out;	/* unreadable: cannot prove */
+		if (lf_get32(rec) == LFS_MAGIC_BAAD)
+			goto out;	/* torn: cannot prove */
+		if (lf_get32(rec) == LFS_MAGIC_FILE) {
+			bool torn = false;
+
+			if (ntfs_log_fixup_post_read(rec, img.mft_record_size,
+						     LFS_SECTOR_SIZE, &torn) ||
+			    torn)
+				goto out;
+			in_use = (lf_get16(rec + MR_FLAGS) &
+				  MFT_RECORD_IN_USE) != 0;
+			if (in_use &&
+			    !check_file_record_struct(rec, img.mft_record_size))
+				goto out;
+		}
+		if (!in_use) {
+			if (mft_bmp_runs && no / 8 < img.mft_bitmap_size &&
+			    (mft_new[no / 8] & (1u << (no % 8)))) {
+				mft_new[no / 8] &= (uint8_t)~(1u << (no % 8));
+				(*mft_out)++;
+			}
+			continue;
+		}
+		for (o = lf_get16(rec + MR_ATTRS_OFFSET);
+		     o + AT_RESIDENT_SIZE <= img.mft_record_size;
+		     o += lf_get32(rec + o + AT_LENGTH)) {
+			const uint8_t *attr = rec + o;
+			uint32_t len = lf_get32(attr + AT_LENGTH);
+			struct ntfs_img_run *runs;
+			uint32_t n, j, mp;
+
+			if (lf_get32(attr + AT_TYPE) == ATTR_TYPE_END)
+				break;
+			if (len < AT_RESIDENT_SIZE ||
+			    o + len > img.mft_record_size)
+				goto out;
+			if (!attr[AT_NON_RESIDENT])
+				continue;
+			mp = lf_get16(attr + AT_MAPPING_PAIRS_OFFSET);
+			if (mp >= len ||
+			    reclaim_decode_runs(attr + mp, len - mp,
+						lf_get64(attr + AT_LOWEST_VCN),
+						&runs, &n))
+				goto out;
+			for (j = 0; j < n; j++) {
+				if (runs[j].lcn == UINT64_MAX)
+					continue;
+				for (c = 0; c < runs[j].len; c++) {
+					uint64_t lcn = runs[j].lcn + c;
+
+					if (lcn < total_clusters)
+						owned[lcn / 8] |=
+						    (uint8_t)(1u << (lcn % 8));
+				}
+			}
+			free(runs);
+		}
+	}
+	/* Bits past the current record count are unowned by
+	 * definition; left set, $MFT growth would skip those records. */
+	if (mft_bmp_runs) {
+		for (no = total_recs; no < img.mft_bitmap_size * 8; no++) {
+			if (mft_new[no / 8] & (1u << (no % 8))) {
+				mft_new[no / 8] &= (uint8_t)~(1u << (no % 8));
+				(*mft_out)++;
+			}
+		}
+	}
+	for (c = 0; c < total_clusters; c++) {
+		if ((vol_new[c / 8] & (1u << (c % 8))) &&
+		    !(owned[c / 8] & (1u << (c % 8)))) {
+			vol_new[c / 8] &= (uint8_t)~(1u << (c % 8));
+			(*vol_out)++;
+		}
+	}
+	if (*vol_out) {
+		err = reclaim_write_bitmap(&img, img.bitmap_runs,
+					   img.n_bitmap_runs, vol_bmp,
+					   vol_new, vol_size);
+		if (err) {
+			rc = err;
+			goto out;
+		}
+	}
+	if (*mft_out && mft_bmp_runs) {
+		err = reclaim_write_bitmap(&img, mft_bmp_runs,
+					   n_mft_bmp_runs, img.mft_bitmap,
+					   mft_new, img.mft_bitmap_size);
+		if (err) {
+			rc = err;
+			goto out;
+		}
+	}
+	if ((*vol_out || *mft_out) && io.sync) {
+		err = io.sync(io.ctx);
+		if (err) {
+			rc = err;
+			goto out;
+		}
+	}
+	rc = 0;
+out:
+	if (rc != 0)
+		*vol_out = *mft_out = 0;
+	free(mft_bmp_runs);
+	free(owned);
+	free(vol_bmp);
+	free(vol_new);
+	free(mft_new);
+	free(rec);
+	ntfs_image_close(&img);
+	return rc;
+}
+
 int ntfs_logfile_replay_device(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *out)
 {
 	struct ntfs_image_io io = { .ctx = dev, .pread = bdev_pread,
@@ -375,7 +676,16 @@ int ntfs_logfile_replay_device(struct ntfs_bdev *dev, struct ntfs_logfile_analys
 	snprintf(out->state, sizeof(out->state), "v%u.%u", info.major_ver, info.minor_ver);
 
 	if (out->clean) {
-		snprintf(out->message, sizeof(out->message), "The journal is already clean.");
+		uint64_t rv = 0, rm = 0;
+		int rrc = reclaim_leaked_bits(dev, &rv, &rm);
+
+		if (rrc == 0 && (rv || rm))
+			snprintf(out->message, sizeof(out->message),
+				 "The journal is already clean. Reclaimed %llu leaked cluster(s) and %llu leaked MFT record(s).",
+				 (unsigned long long)rv,
+				 (unsigned long long)rm);
+		else
+			snprintf(out->message, sizeof(out->message), "The journal is already clean.");
 		err = 0;
 		goto out_log;
 	}
@@ -444,11 +754,17 @@ int ntfs_logfile_replay_device(struct ntfs_bdev *dev, struct ntfs_logfile_analys
 		goto out_log;
 	}
 	out->clean = true;
-	snprintf(out->message, sizeof(out->message),
-		 "Replayed %u record(s): %u redone, %u undone, %u transaction(s) rolled back, "
-		 "%u MFT record(s) and %u cluster(s) rewritten.",
-		 real.records_analyzed, real.records_redone, real.records_undone,
-		 real.transactions_active, real.mft_records_written, real.clusters_written);
+	{
+		uint64_t rv = 0, rm = 0;
+		int rrc = reclaim_leaked_bits(dev, &rv, &rm);
+
+		snprintf(out->message, sizeof(out->message),
+			 "Replayed %u record(s): %u redone, %u undone, %u transaction(s) rolled back, "
+			 "%u MFT record(s) and %u cluster(s) rewritten.%s",
+			 real.records_analyzed, real.records_redone, real.records_undone,
+			 real.transactions_active, real.mft_records_written, real.clusters_written,
+			 rrc == 0 && (rv || rm) ? " Leaked bitmap bits reclaimed." : "");
+	}
 
 out_log:
 	ntfs_logfile_close(log);

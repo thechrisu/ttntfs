@@ -887,6 +887,105 @@ static int run_ntfsck_allow_leaked_bitmap_lag(const char *path)
 	return 0;
 }
 
+
+/* Round 287: count set-but-unowned (leaked) bits in both bitmaps.
+ * Ownership = every non-resident attribute run of every in-use
+ * record (any type/name), plus the boot and backup-boot clusters.
+ * Returns 0, or -1 when the scan cannot prove ownership. */
+static int r287_leaked_counts(const char *path, u64 *vol_leak, u64 *mft_leak)
+{
+	struct geometry g;
+	uint8_t rec[4096];
+	uint8_t *owned;
+	u64 total_clusters, total_recs = 0, no, c;
+	uint32_t i;
+	int rc = -1;
+
+	*vol_leak = *mft_leak = 0;
+	if (geometry_open(&g, path) != 0)
+		return -1;
+	if (g.img.mft_record_size > sizeof(rec) || !g.img.mft_bitmap)
+		goto out;
+	total_clusters = g.img.total_sectors * g.img.sector_size /
+			 g.img.cluster_size;
+	owned = calloc((size_t)(total_clusters + 7) / 8, 1);
+	if (!owned)
+		goto out;
+	owned[0] |= 1;
+	if (total_clusters)
+		owned[(total_clusters - 1) / 8] |=
+			(uint8_t)(1u << ((total_clusters - 1) % 8));
+	for (i = 0; i < g.img.n_mft_runs; i++)
+		total_recs += g.img.mft_runs[i].len;
+	total_recs = total_recs * g.img.cluster_size / g.img.mft_record_size;
+	for (no = 0; no < total_recs; no++) {
+		uint32_t off;
+		int in_use = 0;
+
+		if (read_record(&g, no, rec) == 0)
+			in_use = (rec[0x16] & 1) != 0;
+		if (no / 8 < g.img.mft_bitmap_size &&
+		    (g.img.mft_bitmap[no / 8] & (1u << (no % 8))) && !in_use)
+			(*mft_leak)++;
+		if (!in_use)
+			continue;
+		off = (uint32_t)(rec[0x14] | (rec[0x15] << 8));
+		while (off + 8 <= g.img.mft_record_size) {
+			uint32_t t = (uint32_t)rec[off] |
+				((uint32_t)rec[off + 1] << 8) |
+				((uint32_t)rec[off + 2] << 16) |
+				((uint32_t)rec[off + 3] << 24);
+			uint32_t len = (uint32_t)rec[off + 4] |
+				((uint32_t)rec[off + 5] << 8) |
+				((uint32_t)rec[off + 6] << 16) |
+				((uint32_t)rec[off + 7] << 24);
+			struct ntfs_img_run *runs;
+			uint32_t n, j;
+
+			if (t == 0xffffffffu || !len ||
+			    off + len > g.img.mft_record_size)
+				break;
+			if (rec[off + 8]) {	/* non-resident */
+				uint32_t mp = (uint32_t)(rec[off + 0x20] |
+						(rec[off + 0x21] << 8));
+				u64 lo = 0;
+				int k;
+
+				for (k = 0; k < 8; k++)
+					lo |= (u64)rec[off + 0x10 + k] << (8 * k);
+				if (mp >= len ||
+				    decode_runs(rec + off + mp, len - mp, lo,
+						&runs, &n) != 0) {
+					free(owned);
+					goto out;
+				}
+				for (j = 0; j < n; j++) {
+					if (runs[j].lcn == UINT64_MAX)
+						continue;
+					for (c = 0; c < runs[j].len; c++) {
+						u64 lcn = runs[j].lcn + c;
+
+						if (lcn < total_clusters)
+							owned[lcn / 8] |=
+							    (uint8_t)(1u << (lcn % 8));
+					}
+				}
+				free(runs);
+			}
+			off += len;
+		}
+	}
+	for (c = 0; c < total_clusters; c++)
+		if (cluster_is_marked_used(&g, c) &&
+		    !(owned[c / 8] & (1u << (c % 8))))
+			(*vol_leak)++;
+	free(owned);
+	rc = 0;
+out:
+	geometry_close(&g);
+	return rc;
+}
+
 /* $Bitmap byte offsets holding the bits for this record's $DATA clusters. */
 static size_t bitmap_offsets_for(struct geometry *g, u64 mft_no, u64 *out, size_t max)
 {
@@ -27629,6 +27728,225 @@ static void test_forget_gap_fsync_flush(void)
 }
 
 
+
+/* Round 287: over-claim leak steady state. Repeated G0-shape
+ * cycles (failed allocating EA op, forget, crash, replay) on one
+ * volume, freeing one fill cluster before each cycle so the op
+ * can allocate again. Leaked bits must not grow per cycle. */
+static void test_overclaim_leak_steady_state(void)
+{
+	char img[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL, *g = NULL, *fill = NULL;
+	struct ntfs_logfile_analysis an;
+	static char big[8192];
+	u64 base_vol = 0, base_mft = 0, vl = 0, ml = 0;
+	int cycle, err;
+
+	memset(big, 'B', sizeof(big));
+	if (run_ntfsck("/nonexistent-r287", NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_overclaim_leak_steady_state: "
+				"ntfsck unavailable at '%s'\n", ntfsck_path);
+		return;
+	}
+	scratch_path(img, sizeof(img), "r287");
+	if (r281_setup(img, &dev, &vol, &root, &f, &g, &fill) != 0) {
+		FAILF("r287 setup failed\n");
+		unlink(img);
+		return;
+	}
+	ntfs_inode_put(f);
+	ntfs_inode_put(g);
+	ntfs_inode_put(fill);
+	ntfs_inode_put(root);
+	root = f = g = fill = NULL;
+	lc_umount(dev, vol);
+	checks++;
+	if (r287_leaked_counts(img, &base_vol, &base_mft) != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r287 baseline leaked count\n");
+		unlink(img);
+		return;
+	}
+	printf("  r287 baseline leaked vol=%llu mft=%llu\n",
+	       (unsigned long long)base_vol, (unsigned long long)base_mft);
+	for (cycle = 0; cycle < 8; cycle++) {
+		struct ntfs_attr at;
+		static const struct ntfs_mount_options mopts_rw = {
+			.flags = NTFS_MOUNT_CLEAR_DIRTY |
+				 NTFS_MOUNT_RDONLY_FALLBACK,
+			.uid = 0, .gid = 0, .fmask = 022, .dmask = 022,
+		};
+
+		dev = crash_bdev_open(img, LONG_MAX);
+		if (!dev || ntfs_mount(dev, &mopts_rw, &vol) != 0 ||
+		    ntfs_volume_root(vol, &root) != 0 ||
+		    ntfs_lookup(root, "f.txt", &f) != 0 ||
+		    ntfs_lookup(root, "fill", &fill) != 0) {
+			FAILF("r287 cycle %d mount/lookup failed\n", cycle);
+			break;
+		}
+		if (cycle > 0) {
+			/* Re-position to exactly one free cluster: the
+			 * previous cycle leaked one (pre-reclaim) or
+			 * reclaim returned it, so free space moves. */
+			struct ntfs_volume *vcore =
+				((struct ntfs_volume_handle_test *)vol)->vol;
+			int free_c = ntfs_test_volume_free_clusters(vcore);
+
+			err = ntfs_getattr(fill, &at);
+			if (!err && free_c != 1) {
+				ntfs_test_set_disable_sparse(vcore, 1);
+				err = ntfs_truncate(fill, free_c > 1 ?
+					at.size + (u64)(free_c - 1) * 4096 :
+					at.size - 4096);
+				ntfs_test_set_disable_sparse(vcore, 0);
+			}
+			if (err != 0) {
+				FAILF("r287 cycle %d fill resize err=%d size=%llu free=%d\n",
+				      cycle, err,
+				      (unsigned long long)at.size, free_c);
+				break;
+			}
+			ntfs_volume_sync(vol);
+		}
+		ntfs_test_abort_undo_reset();
+		ntfs_test_fail_force_write_records = 1;
+		err = ea_crash_set(f, "user.big", big, sizeof(big));
+		ntfs_test_fail_force_write_records = 0;
+		checks++;
+		if (err == 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 cycle %d EA set "
+					"succeeded, want failure\n", cycle);
+		}
+		ntfs_inode_put(f);
+		ntfs_inode_put(fill);
+		ntfs_inode_put(root);
+		root = f = fill = NULL;
+		r281_crash(img, dev, vol);
+		checks++;
+		if (replay_image(img, &an) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 cycle %d replay\n", cycle);
+			break;
+		}
+		checks++;
+		if (r287_leaked_counts(img, &vl, &ml) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 cycle %d count\n", cycle);
+			break;
+		}
+		printf("  r287 cycle %d leaked vol=%llu mft=%llu\n", cycle,
+		       (unsigned long long)vl, (unsigned long long)ml);
+	}
+	/* Crafted leaked bits in both bitmaps, clean journal:
+	 * replay must reclaim both (the $MFT shape round 192
+	 * measured: extent-record bit set, record never landed). */
+	{
+		struct geometry g;
+		uint8_t rec[4096];
+		struct ntfs_img_run *runs;
+		uint32_t n;
+		u64 no, total = 0, c, phys;
+		uint8_t byte;
+		int fd;
+
+		dev = crash_bdev_open(img, LONG_MAX);
+		if (!dev || ntfs_mount(dev, &mopts, &vol) != 0) {
+			FAILF("r287 craft mount failed\n");
+			unlink(img);
+			return;
+		}
+		lc_umount(dev, vol);
+		if (geometry_open(&g, img) != 0) {
+			FAILF("r287 craft geometry failed\n");
+			unlink(img);
+			return;
+		}
+		for (no = 0; no < 4096; no++) {
+			if (no < 32)
+				continue;
+			if (read_record(&g, no, rec) != 0 ||
+			    !(rec[0x16] & 1))
+				break;
+		}
+		fd = open(img, O_RDWR);
+		checks++;
+		if (fd < 0 || read_record(&g, 0, rec) != 0 ||
+		    attr_runs(rec, g.img.mft_record_size, 0xb0,
+			      &runs, &n, NULL) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 craft $MFT:$BITMAP runs\n");
+		} else {
+			phys = ntfs_image_map(runs, n, g.img.cluster_size,
+					      no / 8);
+			if (pread(fd, &byte, 1, (off_t)phys) != 1)
+				byte = 0;
+			byte |= (uint8_t)(1u << (no % 8));
+			if (pwrite(fd, &byte, 1, (off_t)phys) != 1)
+				FAILF("r287 craft mft bit write\n");
+			free(runs);
+		}
+		total = g.img.total_sectors * g.img.sector_size /
+			g.img.cluster_size;
+		for (c = total - 2; c > 0; c--)
+			if (!cluster_is_marked_used(&g, c))
+				break;
+		phys = ntfs_image_map(g.bitmap_runs, g.n_bitmap_runs,
+				      g.img.cluster_size, c / 8);
+		if (pread(fd, &byte, 1, (off_t)phys) != 1)
+			byte = 0;
+		byte |= (uint8_t)(1u << (c % 8));
+		if (pwrite(fd, &byte, 1, (off_t)phys) != 1)
+			FAILF("r287 craft vol bit write\n");
+		close(fd);
+		geometry_close(&g);
+		checks++;
+		if (r287_leaked_counts(img, &vl, &ml) != 0 ||
+		    vl != base_vol + 1 || ml != base_mft + 1) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 crafted leaked vol=%llu "
+					"mft=%llu, want baseline+1 each\n",
+				(unsigned long long)vl,
+				(unsigned long long)ml);
+		}
+		checks++;
+		if (replay_image(img, &an) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 craft replay\n");
+		}
+		checks++;
+		if (r287_leaked_counts(img, &vl, &ml) != 0 ||
+		    vl != base_vol || ml != base_mft) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 crafted bits not "
+					"reclaimed: vol=%llu mft=%llu\n",
+				(unsigned long long)vl,
+				(unsigned long long)ml);
+		}
+		checks++;
+		if (run_ntfsck(img, NULL, 0) != V_CLEAN) {
+			failures++;
+			fprintf(stderr, "FAIL: r287 ntfsck not strict-clean "
+					"after reclaim\n");
+		}
+	}
+	checks++;
+	if (vl > base_vol + 1 || ml > base_mft + 1) {
+		failures++;
+		fprintf(stderr, "FAIL: r287 leaked bits grew per cycle: "
+				"vol %llu->%llu mft %llu->%llu\n",
+			(unsigned long long)base_vol,
+			(unsigned long long)vl,
+			(unsigned long long)base_mft,
+			(unsigned long long)ml);
+	}
+	unlink(img);
+	printf("test_overclaim_leak_steady_state\n");
+}
+
 int main(void)
 {
 	tool_paths();
@@ -27725,6 +28043,7 @@ int main(void)
 	test_barrier_sds_flush_before_commit();
 	test_barrier_cwrite_flush_before_commit();
 	test_bitmap_cluster_bits_replay();
+	test_overclaim_leak_steady_state();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
