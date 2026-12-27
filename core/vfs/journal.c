@@ -8302,12 +8302,25 @@ static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
  * malformed-pairs failure is not mistaken for a re-pack. Each
  * reused block's first-cluster LCN comes from the live runs
  * (attr_coords), and it is marked extending=false, reused=true.
+ * Round 293 (round-177 follow-ups (b)/(c)): the live bitmap is
+ * read resident or non-resident (the snapshot already carries
+ * its bytes either way, and step 8 / step 0c stage the bits in
+ * both forms — stage_ia_bitmap_bits for resident growth, the
+ * round-96 validator/stager for non-resident pre-existing and
+ * conversion shapes), and a bitmap that GREW is accepted with
+ * the snapshot zero-extended (a short foreign bitmap, or the
+ * conversion rounding). Pre-fix both shapes aborted here; the
+ * non-resident fallback then tore: the create force-write does
+ * not flush the $IA $BITMAP data cluster, so a crash snapshot
+ * replayed with the reused block's bit still clear on disk
+ * (ntfsck exit 4, round-293 probe). A pre-existing non-resident
+ * bitmap that grew still aborts (its data_size header change
+ * is not staged by step 0c), as does a shrunk bitmap.
  * Returns 0 with @n_new_out filled, or -ENOENT (abort to
  * unjournaled, as before) when the shape is not a pure re-pack:
- * no snapshot bitmap, pairs changed or undecodable, a
- * non-resident live bitmap (round-96 shape-C conversion — a
- * re-pack on top of it stays unjournaled), a bitmap that grew
- * or shrank, any bit flipped 1 -> 0 (a block was freed in this
+ * no snapshot bitmap, pairs changed or undecodable, a bitmap
+ * that shrank (or grew in the pre-existing non-resident form),
+ * any bit flipped 1 -> 0 (a block was freed in this
  * transaction), no flipped bit at all, too many flipped bits,
  * a flipped bit equal to the old block, an unmapped flipped
  * vcn, or a flipped vcn NOT mapped in the snapshot pairs.
@@ -8348,6 +8361,7 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 	u64 bmp_mft_no = 0;
 	struct ntfs_attr_search_ctx *bmp_ctx = NULL;
 	const u8 *bmp_val;
+	u8 *bmp_live = NULL;
 	u32 bmp_len;
 	int ns, nl, i, n_new = 0;
 	int err = -ENOENT;
@@ -8375,16 +8389,60 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 		    s_runs[i].lcn != l_runs[i].lcn)
 			goto out;
 	}
-	if (resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &bmp_off,
-				 &bmp_mft_no, &bmp_ctx))
+	if (!resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &bmp_off,
+				  &bmp_mft_no, &bmp_ctx)) {
+		/* Resident live bitmap. A non-resident snapshot
+		 * with a resident live bitmap is not a shape the
+		 * step-8 staging describes — abort. */
+		if (ctx->snap->snap_split_bmp_nonresident)
+			goto out;
+		bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
+		bmp_val = (const u8 *)a_bmp +
+			  le16_to_cpu(a_bmp->data.resident.value_offset);
+	} else if (!resolve_index_bitmap_nonresident(
+			   dir_ni, dir_mrec, &a_bmp, &bmp_off,
+			   &bmp_mft_no, &bmp_ctx)) {
+		/* Non-resident live bitmap (round 293): read the
+		 * live value through the attribute inode, as the
+		 * round-96 validator does. The caller holds the
+		 * directory's base lock, so the pread takes no
+		 * lock (G64). */
+		u64 dsz = le64_to_cpu(a_bmp->data.non_resident.data_size);
+		struct inode *bmp_vi;
+		s64 bmp_nread = -1;
+
+		if (!dsz || dsz > 0xffff ||
+		    le64_to_cpu(a_bmp->data.non_resident.lowest_vcn) != 0)
+			goto out;
+		/* Pre-existing non-resident growth: step 0c does
+		 * not stage the data_size header change. */
+		if (ctx->snap->snap_split_bmp_nonresident &&
+		    dsz != ctx->snap->snap_split_bmp_len)
+			goto out;
+		bmp_live = kmalloc(dsz, GFP_NOFS);
+		if (!bmp_live) {
+			err = -ENOMEM;
+			goto out;
+		}
+		bmp_vi = ntfs_attr_iget(VFS_I(dir_ni), AT_BITMAP,
+					I30, 4);
+		if (!IS_ERR(bmp_vi)) {
+			bmp_nread = ntfs_inode_attr_pread_locked(
+				bmp_vi, 0, (s64)dsz, bmp_live);
+			iput(bmp_vi);
+		}
+		if (bmp_nread != (s64)dsz)
+			goto out;
+		bmp_len = (u32)dsz;
+		bmp_val = bmp_live;
+	} else {
 		goto out;
-	bmp_len = le32_to_cpu(a_bmp->data.resident.value_length);
-	bmp_val = (const u8 *)a_bmp +
-		  le16_to_cpu(a_bmp->data.resident.value_offset);
-	if (bmp_len != ctx->snap->snap_split_bmp_len)
+	}
+	if (bmp_len < ctx->snap->snap_split_bmp_len)
 		goto out;
 	for (i = 0; (u32)i < bmp_len; i++) {
-		u8 snap_b = ctx->snap->snap_split_bmp[i];
+		u8 snap_b = (u32)i < ctx->snap->snap_split_bmp_len ?
+			ctx->snap->snap_split_bmp[i] : 0;
 		u8 live_b = bmp_val[i];
 		u8 set = (u8)(live_b & ~snap_b);
 		u8 cleared = (u8)(snap_b & ~live_b);
@@ -8466,6 +8524,7 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 	err = 0;
 	ntfs_test_split_repack_journaled++;
 out:
+	kfree(bmp_live);
 	if (bmp_ctx)
 		ntfs_attr_put_search_ctx(bmp_ctx);
 	kfree(s_runs);

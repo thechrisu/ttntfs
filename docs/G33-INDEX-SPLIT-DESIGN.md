@@ -477,24 +477,31 @@ test_alloc passes.
   sizes-guard aborts). Negative control (bound back to ≤ 1):
   exactly the counts check fails.
 
-G48's honest limitation is now narrowed (round 177): a split
-reusing a freed vcn in a NON-last segment is journaled when
-it is a pure re-pack — the last segment's pairs are
-unchanged, the $IA $BITMAP is resident with matching
-snapshot/live length, and every flipped bit maps in the
+G48's honest limitation is now narrowed (round 177, extended
+round 293): a split reusing a freed vcn in a NON-last segment
+is journaled when it is a pure re-pack — the last segment's
+pairs are unchanged and every flipped bit maps in the
 snapshot pairs (`r177_repack_new_blocks`;
 `test_g48_repack_split_journaled`: zero split aborts in the
 window, replay err 0, ntfsck clean on the replayed and raw
 images). The reused block's content is staged with Noop undo
 and the $Bitmap SetBits for its already-set clusters is
-skipped. What still aborts to unjournaled: (a) re-pack
-combined with a segment move — `r95_validate_ia_segment_
-change` still aborts on its `!n_new` pure-re-pack check
-(needs the G40a whole-record machinery for the move plus the
-re-pack resolver); (b) re-pack with a non-resident $IA
-$BITMAP (round-96 shape-C) — the resolver is resident-only,
-by design; (c) re-pack with bitmap growth — a flipped bit
-past the snapshot end stays unjournaled (lengths must match).
+skipped. Round 293 closed (b) re-pack with a non-resident $IA
+$BITMAP (the resolver now reads the live bitmap in both forms;
+step 0c stages the bits — pre-fix the abort fallback tore,
+because the create force-write does not flush the bitmap data
+cluster: crash snapshot ntfsck exit 4;
+`test_r293_repack_nonresident_bitmap_journaled`) and (c)
+re-pack with bitmap growth (snapshot zero-extended; resident
+growth staged by step 8, conversion growth by step 0c; a
+pre-existing non-resident bitmap that grew still aborts — its
+data_size header change is not staged). What still aborts to
+unjournaled: (a) re-pack combined with a segment move —
+`r95_validate_ia_segment_change` still aborts on its `!n_new`
+pure-re-pack check (needs the G40a whole-record machinery for
+the move plus the re-pack resolver); a mixed cascade (one
+level reuses, another extends) likewise aborts on the
+block-count check.
 The sizes are first-segment-scoped; the pairs remain
 last-segment-scoped except for the re-pack path, which
 resolves reused blocks from the $IA $BITMAP 0→1 diff.
