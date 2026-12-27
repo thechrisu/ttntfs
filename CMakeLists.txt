@@ -349,8 +349,9 @@ if(NTFS_BUILD_TESTS)
     "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/ntfs"
     "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/vfs")
   add_test(NAME alloc COMMAND test_alloc)
+  # MallocScribble: for test_name_of_a_dying_attribute, see there.
   set_tests_properties(alloc PROPERTIES
-    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;MallocScribble=1")
 
   # G41 (round 106): the cluster-coalescing write. An $MFT extent
   # record dirty in memory while a sibling in its cluster is flushed

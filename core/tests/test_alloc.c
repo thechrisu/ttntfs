@@ -4183,6 +4183,252 @@ out:
 	printf("test_first_extent_alone\n");
 }
 
+/* ====================================================================== */
+/* Upstream batch 1 (round 296): f62 list during sync, f64 dying name,   */
+/* f52 dir fsync double-lock. Adapted from upstream af70ef8/a96cc24.    */
+/* ====================================================================== */
+
+#define LIST_NAMES	20
+
+static const char *list_name(int i)
+{
+	static char name[128];
+
+	memset(name, 'n', 100);
+	snprintf(name + 100, sizeof(name) - 100, "%03d", i);
+	return name;
+}
+
+static void set_names(ntfs_inode_t *root, ntfs_inode_t *f, bool on)
+{
+	char last[128];
+	int err;
+
+	for (int i = 1; i < LIST_NAMES; i++) {
+		err = on ? ntfs_link(f, root, list_name(i)) :
+			   ntfs_unlink(root, list_name(i));
+		CHECK_MSG(err == 0, "%s name %d: %d", on ? "add" : "remove", i, err);
+	}
+	if (!on) {
+		strcpy(last, list_name(0));
+		CHECK(ntfs_rename(root, last, root, "last") == 0);
+		CHECK(ntfs_rename(root, "last", root, last) == 0);
+	}
+	CHECK(!!NInoAttrList(NTFS_I((struct inode *)f)) == on);
+}
+
+static struct inode *hold_list(ntfs_inode_t *f)
+{
+	struct inode *list = ntfs_attr_iget((struct inode *)f, AT_ATTRIBUTE_LIST,
+					    AT_UNNAMED, 0);
+
+	CHECK(!IS_ERR(list) && NInoNonResident(NTFS_I(list)));
+	return IS_ERR(list) ? NULL : list;
+}
+
+/*
+ * A file loses its attribute list while a sync holds the list inode
+ * (finding 62): nothing of it may be written afterwards, and the next
+ * list must not be taken for the old one.
+ */
+static void test_list_replaced_during_a_sync(void)
+{
+	static uint8_t buf[1 << 20];
+	struct runlist_element *rl;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *other = NULL;
+	struct inode *list;
+	size_t len = sizeof(buf), wrong = 0;
+	uint64_t size = 0;
+	bool taken = false;
+	ssize_t n;
+	s64 lcn;
+	int err;
+
+	if (make_image("list", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, list_name(0), 0100644, &f) == 0);
+	set_names(root, f, true);
+	list = hold_list(f);
+	if (!list)
+		goto unmount;
+	lcn = NTFS_I(list)->runlist.rl->lcn;
+	set_names(root, f, false);
+
+	memset(buf, 'b', sizeof(buf));
+	CHECK(ntfs_create(root, "other", 0100644, &other) == 0);
+	while (len >= 4096) {
+		n = ntfs_write(other, buf, len, size);
+		if (n > 0)
+			size += n;
+		else
+			len /= 2;
+	}
+	CHECK(ntfs_fsync(other, true) == 0);
+	for (rl = NTFS_I((struct inode *)other)->runlist.rl; rl && rl->length; rl++)
+		taken |= rl->lcn <= lcn && lcn < rl->lcn + rl->length;
+	CHECK_MSG(taken, "cluster %lld of the list is still free", (long long)lcn);
+	filemap_write_and_wait(list->i_mapping);
+	iput(list);
+	ntfs_inode_put(other);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("an attribute list that went during a sync");
+
+	h = NULL;
+	f = other = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_lookup(root, "other", &other) == 0);
+	for (uint64_t off = 0; other && off < size; off += n) {
+		n = ntfs_read(other, buf, sizeof(buf), off);
+		if (n <= 0)
+			break;
+		for (ssize_t i = 0; i < n; i++)
+			wrong += buf[i] != 'b';
+	}
+	CHECK_MSG(wrong == 0, "%zu bytes of another file were overwritten", wrong);
+	if (other)
+		ntfs_inode_put(other);
+	CHECK(ntfs_unlink(root, "other") == 0);
+
+	CHECK(ntfs_lookup(root, list_name(0), &f) == 0);
+	if (!f)
+		goto unmount;
+	set_names(root, f, true);
+	list = hold_list(f);
+	set_names(root, f, false);
+	set_names(root, f, true);
+	if (list)
+		iput(list);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a new attribute list during a sync");
+
+	h = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int i = 0; i < LIST_NAMES; i++) {
+		f = NULL;
+		err = ntfs_lookup(root, list_name(i), &f);
+		CHECK_MSG(err == 0, "name %d cannot be opened any more: %d", i, err);
+		if (f)
+			ntfs_inode_put(f);
+	}
+	f = NULL;
+unmount:
+	if (f)
+		ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_list_replaced_during_a_sync\n");
+}
+
+static int names_seen, names_gone;
+static const struct super_operations *real_sops;
+
+/* The inode has been cleared, and is still in the hash. */
+static void evict_then_look(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	size_t len = NInoAttr(ni) ? ni->name_len * sizeof(__le16) : 0;
+	__le16 name[NTFS_MAX_NAME_LEN];
+
+	if (len)
+		memcpy(name, ni->name, len);
+	real_sops->evict_inode(vi);
+	names_seen += len > 0;
+	names_gone += len && memcmp(name, ni->name, len) != 0;
+}
+
+/*
+ * Whoever looks for an attribute compares its name with those of all
+ * inodes of the same file, also of one just let go of (finding 64).
+ * Needs MallocScribble=1 (set in CMakeLists) to be seen on macOS.
+ */
+static void test_name_of_a_dying_attribute(void)
+{
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image("name", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file", 0100644, &f) == 0);
+	CHECK(ntfs_setxattr(f, "note", "something", 9, 0) == 0);
+	CHECK(ntfs_setxattr(f, "another note", "something", 9, 0) == 0);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	real_sops = h->sb->s_op;
+	sops = *real_sops;
+	sops.evict_inode = evict_then_look;
+	h->sb->s_op = &sops;
+	umount_vol(dev, h);
+	CHECK_MSG(names_seen >= 2, "only %d inodes with a name", names_seen);
+	CHECK_MSG(names_gone == 0, "%d of %d names freed too early", names_gone, names_seen);
+	check_image("a file with two attributes");
+out:
+	drop_image();
+	printf("test_name_of_a_dying_attribute\n");
+}
+
+/*
+ * ntfs_fsync() on a directory must take inode_lock once, in
+ * ntfs_dir_fsync() (finding 52): a second take/release pair steals
+ * another thread's lock (and deadlocks where rwlocks refuse recursion).
+ */
+static void test_dir_fsync_locks_once(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *dir = NULL;
+	int err;
+
+	if (make_image("dirfsync", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_mkdir(root, "dir", 040755, &dir) == 0);
+	CHECK(ntfs_fsync(dir, false) == 0);
+	CHECK(ntfs_fsync(dir, true) == 0);
+	/* The lock must be free again, exactly once released. */
+	CHECK(inode_trylock((struct inode *)dir) == 1);
+	inode_unlock((struct inode *)dir);
+	ntfs_inode_put(dir);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("dir fsync locks once");
+out:
+	drop_image();
+	printf("test_dir_fsync_locks_once\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -4206,6 +4452,9 @@ int main(void)
 	test_mft_extent_below_vcn();
 	test_first_extent_of_one_cluster();
 	test_first_extent_alone();
+	test_list_replaced_during_a_sync();
+	test_name_of_a_dying_attribute();
+	test_dir_fsync_locks_once();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

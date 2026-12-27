@@ -316,6 +316,8 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 	if (likely(ni != NULL)) {
 		ni->state = 0;
 		ni->type = 0;
+		ni->name = NULL;	/* ntfs_free_big_inode() looks at them */
+		ni->name_len = 0;
 		ni->mft_no = 0;
 		return VFS_I(ni);
 	}
@@ -325,7 +327,19 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 
 void ntfs_free_big_inode(struct inode *inode)
 {
-	kmem_cache_free(ntfs_big_inode_cache, NTFS_I(inode));
+	struct ntfs_inode *ni = NTFS_I(inode);
+
+	/*
+	 * The name goes last (upstream a96cc24, finding 64): freeing it
+	 * in __ntfs_clear_inode() left the inode hashed with a freed
+	 * name, and a task looking for an attribute of the same file
+	 * compared against freed memory.
+	 */
+	if (ni->name_len && ni->name != I30 &&
+	    ni->name != reparse_index_name &&
+	    ni->name != objid_index_name)
+		kfree(ni->name);
+	kmem_cache_free(ntfs_big_inode_cache, ni);
 }
 
 static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
@@ -2343,12 +2357,7 @@ static void __ntfs_clear_inode(struct ntfs_inode *ni)
 		ni->attr_list = NULL;
 	}
 
-	if (ni->name_len && ni->name != I30 &&
-	    ni->name != reparse_index_name &&
-	    ni->name != objid_index_name) {
-		WARN_ON(!ni->name);
-		kfree(ni->name);
-	}
+	/* The name goes last, see ntfs_free_big_inode(). */
 }
 
 void ntfs_clear_extent_inode(struct ntfs_inode *ni)

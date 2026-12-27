@@ -2209,6 +2209,11 @@ int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 		return -EINVAL;
 	if (IS_RDONLY(vi))
 		return 0;
+	/* ntfs_dir_fsync() takes this lock itself (upstream aecf017,
+	 * finding 52). Taking it twice does not hang everywhere, but
+	 * the second release lets go of somebody else's. */
+	if (S_ISDIR(vi->i_mode))
+		return ntfs_vfs_fsync(vi, datasync);
 	inode_lock(vi);
 	err = ntfs_vfs_fsync(vi, datasync);
 	inode_unlock(vi);
