@@ -14181,6 +14181,180 @@ out_cleanup:
 	unlink(snap1);
 }
 
+/* Round 294: G40a/G40b create-side re-measured. Root relocation
+ * (r151) and IA segment append (g147) journal with zero aborts;
+ * the remaining tear was the abort fallback: a G40b last-segment
+ * split whose first segment sits in an extent record (not the
+ * base) is rejected by the r95 validator, and the create
+ * force-write landed the IA pages, the directory records, the
+ * list cluster and both volume bitmaps — but not the directory's
+ * non-resident $I30 $BITMAP data cluster, so the new block's bit
+ * stayed clear on disk and a crash before the background
+ * writer's next tick replayed to a directory ntfsck flags
+ * ("Subnode of inode is not set on $BITMAP", exit 4). The fix
+ * flushes the $I30 $BITMAP data pages in the create and rename
+ * force-writes, after the directory record lands.
+ * Fixture: the g147 prefix (4565 files, $IA 2 segments, first
+ * segment in extent 1152, root already relocated), then ADS on
+ * the directory until its $ATTRIBUTE_LIST and $I30 $BITMAP are
+ * both non-resident (4 ADS), then the g147 trigger create: the
+ * last segment splits in place (lowest_vcn 220 -> 231), staging
+ * aborts (ia_segment +1), the force-write fires once. Pins:
+ * pre-force-write hook copy replays to the pre-create state
+ * (compensating undo, target absent, ntfsck clean); post-op
+ * crash copy (writer paused) replays with the target present
+ * and ntfsck clean beyond bitmap lag; second replay a no-op.
+ * Pre-fix the post-op copy fails ntfsck with exit 4. */
+static void r294_rec_forms(const char *path, uint64_t no, int *list_form,
+			   int *bmp_form)
+{
+	uint8_t *rec = NULL;
+	uint32_t rec_size = 0, off, len;
+
+	*list_form = 0;
+	*bmp_form = 0;
+	if (read_mft_record_raw(path, no, &rec, &rec_size))
+		return;
+	for (off = g66_get16(rec + 0x14); off + 0x18 <= rec_size; off += len) {
+		uint32_t t = g66_get32(rec + off);
+
+		len = g66_get32(rec + off + 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x20)
+			*list_form = rec[off + 8] ? 2 : 1;
+		if (t == 0xB0 && rec[off + 9] == 4)
+			*bmp_form = rec[off + 8] ? 2 : 1;
+	}
+	free(rec);
+}
+
+static void test_r294_create_segment_split_bitmap_flush(void)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024], target[256];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int err = 0, k, m, lf = 0, bf = 0;
+	uint64_t dir_no = 0;
+	uint8_t wbuf[8192];
+	unsigned long ab_before, seg_before;
+
+	printf("test_r294_create_segment_split_bitmap_flush\n");
+	scratch_path(orig, sizeof(orig), "r294orig");
+	scratch_path(snap, sizeof(snap), "r294snap");
+	scratch_path(snap1, sizeof(snap1), "r294snap1");
+	scratch_path(hookc, sizeof(hookc), "r294hook");
+	if (make_image_mb(orig, 256) != 0) {
+		fprintf(stderr, "SKIP test_r294: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev); unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 4565; k++) {
+		int idx = (int)(((long)k * 104729) % 6000);
+		char name[256];
+
+		if (idx % 2 == 1) {
+			snprintf(name, sizeof(name), "d%05d_", idx);
+			for (m = 0; m < 200 && strlen(name) < sizeof(name) - 2; m++)
+				strcat(name, "x");
+		} else {
+			snprintf(name, sizeof(name), "d%05d", idx);
+		}
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	dir_no = ntfs_inode_number(d);
+	CHECK_EQ(r272_ia_segments(orig, dir_no), 2);
+	/* ADS until list and IA bitmap are both non-resident. */
+	for (k = 0; k < 200 && (lf != 2 || bf != 2); k++) {
+		char aname[64];
+
+		snprintf(aname, sizeof(aname), "user.a%03d", k);
+		err = ntfs_setxattr(d, aname, wbuf, 100, 0);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		r294_rec_forms(orig, dir_no, &lf, &bf);
+	}
+	CHECK_EQ(lf, 2);
+	CHECK_EQ(bf, 2);
+	if (lf != 2 || bf != 2) { err = -ENOENT; goto out; }
+	snprintf(target, sizeof(target), "d01885_");
+	for (m = 0; m < 200 && strlen(target) < sizeof(target) - 2; m++)
+		strcat(target, "x");
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	ab_before = ntfs_test_split_aborts;
+	seg_before = ntfs_test_split_aborts_ia_segment;
+	r266_fw_fired = 0;
+	ntfs_test_writer_pause = 1;
+	ntfs_test_pre_force_write_hook = r268_snap_hook;
+	err = ntfs_create(d, target, 0100644, &f);
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	/* Fail-closed shape: exactly one split abort (the IA
+	 * segment validator), force-write once. */
+	CHECK_EQ(ntfs_test_split_aborts, ab_before + 1);
+	CHECK_EQ(ntfs_test_split_aborts_ia_segment, seg_before + 1);
+	CHECK_EQ(r266_fw_fired, 1);
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	CHECK_EQ(copy_file(orig, snap), 0);
+	ntfs_test_writer_pause = 0;
+	if (err) { goto out; }
+
+out:
+	ntfs_test_writer_pause = 0;
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); unlink(hookc); return; }
+
+	/* Hook copy (pre-force-write): compensating undo, the
+	 * create is lost cleanly. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(hookc, "big", target), -ENOENT);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+
+	/* Post-op crash copy: the force-write landed everything,
+	 * including the $I30 $BITMAP bit (pre-fix ntfsck exit 4). */
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", target), 0);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
+}
+
 static void test_g66_create_split_first_segment_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -32423,6 +32597,7 @@ static void run_journal_part2(void)
 	test_r272_rename_ia_segment_append_fail_closed();
 	test_r276_rename_ia_bitmap_nonresident_journaled();
 	test_r293_repack_nonresident_bitmap_journaled();
+	test_r294_create_segment_split_bitmap_flush();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();

@@ -2760,6 +2760,34 @@ static int ntfs_rename_flush_index_alloc(struct inode *dir_vi)
 }
 
 /*
+ * Flush one directory's $I30 $BITMAP data pages (round 294): when
+ * the bitmap is non-resident, its bits live in a data cluster that
+ * neither the $INDEX_ALLOCATION flush nor the directory record
+ * write lands — a split that aborted staging (e.g. the G40b
+ * last-segment split with the first segment in an extent record)
+ * left the new block's bit clear on disk after the force-write,
+ * and a crash before the background writer's next tick replayed
+ * to a directory ntfsck flags ("Subnode of inode is not set on
+ * $BITMAP"). A resident bitmap rides in the directory's records
+ * and needs no data flush; a directory with no $BITMAP is skipped
+ * cleanly. Called after the directory record lands, so the bit
+ * never reaches disk ahead of the root entry that references the
+ * block. Best-effort: a failure is reported, never fatal.
+ */
+static int ntfs_flush_index_bitmap(struct inode *dir_vi)
+{
+	struct inode *bmp_vi;
+	int err;
+
+	bmp_vi = ntfs_attr_iget(dir_vi, AT_BITMAP, I30, 4);
+	if (IS_ERR(bmp_vi))
+		return 0;
+	err = filemap_write_and_wait(bmp_vi->i_mapping);
+	iput(bmp_vi);
+	return err;
+}
+
+/*
  * Flush one rename participant's records (round 203): a non-resident
  * $ATTRIBUTE_LIST's data pages first (the D7 order, as in
  * ntfs_setxattr_force_write_extent), then the records themselves
@@ -2854,6 +2882,14 @@ void ntfs_rename_force_write(struct ntfs_volume *vol,
 	}
 	if (err)
 		goto fail;
+	/* Round 294: the directories' $I30 $BITMAP data pages,
+	 * after their records land (see ntfs_flush_index_bitmap). */
+	if (old_dir_vi)
+		err = ntfs_flush_index_bitmap(old_dir_vi);
+	if (!err && new_dir_vi && new_dir_vi != old_dir_vi)
+		err = ntfs_flush_index_bitmap(new_dir_vi);
+	if (err)
+		goto fail;
 	err = write_inode_now(vol->mftbmp_ino, 1);
 	if (!err) {
 		down_write(&vol->lcnbmp_lock);
@@ -2914,6 +2950,9 @@ fail:
  *     (rename's reasoning). On failure set the flag but continue:
  *     the layout and bitmaps are durable and the retry forget below
  *     still runs; the residual is an orphan record, contained.
+ *  5b. the parent's $I30 $BITMAP data pages (round 294) — a
+ *     non-resident bitmap's new-block bit lives in a data
+ *     cluster no earlier step lands.
  *  6. both bitmaps, the block device, and a retry forget.
  * Best-effort throughout: a failure sets mft_ext_unjournaled and
  * never fails the create itself. The parent flush is load-bearing
@@ -2964,6 +3003,12 @@ void ntfs_create_force_write(struct ntfs_volume *vol, struct inode *vi,
 	 * does not stop the bitmap flushes and the forget — see
 	 * ntfs_cwrite_flush_parents. */
 	if (ntfs_rename_write_inode(dir_vi) != 0)
+		vol->mft_ext_unjournaled = true;
+	/* Round 294: the parent's $I30 $BITMAP data pages, after
+	 * its record lands (see ntfs_flush_index_bitmap). A
+	 * failure is recorded but does not stop the bitmap
+	 * flushes and the forget, as in step 5. */
+	if (ntfs_flush_index_bitmap(dir_vi) != 0)
 		vol->mft_ext_unjournaled = true;
 	/* Step 6: both bitmaps, the block device, and a retry forget. */
 	err = write_inode_now(vol->mftbmp_ino, 1);
