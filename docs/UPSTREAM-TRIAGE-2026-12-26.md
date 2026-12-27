@@ -43,14 +43,17 @@ one by one, adapted to the fork's journal/coalescer design.
    (U35: extent-record thread race, 3 lines), `af70ef8` (f62/U41:
    old attr-list freed before its inode is unhashed — cross-file
    write).
-2. **Durability/data.** `24d602d` (f37: `$MFTMirr` replay currency —
-   pairs with U25; fork has the defect in both `flush_overlay` and
-   `heal_mirror`, incl. a one-cluster buffer overflow at 512 B
-   clusters), `be13b7a` (f41/42: full-disk data/attribute loss),
+2. **Durability/data — done r297.** `24d602d` (f37: `$MFTMirr`
+   replay currency — pairs with U25; fork had the defect in both
+   `flush_overlay` and `heal_mirror`, incl. a one-cluster buffer
+   overflow at 512 B clusters; heal extended to every mirror-held
+   record), `be13b7a` (f41/42: full-disk data/attribute loss),
    `b5d507f` (f59: runlist held until page on disk — cross-file
-   write), `486c203` (f63: cached-file release at end of call;
-   adapt to fork deferred eviction), `a42bf08` (f60/U40: attr list
-   written with the file on close/flush).
+   write; fork keeps `settle_edge_pages`, harmless), `486c203`
+   (f63: cached-file release at end of call; shrink on public-call
+   return, no per-entry readdir shrink — the fork actor runs under
+   the directory lock, finding 45), `a42bf08` (f60/U40: attr list
+   written with the file on close/flush, WAL-deferral respected).
 3. **Locking/concurrency (adapt, audit lock order as one stated
    order: file → parent dir → grandparent; mrec before size_lock).**
    `24ed556` (f55/56: one inode per attribute, locks initialised
@@ -79,11 +82,11 @@ one by one, adapted to the fork's journal/coalescer design.
 |---|---|---|---|
 | `a17f3d3` | root folder not hidden (f36) | port-queued | Fork `bsdFlags()` has no root exception (`NTFSItem.swift:72`); volume missing from Desktop; read/write-back round-trip clears Windows' bit. Mechanical Swift port + FileFlagsTests. |
 | `9e6dd7d` | compare only system records in $MFTMirr (U25) | **ported r295** | `check_mft_mirror` compared every mirror record; Windows 64 KiB-cluster volumes mount RO-for-errors. Skip `i >= FILE_first_user`. Pin `test_stale_mirror_records`. |
-| `24d602d` | keep $MFTMirr current in replay (f37) | port-queued | Fork syncs records 0–3 only, one cluster each, in `flush_overlay` and `heal_mirror`; heap overflow when cluster < record. UAF sub-part already covered (G65). |
+| `24d602d` | keep $MFTMirr current in replay (f37) | **ported r297** | Fork synced records 0–3 only, one cluster each, in `flush_overlay` and `heal_mirror`; heap overflow when cluster < record. `load_mirror`/`write_mirror` shared; heal covers every mirror-held record. Pin `test_mirror_keeps_up_with_replay`. |
 | `ffdd93f` | no MFT record past end of $MFT (f38/U26) | **ported r295** | Loop tested previous record's VCN; sub-page clusters → `-EIO`, volume marked errors. Bound by `min(i_size, allocated_size)`. Pin `test_mft_ends_mid_page`. |
 | `35e041b` | rename on full disk fails cleanly (f26/39/40) | port-queued (split) | EA rollback + same-inode rename already covered (r224, namei.c). Live: ENOSPC→`ntfs_error` RO sites, no attrlist reserve, `move_to` NULL value, resize recursion, stored-case delete/rename. Rename-over delete-first conflicts with journal staging. |
 | `a4144ca` | lock a file while its names change (f43) | port-queued | No file `i_rwsem` on link/unlink/rename; rmdir lacks `rename_mutex`; `do_write` ENOSPC rollback truncate unlocked. Needs lock-order audit vs D15. |
-| `be13b7a` | lose no data/attribute on full disk (f41/42) | port-queued | Resident-resize conversion takes unnamed $DATA for a named stream (594 B → 512 B); setxattr replace is truncate-then-write. Both verbatim pre-fix. |
+| `be13b7a` | lose no data/attribute on full disk (f41/42) | **ported r297** | Resident-resize eviction skips $DATA and the attribute being resized; setxattr replace writes then truncates, failed create removes the stream. Pins `test_full_volume_small_clusters`, `test_full_volume_attribute`. |
 | `488bfc1` | docs: findings 47–51 (U29–U33) | docs-only | Five then-unfixed vendored bugs; fork likely shares U33/U31. Ledger, separate triage. |
 | `99c405f` | concurrent writers hang (f47) | port-queued | ABBA: `ntfs_write_mft_block` folio + blocking `extent_lock` vs holders mapping records. Adapt: keep r254 allowance, don't re-dirty skipped live extents (r232), journal flush-notify must still retire. |
 | `1142084` | extent records from several threads (U35) | **ported r296** | `map_extent_mft_record` reuses stale `extent_nis` after dropping lock; duplicate path maps freed inode. 3-line fix applies directly. |
@@ -93,19 +96,20 @@ one by one, adapted to the fork's journal/coalescer design.
 | `d98bae5` | attribute under file's lock (f44/U39) | port-queued | Resident read/write + reparse already on base lock (G64). Still on attr inode's own lock: alloc_range, punch, do_write, setxattr truncate, compress expand/swap. Audit callers for base lock held. |
 | `36daf80` | runlist lock while file grows/shrinks (f48) | port-queued | Shrink covered and ahead (fork holds write lock). Expand replaces runlist unlocked; writeback hits LCN_ENOENT → RO. Integrate `locked_ni` plumbing. |
 | `1bf936a` | first extent of one cluster (f53/U37) | **ported r295** | `highest_vcn == 0` taken for single extent at three sites (attrib.c ×2, runlist.c); file reads as zeros past cluster 0. Pins `test_first_extent_of_one_cluster`, `test_first_extent_alone`. |
-| `b5d507f` | runlist until page on disk (f59) | port-queued | Writeback walks runs unlocked; shrink frees clusters before truncating pages → EOF page lands on reallocated clusters. `settle_edge_pages` covers punch-hole only. |
+| `b5d507f` | runlist until page on disk (f59) | **ported r297** | `ntfs_write_folio_non_resident` holds runlist.lock read across the walk. Fork keeps `settle_edge_pages` (punch-hole). Pin `test_cut_during_a_page_write`. |
 | `4d51981` | file with full record grows (f50/U32) | port-queued | Fork F29 covers non-base drop/rebuild + base free-space retry. Residual: `locked_ni == ni` returns -ENOSPC; record full of name+SI+extent still can't grow. Use locked attrlist update. |
 | `24ed556` | one inode per attribute (f55/56) | port-queued | Duplicate attr inodes instead of I_NEW wait; locks/count initialised after hash insertion; attr/index iget don't unhash on error. Init must follow fork type/state setup. |
 | `b55150e` | let go of file last in sync (f54) | **ported r296** | `mapping_busy_dec` before prune/drop/pos-read in `for_each_dirty_mapping`; destroy waits only for busy==0 then frees. One-line move. |
-| `a42bf08` | write attribute list with file (f60/U40) | port-queued | `__ntfs_write_inode` never writes non-resident list; fsync and force-write paths cover it, close/flush doesn't — records durable, list ~1 s behind. Respect WAL gate + r186 ordering. |
+| `a42bf08` | write attribute list with file (f60/U40) | **ported r297** | `__ntfs_write_inode` writes the non-resident list after extent+base records (r186 order), skipped on WAL deferral and unmount. Pins `test_closed_file`, `test_change_during_unmount`. |
 | `7c03226` | look page's clusters up before dirty (f61) | port-queued | No `ntfs_vfs_map_page`; three dirty sites, writeback then maps runlist locklessly racing record change → garbage/RO. |
 | `af70ef8` | old attribute list before clusters (f62/U41) | **ported r296** | Fork frees list clusters, removes record, only then iputs list inode; no unhash/truncate. Sync-held old list → unopenable file / writes to freed clusters. |
 | `a086e2a` | test_threads | test-only queued | 14 threaded cases for f44/45/47/48/52/55/56/U35. No fork target; expect failures pre-fix. Port with f55/56. |
 | `59119be` | docs: findings 57/58/63–65 | docs-only | 63/64 fixed by next two commits; 57/58/65 open upstream. Fork already records shrink deadlock. |
-| `486c203` | cached files released at end of call (f63) | port-queued | `iput` shrinks LRU inline on caller's stack/locks (cap 4096) — stack overflow + self-deadlock. Adapt to fork deferred eviction (r159/r232); audit api.c entries for macro placement. `test_lru_cap` must call shrink explicitly. |
+| `486c203` | cached files released at end of call (f63) | **ported r297** | `iput` only parks; `shrink_inode_cache` at public-call return (23 api.c entries + inode_put + volume_sync), deferral semantics kept. No per-entry readdir shrink (actor under dir lock). Pins `test_lru_cap`, `test_lru_chain`. |
 | `a96cc24` | free attribute name last (f64/U42) | **ported r296** | `__ntfs_clear_inode` frees `ni->name` while still hashed; hash memcmp can read it freed. Move free to `ntfs_free_big_inode`, init at alloc. Test in test_alloc + MallocScribble. |
 | `4aa6115` | i18n zh-Hans (#21) | not-applicable | fskit/ stance; `loc()` hunk dead without app bundles. |
 | `6bb4ef2` | i18n pt-BR (#22) | not-applicable | fskit/ stance; `state[64]` meaningless without zh-Hans commit. |
 
-Tally over 29: 8 ported (3 round 295, 5 round 296), 15 port-queued, 1 residual,
-1 test-only queued, 2 docs-only, 2 not-applicable.
+Tally over 29: 13 ported (3 round 295, 5 round 296, 5 round 297),
+10 port-queued, 1 residual, 1 test-only queued, 2 docs-only,
+2 not-applicable.

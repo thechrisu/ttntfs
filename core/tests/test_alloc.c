@@ -60,6 +60,7 @@
 #include <inttypes.h>
 #include <signal.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 
 /*
@@ -4429,6 +4430,221 @@ out:
 	printf("test_dir_fsync_locks_once\n");
 }
 
+
+/* A fresh mkntfs volume with clusters of @cluster bytes (finding 59). */
+static int make_image_clusters(const char *tag, unsigned mb, unsigned cluster)
+{
+	char cmd[2048];
+
+	snprintf(img, sizeof(img), "%s/ttntfs-alloc-%d-%s.img", scratch_dir(),
+		 (int)getpid(), tag);
+	snprintf(cmd, sizeof(cmd),
+		 "dd if=/dev/zero of='%s' bs=1M count=%u >/dev/null 2>&1 && "
+		 "'%s' -Q -F -L ALLOC -c %u '%s' >/dev/null 2>&1",
+		 img, mb, tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"),
+		 cluster, img);
+	if (system(cmd) != 0) {
+		fprintf(stderr, "SKIP %s: could not build an image (mkntfs missing?)\n", tag);
+		img[0] = 0;
+		return -1;
+	}
+	return 0;
+}
+
+/* ====================================================================== */
+/* 7. Clusters taken away under a page that is being written (finding 59) */
+/* ====================================================================== */
+
+static struct {
+	ssize_t (*pwrite)(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at);
+	struct inode *vi;		/* the attribute */
+	pthread_t thread;
+	atomic_bool armed, done;
+	bool too_early;			/* done before the page was written */
+	s64 alloc_during;		/* allocated_size while the page was written */
+	int err;
+} cut;
+
+/* What ntfs_setxattr() does last with a value that is shorter than the old one. */
+static void *cut_short(void *arg)
+{
+	struct ntfs_inode *ni = NTFS_I(cut.vi), *base_ni = ni->ext.base_ntfs_ino;
+
+	mutex_lock(&base_ni->mrec_lock);
+	cut.err = ntfs_attr_truncate(ni, 4500);
+	mutex_unlock(&base_ni->mrec_lock);
+	cut.done = true;
+	return arg;
+}
+
+static ssize_t cut_pwrite(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at)
+{
+	if (cut.armed && !memcmp(buf, "second page", 11)) {
+		cut.armed = false;
+		CHECK(pthread_create(&cut.thread, NULL, cut_short, NULL) == 0);
+		for (int ms = 0; ms < 300 && !cut.done; ms++)
+			usleep(1000);
+		cut.too_early = cut.done;
+		/*
+		 * Fork adaptation: shrink frees the clusters and updates
+		 * allocated_size before truncate_inode_pages() blocks on
+		 * this folio's lock, so the truncate returning is not the
+		 * moment the clusters change owner — allocated_size is.
+		 */
+		cut.alloc_during = __atomic_load_n(
+			&NTFS_I(cut.vi)->allocated_size, __ATOMIC_RELAXED);
+	}
+	return cut.pwrite(dev, buf, len, at);
+}
+
+/*
+ * With clusters smaller than a page, the page that a shorter value ends in is
+ * also on clusters that the value gives up. As soon as they are free they can
+ * belong to another file, and a page still on its way to them overwrites that.
+ */
+static void test_cut_during_a_page_write(void)
+{
+	static const __le16 name[] = { cpu_to_le16('v'), cpu_to_le16('a'), cpu_to_le16('l') };
+	static struct ntfs_bdev_ops ops;
+	static char value[8000];
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image_clusters("cut", 16, 512))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	ops = *dev->ops;
+	cut.pwrite = ops.pwrite;
+	ops.pwrite = cut_pwrite;
+	dev->ops = &ops;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file.txt", 0100644, &f) == 0);
+	strcpy(value + 4096, "second page");
+	CHECK(ntfs_setxattr(f, "val", value, sizeof(value), 0) == 0);
+	cut.vi = ntfs_attr_iget((struct inode *)f, AT_DATA, (__le16 *)name, 3);
+	CHECK(!IS_ERR(cut.vi));
+	if (!IS_ERR(cut.vi)) {
+		CHECK(NTFS_I(cut.vi)->allocated_size == 8192);
+		cut.armed = true;
+		CHECK(filemap_write_and_wait(cut.vi->i_mapping) == 0);
+		CHECK(!cut.armed);
+		if (!cut.armed)
+			pthread_join(cut.thread, NULL);
+		CHECK_MSG(!cut.too_early,
+			  "clusters were given away while a page was being written to them");
+		CHECK_MSG(cut.alloc_during == 8192,
+			  "allocated_size was %lld while a page was being written to "
+			  "the clusters it gave up", (long long)cut.alloc_during);
+		CHECK(cut.done && cut.err == 0);
+		CHECK(NTFS_I(cut.vi)->allocated_size == 4608);
+		iput(cut.vi);
+	}
+	CHECK(ntfs_volume_get_info(h, &info) == 0 && !info.read_only);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a cut during a page write");
+out:
+	drop_image();
+	printf("test_cut_during_a_page_write\n");
+}
+
+/* ====================================================================== */
+/* 9. A file that changes while the volume is unmounted (finding 60)      */
+/* ====================================================================== */
+
+static const struct super_operations *real_sops;
+static struct inode *late;
+
+/* The last sync of the unmount is done, and @late changes once more. */
+static int sync_then_change(struct super_block *sb, int wait)
+{
+	int err = real_sops->sync_fs(sb, wait);
+
+	mark_inode_dirty(late);
+	return err;
+}
+
+static void unmount_stuck(int sig)
+{
+	static const char msg[] = "FAIL the unmount does not end\n";
+
+	(void)sig;
+	(void)!write(2, msg, sizeof(msg) - 1);
+	unlink(img);
+	_exit(1);
+}
+
+/*
+ * A file's attribute list is written along with its records. In an unmount this
+ * can come while the list itself is let go of, by the same thread, which then
+ * waited for itself.
+ */
+static void test_change_during_unmount(void)
+{
+	static char data[20000];
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], attr[32], back[8];
+	int err;
+
+	if (make_image("late", 16))
+		return;
+	memset(data, 'd', sizeof(data));
+	snprintf(name, sizeof(name), "%0130d", 1);
+	for (int round = 0; round < 3; round++) {
+		err = mount_rw(&dev, &h);
+		CHECK_MSG(err == 0, "mount: %d", err);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(h, &root) == 0);
+		if (round == 0) {
+			CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+			for (int i = 0; i < 6; i++) {
+				snprintf(attr, sizeof(attr), "com.example.attribute%d", i);
+				CHECK(ntfs_setxattr(f, attr, data, 40, 0) == 0);
+			}
+			ntfs_inode_put(f);
+		} else if (round == 1) {
+			/* The list is the first of its attributes to be loaded, and so
+			 * the last to go: with it goes the file. */
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(NInoAttrListNonResident(NTFS_I((struct inode *)f)));
+			CHECK(ntfs_write(f, data, sizeof(data), 0) == (ssize_t)sizeof(data));
+			late = (struct inode *)f;
+			real_sops = h->sb->s_op;
+			sops = *real_sops;
+			sops.sync_fs = sync_then_change;
+			h->sb->s_op = &sops;
+			ntfs_inode_put(f);
+		} else {
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 8) == 8);
+			CHECK(!memcmp(back, "dddddddd", 8));
+			CHECK(ntfs_getxattr(f, "com.example.attribute5", data, sizeof(data),
+					    &(size_t){0}) == 0);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		signal(SIGALRM, unmount_stuck);
+		alarm(30);
+		umount_vol(dev, h);
+		alarm(0);
+		h = NULL;
+	}
+	check_image("a file that changed during the unmount");
+	drop_image();
+	printf("test_change_during_unmount\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -4455,6 +4671,8 @@ int main(void)
 	test_list_replaced_during_a_sync();
 	test_name_of_a_dying_attribute();
 	test_dir_fsync_locks_once();
+	test_cut_during_a_page_write();
+	test_change_during_unmount();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

@@ -74,6 +74,31 @@ _Static_assert(XATTR_REPLACE == NTFS_XATTR_REPLACE,
 #define VI(h) ((struct inode *)(h))
 #define HANDLE(vi) ((ntfs_inode_t *)(vi))
 
+/*
+ * Each public call that takes a handle starts with this. When it
+ * returns, and holds no lock any more, the inode cache is cut back
+ * to its size (round 297, finding 63). iput() only parks inodes on
+ * the LRU now; evicting inline ran writeback on the caller's stack
+ * under the caller's locks — attribute inodes chain into their base
+ * inodes one stack level per file, and writeback takes the parent
+ * directory's record lock. Until the call returns, only what has
+ * been deleted is evicted. Internal helpers (the journal force-write
+ * family, do_create/do_unlink) must NOT use this: they run under
+ * locks mid-operation. A huge want_attr readdir parks one inode per
+ * entry and shrinks only on return — per-entry shrink is unsafe
+ * here, the actor runs under the directory lock (finding 45,
+ * queued, batches it upstream).
+ */
+#define SHRINK_CACHE_ON_RETURN(h)					\
+	struct super_block *cache_of __attribute__((cleanup(shrink_cache_of))) = \
+		(h) ? VI(h)->i_sb : NULL
+
+static inline void shrink_cache_of(struct super_block **sb)
+{
+	if (*sb)
+		shrink_inode_cache(*sb);
+}
+
 /* Serializes renames, like the kernel's per-sb s_vfs_rename_mutex. */
 static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize);
 
@@ -139,8 +164,11 @@ void ntfs_inode_ref(ntfs_inode_t *ni)
 
 void ntfs_inode_put(ntfs_inode_t *ni)
 {
-	if (ni)
-		iput(VI(ni));
+	if (!ni)
+		return;
+	/* Before and not after, when nothing may keep the volume mounted. */
+	shrink_inode_cache(VI(ni)->i_sb);
+	iput(VI(ni));
 }
 
 uint64_t ntfs_inode_number(ntfs_inode_t *ni)
@@ -267,6 +295,7 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 
 int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	if (!h || !attr)
 		return -EINVAL;
 	fill_attr(VI(h), attr);
@@ -275,6 +304,7 @@ int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 
 int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_journal_setattr *st = NULL;
@@ -536,6 +566,7 @@ static int check_component(const char *name, size_t *len_out)
 
 int ntfs_lookup(ntfs_inode_t *dh, const char *name, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh), *vi;
 	size_t len;
 	int err;
@@ -616,22 +647,26 @@ static int do_create(ntfs_inode_t *dh, const char *name, umode_t mode,
 
 int ntfs_create(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	return do_create(dir, name, S_IFREG | (mode & 0777), NULL, out);
 }
 
 int ntfs_mknod(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	return do_create(dir, name, mode, NULL, out);
 }
 
 int ntfs_mkdir(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	return do_create(dir, name, S_IFDIR | (mode & 0777), NULL, out);
 }
 
 int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 		 ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	if (!target || !*target)
 		return -EINVAL;
 	if (strlen(target) >= PATH_MAX)
@@ -641,6 +676,7 @@ int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 
 int ntfs_readlink(ntfs_inode_t *h, char *buf, size_t bufsize, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct reparse_point *rp = NULL;
@@ -728,6 +764,7 @@ out:
 
 int ntfs_link(ntfs_inode_t *h, ntfs_inode_t *dh, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *dir = VI(dh), *old;
 	size_t len;
 	int err;
@@ -790,11 +827,13 @@ static int do_unlink(ntfs_inode_t *dh, const char *name, bool rmdir)
 
 int ntfs_unlink(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	return do_unlink(dir, name, false);
 }
 
 int ntfs_rmdir(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
 	return do_unlink(dir, name, true);
 }
 
@@ -914,6 +953,7 @@ int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino)
 int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 		ntfs_inode_t *ndh, const char *new_name)
 {
+	SHRINK_CACHE_ON_RETURN(odh);
 	struct inode *old_dir = VI(odh), *new_dir = VI(ndh);
 	size_t old_len, new_len;
 	int err;
@@ -1030,6 +1070,7 @@ static bool readdir_actor(struct dir_context *dctx, const char *name, int namele
 int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 		 ntfs_readdir_cb cb, void *ctx, bool *eof)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh);
 	struct readdir_ctx rc;
 	struct file file;
@@ -1282,6 +1323,7 @@ out:
 
 ssize_t ntfs_read(ntfs_inode_t *h, void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	ssize_t ret;
 
@@ -2139,6 +2181,7 @@ out:
 
 ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -2173,6 +2216,7 @@ ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offs
 
 int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct ntfs_attr a = { .size = size };
 
 	return ntfs_setattr(h, &a, NTFS_SETATTR_SIZE);
@@ -2180,6 +2224,7 @@ int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 
 int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -2202,6 +2247,7 @@ int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_siz
 
 int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -2223,6 +2269,7 @@ int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 int ntfs_seek_data_hole(ntfs_inode_t *h, uint64_t offset, bool want_hole,
 			uint64_t *result)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -2293,9 +2340,31 @@ static int xattr_uname(struct ntfs_volume *vol, const char *name, __le16 **uname
 	return ntfs_nlstoucs(vol, name, (int)len, uname, NTFS_MAX_NAME_LEN);
 }
 
+/*
+ * Remove the stream behind @avi. Locking: caller holds the base
+ * inode's i_rwsem. Round 297 (finding 42): shared by ntfs_removexattr
+ * and by ntfs_setxattr's failed-create cleanup, so a set that could
+ * not write its value leaves no empty stream behind.
+ */
+static int remove_stream(struct ntfs_inode *ni, struct inode *avi)
+{
+	int err;
+
+	truncate_inode_pages(avi->i_mapping, 0);
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_attr_rm(NTFS_I(avi));
+	mutex_unlock(&ni->mrec_lock);
+	/* The attribute inode must not be found again. */
+	remove_inode_hash(avi);
+	/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for a
+	 * non-resident stream; only a negative value is an error. */
+	return err < 0 ? err : 0;
+}
+
 int ntfs_getxattr(ntfs_inode_t *h, const char *name, void *buf, size_t size,
 		  size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_volume *vol = NTFS_I(vi)->vol;
 	__le16 *uname;
@@ -3038,6 +3107,7 @@ void ntfs_create_force_write(struct ntfs_volume *vol, struct inode *vi,
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -3109,23 +3179,38 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 
 		if (flags & XATTR_CREATE) {
 			err = -EEXIST;
+		} else if (ani->data_size && NInoEncrypted(ani)) {
+			err = -EACCES;
+		} else if (ani->data_size && NInoCompressed(ani)) {
+			/* ntfs_attr_truncate() below cannot shorten one. */
+			err = -EOPNOTSUPP;
 		} else {
-			/* Replace the value in place: truncate, then write. */
+			/*
+			 * Replace the value in place: write, then cut
+			 * off what is left of a longer one. Only the
+			 * write can run out of space, and it leaves the
+			 * old value when it does. Emptying the stream
+			 * first lost it on a full disk (round 297,
+			 * finding 42). The journal begin snapshot holds
+			 * the old ADS either way, so crash undo is
+			 * unchanged; this is about the live value after
+			 * a refused set.
+			 */
 			ads_changed = true;
 			inode_lock(avi);
-			truncate_inode_pages(avi->i_mapping, 0);
-			mutex_lock(&ani->mrec_lock);
-			err = ntfs_attr_truncate(ani, 0);
-			mutex_unlock(&ani->mrec_lock);
-			if (!err)
-				i_size_write(avi, 0);
-			if (!err && size) {
+			if (size) {
 				s64 n = do_write(avi, buf, size, 0);
 
 				if (n < 0)
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+			}
+			if (!err && ani->data_size > (s64)size) {
+				truncate_setsize(avi, size);
+				mutex_lock(&ani->mrec_lock);
+				err = ntfs_attr_truncate(ani, size);
+				mutex_unlock(&ani->mrec_lock);
 			}
 			inode_unlock(avi);
 		}
@@ -3162,6 +3247,14 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+				if (err) {
+					/* No empty stream for a failed
+					 * set (finding 42). The begin
+					 * snapshot has no ADS, so the
+					 * abort below stays consistent
+					 * with the live state. */
+					remove_stream(ni, avi);
+				}
 				iput(avi);
 			}
 		}
@@ -3283,6 +3376,7 @@ free:
 
 int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -3330,16 +3424,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 		err = PTR_ERR(avi) == -ENOENT ? -ENOATTR : PTR_ERR(avi);
 	} else {
 		ads_existed = true;
-		truncate_inode_pages(avi->i_mapping, 0);
-		mutex_lock(&ni->mrec_lock);
-		err = ntfs_attr_rm(NTFS_I(avi));
-		mutex_unlock(&ni->mrec_lock);
-		/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for
-		 * a non-resident stream; only a negative value is an error. */
-		if (err > 0)
-			err = 0;
-		/* The attribute inode must not be found again. */
-		remove_inode_hash(avi);
+		err = remove_stream(ni, avi);
 		iput(avi);
 		if (!err) {
 			inode_set_ctime_current(vi);
@@ -3416,6 +3501,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 
 int ntfs_listxattr(ntfs_inode_t *h, char *buf, size_t size, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_attr_search_ctx *ctx;

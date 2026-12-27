@@ -3252,6 +3252,51 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
 }
 
 /*
+ * PORT (round 297, finding 60/U40): ntfs_write_attr_list - write the
+ * attribute list of @vi, if it has clusters.
+ *
+ * It says in which MFT records the attributes of the file are. Its
+ * pages are written like those of any attribute, but the flush of a
+ * file goes through the file's attributes and the list is not among
+ * them, so the page cache wrote it about a second later. If the disk
+ * went away before that, or an error made the volume read-only, the
+ * records were there without their list and the file could not be
+ * opened any more (upstream: of 80 files with names of 1-240 chars,
+ * 39 lost with three attributes, 52 with four, all with seven, when
+ * the disk went within a second). fsync and the journal force-write
+ * paths already covered the list; close/flush did not.
+ *
+ * Called after the extent and base records (round-186 order), with
+ * no lock held: write_inode_now() on the list inode flushes its
+ * mapping folios. The WAL gate is respected by construction — the
+ * caller reaches here only when the record writes were not deferred
+ * by an open transaction, and the list folio's flush notification
+ * retires its DPT entry as before.
+ */
+static int ntfs_write_attr_list(struct inode *vi, int sync)
+{
+	struct ntfs_attr na = { .mft_no = vi->i_ino, .type = AT_ATTRIBUTE_LIST };
+	struct inode *al_vi;
+	int err;
+
+	/*
+	 * At an unmount the list has been written with everything else,
+	 * and this very thread may be letting go of it: looking it up
+	 * would then wait for good.
+	 */
+	if (!NInoAttrListNonResident(NTFS_I(vi)) ||
+	    !(vi->i_sb->s_flags & SB_ACTIVE))
+		return 0;
+	/* When it is not in memory, nothing of it is left to be written. */
+	al_vi = ilookup5(vi->i_sb, vi->i_ino, ntfs_test_inode, &na);
+	if (!al_vi)
+		return 0;
+	err = write_inode_now(al_vi, sync);
+	iput(al_vi);
+	return err;
+}
+
+/*
  * __ntfs_write_inode - write out a dirty inode
  * @vi:		inode to write out
  * @sync:	if true, write out synchronously
@@ -3290,6 +3335,7 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 	struct mft_record *m;
 	int err = 0;
 	bool need_iput = false;
+	bool wal_deferred = false;
 
 	ntfs_debug("Entering for %sinode 0x%llx.", NInoAttr(ni) ? "attr " : "",
 			ni->mft_no);
@@ -3560,6 +3606,7 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 		 */
 		if (!force && atomic_read(&ni->vol->log_txn_open) > 0) {
 			mark_inode_dirty(vi);
+			wal_deferred = true;
 			goto defer_wal;
 		}
 		err = write_mft_record(ni, m, sync);
@@ -3569,6 +3616,11 @@ int __ntfs_write_inode(struct inode *vi, int sync, bool force)
 defer_wal:
 	unmap_mft_record(ni);
 	mutex_unlock(&ni->mrec_lock);
+	/* Finding 60: the list goes with the records. Not on a WAL
+	 * deferral — the records did not reach the disk either, and the
+	 * next writeback after the commit writes both. */
+	if (!err && !wal_deferred)
+		err = ntfs_write_attr_list(vi, sync);
 	if (unlikely(err))
 		goto err_out;
 	if (need_iput)

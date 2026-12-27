@@ -4983,6 +4983,23 @@ attr_resize_again:
 		if (a->non_resident || a->type == AT_ATTRIBUTE_LIST)
 			continue;
 
+		/*
+		 * PORT (round 297, finding 41/U28): no $DATA. The code
+		 * below took the file's unnamed data for any $DATA found
+		 * here (ntfs_iget on the base), so for a named stream it
+		 * converted the unnamed data with the length of the
+		 * stream: at 512-byte clusters a 594-byte file with a
+		 * 60-byte attribute that was to grow kept only its first
+		 * 512 bytes, or could not be opened any more. Linux
+		 * ea04295b4f1f leaves the unnamed data alone as well,
+		 * because a writer of the file may have looked already
+		 * whether it is resident. It still converts streams
+		 * nobody has open; we do without — what is being resized
+		 * can move to a record of its own.
+		 */
+		if (a->type == AT_DATA)
+			continue;
+
 		if (ntfs_attr_can_be_non_resident(vol, a->type))
 			continue;
 
@@ -4994,14 +5011,23 @@ attr_resize_again:
 				((a->name_length * sizeof(__le16) + 7) & ~7) + 8)
 			continue;
 
-		if (a->type == AT_DATA)
-			tvi = ntfs_iget(sb, base_ni->mft_no);
-		else
-			tvi = ntfs_attr_iget(VFS_I(base_ni), a->type,
-				(__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
-				a->name_length);
+		tvi = ntfs_attr_iget(VFS_I(base_ni), a->type,
+			(__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
+			a->name_length);
 		if (IS_ERR(tvi)) {
 			ntfs_error(sb, "Couldn't open attribute");
+			continue;
+		}
+
+		/*
+		 * PORT (finding 41): nor the attribute being resized
+		 * (ea04295b4f1f too). Its own conversion has just failed
+		 * above. If it worked now, because somebody has freed a
+		 * cluster, the code below would go on with the resident
+		 * layout of a record that is not resident any more.
+		 */
+		if (NTFS_I(tvi) == attr_ni) {
+			iput(tvi);
 			continue;
 		}
 

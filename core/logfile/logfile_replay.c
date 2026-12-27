@@ -3861,17 +3861,98 @@ static int undo_pass(struct replay *r)
 /* ---- Flush ------------------------------------------------------------- */
 
 /*
- * Heal $MFTMirr for records 0-3. A crash between a record 0-3 $MFT
- * writeback and its mirror bio leaves the mirror stale by that write
+ * $MFTMirr's $DATA, for the copies flush_overlay() and heal_mirror()
+ * keep in it. If its record is unusable, @mirr is left without runs
+ * and no copy is written: the mirror is a backup, and doing without
+ * must not stop the replay. Loaded before any loop over the overlay
+ * records: ovl_get_mft() can realloc r->mft, which would invalidate
+ * a loop pointer into it (G65, round 124 — the old in-loop load
+ * needed a re-acquire; loading first removes the hazard). Round 297,
+ * upstream finding 37 (24d602d).
+ */
+static void load_mirror(struct replay *r, struct open_attr *mirr)
+{
+	struct ovl_mft *m;
+	uint32_t o;
+
+	memset(mirr, 0, sizeof(*mirr));
+	if (ovl_get_mft(r, MFT_REC_MIRR, false, &m) || m->bad ||
+	    !check_file_record(m->rec, r->rs))
+		return;
+	for (o = lf_get16(m->rec + MR_ATTRS_OFFSET);
+	     lf_get32(m->rec + o + AT_TYPE) != ATTR_TYPE_END;
+	     o += lf_get32(m->rec + o + AT_LENGTH)) {
+		if (lf_get32(m->rec + o + AT_TYPE) == ATTR_TYPE_DATA &&
+		    !m->rec[o + AT_NAME_LENGTH]) {
+			if (oa_load_extent(r, mirr, m->rec + o))
+				mirr->nruns = 0;
+			return;
+		}
+	}
+}
+
+/*
+ * Write @rec, MFT record @mft_no as it stands in $MFT, to its place
+ * in $MFTMirr, if the mirror holds that record: the first four, or
+ * as many as fill a cluster when that is more. A stale copy of one
+ * of the first 16 makes the next mount read-only for errors
+ * (check_mft_mirror compares those), and ntfs-3g refuses the volume.
+ * A record can span clusters (512-byte ones), so each cluster is
+ * looked up, compared and rewritten on its own — the old code wrote
+ * one cluster per record for records 0-3 only, which left records
+ * 4-15 stale at clusters above 4 KiB and copied a whole record into
+ * a one-cluster buffer at 512-byte clusters (heap overflow, half
+ * the record on disk). Only clusters whose bytes differ are
+ * written. Returns the number of clusters written. Finding 37.
+ */
+static int write_mirror(struct replay *r, const struct open_attr *mirr,
+			uint64_t mft_no, const uint8_t *rec)
+{
+	uint64_t vbo = mft_no * r->rs, lcn;
+	uint32_t done, ofs, n;
+	uint8_t *cl;
+	int written = 0;
+
+	if (!mirr->nruns || vbo + r->rs > mirr->data_size)
+		return 0;
+	cl = malloc(r->cs);
+	if (!cl)
+		return 0;
+	for (done = 0; done < r->rs; done += n) {
+		ofs = (uint32_t)((vbo + done) % r->cs);
+		n = r->cs - ofs < r->rs - done ? r->cs - ofs : r->rs - done;
+		if (!run_lookup(mirr, (vbo + done) / r->cs, &lcn) ||
+		    lcn == SPARSE_LCN ||
+		    r->ap->read_clusters(r->ap->ctx, lcn, 1, cl))
+			break;
+		if (memcmp(cl + ofs, rec + done, n) == 0)
+			continue;
+		memcpy(cl + ofs, rec + done, n);
+		if (r->ap->write_clusters(r->ap->ctx, lcn, 1, cl))
+			break;
+		written++;
+	}
+	free(cl);
+	return written;
+}
+
+/*
+ * Heal $MFTMirr for every record it holds. A crash between a system
+ * record's $MFT writeback and its mirror bio leaves the mirror stale
+ * by that write
  * — the unmount's dirty-flag clear in record 3 is the routine case,
  * and round 64's eager dirty-flag write (docs/F24-EAGER-DIRTY-DESIGN.md)
  * is another: it is the first write of a mutating operation, before
  * anything reaches the log, so the log is still clean and a torn
  * mirror from its split pair has no replay to heal it unless this
  * runs on a clean log too. No log record ever touches record 3, so
- * the redo/undo passes never put it in the overlay. After replay
- * $MFT is authoritative: bring the mirror into agreement for every
- * record 0-3, re-checking the ones the flush loop synced (a record
+ * the redo/undo passes never put it in the overlay. Records 4-15
+ * (the root folder is 5) have the same torn-pair shape at clusters
+ * above 4 KiB, where the mirror holds them and check_mft_mirror
+ * compares them: healing only 0-3 left the volume read-only for
+ * errors on every mount (finding 37). After replay $MFT is
+ * authoritative: bring the mirror into agreement for every record
+ * it holds, re-checking the ones the flush loop synced (a record
  * it synced compares equal and is skipped). The comparison and the
  * copy use the raw on-disk bytes: protecting a copy would bump the
  * USN (lfs_fixup_pre_write increments it on every call), so a
@@ -3887,12 +3968,22 @@ static int undo_pass(struct replay *r)
 static void heal_mirror(struct replay *r)
 {
 	struct open_attr mirr;
-	uint32_t i;
+	uint64_t i, nrec;
 
-	memset(&mirr, 0, sizeof(mirr));
-	for (i = 0; i <= MFT_REC_VOL; i++) {
-		uint8_t *raw, *rec, *cl;
-		uint64_t lcn, vbo;
+	load_mirror(r, &mirr);
+	if (!mirr.nruns) {
+		free(mirr.runs);
+		return;
+	}
+	/* Every record the mirror holds; the cap only bounds a corrupt
+	 * data_size (a well-formed mirror is four records or one
+	 * cluster, at most 64 records). */
+	nrec = mirr.data_size / r->rs;
+	if (nrec > 4096)
+		nrec = 4096;
+	for (i = 0; i < nrec; i++) {
+		uint8_t *raw, *rec;
+		int written;
 
 		raw = malloc(r->rs);
 		if (!raw)
@@ -3916,53 +4007,11 @@ static void heal_mirror(struct replay *r)
 			continue;
 		}
 		free(rec);
-		if (!mirr.nruns) {
-			struct ovl_mft *mir;
-			if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mir) && !mir->bad &&
-			    check_file_record(mir->rec, r->rs)) {
-				uint32_t o;
-				for (o = lf_get16(mir->rec + MR_ATTRS_OFFSET);
-				     lf_get32(mir->rec + o + AT_TYPE) != ATTR_TYPE_END;
-				     o += lf_get32(mir->rec + o + AT_LENGTH)) {
-					if (lf_get32(mir->rec + o + AT_TYPE) == ATTR_TYPE_DATA &&
-					    !mir->rec[o + AT_NAME_LENGTH]) {
-						oa_load_extent(r, &mirr, mir->rec + o);
-						break;
-					}
-				}
-			}
-			if (!mirr.nruns) {
-				free(raw);
-				break;
-			}
+		written = write_mirror(r, &mirr, i, raw);
+		if (written > 0) {
+			r->res->mirror_records_healed++;
+			r->res->clusters_written += written;
 		}
-		vbo = (uint64_t)i * r->rs;
-		if ((uint64_t)(i + 1) * r->rs > mirr.data_size) {
-			free(raw);
-			continue;
-		}
-		if (!run_lookup(&mirr, vbo / r->cs, &lcn) || lcn == SPARSE_LCN) {
-			free(raw);
-			continue;
-		}
-		cl = malloc(r->cs);
-		if (!cl) {
-			free(raw);
-			break;
-		}
-		if (r->ap->read_clusters(r->ap->ctx, lcn, 1, cl)) {
-			free(cl);
-			free(raw);
-			continue;
-		}
-		if (memcmp(cl + vbo % r->cs, raw, r->rs) != 0) {
-			memcpy(cl + vbo % r->cs, raw, r->rs);
-			if (!r->ap->write_clusters(r->ap->ctx, lcn, 1, cl)) {
-				r->res->mirror_records_healed++;
-				r->res->clusters_written++;
-			}
-		}
-		free(cl);
 		free(raw);
 	}
 	free(mirr.runs);
@@ -3972,14 +4021,17 @@ static int flush_overlay(struct replay *r)
 {
 	uint32_t i;
 	int err;
-	uint8_t *mirr_rec = NULL;
 	struct open_attr mirr;
 
 	/* Round 153: mirr is a stack local, not in r->oa[], so
 	 * replay_free never frees mirr.runs — every return below
 	 * must free it first (heal_mirror frees its own at the
-	 * end; this function returns early, so it frees inline). */
-	memset(&mirr, 0, sizeof(mirr));
+	 * end; this function returns early, so it frees inline).
+	 * Round 297 (finding 37): loaded before the loop, so the
+	 * ovl_get_mft() realloc cannot invalidate a loop pointer
+	 * (G65) and every record the mirror holds is kept current,
+	 * not just 0-3. */
+	load_mirror(r, &mirr);
 	for (i = 0; i < r->nmft; i++) {
 		struct ovl_mft *m = &r->mft[i];
 		uint8_t *copy;
@@ -4006,51 +4058,9 @@ static int flush_overlay(struct replay *r)
 					  (unsigned long long)m->mft_no);
 		}
 		r->res->mft_records_written++;
-		/* Keep $MFTMirr in sync for the first records. */
-		if (m->mft_no <= MFT_REC_VOL) {
-			if (!mirr_rec) {
-				struct ovl_mft *mm;
-				if (!ovl_get_mft(r, MFT_REC_MIRR, false, &mm) && !mm->bad && check_file_record(mm->rec, r->rs)) {
-					uint32_t o;
-					for (o = lf_get16(mm->rec + MR_ATTRS_OFFSET);
-					     lf_get32(mm->rec + o + AT_TYPE) != ATTR_TYPE_END;
-					     o += lf_get32(mm->rec + o + AT_LENGTH)) {
-						if (lf_get32(mm->rec + o + AT_TYPE) == ATTR_TYPE_DATA && !mm->rec[o + AT_NAME_LENGTH]) {
-							oa_load_extent(r, &mirr, mm->rec + o);
-							break;
-						}
-					}
-				}
-				mirr_rec = copy;
-			}
-			/* G65 (round 124): ovl_get_mft above may realloc
-			 * r->mft (the $MFTMirr record was not in the
-			 * overlay), invalidating m, which points into the
-			 * old array. The use-after-free fired on the
-			 * m->mft_no read below (CI ASan: heap-use-after-free
-			 * in flush_overlay, logfile_replay.c:2520, in the
-			 * batch-169 replay — the differing-length growth
-			 * record lets the replay reach the flush, where
-			 * $MFT's own record is dirty and the mirr sync
-			 * loads record 1). Re-acquire m. */
-			m = &r->mft[i];
-			if (mirr.nruns && (uint64_t)(m->mft_no + 1) * r->rs <= mirr.data_size) {
-				uint64_t lcn;
-				uint64_t vbo = m->mft_no * (uint64_t)r->rs;
-				if (run_lookup(&mirr, vbo / r->cs, &lcn) && lcn != SPARSE_LCN) {
-					uint8_t *cl = malloc(r->cs);
-					if (cl && !r->ap->read_clusters(r->ap->ctx, lcn, 1, cl)) {
-						memcpy(cl + vbo % r->cs, copy, r->rs);
-						r->ap->write_clusters(r->ap->ctx, lcn, 1, cl);
-					}
-					free(cl);
-				}
-			}
-		}
-		if (mirr_rec != copy)
-			free(copy);
-		else
-			mirr_rec = NULL, free(copy);
+		/* Keep $MFTMirr in sync for every record it holds. */
+		write_mirror(r, &mirr, m->mft_no, copy);
+		free(copy);
 	}
 	/* Round 153: mirr is dead after this loop — free its runs here
 	 * so the cluster/sync returns below stay leak-free. */

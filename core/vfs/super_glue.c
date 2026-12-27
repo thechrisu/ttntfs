@@ -1012,11 +1012,16 @@ void ntfs_test_discard_mount(ntfs_volume_t *handle)
 
 int ntfs_volume_sync(ntfs_volume_t *h)
 {
+	int err;
+
 	if (!h)
 		return -EINVAL;
 	if (sb_rdonly(h->sb))
 		return 0;
-	return sync_filesystem(h->sb);
+	err = sync_filesystem(h->sb);
+	/* Finding 63: cut the inode cache back with no lock held. */
+	shrink_inode_cache(h->sb);
+	return err;
 }
 
 int ntfs_volume_root(ntfs_volume_t *h, ntfs_inode_t **root_out)

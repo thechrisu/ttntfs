@@ -23,9 +23,19 @@
  *    for them to leave the hash.
  *
  * Caching: the last iput() of a cacheable inode (nlink > 0, still hashed,
- * drop_inode says no) parks it on the sb's LRU instead of evicting it. Once
- * the LRU exceeds NTFS_INODE_CACHE_MAX the oldest entries are written back
- * and evicted. evict_inodes() (unmount) drains everything unreferenced.
+ * drop_inode says no) parks it on the sb's LRU instead of evicting it, and
+ * does nothing else. Once the LRU exceeds NTFS_INODE_CACHE_MAX,
+ * shrink_inode_cache() writes back and evicts the oldest entries; the core
+ * calls it at the end of each public call (api.c). iput() used to shrink
+ * itself, on the stack and under the locks of whoever called it (round 297,
+ * finding 63):
+ *  - The inode of an attribute holds the one of its file. Evicting it is
+ *    an iput() of that, which evicted the next one in turn, one level
+ *    further down the stack for each file, until the stack was used up
+ *    (upstream: a real-mount crash after ~2,500 copied files).
+ *  - Writing a file back takes the lock of its directory's record, which
+ *    the caller can already hold: the thread waited for itself.
+ * evict_inodes() (unmount) drains everything unreferenced.
  */
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -639,9 +649,17 @@ static bool evict_unreferenced_locked(struct inode *inode, bool write,
 	return true;
 }
 
-static void shrink_lru(struct super_block *sb)
+/*
+ * Evict the oldest unreferenced inodes until NTFS_INODE_CACHE_MAX are
+ * left. The caller may hold an inode's i_rwsem, which eviction never
+ * takes, but no other lock and no locked folio (finding 63). A victim
+ * whose writeback defers (round 159) ends the pass, as before: it is
+ * revived on the LRU tail and the next call retries.
+ */
+void shrink_inode_cache(struct super_block *sb)
 {
-	for (;;) {
+	/* A peek without the lock. What it misses, the next call finds. */
+	while (READ_ONCE(sb->s_nr_inode_lru) > NTFS_INODE_CACHE_MAX) {
 		struct inode *victim;
 
 		sb_lock(sb);
@@ -660,7 +678,7 @@ static void shrink_lru(struct super_block *sb)
 					       false))
 			/* Writeback deferred the victim's dirty folios (WAL
 			 * gate, round 159); it is revived on the LRU tail.
-			 * End this pass — the next iput retries — rather
+			 * End this pass — the next call retries — rather
 			 * than cycling the still-dirty entries. */
 			return;
 	}
@@ -675,7 +693,7 @@ static void shrink_lru(struct super_block *sb)
  * discriminates (~5000, flaky) is also the count that -E2BIGs.
  * One call evicts one (the oldest claimable) entry; returns 0 if an
  * entry was evicted, -ENOENT if the LRU is empty. Modelled on
- * shrink_lru(): a popped entry whose claim fails (revived, or a
+ * shrink_inode_cache(): a popped entry whose claim fails (revived, or a
  * pinned system inode) is dropped from the LRU and the next is
  * tried, exactly as the shrink does. */
 int ntfs_test_evict_oldest(struct super_block *sb)
@@ -740,7 +758,10 @@ void iput(struct inode *inode)
 		lru_add(inode);
 		spin_unlock(&inode->i_lock);
 		sb_unlock(sb);
-		shrink_lru(sb);
+		/* No shrink here (finding 63): the cache is cut back at
+		 * the end of the public call, when the thread holds no
+		 * lock. Until then only what has been deleted is
+		 * evicted, below. */
 		return;
 	}
 	/* Evicting: from here on igrab() fails (it checks under i_lock),
