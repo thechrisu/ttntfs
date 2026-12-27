@@ -126,7 +126,12 @@ int ntfs_map_runlist_nolock(struct ntfs_inode *ni, s64 vcn, struct ntfs_attr_sea
 		allocated_size_vcn =
 			ntfs_bytes_to_cluster(ni->vol, ni->allocated_size);
 		read_unlock_irqrestore(&ni->size_lock, flags);
-		if (!a->data.non_resident.lowest_vcn && end_vcn <= 0)
+		/*
+		 * PORT: a highest_vcn of zero can also be a first extent of
+		 * one cluster (finding 53, round 295), and then the extent
+		 * with @vcn has to be looked up.
+		 */
+		if (!a->data.non_resident.lowest_vcn && end_vcn < 0)
 			end_vcn = allocated_size_vcn - 1;
 		/*
 		 * If we already have the attribute extent containing @vcn in
@@ -3317,7 +3322,11 @@ int ntfs_attr_map_whole_runlist(struct ntfs_inode *ni)
 		ntfs_error(sb, "Couldn't find attribute for runlist mapping");
 		goto err_out;
 	}
-	if (not_mapped && highest_vcn && highest_vcn != last_vcn - 1) {
+	/*
+	 * PORT: a highest_vcn of zero is not necessarily a single extent
+	 * (finding 53, round 295; see ntfs_mapping_pairs_decompress()).
+	 */
+	if (not_mapped && highest_vcn != last_vcn - 1) {
 		err = -EIO;
 		ntfs_error(sb,
 			"Failed to load full runlist: inode: %llu highest_vcn: 0x%llx last_vcn: 0x%llx",

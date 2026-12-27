@@ -3753,10 +3753,18 @@ int ntfs_write_mft_block(struct folio *folio, struct writeback_control *wbc)
 	u64 mft_no;
 	struct ntfs_inode *tni;
 	s64 lcn;
-	s64 vcn = ntfs_pidx_to_cluster(vol, folio->index);
-	s64 end_vcn = ntfs_bytes_to_cluster(vol, ni->allocated_size);
+	s64 vcn;
 	unsigned int folio_sz;
 	loff_t i_size = i_size_read(vi);
+	/*
+	 * PORT: only records inside the file and its allocation are written
+	 * (finding 38/U26, round 295).  Upstream compared the vcn of the
+	 * previous record with the end of the allocation; with clusters
+	 * smaller than a page that end can fall inside a folio, and it then
+	 * went on to the first record past it, could not map it, and marked
+	 * the volume as having errors.
+	 */
+	const loff_t file_limit = min_t(loff_t, i_size, ni->allocated_size);
 	/* Phase 4 step 2: per-cluster write tracking for the flush
 	 * notification. The folio spans nvcns clusters of $MFT:$DATA,
 	 * starting at folio_first_vcn; a cluster is notifiable only
@@ -3821,7 +3829,8 @@ int ntfs_write_mft_block(struct folio *folio, struct writeback_control *wbc)
 	/* Clear the page uptodate flag whilst the mst fixups are applied. */
 	folio_clear_uptodate(folio);
 
-	for (mft_ofs = 0; mft_ofs < PAGE_SIZE && vcn < end_vcn;
+	for (mft_ofs = 0;
+	     mft_ofs < PAGE_SIZE && folio_pos(folio) + mft_ofs < file_limit;
 	     mft_ofs += vol->mft_record_size) {
 		/* Get the mft record number. */
 		mft_no = (((s64)folio->index << PAGE_SHIFT) + mft_ofs) >>

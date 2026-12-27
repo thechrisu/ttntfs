@@ -4536,6 +4536,19 @@ Porting progress (one commit per item, in the order above):
   NTFS_REQUIRE_FSCK=1, pre-push 9/9 PASS (196 s).
   Next: §1.2 journal writing, Phase 0/1.
 
+- 2026-12-27 (round 295): upstream `dr-kbadawi/ttntfs` main moved
+  2026-12-26, 29 commits `8433a47..6bb4ef2` (findings 36-65 /
+  U25-U42 + zh-Hans/pt-BR i18n), triaged in
+  `docs/UPSTREAM-TRIAGE-2026-12-26.md`. Tally: 3 ported this round
+  (U25 $MFTMirr compare, finding 38/U26 $MFT past-end write,
+  finding 53/U37 first extent of one cluster — with upstream tests
+  adapted), 20 port-queued genuine gaps (locking/concurrency,
+  full-disk, $MFTMirr replay currency, attr-list ordering; order
+  in the triage doc), 1 residual (rename lock order, D15 mostly
+  covers), 1 test-only queued (test_threads), 2 docs-only,
+  2 i18n not-applicable (fskit/ stance). No wholesale merge (delta
+  sits on the unmerged 0.5.0 base); Linux pin stays v7.3.
+
 ### 5.4 Homebrew cask not in homebrew-cask proper — open, needs stars
 The cask lives in the maintainer's tap; homebrew-cask proper wants
 ~75 stars (notability bar). Nothing to code — it clears when the repo
