@@ -14862,6 +14862,46 @@ static int r248_find_named_data_record(const char *path, const char *name)
 	return -1;
 }
 
+/* Round 300: ntfs_attrlist_reserve() (upstream 35e041b) changed
+ * which filler ADS land sole in an extent record, so find one
+ * dynamically instead of assuming user.a05. Returns the record
+ * number and writes the ADS name, or -1. */
+static int r300_find_sole_ads_record(const char *path, char *name_out,
+				     size_t name_len)
+{
+	int i;
+
+	for (i = 8; i >= 0; i--) {
+		char aname[32];
+		uint8_t rec[1024];
+		uint32_t rec_size, off, len;
+		int rec_no, nattr = 0;
+
+		snprintf(aname, sizeof(aname), "user.a%02d", i);
+		rec_no = r248_find_named_data_record(path, aname);
+		if (rec_no < 24)
+			continue;
+		if (r244_read_record(path, (uint64_t)rec_no, rec,
+				     &rec_size))
+			continue;
+		for (off = (uint32_t)r185_le(rec + 0x14, 2);
+		     off + 0x18 <= rec_size; off += len) {
+			uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+			len = (uint32_t)r185_le(rec + off + 4, 4);
+			if (t == 0xffffffff || len < 0x18 ||
+			    off + len > rec_size)
+				break;
+			nattr++;
+		}
+		if (nattr == 1) {
+			snprintf(name_out, name_len, "%s", aname);
+			return rec_no;
+		}
+	}
+	return -1;
+}
+
 /* Round 248: sequential extent-sole ADS removals (round-243
  * fixture C). Nine 256-byte resident ADS fillers plus a
  * 1536-byte EA leave a05-a08 each sole in its own extent
@@ -14950,11 +14990,16 @@ static void test_journaled_ads_extent_sole_remove_seq(void)
 		FAILF("copy pre failed\n");
 		goto out_unmount;
 	}
-	a05_rec = r248_find_named_data_record(pre, "user.a05");
+	{
+		char sole_name[32];
+
+		a05_rec = r300_find_sole_ads_record(pre, sole_name,
+						    sizeof(sole_name));
+	}
 	checks++;
 	if (a05_rec < 0) {
 		failures++;
-		fprintf(stderr, "FAIL: no record holds user.a05 in "
+		fprintf(stderr, "FAIL: no sole-extent ADS record in "
 				"the synced fixture image\n");
 		goto out_unmount;
 	}
@@ -15472,6 +15517,7 @@ out_unlink:
 	unlink(pre);
 }
 
+
 static void test_record_free_deferral(void)
 {
 	char work[1024], pre[1024];
@@ -15537,16 +15583,21 @@ static void test_record_free_deferral(void)
 		FAILF("copy pre failed\n");
 		goto out_unmount;
 	}
-	a05_rec = r248_find_named_data_record(pre, "user.a05");
-	checks++;
-	if (a05_rec < 24) {
-		failures++;
-		fprintf(stderr, "FAIL: r254c user.a05 record %d, "
-				"want >= 24\n", a05_rec);
-		goto out_unmount;
+	{
+		char sole_name[32];
+
+		a05_rec = r300_find_sole_ads_record(pre, sole_name,
+						    sizeof(sole_name));
+		checks++;
+		if (a05_rec < 24) {
+			failures++;
+			fprintf(stderr, "FAIL: r254c no sole-extent ADS "
+					"record found, want >= 24\n");
+			goto out_unmount;
+		}
+		deferred_before = ntfs_test_record_free_deferred;
+		err = ntfs_removexattr(f, sole_name);
 	}
-	deferred_before = ntfs_test_record_free_deferred;
-	err = ntfs_removexattr(f, "user.a05");
 	checks++;
 	if (err != 0 ||
 	    ntfs_test_record_free_deferred <= deferred_before) {

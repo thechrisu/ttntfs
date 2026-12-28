@@ -1753,7 +1753,9 @@ static int ntfs_mft_attr_extend(struct ntfs_inode *ni,
 	if (!NInoAttrList(base_ni)) {
 		ret = ntfs_inode_add_attrlist(base_ni);
 		if (ret) {
-			pr_err("Can not add attrlist\n");
+			/* PORT (round 300, upstream 35e041b): it leaves
+			 * -ENOSPC to its caller. */
+			ntfs_error(ni->vol->sb, "Can not add attrlist");
 			goto out;
 		} else {
 			ret = -EAGAIN;

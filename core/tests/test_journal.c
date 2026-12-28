@@ -12589,11 +12589,19 @@ static int g138_move_root_to_extent(const char *path, uint64_t dir_mft_no,
 			goto out;
 		}
 		memcpy(rootbuf, base + roff, rlen);
-		/* Renumber the root's instance to 10 (free in the
-		 * extent: FN 0, SD 1, a0-a7 2..9); the list entry
-		 * is renumbered to match below. */
-		rootbuf[14] = 10;
-		rootbuf[15] = 0;
+		/* Renumber the root's instance to the extent's next
+		 * free instance (round 300: reserve changed which
+		 * xattrs sit in the extent, so 10 is no longer
+		 * guaranteed free); the list entry is renumbered to
+		 * match below. */
+		{
+			uint16_t ni_inst = g66_get16(ext + 40);
+
+			rootbuf[14] = (uint8_t)ni_inst;
+			rootbuf[15] = (uint8_t)(ni_inst >> 8);
+			ext[40] = (uint8_t)(ni_inst + 1);
+			ext[41] = (uint8_t)((ni_inst + 1) >> 8);
+		}
 		used_base = g66_get32(base + 24);
 		used_ext = g66_get32(ext + 24);
 		if (used_ext + rlen > rec_size) {
@@ -12658,10 +12666,55 @@ static int g138_move_root_to_extent(const char *path, uint64_t dir_mft_no,
 			goto out;
 		}
 		if (base[loff + 8] == 0) {
-			err = -EIO;
-			goto out;
-		}
-		{
+			/*
+			 * Round 300: ntfs_attrlist_reserve() (upstream
+			 * 35e041b) grows the list before the attribute
+			 * is added, so the xattrs move out and the
+			 * list stays resident in the base record
+			 * instead of converting. Update the root entry
+			 * in the resident value.
+			 */
+			uint16_t voff = g66_get16(base + loff + 20);
+			uint32_t vlen = g66_get32(base + loff + 16);
+			int i, found = 0;
+
+			for (i = 0; i + 32 <= (int)vlen;) {
+				uint8_t *e = base + loff + voff + i;
+				uint32_t etype = g66_get32(e);
+				uint16_t elen = g66_get16(e + 4);
+				uint8_t nlen = e[6], noff = e[7];
+				int j;
+
+				if (etype == 0 || elen < 26)
+					break;
+				if (etype == 0x90 && nlen == 4) {
+					int match = 1;
+					static const uint16_t want[4] =
+						{ 0x24, 0x49, 0x33, 0x30 };
+
+					for (j = 0; j < 4; j++)
+						if (g66_get16(e + noff +
+							      2 * j) != want[j])
+							match = 0;
+					if (match) {
+						uint64_t newref =
+							((uint64_t)ext_seq << 48) |
+							ext_no;
+
+						memcpy(e + 16, &newref, 8);
+						e[24] = rootbuf[14];
+						e[25] = rootbuf[15];
+						found = 1;
+						break;
+					}
+				}
+				i += elen;
+			}
+			if (!found) {
+				err = -EIO;
+				goto out;
+			}
+		} else {
 			uint16_t poff = g66_get16(base + loff + 32);
 			struct g66_run runs[8];
 			uint64_t lcn = 0;
@@ -12706,8 +12759,8 @@ static int g138_move_root_to_extent(const char *path, uint64_t dir_mft_no,
 							ext_no;
 
 						memcpy(lclus + i + 16, &newref, 8);
-						lclus[i + 24] = 10;
-						lclus[i + 25] = 0;
+						lclus[i + 24] = rootbuf[14];
+						lclus[i + 25] = rootbuf[15];
 						found = 1;
 						break;
 					}

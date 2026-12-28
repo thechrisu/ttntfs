@@ -89,7 +89,7 @@ one by one, adapted to the fork's journal/coalescer design.
 | `9e6dd7d` | compare only system records in $MFTMirr (U25) | **ported r295** | `check_mft_mirror` compared every mirror record; Windows 64 KiB-cluster volumes mount RO-for-errors. Skip `i >= FILE_first_user`. Pin `test_stale_mirror_records`. |
 | `24d602d` | keep $MFTMirr current in replay (f37) | **ported r297** | Fork synced records 0–3 only, one cluster each, in `flush_overlay` and `heal_mirror`; heap overflow when cluster < record. `load_mirror`/`write_mirror` shared; heal covers every mirror-held record. Pin `test_mirror_keeps_up_with_replay`. |
 | `ffdd93f` | no MFT record past end of $MFT (f38/U26) | **ported r295** | Loop tested previous record's VCN; sub-page clusters → `-EIO`, volume marked errors. Bound by `min(i_size, allocated_size)`. Pin `test_mft_ends_mid_page`. |
-| `35e041b` | rename on full disk fails cleanly (f26/39/40) | port-queued (split) | EA rollback + same-inode rename already covered (r224, namei.c). Live: ENOSPC→`ntfs_error` RO sites, no attrlist reserve, `move_to` NULL value, resize recursion, stored-case delete/rename. Rename-over delete-first conflicts with journal staging. |
+| `35e041b` | rename on full disk fails cleanly (f26/39/40) | **partly ported r300** | EA rollback + same-inode rename already covered (r224, namei.c). Ported r300: ENOSPC→`ntfs_error` RO sites (attrib.c add-attrlist/alloc-extent/move-away/resident-resize, inode.c free-space-for-attrlist + move-out, namei.c link index/FILE_NAME + rename delete-old; mft.c pr_err→`ntfs_error` as upstream), `ntfs_attrlist_reserve`, `move_to` duplicate-$FILE_NAME by value, resident-resize grow/free-space recursion. Pin `test_full_volume_list_names` (adapted, no upstream full_* framework). Still queued: stored-case delete/rename (S–M), rename-over delete-first (L, conflicts with journal staging), upstream `ntfs_ir_make_space()` RO on index outgrowing its record (open upstream too). |
 | `a4144ca` | lock a file while its names change (f43) | **ported r298** | File i_rwsem in unlink/link/rename (target==old_dir refused before locking), rmdir rename_mutex, do_write rollback truncate under base mrec_lock. Pins test_names children, test_threads. |
 | `be13b7a` | lose no data/attribute on full disk (f41/42) | **ported r297** | Resident-resize eviction skips $DATA and the attribute being resized; setxattr replace writes then truncates, failed create removes the stream. Pins `test_full_volume_small_clusters`, `test_full_volume_attribute`. |
 | `488bfc1` | docs: findings 47–51 (U29–U33) | docs-only | Five then-unfixed vendored bugs; fork likely shares U33/U31. Ledger, separate triage. |
@@ -115,6 +115,8 @@ one by one, adapted to the fork's journal/coalescer design.
 | `4aa6115` | i18n zh-Hans (#21) | not-applicable | fskit/ stance; `loc()` hunk dead without app bundles. |
 | `6bb4ef2` | i18n pt-BR (#22) | not-applicable | fskit/ stance; `state[64]` meaningless without zh-Hans commit. |
 
-Tally over 29: 22 ported (3 round 295, 5 round 296, 5 round 297,
-9 round 298 incl. test_threads), 3 port-queued, 0 residual,
-0 test-only queued, 2 docs-only, 2 not-applicable.
+Tally over 29: 24 ported (3 round 295, 5 round 296, 5 round 297,
+9 round 298 incl. test_threads, 2 round 299), 1 partly ported
+(`35e041b`, S–M pieces round 300; stored-case + rename-over
+delete-first still queued), 0 residual, 0 test-only queued,
+2 docs-only, 2 not-applicable.

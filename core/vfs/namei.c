@@ -1626,13 +1626,24 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	err = ntfs_index_add_filename(dir_ni, fn, MK_MREF(ni->mft_no,
 					le16_to_cpu(ni_mrec->sequence_number)));
 	if (err) {
-		ntfs_error(sb, "Failed to add filename to the index");
+		/*
+		 * PORT (round 300, upstream 35e041b): a full volume is
+		 * not a filesystem error, and ntfs_error() would set
+		 * it read-only. Nothing has been changed yet.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No space for the name in the index.");
+		else
+			ntfs_error(sb, "Failed to add filename to the index");
 		goto err_out;
 	}
 	/* Add FILE_NAME attribute to inode. */
 	err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
 	if (err) {
-		ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+		if (err == -ENOSPC)
+			ntfs_debug("No space for the FILE_NAME attribute.");
+		else
+			ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
 		/* Try to remove just added attribute from index. */
 		if (ntfs_index_remove(dir_ni, fn, fn_len))
 			goto rollback_failed;
@@ -2398,11 +2409,16 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	if (err) {
 		int err2;
 
-		ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
-				old_ni->mft_no, err);
+		/* PORT (round 300, upstream 35e041b): -ENOSPC here
+		 * leaves both names in place, which the caller can
+		 * undo by deleting one; it is not a filesystem
+		 * error. */
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
+					old_ni->mft_no, err);
 		err2 = ntfs_delete(old_ni, new_dir_ni, uname_new, new_name_len,
 				   false, &ut);
-		if (err2)
+		if (err2 && err2 != -ENOSPC)
 			ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
 					err2);
 		goto err_out;

@@ -2265,6 +2265,194 @@ static void test_enospc_journaled_log(void)
 	printf("test_enospc_journaled_log\n");
 }
 
+/*
+ * Round 300 (round-299 follow-up (b)): the test_threads
+ * everything-at-once shape, one worker, fixed seed, fixed step
+ * count. Files with long names and a large "note" attribute grow
+ * non-resident $ATTRIBUTE_LISTs; a file deleted while its list
+ * folio is still dirty had that folio dropped at eviction
+ * (i_nlink 0, no writeback) with no flush notification, so the
+ * list page's dirty-page-table entry stranded, first_lsn pinned,
+ * flush-on-pressure syncs could not retire a folio that no
+ * longer existed, and a commit failed -ENOSPC with the disk
+ * nearly empty -- then the clean unmount left $LogFile dirty
+ * and the remount refused read-write. Pre-fix this walls at
+ * step 4520 (set attribute: -28, free 32118/32767 clusters,
+ * remount -30); the step count runs past that. Requirements:
+ * every step succeeds, sync and unmount succeed, the volume
+ * remounts read-write, ntfsck is clean.
+ */
+static int dellist_nothing(const struct ntfs_dirent *e, void *ctx)
+{
+	(void)e; (void)ctx;
+	return 0;
+}
+
+static void test_enospc_deleted_list(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *place[3];
+	static struct {
+		bool there;
+		int dir;
+		size_t len;
+		long what;
+		size_t attr_len;
+		long attr;
+	} mine[12];
+	static char data[40000], got[2000];
+	unsigned seed = 1;
+	int err = 0, i;
+
+	if (make_image_opts("enospc-dellist", 128, "-c 4096") != 0)
+		return;
+	fault_clear();
+	memset(mine, 0, sizeof(mine));
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err) { drop_image(); return; }
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_mkdir(root, "folder", 0755, &place[0]) == 0);
+	CHECK(ntfs_mkdir(place[0], "inner", 0755, &place[1]) == 0);
+	CHECK(ntfs_mkdir(place[1], "innermost", 0755, &place[2]) == 0);
+
+	for (i = 0; i < 5200 && !err; i++) {
+		int n = rand_r(&seed) % 12, op = rand_r(&seed) % 14, to;
+		ntfs_inode_t *f = NULL;
+		const char *what = "?";
+		char name[80], other[80];
+		uint64_t cookie = 0;
+		bool eof = false;
+		size_t len;
+
+		snprintf(name, sizeof(name),
+			 n & 1 ? "%ld.%d" :
+			 "file %2$d, the one with the long name, of worker %1$ld.txt",
+			 0L, n);
+		if (!mine[n].there) {
+			what = "create";
+			mine[n].dir = rand_r(&seed) % 3;
+			err = ntfs_create(place[mine[n].dir], name,
+					  0100644, &f);
+			mine[n].there = !err;
+			mine[n].len = mine[n].attr_len = 0;
+		} else {
+			what = "lookup";
+			err = ntfs_lookup(place[mine[n].dir], name, &f);
+		}
+		if (!err) {
+			switch (op) {
+			case 0: case 1: case 2:
+				what = "write";
+				len = 1 + rand_r(&seed) %
+					(op ? 3000 : sizeof(data));
+				memset(data, (int)i, len);
+				err = ntfs_truncate(f, 0);
+				if (!err &&
+				    ntfs_write(f, data, len, 0) != (ssize_t)len)
+					err = -EIO;
+				mine[n].len = len;
+				mine[n].what = i;
+				break;
+			case 3: case 4: {
+				struct ntfs_attr at;
+
+				what = "read";
+				memset(data, (int)mine[n].what, mine[n].len);
+				if (ntfs_getattr(f, &at) || at.size != mine[n].len ||
+				    ntfs_read(f, got, mine[n].len < sizeof(got) ?
+					      mine[n].len : sizeof(got), 0) < 0)
+					err = -EILSEQ;
+				break;
+			}
+			case 5: case 6:
+				what = "set attribute";
+				len = 1 + rand_r(&seed) % 1500;
+				memset(data, (int)i, len);
+				err = ntfs_setxattr(f, "note", data, len, 0);
+				mine[n].attr_len = len;
+				mine[n].attr = i;
+				break;
+			case 7:
+				what = "get attribute";
+				if (mine[n].attr_len) {
+					err = ntfs_getxattr(f, "note", got,
+							    sizeof(got), &len);
+					memset(data, (int)mine[n].attr,
+					       mine[n].attr_len);
+					if (!err && (len != mine[n].attr_len ||
+						     memcmp(got, data, len)))
+						err = -EILSEQ;
+				}
+				break;
+			case 8:
+				what = "remove attribute";
+				if (mine[n].attr_len)
+					err = ntfs_removexattr(f, "note");
+				mine[n].attr_len = 0;
+				break;
+			case 9: case 10:
+				what = "rename";
+				to = rand_r(&seed) % 3;
+				snprintf(other, sizeof(other),
+					 n & 1 ? "%ld.%d" :
+					 "file %2$d, the one with the long name, of worker %1$ld.txt",
+					 0L, n);
+				err = ntfs_rename(place[mine[n].dir], name,
+						  place[to], other);
+				if (!err)
+					mine[n].dir = to;
+				break;
+			case 11:
+				what = "delete";
+				err = ntfs_unlink(place[mine[n].dir], name);
+				mine[n].there = false;
+				break;
+			case 12:
+				what = "list";
+				while (!eof && !err)
+					err = ntfs_readdir(
+						place[rand_r(&seed) % 3],
+						&cookie, true,
+						dellist_nothing, NULL,
+						&eof);
+				break;
+			case 13:
+				what = "flush";
+				err = ntfs_fsync(f, rand_r(&seed) & 1);
+				break;
+			}
+		}
+		if (f)
+			ntfs_inode_put(f);
+		CHECK_MSG(!err, "step %d %s: %d (%s)", i, what, err,
+			  err ? strerror(-err) : "success");
+	}
+	printf("  enospc_deleted_list: %d steps, err %d\n", i, err);
+	ntfs_inode_put(place[2]);
+	ntfs_inode_put(place[1]);
+	ntfs_inode_put(place[0]);
+	ntfs_inode_put(root);
+	CHECK(ntfs_volume_sync(vol) == 0);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+
+	err = mount_rw(&dev, &vol);
+	CHECK_MSG(err == 0,
+		  "remount after deleted-list burst failed: %d (%s)",
+		  err, err ? strerror(-err) : "success");
+	if (!err) {
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+	}
+	check_image("enospc-dellist");
+	drop_image();
+	printf("test_enospc_deleted_list\n");
+}
+
 /* PORT: finding 26 (U10 + U11) -- a full volume is not a filesystem
  * error. Copied verbatim from upstream main (92cc626), test_enospc_names
  * and its enospc_names() helper: fill the volume, create names against
@@ -3318,6 +3506,116 @@ static void test_full_volume_attribute(void)
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
+/*
+ * Round 300 (upstream 35e041b, findings 26/39/40): on a full volume,
+ * adding attributes and hard links to listed files must fail with
+ * -ENOSPC and leave the volume writable and every file as it was —
+ * not set it read-only through ntfs_error(), not leave a name in the
+ * index without its $FILE_NAME or the reverse, and not strand an
+ * attribute that could not be listed. Adapted from upstream
+ * test_full_volume_attribute_list / test_full_volume_many_names,
+ * without their full_* framework. The second pass looks after a
+ * remount.
+ */
+static void test_full_volume_list_names(void)
+{
+	enum { FILES = 45 };
+	static const int more[] = { 5, 60, 100 };	/* lengths of the names */
+	static char big[65536];
+	char data[1024], name[101];
+	int done = 0, nospc = 0, links = 0, link_nospc = 0;
+	ntfs_inode_t *root, *f, *z;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	uint64_t at = 0;
+	bool set[FILES][3], linked[FILES], mounted;
+
+	fault_clear();
+	if (make_image("listnames", 4) != 0)
+		return;
+	rec_bytes(data, 1, sizeof(data));
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	for (int i = 0; i < FILES; i++) {
+		snprintf(name, sizeof(name), "f%02d", i);
+		CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+		CHECK(ntfs_write(f, data, (size_t)(1 + 8 * i), 0) == 1 + 8 * i);
+		CHECK(ntfs_setxattr(f, "one", data, 500, 0) == 0);
+		CHECK(ntfs_setxattr(f, "two", data, 300, 0) == 0);
+		ntfs_inode_put(f);
+	}
+	CHECK(ntfs_create(root, "big", 0100644, &z) == 0);
+	for (size_t l = sizeof(big); l >= 4096; l /= 2)
+		while (ntfs_write(z, big, l, at) == (ssize_t)l)
+			at += l;
+	ntfs_inode_put(z);
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < FILES; i++) {
+			snprintf(name, sizeof(name), "f%02d", i);
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			for (int j = 0; j < 3; j++) {
+				int err = 0;
+
+				memset(name, 'a' + j, sizeof(name));
+				name[more[j]] = 0;
+				if (!pass) {
+					err = ntfs_setxattr(f, name, data, 20, 0);
+					set[i][j] = !err;
+					done += !err;
+					nospc += err == -ENOSPC;
+				}
+				CHECK(ntfs_volume_get_info(vol, &info) == 0);
+				CHECK_MSG((!err || err == -ENOSPC) && !info.read_only &&
+					  (!set[i][j] || rec_attr(f, name, 1, 20)),
+					  "listnames: file %d, attribute %d %s: %d (%s), read-only %d",
+					  i, j, pass ? "after a remount" : "added", err,
+					  strerror(-err), info.read_only);
+			}
+			if (!pass) {
+				int err;
+
+				snprintf(name, sizeof(name), "link%02d", i);
+				err = ntfs_link(f, root, name);
+				linked[i] = !err;
+				links += !err;
+				link_nospc += err == -ENOSPC;
+				CHECK(ntfs_volume_get_info(vol, &info) == 0);
+				CHECK_MSG((!err || err == -ENOSPC) && !info.read_only,
+					  "listnames: link %d: %d (%s), read-only %d",
+					  i, err, strerror(-err), info.read_only);
+			} else if (linked[i]) {
+				ntfs_inode_t *g = NULL;
+
+				snprintf(name, sizeof(name), "link%02d", i);
+				CHECK(ntfs_lookup(root, name, &g) == 0);
+				if (g)
+					ntfs_inode_put(g);
+			}
+			CHECK_MSG(rec_attr(f, "one", 1, 500) && rec_attr(f, "two", 1, 300),
+				  "listnames: file %d is not what it was", i);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+		if (pass)
+			break;
+		check_image("listnames");
+		mounted = mount_rw_or_ro(&dev, &vol) == 0;
+		CHECK(mounted);
+		if (!mounted)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+	}
+	CHECK_MSG(done && nospc, "%d attributes added, %d refused", done, nospc);
+	printf("  listnames: %d attributes added, %d refused; %d links, %d refused\n",
+	       done, nospc, links, link_nospc);
+	drop_image();
+	printf("test_full_volume_list_names\n");
+}
+
 int main(void)
 {
 	atexit(cleanup);
@@ -3339,11 +3637,13 @@ int main(void)
 	test_flush_fail();
 	test_enospc();
 	test_enospc_journaled_log();
+	test_enospc_deleted_list();
 	test_enospc_names();
 	test_failed_create_record_reuse();
 	test_failed_mapping_pairs_update();
 	test_full_volume_small_clusters();
 	test_full_volume_attribute();
+	test_full_volume_list_names();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

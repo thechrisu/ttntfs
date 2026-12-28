@@ -602,6 +602,9 @@ int main(int argc, char **argv)
 	int pre_n = -1, pre_ne = -1, post_n = -1, post_ne = -1;
 	int burst_e = -1; /* E-page log records after the burst */
 	int p7b_n = -99; /* on-disk E $DATA count right after the G flush */
+	int e_names = -1; /* in-memory E $DATA count at P4 (round 300:
+			     reserve changed the spill distribution, so
+			     the count is measured, not assumed 8) */
 	int pre_base_n = -1, post_base_n = -1;
 	u64 pre_old = 0, pre_cur = 0, post_old = 0, post_cur = 0;
 	char last_ads[32] = "";
@@ -723,6 +726,7 @@ int main(int argc, char **argv)
 		int nb = bm ? list_data_names_buf((uint8_t *)bm, 1024,
 						  bnames, 32) : -1;
 
+		e_names = ne;
 		printf("P4: in-memory E $DATA names:");
 		if (ne >= 0)
 			for (i = 0; i < ne; i++)
@@ -900,9 +904,9 @@ int main(int argc, char **argv)
 		for (j = 0; j < n_names && j < 32; j++)
 			if (strcmp(names[j], "user.a0") == 0)
 				has_a0 = 1;
-		CHECK(replay_e_n == 8,
-		      "replayed E has %d $DATA names, expected 8",
-		      replay_e_n);
+		CHECK(replay_e_n == e_names,
+		      "replayed E has %d $DATA names, expected %d",
+		      replay_e_n, e_names);
 		CHECK(has_a0, "replayed E lacks user.a0");
 	}
 	printf("P13: replayed E $DATA names:");
@@ -931,9 +935,9 @@ int main(int argc, char **argv)
 	/* (a) The coalescer wrote E before the notify: the on-disk E
 	 * record holds all 8 journaled ADS. Without the fix this is
 	 * -22 (E never written) and the test fails exactly on the gap. */
-	CHECK(p7b_n == 8,
-	      "on-disk E after G flush has %d $DATA names, expected 8",
-	      p7b_n);
+	CHECK(p7b_n == e_names,
+	      "on-disk E after G flush has %d $DATA names, expected %d",
+	      p7b_n, e_names);
 	/* (b) The burst truncated E's log records (so replay cannot
 	 * restore E from the log), yet the ADS survive the crash+replay
 	 * because E was already on disk. */

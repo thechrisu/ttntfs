@@ -2463,6 +2463,43 @@ void ntfs_evict_big_inode(struct inode *vi)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 
+	/*
+	 * Round 300: a deleted file's journaled-metadata attribute
+	 * inode (non-resident $ATTRIBUTE_LIST, a deleted
+	 * directory's $INDEX_ALLOCATION) is evicted without
+	 * writeback -- i_nlink is 0, so the platform evict path
+	 * does not write it first -- and the truncate below drops
+	 * its dirty folio. No flush notification ever fires for
+	 * that page, so its dirty-page-table entry strands:
+	 * first_lsn pins at the entry's oldest record, flush-on-
+	 * pressure syncs cannot retire a folio that no longer
+	 * exists, the log fills under a delete-heavy burst, a
+	 * commit fails -ENOSPC with the disk nearly empty, and
+	 * the unmount leaves $LogFile dirty so the next mount
+	 * refuses read-write (test_threads everything-at-once on
+	 * macOS CI; reproduced locally, pinning entries all
+	 * $ATTRIBUTE_LIST vcn 0 of deleted files). The page's
+	 * bytes are never going to the volume and its cluster is
+	 * freed with the file, so retire the entry exactly as a
+	 * flush would: queueing the DeleteDirtyClusters range
+	 * here makes replay skip the page's redo, which is the
+	 * correct outcome for a page of a deleted file, and a
+	 * later staging of the reallocated cluster cancels the
+	 * queued range and its own flush zeroes the slot. Only
+	 * for a deleted inode: a live inode's dirty folio at
+	 * eviction is a WAL-deferred writeback (round 159 revives
+	 * it), and retiring that would lose committed bytes.
+	 */
+	if (!vi->i_nlink && NInoAttr(ni) && NInoNonResident(ni) &&
+	    (ni->type == AT_INDEX_ALLOCATION ||
+	     ni->type == AT_ATTRIBUTE_LIST)) {
+		s64 len = ni->allocated_size > ni->data_size ?
+			ni->allocated_size : ni->data_size;
+
+		if (len > 0)
+			ntfs_journal_notify_flushed(ni->vol, ni, 0,
+						    (u64)len);
+	}
 	truncate_inode_pages_final(&vi->i_data);
 
 	if (!vi->i_nlink) {
@@ -3926,10 +3963,26 @@ int ntfs_inode_add_attrlist(struct ntfs_inode *ni)
 	/* Free space if there is not enough it for $ATTRIBUTE_LIST. */
 	if (le32_to_cpu(ni_mrec->bytes_allocated) -
 			le32_to_cpu(ni_mrec->bytes_in_use) < attr_al_len) {
-		if (ntfs_inode_free_space(ni, (int)attr_al_len)) {
-			/* Failed to free space. */
+		err = ntfs_inode_free_space(ni, (int)attr_al_len);
+		if (err) {
+			/*
+			 * Failed to free space.
+			 *
+			 * PORT (round 300, upstream 35e041b): that is
+			 * what a full volume looks like, not a
+			 * filesystem error, and ntfs_error() would set
+			 * the volume read-only. But only if no extent
+			 * record was allocated: the rollback below
+			 * does not free one, and of several names it
+			 * finds only the first again. A full volume
+			 * does not get there: one record holds
+			 * everything that can be moved.
+			 */
+			if (err == -ENOSPC && !ni->nr_extents)
+				ntfs_debug("No space for an attribute list.");
+			else
+				ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			err = -ENOSPC;
-			ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			goto rollback;
 		}
 	}
@@ -4307,7 +4360,12 @@ retry:
 		/* Move away attribute. */
 		err = ntfs_attr_record_move_away(ctx, 0);
 		if (err) {
-			ntfs_error(sb, "Failed to move out attribute #2");
+			/* PORT (round 300, upstream 35e041b): see the
+			 * caller, ntfs_inode_add_attrlist(). */
+			if (err == -ENOSPC)
+				ntfs_debug("No free mft record to move an attribute to.");
+			else
+				ntfs_error(sb, "Failed to move out attribute #2");
 			break;
 		}
 		freed += record_size;

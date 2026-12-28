@@ -55,6 +55,42 @@ int ntfs_attrlist_need(struct ntfs_inode *ni)
 }
 
 /*
+ * ntfs_attrlist_reserve - make room in the list for one more entry
+ * @ni:		base inode with an attribute list
+ * @type:	type of the attribute about to be added
+ * @name_len:	length of its name in characters
+ *
+ * PORT (round 300, upstream 35e041b): grow the list by one entry
+ * before the attribute is added. The entry is written into the
+ * room this makes, and ntfs_attrlist_update() cuts the list back
+ * to size. Without it, on a full volume, the attribute could be
+ * added and then not be listable, and taking it out again used a
+ * position in the record from before the list was resized.
+ */
+int ntfs_attrlist_reserve(struct ntfs_inode *ni, __le32 type, u8 name_len)
+{
+	struct inode *attr_vi;
+	struct ntfs_inode *attr_ni;
+	s64 size = ni->attr_list_size + offsetof(struct attr_list_entry, name) +
+		name_len * sizeof(__le16);
+	int err;
+
+	attr_vi = ntfs_attr_iget(VFS_I(ni), AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	if (attr_ni->data_size >= size) {
+		iput(attr_vi);
+		return 0;
+	}
+	err = ntfs_attr_truncate_i(attr_ni, size, HOLES_NO);
+	if (!err)
+		i_size_write(attr_vi, size);
+	iput(attr_vi);
+	return err;
+}
+
+/*
  * Test hooks: the test TU cannot include inode.h (its struct
  * ntfs_attr collides with ntfscore.h), so it cannot convert the
  * public handle (a struct inode *) to struct ntfs_inode * with

@@ -2799,6 +2799,30 @@ int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 	 * record, then add attribute to it.
 	 */
 retry:
+	/*
+	 * PORT (round 300, upstream 35e041b): on a nearly full
+	 * volume, room for the entry first even when a record
+	 * already has room for the attribute — otherwise the
+	 * entry add grows the list with nothing reserved and the
+	 * resize fails with the in-memory list already grown,
+	 * which ntfs_resident_attr_resize's still-accurate guard
+	 * cannot excuse, and the volume goes read-only
+	 * (test_full_volume_list_names). Gated on low space:
+	 * reserving unconditionally changed record layout enough
+	 * to break positioned fixtures (test_journal g138,
+	 * test_crash r254c), and with space to spare the entry
+	 * add's own resize can move attributes out or convert
+	 * the list. The extent-alloc path below reserves
+	 * unconditionally, as upstream.
+	 */
+	if (type != AT_ATTRIBUTE_LIST && NInoAttrList(ni) &&
+	    (!NVolFreeClusterKnown(ni->vol) ||
+	     atomic64_read(&ni->vol->free_clusters) <= 16 ||
+	     atomic64_read(&ni->vol->free_mft_records) <= 16)) {
+		err = ntfs_attrlist_reserve(ni, type, name_len);
+		if (err)
+			goto err_out;
+	}
 	ni_mrec = map_mft_record(ni);
 	if (IS_ERR(ni_mrec)) {
 		err = -EIO;
@@ -2842,17 +2866,44 @@ retry:
 		/* Add attribute list not present, add it and retry. */
 		err = ntfs_inode_add_attrlist(ni);
 		if (err) {
-			ntfs_error(sb, "Failed to add attribute list");
+			/*
+			 * PORT (round 300, upstream 35e041b): a full
+			 * volume is not a filesystem error, and
+			 * ntfs_error() would set it read-only.
+			 * ntfs_inode_add_attrlist() reports the cases
+			 * in which it could not put everything back.
+			 */
+			if (err == -ENOSPC)
+				ntfs_debug("No space for an attribute list.");
+			else
+				ntfs_error(sb, "Failed to add attribute list");
 			goto err_out;
 		}
 		goto retry;
 	}
 
+	/* PORT (round 300, upstream 35e041b): room for its entry
+	 * first, see ntfs_attrlist_reserve(). Reserving on every
+	 * listed add (also when a record already has room) was
+	 * tried and reverted: it changed record layout enough to
+	 * break positioned fixtures (test_journal g138,
+	 * test_crash r254c) and, placed after record choice,
+	 * refused setxattrs that used to fit. The record-with-room
+	 * full-volume shape remains a recorded follow-up. */
+	err = ntfs_attrlist_reserve(ni, type, name_len);
+	if (err)
+		goto err_out;
+
 	attr_ni = NULL;
 	/* Allocate new extent. */
 	err = ntfs_mft_record_alloc(ni->vol, 0, &attr_ni, ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Failed to allocate extent record");
+		/* PORT (round 300, upstream 35e041b): as above. Nothing
+		 * has been changed. */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record for an extent.");
+		else
+			ntfs_error(sb, "Failed to allocate extent record");
 		goto err_out;
 	}
 	unmap_mft_record(attr_ni);
@@ -2866,7 +2917,15 @@ add_attr_record:
 			if (offset == -ENOSPC && can_be_non_resident)
 				goto add_non_resident;
 			err = offset;
-			ntfs_error(sb, "Failed to add resident attribute");
+			/* PORT (round 300, upstream 35e041b class):
+			 * plain -ENOSPC leaves nothing half done
+			 * (round 227: it does not fire on plain
+			 * -ENOSPC today; keep it that way by
+			 * construction). */
+			if (err == -ENOSPC)
+				ntfs_debug("No space for the resident attribute.");
+			else
+				ntfs_error(sb, "Failed to add resident attribute");
 			goto free_err_out;
 		}
 		return 0;
@@ -2878,7 +2937,19 @@ add_non_resident:
 			name_len, 0, 8, 0);
 	if (offset < 0) {
 		err = offset;
-		ntfs_error(sb, "Failed to add non resident attribute");
+		/*
+		 * PORT (round 300, upstream 35e041b class; found by
+		 * test_full_volume_list_names): -ENOSPC here is a
+		 * full volume, not a filesystem error — the record
+		 * add removes the record again when the list entry
+		 * cannot be added, and make-room failure changes
+		 * nothing. ntfs_error() set the volume read-only
+		 * for a refused setxattr.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No space for the non resident attribute.");
+		else
+			ntfs_error(sb, "Failed to add non resident attribute");
 		goto free_err_out;
 	}
 
@@ -2960,6 +3031,10 @@ free_err_out:
 		pr_err("EIO when testing mft record is free-able\n");
 
 err_out:
+	/* PORT (round 300, upstream 35e041b): give back the room
+	 * ntfs_attrlist_reserve() made. */
+	if (NInoAttrList(ni))
+		ntfs_attrlist_update(ni);
 	return err;
 }
 
@@ -3369,6 +3444,8 @@ int ntfs_attr_record_move_to(struct ntfs_attr_search_ctx *ctx, struct ntfs_inode
 {
 	struct ntfs_attr_search_ctx *nctx;
 	struct attr_record *a;
+	u8 *val = NULL;
+	u32 val_len = 0;
 	int err;
 	struct mft_record *ni_mrec;
 	struct super_block *sb;
@@ -3404,10 +3481,23 @@ int ntfs_attr_record_move_to(struct ntfs_attr_search_ctx *ctx, struct ntfs_inode
 	 * Use ntfs_attr_find instead of ntfs_attr_lookup to find place for
 	 * attribute in @ni->mrec, not any extent inode in case if @ni is base
 	 * file record.
+	 *
+	 * PORT (round 300, upstream 35e041b): a file with several names
+	 * has several $FILE_NAME attributes, and one record can hold
+	 * more than one, so tell them apart by value, as
+	 * ntfs_resident_attr_record_add() does. Upstream took the
+	 * second for a duplicate of the first; each name then needed
+	 * a record of its own, and with one free record left on a
+	 * full volume the first name had been moved when the second
+	 * had nowhere to go.
 	 */
+	if (a->type == AT_FILE_NAME) {
+		val = (u8 *)a + le16_to_cpu(a->data.resident.value_offset);
+		val_len = le32_to_cpu(a->data.resident.value_length);
+	}
 	err = ntfs_attr_find(a->type, (__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
-				a->name_length, CASE_SENSITIVE, NULL,
-				0, nctx);
+				a->name_length, CASE_SENSITIVE, val,
+				val_len, nctx);
 	if (!err) {
 		ntfs_debug("Attribute of such type, with same name already present in this MFT record.\n");
 		err = -EEXIST;
@@ -3528,7 +3618,16 @@ int ntfs_attr_record_move_away(struct ntfs_attr_search_ctx *ctx, int extra)
 	ni = NULL;
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ni, base_ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
+		/*
+		 * PORT (round 300, upstream 35e041b): a full volume is
+		 * not a filesystem error. The attribute is still
+		 * where it was. A caller that has moved others before
+		 * this one reports that itself.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record to move the attribute to.");
+		else
+			ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
 		return err;
 	}
 	unmap_mft_record(ni);
@@ -4956,7 +5055,7 @@ static int ntfs_resident_attr_resize(struct ntfs_inode *attr_ni, const s64 newsi
 	struct ntfs_attr_search_ctx *ctx;
 	struct ntfs_volume *vol = attr_ni->vol;
 	struct super_block *sb = vol->sb;
-	int err = -EIO;
+	int err = -EIO, grow;
 	struct ntfs_inode *base_ni, *ext_ni = NULL;
 
 attr_resize_again:
@@ -4994,6 +5093,10 @@ attr_resize_again:
 		ntfs_debug("%s: bounds check failed", __func__);
 		goto put_err_out;
 	}
+	/* PORT (round 300, upstream 35e041b): how much longer its
+	 * record gets, see the attribute list below. */
+	grow = (int)((le16_to_cpu(ctx->attr->data.resident.value_offset) +
+		      newsize + 7) & ~7) - (int)le32_to_cpu(ctx->attr->length);
 	/*
 	 * If @newsize is bigger than the mft record we need to make the
 	 * attribute non-resident if the attribute type supports it. If it is
@@ -5138,8 +5241,33 @@ attr_resize_again:
 				return err;
 		}
 
-		err = ntfs_inode_free_space(base_ni, sizeof(struct attr_record));
+		/*
+		 * PORT (round 300, upstream 35e041b): upstream asked
+		 * for the header of a non-resident attribute. A list
+		 * that cannot leave the record, because no cluster
+		 * is free, needs room for its new length. With less
+		 * than that free, but enough for the header, nothing
+		 * was moved and the jump below never ended.
+		 */
+		err = ntfs_inode_free_space(base_ni,
+				max_t(int, sizeof(struct attr_record), grow));
 		if (err) {
+			/*
+			 * A full volume is not a filesystem error,
+			 * provided the list on disk still says where
+			 * everything is. It does when it is brought up
+			 * to date with what was moved out before the
+			 * space ran out, and that needs no room as
+			 * long as the list in memory has not grown
+			 * yet.
+			 */
+			if (err == -ENOSPC &&
+			    attr_ni->type == AT_ATTRIBUTE_LIST &&
+			    base_ni->attr_list_size == attr_ni->data_size &&
+			    !ntfs_attrlist_update(base_ni)) {
+				ntfs_debug("No space for a longer attribute list.");
+				return err;
+			}
 			err = -ENOSPC;
 			ntfs_error(sb,
 				"Couldn't free space in the MFT record to make attribute list non resident");
@@ -5188,7 +5316,17 @@ attr_resize_again:
 	/* Allocate new mft record. */
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ext_ni, base_ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record");
+		/*
+		 * PORT (round 300, upstream 35e041b): a full volume is
+		 * not a filesystem error. The attribute is still
+		 * where it was, with its old size, and each step
+		 * before this one is complete in itself. This is how
+		 * a small file fails to grow.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record to move the attribute to.");
+		else
+			ntfs_error(sb, "Couldn't allocate MFT record");
 		goto put_err_out;
 	}
 	unmap_mft_record(ext_ni);
