@@ -4638,10 +4638,25 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 	 * clusters if there is a change.
 	 */
 	if (ntfs_bytes_to_cluster(vol, ni->allocated_size) < first_free_vcn) {
+		/*
+		 * PORT (upstream 36daf80, finding 48): the runlist array
+		 * is replaced below, and the writeback of a folio walks
+		 * it with nothing but the runlist lock (finding 59). In
+		 * the middle of the replacement the walk found no
+		 * cluster for the end of the file and the volume went
+		 * read-only. Hold the write lock across the replacement
+		 * and the allocated_size store, then drop it before the
+		 * mapping-pairs update: locked_ni == ni changes that
+		 * update's attribute-list deferral in this fork, and
+		 * the runlist the walk can then see is already whole.
+		 * Shrink already holds the lock throughout.
+		 */
+		if (ni != locked_ni)
+			down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err) {
 			ntfs_error(sb, "ntfs_attr_map_whole_runlist failed");
-			return err;
+			goto unlock_runlist;
 		}
 
 		/*
@@ -4666,7 +4681,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 						last + more_entries + 1);
 				if (IS_ERR(rl)) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				alloc_size = ni->allocated_size;
@@ -4691,7 +4706,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				rl = kmalloc(sizeof(struct runlist_element) * 2, GFP_NOFS);
 				if (!rl) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				rl[0].vcn = ntfs_bytes_to_cluster(vol, ni->allocated_size);
@@ -4738,7 +4753,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_debug("Cluster allocation failed (%lld)",
 						(long long)first_free_vcn -
 						ntfs_bytes_to_cluster(vol, ni->allocated_size));
-				return PTR_ERR(rl);
+				err = PTR_ERR(rl);
+				goto unlock_runlist;
 			}
 			/*
 			 * A contiguous ATTRIBUTE_LIST allocation keeps its mapping
@@ -4774,7 +4790,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_error(sb, "Run list merge failed");
 				ntfs_cluster_free_from_rl(vol, rl);
 				kvfree(rl);
-				return -EIO;
+				err = -EIO;
+				goto unlock_runlist;
 			}
 			ni->runlist.rl = rln;
 			ni->runlist.count = new_rl_count;
@@ -4782,6 +4799,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = ntfs_cluster_to_bytes(vol, first_free_vcn);
+		if (ni != locked_ni)
+			up_write(&ni->runlist.lock);
 		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, locked_ni);
 		if (err) {
 			ntfs_debug("Mapping pairs update failed");
@@ -4863,6 +4882,10 @@ rollback:
 put_err_out:
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
+	return err;
+unlock_runlist:
+	if (ni != locked_ni)
+		up_write(&ni->runlist.lock);
 	return err;
 }
 

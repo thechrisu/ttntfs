@@ -1441,12 +1441,21 @@ static void ntfs_copy_cb(struct page **pages, int pages_per_cb,
  * old runs, the new ones, or part of either. Then *keep is set, and neither
  * set of clusters is freed: a leak can be reclaimed, but a freed cluster that
  * a record still maps can be given to another file.
+ *
+ * PORT (upstream d98bae5, finding 44): the new mapping pairs can move
+ * things about in the MFT record, so this takes the record's lock —
+ * the base file's, for a named stream — which upstream does not.
+ * Without it a listing or a flush read the record in the middle of
+ * the change, and what it found there looked like a damaged disk.
+ * The caller has the block's pages locked; that comes before the
+ * mrec_lock in writeback, too.
  */
 static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *new_rl,
 		bool *keep)
 {
 	struct ntfs_volume *vol = ni->vol;
 	struct runlist_element *saved, *new_copy = NULL, *punch_rl = NULL, *rl;
+	struct ntfs_inode *base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
 	bool tried = false;
 	size_t count;
 	int n, err, err2;
@@ -1462,6 +1471,7 @@ static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *ne
 		memcpy(new_copy, new_rl->rl, n * sizeof(*new_copy));
 	}
 
+	mutex_lock(&base_ni->mrec_lock);
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (err)
@@ -1504,6 +1514,7 @@ static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *ne
 	if (!err) {
 		*keep = true;
 		up_write(&ni->runlist.lock);
+		mutex_unlock(&base_ni->mrec_lock);
 		kvfree(saved);
 		err = ntfs_cluster_free_from_rl(vol, punch_rl);
 		if (err)
@@ -1530,6 +1541,7 @@ restore:
 	kvfree(punch_rl);
 unlock:
 	up_write(&ni->runlist.lock);
+	mutex_unlock(&base_ni->mrec_lock);
 	kvfree(new_copy);
 	return err;
 }
@@ -1769,6 +1781,8 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 	size_t written = 0;
 	loff_t end = pos + count;
 	struct address_space *mapping = VFS_I(ni)->i_mapping;
+	/* PORT (finding 44): a named stream is in its file's record. */
+	struct ntfs_inode *base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
 
 	/* PORT: at PAGE_SIZE 4096 this is cb_size >> PAGE_SHIFT, the old
 	 * value. It is computed, not shifted, so a unit starting mid-page
@@ -1793,10 +1807,10 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 	if (NInoCompressed(ni) && end > ni->data_size) {
 		int err;
 
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_ni->mrec_lock);
 		err = ntfs_attr_expand(ni, end,
 				round_up(end, ni->itype.compressed.block_size));
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_ni->mrec_lock);
 		if (err)
 			return err;
 	}
@@ -1941,9 +1955,9 @@ release_pages:
 	 * to. @pos is the end of what was actually written.
 	 */
 	if (!err && pos > ni->initialized_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_ni->mrec_lock);
 		err = ntfs_attr_set_initialized_size(ni, pos);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_ni->mrec_lock);
 	}
 
 out:

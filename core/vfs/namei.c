@@ -1178,6 +1178,39 @@ static int ntfs_test_inode_attr(struct inode *vi, void *data)
 }
 
 /*
+ * ntfs_cleanup_deleted_inode - let go of the attribute inodes of a
+ * deleted inode
+ * @ni:	base ntfs inode
+ *
+ * PORT (upstream 21856f2, finding 45/U34): this runs once the
+ * mrec_locks are released, not under them. A sync of the volume has
+ * a reference to everything it is going to write, and can wait for
+ * one of these locks in the meantime; waiting here for the last
+ * reference to an attribute inode to go, with the locks held, is
+ * the other half of that deadlock. Nor does this wait: the inodes
+ * leave the hash, and each goes with its last reference. It has one
+ * to the base inode, so the clusters are not freed before.
+ *
+ * A caller that holds the mrec_locks itself (ntfs_delete() with
+ * need_lock false) calls this when it has released them.
+ */
+static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
+{
+	struct super_block *sb = VFS_I(ni)->i_sb;
+	struct inode *attr_vi;
+
+	if (!NInoBeingDeleted(ni))
+		return;
+
+	while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
+				   (void *)(uintptr_t)ni->mft_no)) != NULL) {
+		remove_inode_hash(attr_vi);
+		clear_nlink(attr_vi);
+		iput(attr_vi);
+	}
+}
+
+/*
  * ntfs_delete - delete file or directory from ntfs volume
  * @ni:         ntfs inode for object to delte
  * @dir_ni:     ntfs inode for directory in which delete object
@@ -1465,21 +1498,14 @@ search:
 	if (need_lock == true) {
 		ntfs_parent_mrec_unlock(dir_ni);
 		mutex_unlock(&ni->mrec_lock);
-	}
-
-	/*
-	 * If hard link count is not equal to zero then we are done. In other
-	 * case there are no reference to this inode left, so we should free all
-	 * non-resident attributes and mark all MFT record as not in use.
-	 */
-	if (link_count_zero == true) {
-		struct inode *attr_vi;
-
-		while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
-					   (void *)(uintptr_t)ni->mft_no)) != NULL) {
-			clear_nlink(attr_vi);
-			iput(attr_vi);
-		}
+		/*
+		 * The attribute inodes of a file whose last name went
+		 * are let go of now, with no mrec_lock held (upstream
+		 * 21856f2). With need_lock false the caller does it
+		 * after its own unlocks.
+		 */
+		if (link_count_zero)
+			ntfs_cleanup_deleted_inode(ni);
 	}
 	ntfs_debug("Done.\n");
 	return 0;
@@ -1849,6 +1875,7 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	 * rename gate's shape (round 257); without it a crash
 	 * after the unlink returned replayed to ntfsck 4. */
 	bool unjournaled = false;
+	bool file_locked = false;
 
 	if (NVolShutdown(vol))
 		return -EIO;
@@ -1886,6 +1913,17 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	}
 
 	ntfs_vfs_set_dirty(vol);
+
+	/*
+	 * PORT (upstream a4144ca, finding 43): the names are in the
+	 * file's own MFT record, next to its data and attributes, so
+	 * a change of names takes the file's i_rwsem as well, after
+	 * the directory's. Without it a rename/unlink could move
+	 * things about in the record while a write or a setxattr did
+	 * the same, and the record came out damaged.
+	 */
+	inode_lock(vi);
+	file_locked = true;
 
 	/*
 	 * PORT: journal the unlink (docs/JOURNAL-DESIGN.md Phase 3).
@@ -1945,12 +1983,16 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 out_unlock:
 	ntfs_parent_mrec_unlock(NTFS_I(dir));
 	mutex_unlock(&NTFS_I(vi)->mrec_lock);
+	/* Attribute inodes go after the mrec_locks (upstream 21856f2). */
+	ntfs_cleanup_deleted_inode(NTFS_I(vi));
 	if (!err && unjournaled) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		ntfs_rename_force_write(vol, vi, dir, NULL, NULL);
 	}
 out:
+	if (file_locked)
+		inode_unlock(vi);
 	iput(vi);
 	/* The evict at iput frees the record and clusters, dirtying
 	 * the bitmap clears; flush them again (round 257's shape).
@@ -2005,6 +2047,9 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 		return uname_len;
 
 	ntfs_vfs_set_dirty(vol);
+
+	/* The file's i_rwsem, after the directory's (finding 43). */
+	inode_lock(vi);
 
 	/* Begin before the mrec locks: log_txn_lock then mrec_lock,
 	 * as in rename. A begin failure is not a link failure. */
@@ -2095,6 +2140,7 @@ out_fw:
 			ntfs_test_pre_force_write_hook();
 		ntfs_rename_force_write(vol, vi, dir, NULL, NULL);
 	}
+	inode_unlock(vi);
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
 }
@@ -2447,6 +2493,17 @@ err_out:
 		mutex_unlock(&new_ni->mrec_lock);
 	mutex_unlock(&old_ni->mrec_lock);
 
+	/*
+	 * The replaced target's attribute inodes go now, with no
+	 * mrec_lock held (upstream 21856f2, finding 45/U34): a sync
+	 * holding a reference to one of them can be waiting for a
+	 * lock this rename just released.
+	 */
+	if (new_ni)
+		ntfs_cleanup_deleted_inode(new_ni);
+	if (old_ni != new_ni)
+		ntfs_cleanup_deleted_inode(old_ni);
+
 	/* Round 203, abort-undo step 5: the op allocated something —
 	 * force it to disk with a synchronous forget before the rename
 	 * returns. The transaction is closed (the WAL gate is down) and
@@ -2498,6 +2555,7 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 	struct inode *old_inode, *new_inode = NULL;
 	__le16 *uname_old = NULL, *uname_new = NULL;
 	int old_name_len, new_name_len, err;
+	bool files_locked = false;
 	/* Round 257: an unjournaled mutated rename force-wrote
 	 * inside __ntfs_vfs_rename, before the iputs below; the
 	 * replaced target's evict free at iput then dirties the
@@ -2531,6 +2589,42 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 		err = old_name_len;
 		goto out;
 	}
+
+	/*
+	 * PORT (upstream 21856f2 + a4144ca): a target that is a
+	 * directory the old name is in, at any depth, is not empty,
+	 * and the nearest of those is old_dir itself, whose i_rwsem
+	 * the caller already holds. Refuse before the file locks
+	 * below, or locking it again hangs. The VFS refuses this
+	 * before the filesystem hears of it; here it must not get
+	 * as far as the mrec_locks either, where the target is
+	 * also a parent directory and its lock would be taken
+	 * twice.
+	 */
+	if (new_inode == old_dir) {
+		err = S_ISDIR(old_inode->i_mode) ? -ENOTEMPTY : -EISDIR;
+		goto out;
+	}
+	if (new_inode && S_ISDIR(new_inode->i_mode) &&
+	    S_ISDIR(old_inode->i_mode)) {
+		err = ntfs_vfs_is_subdir(old_dir, new_inode->i_ino);
+		if (err > 0)
+			err = -ENOTEMPTY;
+		if (err)
+			goto out;
+	}
+
+	/*
+	 * PORT (upstream a4144ca, finding 43): both files' i_rwsem,
+	 * after the directories'. The names are in the files' own
+	 * MFT records; a write or setxattr on either meanwhile
+	 * damages the record. A target that is the moved file
+	 * itself (another of its names) is locked once.
+	 */
+	inode_lock(old_inode);
+	if (new_inode && new_inode != old_inode)
+		inode_lock(new_inode);
+	files_locked = true;
 
 	if (new_inode == old_inode) {
 		/* Same inode: identical name is a no-op, otherwise this is
@@ -2595,6 +2689,11 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 				new_dir, new_inode, uname_new, new_name_len,
 				&unjournaled);
 out:
+	if (files_locked) {
+		if (new_inode && new_inode != old_inode)
+			inode_unlock(new_inode);
+		inode_unlock(old_inode);
+	}
 	if (uname_new)
 		kmem_cache_free(ntfs_name_cache, uname_new);
 	if (uname_old)
@@ -2619,6 +2718,9 @@ out:
  *
  * Taken from the kernel's ntfs_get_parent() (NFS export). Uses the first
  * $FILE_NAME attribute; returns (u64)-1 on error.
+ *
+ * Locking: takes @vi's mrec_lock (upstream 21856f2: the record can be
+ * changing under a rename), so the caller must not hold it.
  */
 u64 ntfs_vfs_parent_ino(struct inode *vi)
 {
@@ -2630,13 +2732,14 @@ u64 ntfs_vfs_parent_ino(struct inode *vi)
 	u64 parent_ino = (u64)-1;
 	int err;
 
+	mutex_lock(&ni->mrec_lock);
 	mrec = map_mft_record(ni);
 	if (IS_ERR(mrec))
-		return parent_ino;
+		goto unlock;
 	ctx = ntfs_attr_get_search_ctx(ni, mrec);
 	if (unlikely(!ctx)) {
 		unmap_mft_record(ni);
-		return parent_ino;
+		goto unlock;
 	}
 try_next:
 	err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, CASE_SENSITIVE, 0, NULL,
@@ -2655,5 +2758,7 @@ try_next:
 out:
 	ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(ni);
+unlock:
+	mutex_unlock(&ni->mrec_lock);
 	return parent_ino;
 }

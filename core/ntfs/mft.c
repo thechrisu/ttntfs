@@ -1348,7 +1348,27 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 	 * corresponding to this extent mft record attached.
 	 */
 	ni = NTFS_I(vi);
-	mutex_lock(&ni->extent_lock);
+	/*
+	 * PORT (upstream 99c405f, finding 47): never wait for the
+	 * extent_lock with the $MFT folio locked. __ntfs_write_inode()
+	 * takes it (briefly, to pin an extent) while it needs that
+	 * folio for the records, so the two could wait for each other
+	 * for good, and everything else that wrote with them. Upstream
+	 * skips extent records here entirely and lets write_inode
+	 * write them; this fork cannot, because a skipped record
+	 * blocks its cluster's journal flush notification and the
+	 * round-232 re-dirty would then keep the folio dirty for ever
+	 * (the g48 shape). Try instead: on contention the record is
+	 * skipped this pass and the re-dirty retries once the holder
+	 * is done, which is the same deferral a dirty or locked base
+	 * record already gets above.
+	 */
+	if (unlikely(!mutex_trylock(&ni->extent_lock))) {
+		*ref_vi = vi;
+		ntfs_debug("Base inode 0x%llx extent_lock held, do not write extent record.",
+				na.mft_no);
+		return false;
+	}
 	if (ni->nr_extents <= 0) {
 		/*
 		 * The base inode has no attached extent inodes, write this

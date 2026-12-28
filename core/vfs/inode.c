@@ -61,7 +61,15 @@ int ntfs_test_inode(struct inode *vi, void *data)
 		if (na->name_len && memcmp(ni->name, na->name,
 				na->name_len * sizeof(__le16)))
 			return 0;
-		if (!ni->ext.base_ntfs_ino)
+		/*
+		 * PORT (upstream 24ed556, finding 56): without a base it
+		 * is on its way out, or still being read. Refusing the
+		 * latter gave a second thread an inode of its own for
+		 * the same attribute; iget5_locked() waits for the
+		 * first one instead.
+		 */
+		if (!ni->ext.base_ntfs_ino &&
+		    !(inode_state_read_once(vi) & I_NEW))
 			return 0;
 	}
 
@@ -104,12 +112,25 @@ static int ntfs_init_locked_inode(struct inode *vi, void *data)
 	ni->folio = NULL;
 	atomic_set(&ni->count, 1);
 
+	/* It is a fake inode. */
+	if (na->type != AT_UNUSED)
+		NInoSetAttr(ni);
+
+	/*
+	 * PORT (upstream 24ed556, finding 55): set the locks and the
+	 * counter up here, before the inode can be found in the hash.
+	 * The writeback of a $MFT folio finds it there
+	 * (ntfs_may_write_mft_record()) and takes its count and its
+	 * mrec_lock; initialising either under that writer lets a
+	 * second task lock the same mft record. __ntfs_init_inode()
+	 * leaves type/name/state alone, and reads type/NInoAttr for
+	 * its lockdep classes, hence the order above.
+	 */
+	ntfs_init_big_inode(vi);
+
 	/* If initializing a normal inode, we are done. */
 	if (likely(na->type == AT_UNUSED))
 		return 0;
-
-	/* It is a fake inode. */
-	NInoSetAttr(ni);
 
 	/*
 	 * We have I30 global constant as an optimization as it is the name
@@ -238,6 +259,15 @@ struct inode *ntfs_attr_iget(struct inode *base_vi, __le32 type,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_attr_inode(base_vi, vi);
+		/*
+		 * PORT (upstream 24ed556): as in mainline 0c32a42fd96a,
+		 * a failed one leaves the hash first. Whoever waits
+		 * for it then tries for itself, and iput() frees it
+		 * instead of keeping it in the cache, where nothing
+		 * would ever find it again.
+		 */
+		if (unlikely(err))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -293,6 +323,15 @@ struct inode *ntfs_index_iget(struct inode *base_vi, __le16 *name,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_index_inode(base_vi, vi);
+		/*
+		 * PORT (upstream 24ed556): see ntfs_attr_iget(). The
+		 * same goes for the index of a small directory:
+		 * without an index allocation its type stays unset,
+		 * ntfs_test_inode() never matches it, and every call
+		 * would leave one more in the cache.
+		 */
+		if (unlikely(err) || !NInoIndexAllocPresent(NTFS_I(vi)))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -701,11 +740,10 @@ static int ntfs_read_locked_inode(struct inode *vi)
 	vi->i_mode = 0777;
 
 	/*
-	 * Initialize the ntfs specific part of @vi special casing
-	 * FILE_MFT which we need to do at mount time.
+	 * PORT (upstream 24ed556, finding 55): ntfs_init_locked_inode()
+	 * has initialized the ntfs specific part of @vi, and
+	 * ntfs_read_inode_mount() that of FILE_MFT.
 	 */
-	if (vi->i_ino != FILE_MFT)
-		ntfs_init_big_inode(vi);
 
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
@@ -1376,8 +1414,6 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 
-	ntfs_init_big_inode(vi);
-
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;
@@ -1622,7 +1658,6 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 	lockdep_assert_held(&base_ni->mrec_lock);
 
-	ntfs_init_big_inode(vi);
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;
@@ -4568,6 +4603,15 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 	index = pos >> PAGE_SHIFT;
 	while (count) {
 		bool full_page;
+
+		/* PORT (finding 61): the page is not always read
+		 * first, which would do it. */
+		if (!sync) {
+			ret = ntfs_vfs_map_page(ni, pos);
+			if (ret)
+				break;
+		}
+
 		/*
 		 * FORK-FOUND (no upstream fix in the v7.1->v7.3 drift):
 		 * the FGP_CREAT full-page path is only valid when the

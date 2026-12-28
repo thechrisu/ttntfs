@@ -43,6 +43,14 @@ unsigned int ntfs_make_interix_symlink(struct ntfs_inode *ni);
 unsigned int ntfs_interix_dt_types(struct ntfs_volume *vol, unsigned long mref);
 
 /*
+ * PORT (upstream 7b5533f, finding 45): a directory entry's type that
+ * the entry does not say and that has to be asked of the file, which
+ * the directory's mrec_lock does not allow. The bits below it are
+ * what to say when the file does not answer either.
+ */
+#define NTFS_DT_ASK	0x80
+
+/*
  * Windows symbolic link reparse data, [MS-FSCC] 2.1.2.4. Offsets are from byte
  * 0 of path_buffer, lengths are bytes and exclude any terminator, strings are
  * UTF-16LE. Both names may appear in either order in path_buffer.

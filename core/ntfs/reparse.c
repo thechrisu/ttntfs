@@ -379,70 +379,43 @@ unsigned int ntfs_make_symlink(struct ntfs_inode *ni, bool dir_record)
 	return mode;
 }
 
+/*
+ * ntfs_reparse_tag_dt_types - the DT_* type of a reparse point, if it
+ * has one
+ *
+ * PORT (upstream d98bae5, finding 44/U39): upstream read the
+ * attribute again, without the mrec_lock of the inode. That ran
+ * into whoever was changing the record at the same moment, and what
+ * it found there looked like a damaged disk. The tag has been in
+ * memory since the inode was read or made, so use that.
+ */
 unsigned int ntfs_reparse_tag_dt_types(struct ntfs_volume *vol, unsigned long mref)
 {
-	s64 attr_size = 0;
-	struct reparse_point *reparse_attr;
 	unsigned int dt_type = DT_UNKNOWN;
 	struct inode *vi;
 
 	vi = ntfs_iget(vol->sb, mref);
 	if (IS_ERR(vi))
-		/* PORT: upstream 3d3de2aee17d: the return type is
-		 * unsigned int and the caller passes the value
-		 * straight to dir_emit() as d_type, so returning
-		 * PTR_ERR(vi) reported a garbage d_type to
-		 * userspace for a stale/corrupt MFT reference. */
 		return DT_UNKNOWN;
 
-	/*
-	 * G64 (round 123): readdir holds the parent directory's
-	 * lock here, so taking the child file's base lock
-	 * blocking would reverse D15's child -> parent order
-	 * (rename holds the child lock and waits for the parent
-	 * dir lock) — ABBA. Trylock instead; on contention the
-	 * tag is skipped (DT_UNKNOWN), the same degradation as
-	 * any other readall failure below.
-	 */
-	{
-		struct ntfs_inode *cni = NTFS_I(vi);
-
-		if (cni->nr_extents == -1)
-			cni = cni->ext.base_ntfs_ino;
-		if (!mutex_trylock(&cni->mrec_lock)) {
-			iput(vi);
-			return DT_UNKNOWN;
-		}
-		reparse_attr = (struct reparse_point *)ntfs_attr_readall_locked(NTFS_I(vi),
-				AT_REPARSE_POINT, NULL, 0, &attr_size);
-		mutex_unlock(&cni->mrec_lock);
+	switch (NTFS_I(vi)->reparse_tag) {
+	case IO_REPARSE_TAG_SYMLINK:
+	case IO_REPARSE_TAG_LX_SYMLINK:
+	case IO_REPARSE_TAG_MOUNT_POINT:
+		dt_type = DT_LNK;
+		break;
+	case IO_REPARSE_TAG_AF_UNIX:
+		dt_type = DT_SOCK;
+		break;
+	case IO_REPARSE_TAG_LX_FIFO:
+		dt_type = DT_FIFO;
+		break;
+	case IO_REPARSE_TAG_LX_CHR:
+		dt_type = DT_CHR;
+		break;
+	case IO_REPARSE_TAG_LX_BLK:
+		dt_type = DT_BLK;
 	}
-	if (IS_ERR(reparse_attr))
-		reparse_attr = NULL;
-
-	if (reparse_attr && attr_size) {
-		switch (reparse_attr->reparse_tag) {
-		case IO_REPARSE_TAG_SYMLINK:
-		case IO_REPARSE_TAG_LX_SYMLINK:
-		case IO_REPARSE_TAG_MOUNT_POINT:
-			dt_type = DT_LNK;
-			break;
-		case IO_REPARSE_TAG_AF_UNIX:
-			dt_type = DT_SOCK;
-			break;
-		case IO_REPARSE_TAG_LX_FIFO:
-			dt_type = DT_FIFO;
-			break;
-		case IO_REPARSE_TAG_LX_CHR:
-			dt_type = DT_CHR;
-			break;
-		case IO_REPARSE_TAG_LX_BLK:
-			dt_type = DT_BLK;
-		}
-	}
-
-	if (reparse_attr)
-		kvfree(reparse_attr);
 
 	iput(vi);
 	return dt_type;

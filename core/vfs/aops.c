@@ -26,6 +26,8 @@
  * the mft folio locks taken by map_mft_record(). The write side must never
  * wait on an mrec_lock (see ntfs_write_folio_resident): paths hold
  * mrec_lock and then lock folios, so writeback trylocks and re-dirties.
+ * So a folio is made dirty only when the run list under it is in
+ * memory (ntfs_vfs_map_page(), finding 61).
  * The read side is different (round 78, docs/D16-RESIDENT-IOMAP-
  * READS-DESIGN.md §3b): ntfs_read_folio_resident() takes
  * base_ni->mrec_lock with a blocking mutex_lock, because no path holds
@@ -106,6 +108,44 @@ static int ntfs_vfs_lcn_error(struct ntfs_inode *ni, s64 lcn)
 	}
 }
 
+/*
+ * ntfs_vfs_map_page - have the run list under a page in memory
+ * @ni:		inode whose attribute the page belongs to, non-resident
+ * @pos:	any offset within the page
+ *
+ * PORT (upstream 7c03226, finding 61): to be called before a page is
+ * made dirty, by whoever does that. A part of the run list that is
+ * not in memory is read from the file's MFT record, and nobody may
+ * change that record meanwhile: a writer has the file's i_rwsem or
+ * its mrec_lock to see to it. Those who write the page to the
+ * device later, a sync and the page cache's own thread, have
+ * neither, and with the folio locked they cannot wait for one.
+ */
+int ntfs_vfs_map_page(struct ntfs_inode *ni, loff_t pos)
+{
+	struct ntfs_volume *vol = ni->vol;
+	s64 vcn, end_vcn, lcn, count;
+	unsigned long flags;
+	loff_t end;
+
+	if (NInoFullyMapped(ni))
+		return 0;
+	pos = round_down(pos, PAGE_SIZE);
+	read_lock_irqsave(&ni->size_lock, flags);
+	end = min_t(loff_t, ni->allocated_size, pos + PAGE_SIZE);
+	read_unlock_irqrestore(&ni->size_lock, flags);
+	if (pos >= end)
+		return 0;
+	vcn = ntfs_bytes_to_cluster(vol, pos);
+	end_vcn = ntfs_bytes_to_cluster(vol, end - 1) + 1;
+	for (; vcn < end_vcn; vcn += count) {
+		lcn = ntfs_vfs_map_vcn(ni, vcn, end_vcn - vcn, &count);
+		if (lcn < LCN_HOLE)
+			return ntfs_vfs_lcn_error(ni, lcn);
+	}
+	return 0;
+}
+
 /* Device write through a bio so the raw device mapping (used by
  * compress.c) is invalidated by the bio layer. */
 static int ntfs_vfs_dev_write(struct ntfs_volume *vol, const void *buf,
@@ -181,6 +221,7 @@ static int ntfs_vfs_walk_runs(struct ntfs_inode *ni, loff_t pos, size_t len,
 struct ntfs_vfs_buf {
 	u8 *base;		/* buffer covering [start, start + len) */
 	loff_t start;
+	bool writeback;		/* a folio of the cache: the attribute may change */
 };
 
 static int ntfs_vfs_read_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
@@ -388,6 +429,21 @@ static int ntfs_vfs_write_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
 	const u8 *src = b->base + (pos - b->start);
 
 	if (lcn == LCN_ENOENT) {
+		unsigned long flags;
+		bool shorter;
+
+		/*
+		 * PORT (upstream 36daf80, finding 48): the file can
+		 * have been cut short since
+		 * ntfs_write_folio_non_resident() looked at its size.
+		 * That is not an error, and nothing is lost that is
+		 * not meant to go.
+		 */
+		read_lock_irqsave(&ni->size_lock, flags);
+		shorter = pos >= ni->allocated_size;
+		read_unlock_irqrestore(&ni->size_lock, flags);
+		if (b->writeback && shorter)
+			return 0;
 		ntfs_error(ni->vol->sb,
 			   "Write beyond allocation of inode 0x%llx (pos 0x%llx).",
 			   ni->mft_no, (unsigned long long)pos);
@@ -424,7 +480,8 @@ static int ntfs_write_folio_non_resident(struct inode *vi, struct folio *folio)
 	struct ntfs_inode *ni = NTFS_I(vi);
 	loff_t pos = folio_pos(folio), limit;
 	unsigned long flags;
-	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos };
+	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos,
+				  .writeback = true };
 	size_t len;
 	int err;
 
@@ -727,6 +784,9 @@ int ntfs_vfs_zero_range(struct inode *vi, loff_t start, loff_t len)
 			struct folio *folio;
 
 			n = min_t(size_t, PAGE_SIZE - page_off, end - pos);
+			err = ntfs_vfs_map_page(ni, pos);
+			if (err)
+				break;
 			folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
 			if (IS_ERR(folio)) {
 				err = PTR_ERR(folio);

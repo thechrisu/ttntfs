@@ -698,18 +698,31 @@ static inline int ntfs_filldir(struct ntfs_volume *vol,
 		    tag == IO_REPARSE_TAG_MOUNT_POINT)
 			dt_type = DT_LNK;
 		else
-			dt_type = ntfs_reparse_tag_dt_types(vol, mref);
-		if (dt_type == DT_UNKNOWN &&
-		    (ie->key.file_name.file_attributes & FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT))
-			dt_type = DT_DIR;
+			/*
+			 * PORT (upstream 7b5533f, finding 45): the
+			 * entry does not say what kind of reparse
+			 * point this is, and finding out means
+			 * opening the file. That is the caller's to
+			 * do, once it has let go of the directory's
+			 * mrec_lock: an opener of the file can wait
+			 * for the directory and this would wait for
+			 * them, and a callback that removes the name
+			 * deadlocks on the record. Say it has to be
+			 * asked, with the fallback below it.
+			 */
+			dt_type = NTFS_DT_ASK |
+				(ie->key.file_name.file_attributes &
+				 FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT ?
+				 DT_DIR : DT_UNKNOWN);
 	} else if (ie->key.file_name.file_attributes &
 			FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT)
 		dt_type = DT_DIR;
 	else if (ie->key.file_name.file_attributes & FILE_ATTR_SYSTEM)
 		/* An ntfs-3g Interix symlink carries FILE_ATTR_SYSTEM and no
 		 * reparse tag, so only the inode knows; a directory has the
-		 * DUP flag above and never reaches this branch. */
-		dt_type = ntfs_interix_dt_types(vol, mref);
+		 * DUP flag above and never reaches this branch. Ask later,
+		 * like the reparse case (finding 45). */
+		dt_type = NTFS_DT_ASK | DT_REG;
 	else
 		dt_type = DT_REG;
 
@@ -734,7 +747,36 @@ struct ntfs_file_private {
 	__le16 key_length;
 	bool end_in_iterate;
 	loff_t curr_pos;
+	/*
+	 * PORT (upstream 7b5533f, finding 45): how the walk reached
+	 * the entry in key, to tell a later lookup that landed on
+	 * the same entry from one that landed elsewhere in a
+	 * directory that is out of order or has a name twice. Each
+	 * level: the position of the entry that points at the
+	 * block below, then the block's vcn. The last position is
+	 * the entry's own in its block. A level with position -1
+	 * is the index root, whose entries have no block.
+	 */
+	loff_t path[MAX_PARENT_VCN * 2 + 1];
 };
+
+/*
+ * PORT (upstream 7b5533f, finding 45): did the lookup land on the
+ * entry the walk left off at? @ictx holds the way it took there;
+ * @path is the way the walk took, recorded by ntfs_readdir().
+ */
+static bool ntfs_same_way(struct ntfs_index_context *ictx, const loff_t *path)
+{
+	int i;
+
+	for (i = 0; i <= ictx->pindex; i++) {
+		if (path[2 * i] != ictx->parent_pos[i])
+			return false;
+		if (i < ictx->pindex && path[2 * i + 1] != ictx->parent_vcn[i])
+			return false;
+	}
+	return true;
+}
 
 struct ntfs_index_ra {
 	unsigned long start_index;
@@ -805,6 +847,7 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 	struct index_entry *next = NULL;
 	struct ntfs_file_private *private = NULL;
 	int err = 0;
+	bool resume_failed = false;
 	loff_t ie_pos = 2; /* initialize it with dot and dotdot size */
 	struct ntfs_index_ra *nir = NULL;
 	unsigned long index;
@@ -871,6 +914,16 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		err = ntfs_index_lookup(private->key,
 					le16_to_cpu(private->key_length),
 					ictx);
+		if (!err && !ntfs_same_way(ictx, private->path)) {
+			/*
+			 * PORT (finding 45): the lookup landed
+			 * elsewhere than the walk left off, in a
+			 * directory that is out of order or has a
+			 * name twice. The caller walks the directory
+			 * from the start instead.
+			 */
+			err = -ENOENT;
+		}
 		if (!err) {
 			next = ictx->entry;
 			/*
@@ -887,6 +940,15 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 
 			goto nextdir;
 		} else {
+			/*
+			 * PORT (finding 45): a failed resume is not
+			 * the end of the directory. Say so, and the
+			 * caller walks it from the start. The out
+			 * path below swallows errors into a clean
+			 * end, which lost every name after the
+			 * first batch of an out-of-order directory.
+			 */
+			resume_failed = err == -ENOENT;
 			goto out;
 		}
 	} else if (!private) {
@@ -1057,6 +1119,22 @@ filldir:
 
 			memcpy(private->key, &next->key.file_name, le16_to_cpu(next->key_length));
 			private->key_length = next->key_length;
+			/*
+			 * PORT (finding 45): remember the way here, so
+			 * the next call can tell whether its lookup
+			 * lands on this entry (ntfs_same_way()).
+			 */
+			{
+				int i;
+
+				for (i = 0; i <= ictx->pindex; i++) {
+					private->path[2 * i] =
+						ictx->parent_pos[i];
+					if (i < ictx->pindex)
+						private->path[2 * i + 1] =
+							ictx->parent_vcn[i];
+				}
+			}
 			break;
 		}
 		ie_pos += le16_to_cpu(next->length);
@@ -1087,7 +1165,8 @@ out:
 			private->curr_pos = actor->pos;
 			private->end_in_iterate = true;
 		}
-		err = 0;
+		if (!resume_failed)
+			err = 0;
 	}
 	ntfs_index_ctx_put(ictx);
 	kfree(name);

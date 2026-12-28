@@ -262,7 +262,9 @@ int ntfs_rename(ntfs_inode_t *old_dir, const char *old_name,
 /* Directory enumeration. @cookie is 0 for the first call; on return it
  * holds the position for the next call; *eof is set when done. Callback
  * returns 0 to continue or nonzero to stop (e.g. buffer full: the entry
- * for which it returned nonzero is NOT consumed and will be returned again). */
+ * for which it returned nonzero is NOT consumed and will be returned again).
+ * The callback may look up, read and change other items, but it must not
+ * add or remove names in the directory (upstream 7b5533f, finding 45). */
 struct ntfs_dirent {
 	uint64_t inode_no;
 	int type;			/* enum ntfs_item_type */
