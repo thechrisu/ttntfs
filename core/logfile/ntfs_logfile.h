@@ -409,10 +409,19 @@ struct ntfs_log_range { uint64_t lcn, len; };
  * the queue and the table untouched for a later retry. Caller
  * contract: the ranges are the clusters of one synchronous write
  * that has completed, and a range's lcn + len does not overflow.
- * Takes only the writer lock. */
+ * Takes only the writer lock. @dedupe_queued (round 299): a range
+ * already queued is left queued instead of flushing the queue
+ * behind a barrier first — for page classes whose records redo
+ * idempotently onto the newest durable bytes (index blocks,
+ * attribute lists), where the same page is routinely notified
+ * twice in one sync (folio writeback, then the filename sync's
+ * synchronous index-block write). Bitmap pages keep the flush:
+ * their re-notification can carry an unjournaled clear the
+ * earlier SetBits records must not resurrect. */
 int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 					  const struct ntfs_log_range *ranges,
-					  uint32_t nranges);
+					  uint32_t nranges,
+					  bool dedupe_queued);
 /* Flush queued retirements now (the sync path, after its own
  * device flush: @barrier_done skips a second barrier). */
 int ntfs_log_writer_flush_retirements(ntfs_log_writer_t *w,

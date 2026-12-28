@@ -92,15 +92,11 @@ static void logger(int level, const char *msg, void *ctx)
 	(void)ctx;
 	/*
 	 * A WARN_ON() is a warning to the platform, and a bug here.
-	 * One fork WARN is exempt: ntfs_attr_add() opens a just-added
-	 * $INDEX_ALLOCATION through ntfs_attr_iget(), whose WARN_ON
-	 * fires on every directory that grows an index allocation.
-	 * Pre-existing fork noise (the rate-limit follow-up), not a
-	 * finding of this suite; routing it through ntfs_index_iget()
-	 * is its own change.
+	 * (Round 299 routed the last known fork WARN -- the
+	 * commit-time index-block LSN stamp opening
+	 * $INDEX_ALLOCATION through ntfs_attr_iget() -- through
+	 * ntfs_index_iget(), so no exemption remains.)
 	 */
-	if (strstr(msg, "type == AT_INDEX_ALLOCATION"))
-		return;
 	if ((level == 0 || !strncmp(msg, "WARN at", 7)) && t.errors++ < 3)
 		fprintf(stderr, "    | %s\n", msg);
 }

@@ -1581,7 +1581,8 @@ static int lw_flush_pending_retire(ntfs_log_writer_t *w, bool barrier_done)
  */
 int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 					  const struct ntfs_log_range *ranges,
-					  uint32_t nranges)
+					  uint32_t nranges,
+					  bool dedupe_queued)
 {
 	uint32_t i;
 	bool any = false;
@@ -1603,8 +1604,16 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 	 * writeback's state can be torn against it by replay
 	 * redoing the earlier records onto it (the SetBits
 	 * resurrection shape: an unjournaled clear landing after
-	 * a queued retirement). */
-	{
+	 * a queued retirement). Round 299: @dedupe_queued skips
+	 * the flush for page classes whose records redo
+	 * idempotently onto the newest durable bytes — an index
+	 * block is notified by its folio writeback and again by
+	 * the filename sync's synchronous write in the same sync,
+	 * and flushing between them costs a device barrier per
+	 * metadata sync for no ordering gain: the queued
+	 * retirement still appends behind the queue's barrier,
+	 * after both writes are durable. */
+	if (!dedupe_queued) {
 		uint32_t k;
 		bool again = false;
 
@@ -1652,6 +1661,23 @@ int ntfs_log_writer_delete_dirty_clusters(ntfs_log_writer_t *w,
 	if (!any)
 		goto out;
 	for (i = 0; i < nranges; i++) {
+		if (dedupe_queued) {
+			uint32_t k;
+			bool queued = false;
+
+			for (k = 0; k < w->npend_retire; k++) {
+				uint64_t s = w->pend_retire[k].lcn;
+				uint64_t e = s + w->pend_retire[k].len;
+
+				if (ranges[i].lcn < e &&
+				    s < ranges[i].lcn + ranges[i].len) {
+					queued = true;
+					break;
+				}
+			}
+			if (queued)
+				continue;
+		}
 		err = lw_pend_retire_add(w, ranges[i].lcn, ranges[i].len);
 		if (err) {
 			/* Queue allocation failed: flush what is

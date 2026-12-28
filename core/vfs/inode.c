@@ -4597,6 +4597,7 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 	unsigned long offset, length;
 	size_t attr_len;
 	s64 ret = 0, written = 0;
+	s64 start_pos = pos;
 
 	WARN_ON(!NInoNonResident(ni));
 
@@ -4730,6 +4731,19 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 			} while (lcn_count != 0);
 
 			folio_mark_uptodate(folio);
+			/*
+			 * Round 299: a sync write covering the whole
+			 * folio leaves it identical to the volume, so
+			 * clear dirty: otherwise writeback rewrites
+			 * the page and re-notifies its clusters,
+			 * flushing the retirement queue mid-sync
+			 * behind a second barrier (the
+			 * test_one_flush_per_sync pin). A partial
+			 * sync write keeps dirty -- the rest of the
+			 * folio may still differ from the volume.
+			 */
+			if (full_page)
+				folio_clear_dirty(folio);
 		} else {
 			folio_mark_uptodate(folio);
 			folio_mark_dirty(folio);
@@ -4749,6 +4763,34 @@ err_unlock_folio:
 
 		cond_resched();
 	}
+
+	/*
+	 * Round 299: a synchronous write puts the bytes on the
+	 * volume without dirtying the folio, so the writeback
+	 * flush notification (aops.c) never fires for it. For
+	 * journaled metadata that strands the page's dirty-page
+	 * entry: first_lsn pins at its oldest record, the log
+	 * fills under a burst of journaled ops, a commit fails
+	 * -ENOSPC, the volume is marked with errors and the
+	 * unmount abandons the log, so the next mount refuses
+	 * read-write. The live case is the parent index block:
+	 * every setattr stages the $FILE_NAME dup into the
+	 * $INDEX_ALLOCATION page (cancelling any queued
+	 * retirement), and ntfs_inode_sync_filename then
+	 * sync-writes that block here. Notify exactly as the
+	 * writeback path does, for the same attribute types;
+	 * the notification only queues a retirement, and an
+	 * active transaction's table entry still pins first_lsn
+	 * past its own records, so retiring a page written
+	 * mid-transaction cannot let a checkpoint pass records
+	 * replay still needs.
+	 */
+	if (sync && written > 0 &&
+	    (ni->type == AT_BITMAP || ni->type == AT_INDEX_ALLOCATION ||
+	     ni->type == AT_ATTRIBUTE_LIST ||
+	     (ni->mft_no == FILE_Bitmap && ni->type == AT_DATA)))
+		ntfs_journal_notify_flushed(ni->vol, ni, start_pos,
+					    written);
 
 	return ret ? ret : written;
 }

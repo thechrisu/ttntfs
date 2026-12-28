@@ -4431,7 +4431,9 @@ out:
 }
 
 
-/* A fresh mkntfs volume with clusters of @cluster bytes (finding 59). */
+/* A fresh mkntfs volume with clusters of @cluster bytes (finding 59).
+ * A large volume is made sparse, so it takes only the room that is used
+ * (finding 50's 6 GB volume). */
 static int make_image_clusters(const char *tag, unsigned mb, unsigned cluster)
 {
 	char cmd[2048];
@@ -4439,10 +4441,10 @@ static int make_image_clusters(const char *tag, unsigned mb, unsigned cluster)
 	snprintf(img, sizeof(img), "%s/ttntfs-alloc-%d-%s.img", scratch_dir(),
 		 (int)getpid(), tag);
 	snprintf(cmd, sizeof(cmd),
-		 "dd if=/dev/zero of='%s' bs=1M count=%u >/dev/null 2>&1 && "
+		 "dd if=/dev/zero of='%s' bs=1M count=%u seek=%u >/dev/null 2>&1 && "
 		 "'%s' -Q -F -L ALLOC -c %u '%s' >/dev/null 2>&1",
-		 img, mb, tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"),
-		 cluster, img);
+		 img, mb < 100 ? mb : 1, mb < 100 ? 0 : mb - 1,
+		 tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"), cluster, img);
 	if (system(cmd) != 0) {
 		fprintf(stderr, "SKIP %s: could not build an image (mkntfs missing?)\n", tag);
 		img[0] = 0;
@@ -4771,6 +4773,106 @@ out:
 	printf("test_sync_while_a_record_changes\n");
 }
 
+/*
+ * PORT (upstream 4d51981, finding 50/U32): a record without room for the
+ * next run. One file for each length of name and of an attribute, so that
+ * some of the records end up full to within a few bytes, with the start of
+ * the file's run list in them. Then each file grows, and its run list with
+ * it: by a hole at the end, which takes room twice, for the run and for
+ * the size field of a sparse file; and by making its only run longer, on
+ * a volume so large that the run then takes more than the eight bytes it
+ * had. With no byte left for the first run, both used to fail -- upstream
+ * with -EINVAL and the volume read-only, here with -ENOSPC from the F29
+ * zero-progress guard while the runlist lock is held.
+ */
+static void test_grow_with_a_full_record(bool large)
+{
+	static char data[10000];
+	const uint64_t size = large ? 17 << 20 : 1 << 30;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], back[8];
+	int err, files = 0;
+
+	if (large ? make_image_clusters("full", 6000, 512) : make_image("full", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	if (large) {
+		/* Cluster numbers that take four bytes. */
+		CHECK(ntfs_create(root, "4 GB", 0100644, &f) == 0);
+		CHECK(ntfs_fallocate(f, 0, 4ull << 30, true) == 0);
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	memset(data, 'd', sizeof(data));
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (!err && ntfs_write(f, data, sizeof(data), 0) != (ssize_t)sizeof(data))
+				err = -EIO;
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.quarantine", data, att, 0);
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.FinderInfo", data, 32, 0);
+			CHECK_MSG(err == 0, "file %d/%d: %d", att, len, err);
+			err = large ? ntfs_fallocate(f, 0, size, false) : ntfs_truncate(f, size);
+			CHECK(ntfs_volume_get_info(h, &info) == 0);
+			CHECK_MSG(err == 0 && !info.read_only,
+				  "a name of %d characters and an attribute of %d bytes: %d%s",
+				  len, att, err, info.read_only ? ", read-only" : "");
+			ntfs_inode_put(f);
+			f = NULL;
+			if (err)
+				goto unmount;
+			files++;
+		}
+	}
+	ntfs_inode_put(root);
+	root = NULL;
+	umount_vol(dev, h);
+	h = NULL;
+	check_image("files that grew with a full record");
+
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			struct ntfs_attr at;
+
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_lookup(root, name, &f);
+			CHECK_MSG(err == 0, "a name of %d characters and an attribute of %d bytes: %d after a remount",
+				  len, att, err);
+			if (err)
+				continue;
+			CHECK(ntfs_getattr(f, &at) == 0 && at.size == size);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 4) == 8);
+			CHECK_MSG(!memcmp(back, "dddd\0\0\0\0", 8), "%s: other data", name);
+			ntfs_inode_put(f);
+			f = NULL;
+			files--;
+		}
+	}
+	CHECK(files == 0);
+unmount:
+	if (root)
+		ntfs_inode_put(root);
+	if (h)
+		umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_grow_with_a_full_record %s\n", large ? "(large)" : "(small)");
+}
 
 int main(void)
 {
@@ -4801,6 +4903,8 @@ int main(void)
 	test_cut_during_a_page_write();
 	test_change_during_unmount();
 	test_sync_while_a_record_changes();
+	test_grow_with_a_full_record(false);
+	test_grow_with_a_full_record(true);
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

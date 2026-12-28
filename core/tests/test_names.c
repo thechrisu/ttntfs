@@ -1462,9 +1462,6 @@ static struct {
 static void both_log(int level, const char *msg, void *ctx)
 {
 	(void)ctx;
-	/* The known fork WARN, see test_threads.c. */
-	if (strstr(msg, "type == AT_INDEX_ALLOCATION"))
-		return;
 	if (level == 0 && both.errors++ < 3)
 		fprintf(stderr, "    | %s\n", msg);
 }

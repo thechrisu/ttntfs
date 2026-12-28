@@ -601,6 +601,16 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 	struct ntfs_log_range ranges[8];
 	uint32_t nranges = 0;
 	u64 vcn, end_vcn;
+	/* Round 299: index blocks and attribute lists redo
+	 * idempotently onto their newest durable bytes, and one
+	 * sync notifies an index block twice (folio writeback,
+	 * then the filename sync's synchronous write) — dedupe
+	 * the queued retirement instead of flushing the queue
+	 * behind a barrier between them. Bitmaps keep the flush
+	 * (the SetBits resurrection shape). */
+	bool dedupe = attr_ni &&
+		(attr_ni->type == AT_INDEX_ALLOCATION ||
+		 attr_ni->type == AT_ATTRIBUTE_LIST);
 
 	if (!vol || NVolShutdown(vol) || (vol->sb && sb_rdonly(vol->sb)))
 		return;
@@ -628,7 +638,7 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 			/* F25: record a failed retirement append (see below). */
 			if (ntfs_log_writer_delete_dirty_clusters(
 					vol->log_writer, ranges,
-					nranges) != 0) {
+					nranges, dedupe) != 0) {
 				errseq_set(&vol->sb->s_wb_err, -EIO);
 				NVolSetErrors(vol);
 			}
@@ -642,7 +652,7 @@ void ntfs_journal_notify_flushed(struct ntfs_volume *vol,
 		/* F25: record a failed retirement append (see below). */
 		if (ntfs_log_writer_delete_dirty_clusters(vol->log_writer,
 						      ranges,
-					      nranges) != 0) {
+					      nranges, dedupe) != 0) {
 			errseq_set(&vol->sb->s_wb_err, -EIO);
 			NVolSetErrors(vol);
 		}
@@ -2349,8 +2359,12 @@ static void stamp_index_block_lsn(struct ntfs_volume *vol,
 	/* The $INDEX_ALLOCATION attribute inode, directly (a fresh
 	 * index context does NOT populate ia_ni/block_size — only a
 	 * lookup descent does — so the context cannot supply it
-	 * here). */
-	ia_vi = ntfs_attr_iget(dir_vi, AT_INDEX_ALLOCATION, I30, 4);
+	 * here). Through ntfs_index_iget, not ntfs_attr_iget: the
+	 * latter WARNs on AT_INDEX_ALLOCATION by design (round 299;
+	 * the WARN fired on every journaled create/unlink/rename
+	 * commit that touched an index block, and the test loggers
+	 * carried an exemption for it). */
+	ia_vi = ntfs_index_iget(dir_vi, I30, 4);
 	if (IS_ERR(ia_vi)) {
 		iput(dir_vi);
 		return;
@@ -15293,6 +15307,16 @@ int ntfs_journal_truncate_begin(struct ntfs_volume *vol,
 		mutex_unlock(&vol->log_txn_lock);
 		goto out_free;
 	}
+	/* Flush-on-pressure (round 299, as in the create begin): a
+	 * burst of journaled truncates fills the log the same way a
+	 * burst of creates did (round 53) -- the dirty pages pin the
+	 * oldest live LSN until they flush. Without this the log
+	 * fills, the commit fails -ENOSPC, the volume is marked with
+	 * errors, and the unmount abandons the log instead of
+	 * closing it, so the next mount refuses read-write. No
+	 * pages of this transaction exist yet and no mrec_lock is
+	 * held, so the flush is WAL-safe. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	/* Round 199: install the abort-undo ledger for this transaction. */
 	ntfs_alloc_ledger_begin(vol);
@@ -16843,6 +16867,10 @@ int ntfs_journal_setattr_begin(struct ntfs_volume *vol,
 		mutex_unlock(&vol->log_txn_lock);
 		goto out_free;
 	}
+	/* Flush-on-pressure (round 299, as in the create begin): a
+	 * burst of journaled setattrs fills the log the same way a
+	 * burst of creates did (round 53). See the truncate begin. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	/* Round 199: install the abort-undo ledger for this transaction.
 	 * A joined truncate carrier records into it through the outer
@@ -18731,6 +18759,10 @@ int ntfs_journal_xattr_begin(struct ntfs_volume *vol,
 		mutex_unlock(&vol->log_txn_lock);
 		goto out_free;
 	}
+	/* Flush-on-pressure (round 299, as in the create begin): a
+	 * burst of journaled xattr sets fills the log the same way a
+	 * burst of creates did (round 53). See the truncate begin. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	/* Round 202, abort-undo step 5: install the abort-undo
 	 * ledger for this transaction (the EA class's shape,
@@ -21779,6 +21811,10 @@ int ntfs_journal_ea_begin(struct ntfs_volume *vol,
 		mutex_unlock(&vol->log_txn_lock);
 		goto out_free;
 	}
+	/* Flush-on-pressure (round 299, as in the create begin): a
+	 * burst of journaled EA sets fills the log the same way a
+	 * burst of creates did (round 53). See the truncate begin. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	/* Round 199: install the abort-undo ledger for this transaction. */
 	ntfs_alloc_ledger_begin(vol);
@@ -23838,6 +23874,10 @@ int ntfs_journal_cwrite_begin(struct ntfs_volume *vol,
 		mutex_unlock(&vol->log_txn_lock);
 		goto out_free;
 	}
+	/* Flush-on-pressure (round 299, as in the create begin): a
+	 * burst of journaled writes fills the log the same way a
+	 * burst of creates did (round 53). See the truncate begin. */
+	ntfs_journal_maybe_flush_log(vol);
 	atomic_inc(&vol->log_txn_open);
 	/* Round 204, abort-undo step 5 (cwrite carrier): install the
 	 * allocation ledger, the EA/xattr/rename shape (rounds

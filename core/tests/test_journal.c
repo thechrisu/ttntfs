@@ -24501,11 +24501,13 @@ static void test_setattr_in_root_journaled(void)
 	 * $FILE_NAME stage opens), the $SI 36-byte record, the $EA
 	 * $LXMOD record, the parent's $FILE_NAME
 	 * (UpdateFileNameAllocation, round 98), Commit, Forget, and
-	 * the sync's one DeleteDirtyClusters record. No dumps — the
+	 * the sync's two DeleteDirtyClusters records (round 299: the
+	 * sync-written index block now retires its dirty page too).
+	 * No dumps — the
 	 * setattr's commit does not checkpoint at the 128 default. */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 34);
-	if (s.n == 34) {
+	CHECK_EQ(s.n, 35);
+	if (s.n == 35) {
 		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[26], 0x18u);
 		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
@@ -24520,6 +24522,7 @@ static void test_setattr_in_root_journaled(void)
 		CHECK_EQ(s.redo_op[31], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[32], LOP_ForgetTransaction);
 		CHECK_EQ(s.redo_op[33], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[33], 0u);
 		/* The $SI record (the 36-byte one, at [28]) names the
 		 * new mtime/atime and the READONLY flag, and undoes to
@@ -24606,16 +24609,17 @@ static void test_setattr_in_root_journaled(void)
 		}
 	}
 
-	/* Replay copy 1: the $FILE_NAME record redoes — the live path
-	 * never stamps an index block's LSN (round 98: the redo is a
-	 * fixed-byte write, so re-applying it is a no-op), while the
-	 * $SI/$EA records skip on the commit-stamped MR_LSN. */
+	/* Replay copy 1: nothing redoes (round 299: the sync's
+	 * retirement now covers the sync-written index block, so
+	 * its $FILE_NAME record is retired with the rest; before,
+	 * that record alone redid). The $SI/$EA records skip on
+	 * the commit-stamped MR_LSN. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.clusters_written, 0u);
 	CHECK_EQ(an.transactions_committed, 0u);
 	CHECK_EQ(an.transactions_active, 0u);
 
@@ -24747,9 +24751,10 @@ static void test_truncate_in_root_journaled(void)
 
 	CHECK_EQ(walk_log(snap, &s), 0);
 	/* The create's 26 + the shrink's 12 + the extend's 10 +
-	 * the final sync's 2 DeleteDirtyClusters = 50. */
-	CHECK_EQ(s.n, 50);
-	if (s.n == 50) {
+	 * the final sync's 3 DeleteDirtyClusters = 51 (round 299:
+	 * the sync-written index block retires its dirty page). */
+	CHECK_EQ(s.n, 51);
+	if (s.n == 51) {
 		/* The shrink's 12 ([26..37]): three opens, the
 		 * cluster-free, the pairs + sizes, the truncate's
 		 * $SI record (round 102, G36), the truncate's
@@ -24834,6 +24839,7 @@ static void test_truncate_in_root_journaled(void)
 		CHECK_EQ(s.redo_op[47], LOP_ForgetTransaction);
 		CHECK_EQ(s.redo_op[48], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.redo_op[49], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[50], LOP_DeleteDirtyClusters);
 		/* The walker's $FILE_NAME data fields hold the last
 		 * such record ([45], the extend's setattr record):
 		 * redo 256 KiB, undo 64 KiB. */
@@ -24951,9 +24957,10 @@ static void test_extend_empty_resident_journaled(void)
 	/* The create's 26 (21 + the first sync's five
 	 * DeleteDirtyClusters) + the extend's 8 (two opens, $SI,
 	 * Delete + Create of $DATA, $FILE_NAME, Commit, Forget)
-	 * + the second sync's one DeleteDirtyClusters. */
-	CHECK_EQ(s.n, 35);
-	if (s.n == 35) {
+	 * + the second sync's two DeleteDirtyClusters (round 299:
+	 * the sync-written index block retires its dirty page). */
+	CHECK_EQ(s.n, 36);
+	if (s.n == 36) {
 		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[26], 0x18u);
 		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
@@ -24975,6 +24982,7 @@ static void test_extend_empty_resident_journaled(void)
 		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[35], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[34], 0u);
 		/* The $SI record (36-byte, at [28]) flips SPARSE on. */
 		CHECK_EQ(s.si_redo_flags, old.file_attributes | 0x200u);
@@ -25001,15 +25009,15 @@ static void test_extend_empty_resident_journaled(void)
 		CHECK_EQ(s.fnupd_lsn, s.lsn[31]);
 	}
 
-	/* Replay the synced snapshot: only the $FILE_NAME record
-	 * redoes — the $SI/$DATA records skip on the commit-stamped
-	 * MR_LSN. The file is 64 KiB and ntfsck is clean. */
+	/* Replay the synced snapshot: nothing redoes (round 299:
+	 * the sync's retirement covers the sync-written index
+	 * block). The file is 64 KiB and ntfsck is clean. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.clusters_written, 0u);
 	CHECK_EQ(an.transactions_committed, 0u);
 	CHECK_EQ(an.transactions_active, 0u);
 	CHECK_EQ(size_after_mount(snap1, NULL, "r.txt", &size), 0);
@@ -25187,9 +25195,10 @@ static void test_extend_stay_resident_journaled(void)
 
 	CHECK_EQ(walk_log(snap, &s), 0);
 	/* The create's 26 + the extend's 8 + the second sync's
-	 * one DeleteDirtyClusters: 35. */
-	CHECK_EQ(s.n, 35);
-	if (s.n == 35) {
+	 * two DeleteDirtyClusters: 36 (round 299: the sync-written
+	 * index block retires its dirty page). */
+	CHECK_EQ(s.n, 36);
+	if (s.n == 36) {
 		CHECK_EQ(s.redo_op[26], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[26], 0x18u);
 		CHECK_EQ(s.redo_op[27], LOP_OpenNonresidentAttribute);
@@ -25209,6 +25218,7 @@ static void test_extend_stay_resident_journaled(void)
 		CHECK_EQ(s.redo_op[32], LOP_CommitTransaction);
 		CHECK_EQ(s.redo_op[33], LOP_ForgetTransaction);
 		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[35], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[34], 0u);
 		/* The $SI record (36-byte, at [28]): times move, the
 		 * flags do not (no SPARSE flip on a resident file). */
@@ -25233,14 +25243,14 @@ static void test_extend_stay_resident_journaled(void)
 		CHECK_EQ(s.fnupd_lsn, s.lsn[31]);
 	}
 
-	/* Replay the synced snapshot: only the $FILE_NAME record
-	 * redoes. The file is 100 bytes and ntfsck is clean. */
+	/* Replay the synced snapshot: nothing redoes (round 299).
+	 * The file is 100 bytes and ntfsck is clean. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.clusters_written, 0u);
 	CHECK_EQ(an.transactions_committed, 0u);
 	CHECK_EQ(an.transactions_active, 0u);
 	CHECK_EQ(size_after_mount(snap1, NULL, "r.txt", &size), 0);
@@ -26330,11 +26340,12 @@ static void test_xattr_in_root_journaled(void)
 	 * (round 103, G37 via the round-98 IA path) + Commit +
 	 * Forget, no dumps — its commit does not checkpoint at
 	 * the 128 default, the create's already wrote one), plus
-	 * the sync's one DeleteDirtyClusters record. */
+	 * the sync's two DeleteDirtyClusters records (round 299:
+	 * the sync-written index block retires its dirty page). */
 	set_ads_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 34);
-	if (s.n == 34) {
+	CHECK_EQ(s.n, 35);
+	if (s.n == 35) {
 		/* The root create's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -26395,21 +26406,22 @@ static void test_xattr_in_root_journaled(void)
 		/* The sync's flush notification: one
 		 * DeleteDirtyClusters record after the Forget. */
 		CHECK_EQ(s.redo_op[33], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[33], 0u);
 		CHECK_EQ(s.ads_create_hits, 1);
 		CHECK_EQ(s.ads_create_lsn, s.lsn[29]);
 	}
 
-	/* Replay: the $FILE_NAME record redoes — the live path
-	 * never stamps an index block's LSN (round 98: the redo is a
-	 * fixed-byte write, so re-applying it is a no-op), while the
-	 * $SI record skips on the commit-stamped MR_LSN. */
+	/* Replay: nothing redoes (round 299: the sync's
+	 * retirement covers the sync-written index block; before,
+	 * its $FILE_NAME record alone redid). The $SI record skips
+	 * on the commit-stamped MR_LSN. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.clusters_written, 0u);
 
 	/* The value reads back after a remount. */
 	CHECK_EQ(xattr_after_mount(snap1, NULL, "r.txt", "user.a",
@@ -27990,13 +28002,15 @@ static void test_ea_in_root_journaled(void)
 	 * five DeleteDirtyClusters records, the EA transaction's 8
 	 * records (no dumps — its commit does not checkpoint at the
 	 * 128 default, the create's already wrote one), plus the
-	 * sync's one DeleteDirtyClusters record. The EA transaction
+	 * sync's two DeleteDirtyClusters records (round 299: the
+	 * sync-written index block retires its dirty page). The EA
+	 * transaction
 	 * opens twice: the file's $MFT:$DATA and the root's
 	 * $INDEX_ALLOCATION, which the $FILE_NAME record targets. */
 	set_ea_name("user.a");
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 35);
-	if (s.n == 35) {
+	CHECK_EQ(s.n, 36);
+	if (s.n == 36) {
 		/* The root create's 21. */
 		CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -28061,6 +28075,7 @@ static void test_ea_in_root_journaled(void)
 		 * (ntfs_icx_ib_sync_write), not via writeback, so it
 		 * emits no DeleteDirtyClusters record. */
 		CHECK_EQ(s.redo_op[34], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.redo_op[35], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[34], 0u);
 		CHECK_EQ(s.ea_value_redo_len, 80u);
 		CHECK_EQ(s.ea_value_undo_len, 60u);
@@ -28074,23 +28089,16 @@ static void test_ea_in_root_journaled(void)
 		CHECK_EQ(s.fn_undo_ctime_idx[31], s.si_undo_ctime_idx[28]);
 	}
 
-	/* Replay: everything redoes nothing except the $FILE_NAME
-	 * record. The EA transaction's own-record records are
-	 * skipped on their MR_LSN stamp, but the $FILE_NAME record
-	 * targets an $INDEX_ALLOCATION block, which carries no
-	 * MR_LSN to skip against — so replay re-applies it (one
-	 * record, one cluster), the round-98 precedent
-	 * (test_setattr_in_root_journaled redoes exactly 1 too).
-	 * The redo is a fixed-byte write of the parent entry,
-	 * idempotent: the live refresh already wrote the entry
-	 * synchronously at the sync, and the EA reads back and
-	 * ntfsck is clean. */
+	/* Replay: nothing redoes (round 299: the sync's
+	 * retirement covers the sync-written index block, so its
+	 * $FILE_NAME record is retired too; before, that record
+	 * alone redid). The EA reads back and ntfsck is clean. */
 	CHECK_EQ(copy_file(snap, snap1), 0);
 	memset(&an, 0, sizeof(an));
 	CHECK_EQ(replay_path(snap1, &an), 0);
-	CHECK_EQ(an.records_redone, 1u);
+	CHECK_EQ(an.records_redone, 0u);
 	CHECK_EQ(an.mft_records_written, 0u);
-	CHECK_EQ(an.clusters_written, 1u);
+	CHECK_EQ(an.clusters_written, 0u);
 
 	/* The value reads back after a remount. */
 	CHECK_EQ(ea_after_mount(snap1, NULL, "r.txt", "user.a",

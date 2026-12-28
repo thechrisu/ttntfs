@@ -2150,6 +2150,121 @@ static void test_enospc(void)
 	printf("test_enospc\n");
 }
 
+/*
+ * Round 299 (round-298 follow-up (c)): a burst of journaled ops
+ * against a small volume must not strand the $LogFile. The shape
+ * is the CI test_threads log writer: one file, random writes,
+ * random truncate cuts, a large setxattr every fourth iteration,
+ * a volume sync every 64. Every setattr stages the $FILE_NAME dup
+ * into the parent $INDEX_ALLOCATION page, and the live filename
+ * sync then sync-writes that index block without dirtying its
+ * folio, so no writeback flush notification retired the page's
+ * dirty-page entry: first_lsn pinned at the create, the log
+ * filled while the disk still had room, a commit failed -ENOSPC,
+ * the volume was marked with errors, and the unmount abandoned
+ * the log instead of closing it -- the next mount refused
+ * read-write ("$LogFile is not clean") after a clean unmount.
+ * Requirements: the wall, when it comes, is the disk filling;
+ * sync and unmount succeed; the volume remounts read-write with
+ * the file intact; ntfsck is clean.
+ */
+static void test_enospc_journaled_log(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *f;
+	static char piece[65536], value[65536];
+	uint64_t log_size = 0;
+	unsigned seed = 12345;
+	int err = 0, i, hit = 0, wall_err = 0;
+
+	if (make_image("enospcjlog", 16) != 0)
+		return;
+	fault_clear();
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err) { drop_image(); return; }
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	err = ntfs_create(root, "today.log", 0100644, &f);
+	CHECK(err == 0);
+	if (err) {
+		ntfs_inode_put(root);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		drop_image();
+		return;
+	}
+	memset(piece, 'x', sizeof(piece));
+	memset(value, 'm', sizeof(value));
+	for (i = 0; i < 100000 && !hit; i++) {
+		size_t len = 1 + rand_r(&seed) % sizeof(piece);
+
+		if (i % 4 == 0) {
+			size_t mark_len = 1 + rand_r(&seed) % sizeof(value);
+
+			err = ntfs_setxattr(f, "mark", value, mark_len, 0);
+			if (err) { wall_err = err; hit = 1; break; }
+		}
+		if (log_size > 4u << 20 || rand_r(&seed) % 30 == 0) {
+			uint64_t cut = rand_r(&seed) %
+				(rand_r(&seed) % 100 ? 6000 : 6u << 20);
+
+			log_size -= cut < log_size ? cut : log_size;
+			err = ntfs_truncate(f, log_size);
+			if (err) { wall_err = err; hit = 1; break; }
+		}
+		if (ntfs_write(f, piece, len, log_size) != (ssize_t)len) {
+			wall_err = -ENOSPC;
+			hit = 1;
+			break;
+		}
+		log_size += len;
+		if (i % 64 == 63) {
+			err = ntfs_volume_sync(vol);
+			if (err) { wall_err = err; hit = 1; break; }
+		}
+	}
+	CHECK_MSG(hit, "100000 journaled iterations on 16 MB without a wall");
+	printf("  enospc_journaled_log: wall at iter %d, %d (%s), "
+	       "log_size %" PRIu64 "\n",
+	       i, wall_err, wall_err ? strerror(-wall_err) : "none",
+	       log_size);
+	CHECK_MSG(wall_err == -ENOSPC,
+		  "the wall reported %d (%s), expected -ENOSPC",
+		  wall_err, wall_err ? strerror(-wall_err) : "success");
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	CHECK(ntfs_volume_sync(vol) == 0);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+
+	/* The clean unmount must have closed the log: remount RW. */
+	err = mount_rw(&dev, &vol);
+	CHECK_MSG(err == 0,
+		  "remount after ENOSPC + clean unmount failed: %d (%s)",
+		  err, err ? strerror(-err) : "success");
+	if (!err) {
+		struct ntfs_attr at;
+
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		err = ntfs_lookup(root, "today.log", &f);
+		CHECK_MSG(err == 0, "today.log lost across the wall: %d", err);
+		if (!err) {
+			CHECK(ntfs_getattr(f, &at) == 0);
+			CHECK_MSG(at.size == log_size,
+				  "today.log size %" PRIu64 ", expected %"
+				  PRIu64, (uint64_t)at.size, log_size);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+	}
+	check_image("enospcjlog");
+	drop_image();
+	printf("test_enospc_journaled_log\n");
+}
+
 /* PORT: finding 26 (U10 + U11) -- a full volume is not a filesystem
  * error. Copied verbatim from upstream main (92cc626), test_enospc_names
  * and its enospc_names() helper: fill the volume, create names against
@@ -3223,6 +3338,7 @@ int main(void)
 	test_write_fail_into_hole("holefail512", "-c 512");
 	test_flush_fail();
 	test_enospc();
+	test_enospc_journaled_log();
 	test_enospc_names();
 	test_failed_create_record_reuse();
 	test_failed_mapping_pairs_update();

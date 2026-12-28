@@ -3677,6 +3677,20 @@ out:
 	return err;
 }
 
+/*
+ * PORT (upstream 4d51981, finding 50/U32): the size of the mapping pairs
+ * for the run at @vcn alone, up to its end.
+ */
+static int ntfs_next_run_mp_size(const struct ntfs_volume *vol,
+		const struct runlist_element *rl, const s64 vcn)
+{
+	while (rl->length && vcn >= rl[1].vcn)
+		rl++;
+	if (!rl->length)
+		return 1;	/* only the terminator */
+	return ntfs_get_size_for_mapping_pairs(vol, rl, vcn, rl[1].vcn - 1, 0);
+}
+
 #define NTFS_VCN_DELETE_MARK -2
 /*
  * ntfs_attr_update_mapping_pairs - update mapping pairs for ntfs attribute
@@ -3872,6 +3886,44 @@ retry:
 					return -EIO;
 				}
 				goto retry;
+			}
+
+			/*
+			 * PORT (upstream 4d51981, finding 50/U32): the base
+			 * record can be so full that not even the next run
+			 * fits in it -- a long name, $STANDARD_INFORMATION
+			 * and this extent leave no byte for the run, and the
+			 * build below then fails and the volume goes
+			 * read-only. The F29 zero-progress guard cannot help
+			 * here: freeing space needs something movable, and
+			 * with the runlist lock held it must not update the
+			 * list at all. So give the extent a record with more
+			 * room, as ntfs_attr_update_meta() already does for
+			 * the sparse size field, and retry. Only the $MFT
+			 * must keep its own where it is. A deferred attrlist
+			 * update still fails cleanly, as above.
+			 */
+			if (ctx->ntfs_ino == base_ni &&
+			    base_ni->mft_no != FILE_MFT) {
+				int next_size = ntfs_next_run_mp_size(ni->vol,
+						start_rl, stop_vcn);
+
+				if (next_size > exp_max_mp_size) {
+					if (defer_attrlist) {
+						err = -ENOSPC;
+						goto put_err_out;
+					}
+					err = ntfs_attr_record_move_away(ctx,
+						((next_size + 7) & ~7) -
+						cur_max_mp_size);
+					if (!err)
+						err = ntfs_attrlist_update_locked(
+							base_ni, locked_ni);
+					if (err)
+						goto put_err_out;
+					ntfs_attr_put_search_ctx(ctx);
+					goto retry;
+				}
 			}
 
 			/*

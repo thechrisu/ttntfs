@@ -4820,7 +4820,7 @@ static void run_ddc_case(int notify, int *redone_out, int *second_out,
 		/* The new record's $MFT:$DATA cluster: vcn 10, LCN 26. */
 		range.lcn = MFT_LCN + NEW_REC * VRS / VCS;
 		range.len = 1;
-		CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+		CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 		if (notify == 2)
 			CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	}
@@ -4939,13 +4939,13 @@ static void test_writer_delete_dirty_clusters(void)
 	 * nothing and returns 0. */
 	range.lcn = MFTBMP_LCN + 100;
 	range.len = 1;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 
 	/* Retire the new record's $MFT:$DATA cluster. */
 	range.lcn = MFT_LCN + NEW_REC * VRS / VCS;
 	range.len = 1;
 	CHECK_EQ(range.lcn, 26u);
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 
 	/* Round 283: the notification alone appends nothing — the
 	 * retirement is queued until the checkpoint. */
@@ -5088,16 +5088,16 @@ static void test_delete_dirty_clusters_flush_barrier(void)
 	/* Non-matching range: nothing queued, no flush. */
 	range.lcn = MFTBMP_LCN + 100;
 	range.len = 1;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 	CHECK_EQ(m.flushes, flushes0);
 
 	/* Matching bitmap and $MFT-page ranges queue only: no
 	 * barrier, no record yet. */
 	range.lcn = MFTBMP_LCN;
 	range.len = 1;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 	range.lcn = MFT_LCN + NEW_REC * VRS / VCS;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 	CHECK_EQ(m.flushes, flushes0);
 	memset(&s, 0, sizeof(s));
 	CHECK_EQ(ntfs_logfile_walk(log, first_lsn, collect_ddc, &s), 0);
@@ -5127,7 +5127,7 @@ static void test_delete_dirty_clusters_flush_barrier(void)
 	 * only the still-retired range. */
 	range.lcn = MFTBMP_LCN;
 	range.len = 1;
-	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1), 0);
+	CHECK_EQ(ntfs_log_writer_delete_dirty_clusters(w, &range, 1, false), 0);
 	CHECK_EQ(ntfs_log_writer_checkpoint(w, NULL), 0);
 	CHECK_EQ(m.flushes, flushes0 + 2);
 	memset(&s, 0, sizeof(s));
