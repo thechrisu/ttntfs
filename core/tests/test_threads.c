@@ -185,9 +185,17 @@ static void start(step_fn *const step[], int n)
 static void side_by_side(step_fn *const step[], int n)
 {
 	int ms = 0;
+	int failures_at_start = failures;
 
 	start(step, n);
-	for (; ms < RUN_SECONDS * 1000 && !failures && !read_only(); ms += 20)
+	/*
+	 * PORT (round 298): compare against the failure count at the
+	 * start, not zero. On macOS CI one case failed and every later
+	 * case then skipped its run loop entirely, reporting workers
+	 * that did nothing.
+	 */
+	for (; ms < RUN_SECONDS * 1000 && failures == failures_at_start &&
+	       !read_only(); ms += 20)
 		usleep(20000);
 	/*
 	 * PORT (round 298): under a parallel ctest on a small cell a
@@ -197,7 +205,8 @@ static void side_by_side(step_fn *const step[], int n)
 	 * stays two seconds, which the compressed case's disk
 	 * space is sized for.
 	 */
-	for (; ms < 10000 && !failures && !read_only(); ms += 20) {
+	for (; ms < 10000 && failures == failures_at_start &&
+	       !read_only(); ms += 20) {
 		int i;
 
 		for (i = 0; i < n && t.done[i] > 0; i++)
@@ -513,8 +522,17 @@ static void write_log(long me, long i, unsigned *seed)
 			fprintf(stderr, "FAIL: write %ld to the log: %d\n", i, err);
 		t.stop = true;
 		failures++;
+		return;
 	}
 	log_size += len;
+	/*
+	 * PORT (round 298): pace the writer. Each step is journaled
+	 * and force-written in the fork; unpaced on a fast machine it
+	 * filled the fixture disk (ENOSPC at write 10000 on macOS CI)
+	 * before the sync thread could retire the log.
+	 */
+	if (i % 4 == 3)
+		usleep(1000);
 }
 
 static void check_log(void)
