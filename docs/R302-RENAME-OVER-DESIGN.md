@@ -731,6 +731,32 @@ full-volume fixtures in the style of
    failure enumeration for §3.6 step 9.
 6. Crash copy between live rollback and abort (§5.2).
 
+**Phase 0 results (round 304, measured 2026-12-29).** Shapes (1)
+and (4) are one event and reachable: single rename-over into a big
+directory always succeeds at zero free clusters (same entry size,
+same position), but sequential rename-over in sorted order
+unbalances the tree until a re-add must split a full IA block —
+189/200 succeed, 11 fail -ENOSPC with the target gone (plain
+link/create at a failed position also -ENOSPC, attributing the
+failure to the index add). Shape (2) is reachable: moved record
+needing $ATTRIBUTE_LIST conversion, ordinary records exhausted,
+only tail-reserve records free — rename -ENOSPC, target gone;
+freeing one record first makes it succeed. Shape (3)'s old-name
+delete point was not reached: 2,100 plain unlinks on full volumes
+never failed, and rename failures first attributed there were
+link-step failures. Separator targets rename over fine today
+(sequential sweep covers them); hand-built whole-block replay,
+paired-target staging, and the rollback/abort crash copy were not
+probed (no raw-record injection hook, no DOS-pair fixture, no
+mid-rename crash hook) and move to phase 2/3 pins. Legacy IA
+rename-over is 16 log records; handover trades two small index
+records for one whole-block update (up to 2x4096 B payload).
+Tail steps after the replace: only `ntfs_attr_record_rm` can fail
+live; every staging step aborts-only; $R/object-id removals return
+void. Pins: `test_rename_over_full_index`,
+`test_rename_over_full_attr` in test_faults.c record the measured
+target-loss end states for phase 2 to flip.
+
 ### Phase 1 — extraction (mechanical, behaviour-preserving)
 
 `ntfs_new_file_name` out of `__ntfs_link`;

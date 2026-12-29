@@ -3654,6 +3654,259 @@ static void test_full_volume_attribute(void)
 	printf("test_full_volume_attribute\n");
 }
 
+/*
+ * Round 304 (R302 phase 0 probe): rename-over on a full volume loses
+ * the target. These two pins record the measured end states of
+ * docs/R302-RENAME-OVER-DESIGN.md §1.2 shapes (1) and (2) on today's
+ * delete -> link -> delete order; phase 2 (handover) must flip both:
+ * a failed rename leaves the target intact, and the net-zero shape
+ * succeeds. Until then they pin the hole so it cannot silently
+ * change shape.
+ *
+ * Shape (1), index add: the destination directory's index is a
+ * B-tree of 120-char names. Renaming each root source over its
+ * same-named target in sorted order, on a volume with zero free
+ * clusters, mostly succeeds — the deleted entry and the added entry
+ * are the same size at the same position — but the deletions
+ * progressively unbalance the tree (merge/promotion removes the
+ * slack), and at some positions the re-add must split a full IA
+ * block. The split needs a cluster, there is none, and the rename
+ * fails -ENOSPC with the target already deleted and the source
+ * still under its old name. Measured 2026-12-29: 189 of 200
+ * succeed, 11 fail exactly that way; a plain link or create at a
+ * failed position fails -ENOSPC too, which is what attributes the
+ * failure to the index add and not the attribute add or the
+ * old-name delete (plain unlink of every old name on a full volume
+ * never failed in 2,100 deletions across four geometries — shape
+ * (3)'s old-name-delete point was not reachable that way).
+ */
+static void r304_longname(char *buf, size_t bufsz, char prefix, int idx,
+			  int len)
+{
+	int n = snprintf(buf, bufsz, "%c%05d", prefix, idx);
+
+	while (n < len && n < (int)bufsz - 1)
+		buf[n++] = 'x';
+	buf[n] = 0;
+}
+
+static int r304_mkfile(ntfs_inode_t *dir, const char *name,
+		       const char *content)
+{
+	ntfs_inode_t *f;
+	int err = ntfs_create(dir, name, 0100644, &f);
+
+	if (err)
+		return err;
+	if (content &&
+	    ntfs_write(f, content, strlen(content), 0) !=
+		    (ssize_t)strlen(content))
+		err = -EIO;
+	ntfs_inode_put(f);
+	return err;
+}
+
+/* First content byte of dir/name, 0 when absent. */
+static int r304_marker(ntfs_inode_t *dir, const char *name)
+{
+	ntfs_inode_t *f;
+	char buf[8] = { 0 };
+	ssize_t n;
+
+	if (ntfs_lookup(dir, name, &f))
+		return 0;
+	n = ntfs_read(f, buf, sizeof(buf) - 1, 0);
+	ntfs_inode_put(f);
+	return n > 0 ? buf[0] : '?';
+}
+
+static uint64_t r304_fill_zero(ntfs_volume_t *vol, ntfs_inode_t *root)
+{
+	static char big[65536];
+	struct ntfs_volume_info info;
+	ntfs_inode_t *z;
+	uint64_t at = 0;
+
+	memset(big, 0x5a, sizeof(big));
+	if (ntfs_create(root, "zzfill", 0100644, &z))
+		return UINT64_MAX;
+	for (size_t l = sizeof(big); l >= 512; l /= 2)
+		while (ntfs_write(z, big, l, at) == (ssize_t)l)
+			at += l;
+	ntfs_inode_put(z);
+	ntfs_volume_sync(vol);
+	if (ntfs_volume_get_info(vol, &info))
+		return UINT64_MAX;
+	return info.free_clusters;
+}
+
+static void test_rename_over_full_index(void)
+{
+	enum { FILES = 200, LEN = 120 };
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d;
+	struct ntfs_volume_info info;
+	char name[256], sname[64];
+	int ok = 0, lost = 0, other = 0, bad = 0;
+	bool failed[FILES];
+
+	fault_clear();
+	if (make_image("rofullidx", 8) != 0)
+		return;
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_mkdir(root, "d", 040755, &d) == 0);
+	for (int i = 0; i < FILES; i++) {
+		r304_longname(name, sizeof(name), 'f', i, LEN);
+		bad += r304_mkfile(d, name, "TARGET") != 0;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		bad += r304_mkfile(root, sname, "SRC") != 0;
+		failed[i] = false;
+	}
+	CHECK_MSG(bad == 0, "rofullidx: %d setup creates failed", bad);
+	CHECK_MSG(r304_fill_zero(vol, root) == 0,
+		  "rofullidx: volume not full before the renames");
+	for (int i = 0; i < FILES; i++) {
+		int err, m_new, m_src;
+
+		r304_longname(name, sizeof(name), 'f', i, LEN);
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		err = ntfs_rename(root, sname, d, name);
+		m_new = r304_marker(d, name);
+		m_src = r304_marker(root, sname);
+		if (!err && m_new == 'S' && !m_src)
+			ok++;
+		else if (err == -ENOSPC && !m_new && m_src == 'S') {
+			lost++;
+			failed[i] = true;
+		} else {
+			other++;
+			fprintf(stderr,
+				"rofullidx i=%d rename=%d new=%c src=%c\n",
+				i, err, m_new ? m_new : '-',
+				m_src ? m_src : '-');
+		}
+	}
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(!info.read_only, "rofullidx: volume went read-only");
+	/* The measured hole: some renames fail and lose the target.
+	 * Phase 2 flips lost to 0 (success or clean failure). */
+	CHECK_MSG(ok > 100 && lost > 0 && other == 0,
+		  "rofullidx: ok=%d lost=%d other=%d", ok, lost, other);
+	printf("  rofullidx: %d renamed over, %d lost the target\n", ok, lost);
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+
+	/* The loss is durable, not a cache artefact. */
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_lookup(root, "d", &d) == 0);
+	for (int i = 0; i < FILES; i++) {
+		if (!failed[i])
+			continue;
+		r304_longname(name, sizeof(name), 'f', i, LEN);
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		CHECK_MSG(!r304_marker(d, name) &&
+			  r304_marker(root, sname) == 'S',
+			  "rofullidx: i=%d end state changed on remount", i);
+	}
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image("rofullidx");
+	drop_image();
+	printf("test_rename_over_full_index\n");
+}
+
+/*
+ * Shape (2), attribute add: the moved file's record holds its own
+ * $FILE_NAME plus one 200-char hard link, so adding the target
+ * $FILE_NAME must convert it to an $ATTRIBUTE_LIST with an extent
+ * record. With clusters full and only the dynamic $MFT tail reserve
+ * records free (ordinary allocation cannot take them, and the
+ * deleted target's record is not yet recycled), the conversion
+ * fails -ENOSPC after the target delete and the index add; the
+ * index entry is rolled back, the target is gone, the source
+ * stands. Measured 2026-12-29; freeing one filler record first
+ * makes the same rename succeed, which is the control below and
+ * what attributes the failure to the attribute add. Phase 2 flips
+ * the first image to success or a clean -ENOSPC with target intact.
+ */
+static void r304_attr_case(const char *tag, bool free_one)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d, *sub, *src, *f;
+	struct ntfs_volume_info info;
+	char name[256];
+	int err;
+
+	fault_clear();
+	if (make_image(tag, 8) != 0)
+		return;
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_mkdir(root, "links", 040755, &d) == 0);
+	CHECK(ntfs_mkdir(root, "sub", 040755, &sub) == 0);
+	CHECK(r304_mkfile(root, "src", "SRC") == 0);
+	CHECK(r304_mkfile(sub, "target", "TARGET") == 0);
+	CHECK(ntfs_lookup(root, "src", &src) == 0);
+	r304_longname(name, sizeof(name), 'l', 0, 200);
+	CHECK(ntfs_link(src, d, name) == 0);
+	ntfs_inode_put(src);
+	/* Exhaust ordinary MFT records, then clusters. */
+	for (int i = 0; ; i++) {
+		snprintf(name, sizeof(name), "e%06d", i);
+		err = ntfs_create(root, name, 0100644, &f);
+		if (err)
+			break;
+		ntfs_inode_put(f);
+	}
+	r304_fill_zero(vol, root);
+	ntfs_volume_sync(vol);
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(info.free_clusters <= 1,
+		  "%s: %" PRIu64 " clusters free, not a full volume",
+		  tag, info.free_clusters);
+	if (free_one) {
+		CHECK(ntfs_unlink(root, "e000000") == 0);
+		ntfs_volume_sync(vol);
+	}
+	err = ntfs_rename(root, "src", sub, "target");
+	if (free_one) {
+		CHECK_MSG(err == 0 && r304_marker(sub, "target") == 'S' &&
+			  !r304_marker(root, "src"),
+			  "%s: control rename=%d, expected success", tag, err);
+	} else {
+		CHECK_MSG(err == -ENOSPC && !r304_marker(sub, "target") &&
+			  r304_marker(root, "src") == 'S',
+			  "%s: rename=%d target=%c src=%c, expected the "
+			  "measured target loss", tag, err,
+			  r304_marker(sub, "target") ?: '-',
+			  r304_marker(root, "src") ?: '-');
+	}
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(!info.read_only, "%s: volume went read-only", tag);
+	ntfs_inode_put(sub);
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image(tag);
+	drop_image();
+}
+
+static void test_rename_over_full_attr(void)
+{
+	r304_attr_case("rofullattr", false);
+	r304_attr_case("rofullattrctl", true);
+	printf("test_rename_over_full_attr\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -3796,6 +4049,8 @@ int main(void)
 	test_full_volume_small_clusters();
 	test_full_volume_attribute();
 	test_full_volume_list_names();
+	test_rename_over_full_index();
+	test_rename_over_full_attr();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
