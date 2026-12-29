@@ -2889,7 +2889,13 @@ retry:
 	 * break positioned fixtures (test_journal g138,
 	 * test_crash r254c) and, placed after record choice,
 	 * refused setxattrs that used to fit. The record-with-room
-	 * full-volume shape remains a recorded follow-up. */
+	 * shape above the low-space gate was measured round 301:
+	 * the entry add's list resize needs at most one cluster
+	 * (conversion/expansion) or an extent record or two
+	 * (make-room), allocation searches every zone, and the
+	 * gate's 16-cluster/16-record headroom covers it; 190
+	 * long-name attributes added gate-off on a volume filled
+	 * to 64 free clusters stayed read-write. */
 	err = ntfs_attrlist_reserve(ni, type, name_len);
 	if (err)
 		goto err_out;
