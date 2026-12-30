@@ -13851,6 +13851,230 @@ out:
 	unlink(hookc);
 }
 
+/* Round 308 (G40c residual): conversion crossings DURING a
+ * rename-in, positioned by stopping the fragmented-root fill
+ * just before the crossing and renaming long-name files in,
+ * checking record 5's form after each rename.
+ * Mode 0: $I30 $BITMAP resident -> non-resident with the
+ * $ATTRIBUTE_LIST already non-resident. The crossing rename
+ * JOURNALS (zero split aborts, zero ia_bitmap aborts; the
+ * force-write is the round-203 allocation gate) and the
+ * pre-force-write hook copy replays post-rename.
+ * Mode 1: $ATTRIBUTE_LIST resident -> non-resident. The
+ * crossing rename fails closed on the G40b ia_segment
+ * validator behind the force-write; hook and crash copies
+ * replay clean. (List creation during rename, measured in
+ * the round-308 probe, likewise fails closed G40a
+ * root_moved; not pinned, fixture is ~700 renames.) */
+static void r308_rename_conversion_crossing(int mode)
+{
+	char orig[1024], snap[1024], snap1[1024], hookc[1024];
+	char hit_name[128] = "";
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *src = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int err = 0, k, bmp = 0, list_form = 0, hit = -1;
+	int src_n = mode ? 900 : 300;
+	int check_from = mode ? 1700 : 4400;
+	int stop_n = mode ? 2120 : 4620;
+	unsigned long cross_ab = 0, cross_bmp = 0, cross_seg = 0;
+	int cross_fw = 0;
+	uint8_t wbuf[8192];
+
+	printf("r308_rename_conversion_crossing mode=%d\n", mode);
+	scratch_path(orig, sizeof(orig), mode ? "r308listorig" :
+		     "r308bmporig");
+	scratch_path(snap, sizeof(snap), mode ? "r308listsnap" :
+		     "r308bmpsnap");
+	scratch_path(snap1, sizeof(snap1), mode ? "r308listsnap1" :
+		     "r308bmpsnap1");
+	scratch_path(hookc, sizeof(hookc), mode ? "r308listhook" :
+		     "r308bmphook");
+	if (make_image_mb(orig, 32) != 0) {
+		fprintf(stderr, "SKIP r308 crossing mode=%d: "
+			"mkntfs unavailable\n", mode);
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev);
+		     unlink(orig); return; }
+	err = ntfs_mkdir(root, "src", 0100755, &src);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	for (k = 0; k < src_n; k++) {
+		char name[128];
+
+		r276_moved_name(name, sizeof(name), k);
+		err = ntfs_create(src, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (k = 0; k < 3000; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "d%05d", k);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		ntfs_inode_put(f);
+		f = NULL;
+		if (err) { goto out; }
+	}
+	for (k = 0; k < 3000; k += 2) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "d%05d", k);
+		ntfs_unlink(root, name);
+	}
+	for (k = 0; k < 8000; k++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "e%05d", k);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		ntfs_inode_put(f);
+		f = NULL;
+		if (k + 1 > check_from && (k + 1) % 5 == 0) {
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			bmp = r276_root_bitmap_form(orig, &list_form);
+			if (mode) {
+				if (list_form == 2)
+					break;
+				if (list_form == 1 && k + 1 >= stop_n)
+					break;
+			} else {
+				if (bmp == 2)
+					break;
+				if (bmp == 1 && list_form == 2 &&
+				    k + 1 >= stop_n)
+					break;
+			}
+		}
+	}
+	/* Pre-crossing shape must be reached, not skipped. */
+	if (mode) {
+		CHECK_EQ(list_form, 1);
+		if (list_form != 1) { err = -ENOENT; goto out; }
+	} else {
+		CHECK_EQ(bmp, 1);
+		CHECK_EQ(list_form, 2);
+		if (bmp != 1 || list_form != 2) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	snprintf(r268_hook_work, sizeof(r268_hook_work), "%s", orig);
+	snprintf(r268_hook_crash, sizeof(r268_hook_crash), "%s", hookc);
+	for (k = 0; k < src_n && hit < 0; k++) {
+		char name[128];
+		unsigned long ab_k = ntfs_test_split_aborts;
+		unsigned long bmp_k = ntfs_test_split_aborts_ia_bitmap;
+		unsigned long seg_k = ntfs_test_split_aborts_ia_segment;
+
+		r276_moved_name(name, sizeof(name), k);
+		r266_fw_fired = 0;
+		ntfs_test_pre_force_write_hook = r268_snap_hook;
+		err = ntfs_rename(src, name, root, name);
+		ntfs_test_pre_force_write_hook = NULL;
+		CHECK_EQ(err, 0);
+		if (err) { goto out; }
+		CHECK_EQ(ntfs_volume_sync(vol), 0);
+		bmp = r276_root_bitmap_form(orig, &list_form);
+		if (mode ? list_form == 2 : bmp == 2) {
+			hit = k;
+			snprintf(hit_name, sizeof(hit_name), "%s", name);
+			cross_ab = ntfs_test_split_aborts - ab_k;
+			cross_bmp = ntfs_test_split_aborts_ia_bitmap -
+				bmp_k;
+			cross_seg = ntfs_test_split_aborts_ia_segment -
+				seg_k;
+			cross_fw = r266_fw_fired;
+		}
+	}
+	printf("r308 mode=%d hit=%d cross_aborts=%lu "
+	       "cross_ia_bitmap=%lu cross_ia_segment=%lu fw=%d\n",
+	       mode, hit, cross_ab, cross_bmp, cross_seg, cross_fw);
+	CHECK(hit >= 0);
+	CHECK_EQ(cross_fw, 1);
+	if (mode) {
+		/* Fail closed on the segment-append validator. */
+		CHECK_EQ(cross_seg, 1UL);
+	} else {
+		/* Journaled: no abort on the crossing rename. */
+		CHECK_EQ(cross_ab, 0UL);
+		CHECK_EQ(cross_bmp, 0UL);
+	}
+	if (hit < 0) { err = -ENOENT; goto out; }
+	err = ntfs_create(root, "r308after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err) { goto out; }
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (src) { ntfs_inode_put(src); src = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	ntfs_unmount(vol);
+	ntfs_bdev_close(dev);
+	if (err) { unlink(orig); unlink(snap); unlink(snap1);
+		   unlink(hookc); return; }
+
+	/* Hook copy (pre-force-write) replays clean; in mode 0
+	 * the crossing committed, so it is post-rename. */
+	CHECK_EQ(replay_path(hookc, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	if (!mode) {
+		CHECK_EQ(lookup_nested_after_mount(hookc, NULL,
+						   hit_name), 0);
+		CHECK_EQ(lookup_nested_after_mount(hookc, "src",
+						   hit_name), -ENOENT);
+	}
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(hookc), 0);
+
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, hit_name), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "src", hit_name),
+		 -ENOENT);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r308after"),
+		 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+	unlink(hookc);
+}
+
+static void test_r308_rename_bitmap_conversion_crossing(void)
+{
+	r308_rename_conversion_crossing(0);
+}
+
+static void test_r308_rename_list_conversion_crossing(void)
+{
+	r308_rename_conversion_crossing(1);
+}
+
 /* Round 293 (round-177 follow-up (b)): a pure re-pack split
  * (reused freed vcn, pairs unchanged) with a NON-RESIDENT $IA
  * $BITMAP is journaled. Pre-fix r177_repack_new_blocks resolved
@@ -32657,6 +32881,8 @@ static void run_journal_part2(void)
 	test_r272_rename_root_relocation_fail_closed();
 	test_r272_rename_ia_segment_append_fail_closed();
 	test_r276_rename_ia_bitmap_nonresident_journaled();
+	test_r308_rename_bitmap_conversion_crossing();
+	test_r308_rename_list_conversion_crossing();
 	test_r293_repack_nonresident_bitmap_journaled();
 	test_r294_create_segment_split_bitmap_flush();
 	test_g141_separator_unlink_root_promotion_journaled();
