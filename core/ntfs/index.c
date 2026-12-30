@@ -1079,7 +1079,19 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 	ret = ntfs_attr_add(icx->idx_ni, AT_BITMAP, icx->name, icx->name_len,
 				bmp, sizeof(bmp));
 	if (ret) {
-		ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_BITMAP");
+		/*
+		 * Round 307: a plain -ENOSPC here (the index root
+		 * outgrowing its record on a full volume / full
+		 * $MFT) is not a corruption signal.
+		 * ntfs_error() remounts the whole volume
+		 * read-only (ntfs_handle_error); fail this
+		 * operation only, as rounds 226/300 did for the
+		 * attribute paths. The root is untouched and the
+		 * add rolls back, so a retry after freeing space
+		 * re-runs the reparent cleanly.
+		 */
+		if (ret != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_BITMAP");
 		return ret;
 	}
 
@@ -1117,7 +1129,11 @@ static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 		if (bmp_ni->data_size < bpos + 1) {
 			ret = ntfs_attr_truncate(bmp_ni, (bmp_ni->data_size + 8) & ~7);
 			if (ret) {
-				ntfs_error(icx->idx_ni->vol->sb, "Failed to truncate AT_BITMAP");
+				/* Round 307: -ENOSPC growing the bitmap
+				 * on a full volume fails the operation
+				 * only, no read-only remount. */
+				if (ret != -ENOSPC)
+					ntfs_error(icx->idx_ni->vol->sb, "Failed to truncate AT_BITMAP");
 				goto err;
 			}
 			i_size_write(bmp_vi, (loff_t)bmp_ni->data_size);
@@ -1331,7 +1347,13 @@ static int ntfs_ia_add(struct ntfs_index_context *icx)
 		ret = ntfs_attr_add(icx->idx_ni, AT_INDEX_ALLOCATION, icx->name,
 					icx->name_len, NULL, 0);
 		if (ret) {
-			ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_INDEX_ALLOCATION");
+			/* Round 307: -ENOSPC fails the operation
+			 * only (see ntfs_ibm_add). The $BITMAP
+			 * added just before stays behind, empty,
+			 * beside the still-small root; the retry
+			 * reuses it. */
+			if (ret != -ENOSPC)
+				ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_INDEX_ALLOCATION");
 			return ret;
 		}
 	}
@@ -1581,8 +1603,26 @@ static int ntfs_ir_make_space(struct ntfs_index_context *icx, int data_size)
 		ret = ntfs_ir_reparent(icx);
 		if (!ret)
 			ret = -EAGAIN;
-		else
+		else if (ret != -ENOSPC)
 			ntfs_error(icx->idx_ni->vol->sb, "Failed to modify INDEX_ROOT");
+		/*
+		 * Round 307: a reparent that fails -ENOSPC (no
+		 * cluster for the index block, no $MFT record for
+		 * the attribute list / extent, record still full
+		 * after the recovery) leaves the old valid root
+		 * in place -- every failure exit above either
+		 * never published the stub or rolled the
+		 * relocation back, and the bitmap bit for the
+		 * unpublished block is cleared. That is a full
+		 * disk, not corruption: return the -ENOSPC
+		 * without ntfs_error(), so the volume stays
+		 * read-write and the operation can be retried
+		 * after freeing space. This was the last
+		 * upstream-open read-only site from the 35e041b
+		 * triage. Genuine failures (-EIO from the
+		 * oversized-root capacity check, rollback
+		 * failure) keep the ntfs_error.
+		 */
 	}
 
 	return ret;

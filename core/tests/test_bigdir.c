@@ -503,10 +503,10 @@ static void session_close(struct session *s)
 	memset(s, 0, sizeof(*s));
 }
 
-/* Read-only mount: a volume left dirty by a failed create (F24
+/* Read-only mount: a volume left dirty by an error (F24
  * eager set) refuses a RW remount (D1), but mounts read-only and
- * lookups work -- the E17 test remounts this way after the
- * 255-char create fails. */
+ * lookups work -- the G45 test remounts this way after the
+ * forced error and replay. */
 static int session_open_ro(struct session *s, const char *path)
 {
 	struct ntfs_mount_options o = { .flags = NTFS_MOUNT_RDONLY, .uid = 0, .gid = 0,
@@ -1445,6 +1445,11 @@ out:
 extern void (*ntfs_test_reparent_resize_hook)(unsigned int index_length,
 		unsigned int allocated_size, unsigned int value_length);
 
+/* Round 307: force the genuine error path (ntfs_handle_error)
+ * so the G45 pin keeps its read-only-with-unflushed-delete
+ * state now that the reparent -ENOSPC itself is clean. */
+extern void ntfs_test_force_handle_error(ntfs_volume_t *handle);
+
 static unsigned int e17_hook_fired;
 static unsigned int e17_hook_ilen, e17_hook_alloc, e17_hook_vlen;
 
@@ -1718,10 +1723,24 @@ close2:
 	if (err != -ENOSPC) goto close3;
 	err = 0;	/* the -ENOSPC above is the expected outcome */
 
+	/* Round 307: the failed reparent is a full disk, not
+	 * corruption -- the volume must still be read-write.
+	 * Before the fix ntfs_ir_make_space() called
+	 * ntfs_error() on the reparent -ENOSPC, remounting the
+	 * volume read-only and leaving it dirty so a RW
+	 * remount was refused. */
+	err = ntfs_volume_get_info(s.vol, &info);
+	CHECKF(err == 0, "get_info after trigger failed: %d", err);
+	if (err) goto close3;
+	CHECKF(!info.read_only,
+	       "volume went read-only after the failed reparent (ro_reason=%d)",
+	       (int)info.ro_reason);
+	if (info.read_only) { err = -EROFS; goto close3; }
+
 	/* Regression pins (pass on both trees -- the probe proves
 	 * the on-disk corruption does not reproduce in this port):
-	 * the on-disk root is the old valid one, ntfsck is clean,
-	 * and the directory is still readable after an RO remount. */
+	 * the on-disk root is the old valid one and ntfsck is
+	 * clean. */
 	ntfs_volume_sync(s.vol);
 	err = read_index_root_shape(scratch, dir_no, &vlen, &ilen, &alloc);
 	CHECKF(err == 0, "read_index_root_shape failed: %d", err);
@@ -1730,6 +1749,32 @@ close2:
 		       "on-disk root is (%u, %u, %u), want (48, 32, 32)",
 		       vlen, ilen, alloc);
 	}
+
+	/* Retry after freeing space: deleting two filler files
+	 * frees the two $MFT slots the retry needs (the new
+	 * file's record and "grow"'s $ATTRIBUTE_LIST extent;
+	 * the index block reuses the cluster the failed
+	 * reparent already allocated to the $INDEX_ALLOCATION).
+	 * The same create must now succeed through the same
+	 * reparent. */
+	err = ntfs_unlink(s.root, "e00000xx");
+	CHECKF(err == 0, "unlink(e00000xx) failed: %d", err);
+	if (err) goto close3;
+	err = ntfs_unlink(s.root, "e00001xx");
+	CHECKF(err == 0, "unlink(e00001xx) failed: %d", err);
+	if (err) goto close3;
+	err = ntfs_create(dir, longname, 0100644, &f);
+	CHECKF(err == 0, "retry create(255-char) after freeing space failed: %d", err);
+	if (err) goto close3;
+	ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_lookup(dir, longname, &f);
+	CHECKF(err == 0, "lookup(255-char) after retry failed: %d", err);
+	if (err == 0) {
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	err = 0;
 close3:
 	if (f)
 		ntfs_inode_put(f);
@@ -1741,13 +1786,13 @@ close3:
 	if (err) goto out;
 	fsck_ok(scratch, "failed reparent that must leave a valid root");
 
-	/* After an RO remount (the failed create left the volume
-	 * dirty, so RW is refused): "grow" must still be lookable
-	 * up, and the 255-char name must be absent. */
-	if (session_open_ro(&s, scratch) == 0) {
+	/* After a RW remount (the clean unmount cleared the
+	 * dirty flag): "grow" and the retried 255-char name
+	 * must both be lookable up. */
+	if (session_open(&s, scratch) == 0) {
 		if (ntfs_lookup(s.root, "grow", &dir) == 0) {
 			err = ntfs_lookup(dir, longname, &f);
-			CHECKF(err == -ENOENT, "lookup(255-char) after remount returned %d, want -ENOENT", err);
+			CHECKF(err == 0, "lookup(255-char) after remount returned %d, want 0", err);
 			if (err == 0) {
 				ntfs_inode_put(f);
 				f = NULL;
@@ -1759,7 +1804,7 @@ close3:
 		}
 		session_close(&s);
 	} else {
-		CHECKF(false, "RO remount failed after the failed create");
+		CHECKF(false, "RW remount failed after the failed create");
 	}
 out:
 	cleanup_image(scratch);
@@ -1770,8 +1815,10 @@ out:
 
 /*
  * G45 (round 171): the E17 construction, but the pad delete and the
- * trigger run in ONE mount instead of two sessions. The trigger's
- * -ENOSPC abort takes the volume read-only, the unmount sync is
+ * trigger run in ONE mount instead of two sessions. An error
+ * takes the volume read-only (the trigger's -ENOSPC abort did
+ * until round 307 made it clean; the test now forces the error
+ * path directly), the unmount sync is
  * skipped, and the teardown drops the delete's not-yet-flushed
  * index/$Bitmap changes -- the delete's committed state is left
  * behind on disk. Two defects, both fixed here:
@@ -2106,8 +2153,14 @@ static void test_g45_delete_abort_replay(void)
 		goto close2;
 
 	/* The trigger: a 255-char create in "grow". It fails
-	 * -ENOSPC and takes the volume read-only. No sync: the
-	 * unmount must not flush the delete. */
+	 * -ENOSPC. Round 307: that failure is clean now -- the
+	 * volume stays read-write (the reparent -ENOSPC no
+	 * longer trips ntfs_error). The G45 state (error took
+	 * the volume read-only with the delete unflushed) is
+	 * then forced through the genuine error path, so the
+	 * dirty-log / replay assertions below keep pinning
+	 * the G45 fixes. No sync: the unmount must not flush
+	 * the delete. */
 	err = ntfs_create(dir, longname, 0100644, &f);
 	CHECKF(err == -ENOSPC, "create(255-char) returned %d, want -ENOSPC", err);
 	if (!err) {
@@ -2119,7 +2172,14 @@ static void test_g45_delete_abort_replay(void)
 	err = ntfs_volume_get_info(s.vol, &info);
 	if (err)
 		goto close2;
-	CHECKF(info.read_only, "volume is not read-only after the failed create");
+	CHECKF(!info.read_only,
+	       "volume went read-only after the failed reparent (ro_reason=%d)",
+	       (int)info.ro_reason);
+	ntfs_test_force_handle_error(s.vol);
+	err = ntfs_volume_get_info(s.vol, &info);
+	if (err)
+		goto close2;
+	CHECKF(info.read_only, "volume is not read-only after the forced error");
 	CHECKF(info.ro_reason == NTFS_RO_ERRORS,
 	       "ro_reason=%d, want NTFS_RO_ERRORS (%d)",
 	       (int)info.ro_reason, (int)NTFS_RO_ERRORS);

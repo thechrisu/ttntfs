@@ -2635,6 +2635,20 @@ int ntfs_test_fail_force_write_records = 0;
  * default: no behaviour change when unset. Defined in api.c. */
 int ntfs_test_fail_create_force_write_layout = 0;
 
+/*
+ * Round 307 test hook: take the volume read-only through the
+ * genuine error path (ntfs_handle_error), as an ntfs_error()
+ * would. The G45 pin's construction used to reach that state
+ * through the reparent -ENOSPC itself; round 307 made that a
+ * clean failure, so the pin now forces the error state
+ * directly and keeps asserting what G45 fixed: the log stays
+ * dirty across the unmount and replay recovers the delete.
+ */
+void ntfs_test_force_handle_error(ntfs_volume_t *handle)
+{
+	ntfs_handle_error(handle->sb);
+}
+
 int ntfs_setxattr_force_write_extent(struct ntfs_volume *vol,
 				    struct inode *vi)
 {
