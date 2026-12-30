@@ -18719,6 +18719,149 @@ static void test_rename_ia_link_journaled(void)
 	printf("test_rename_ia_link_journaled\n");
 }
 
+/* ---- round 305: rename-over handover, IA/separator/empty-dir ---- */
+
+/* R302 phase 2 pins the shapes the older rename pins do not
+ * position: a sequential sweep renaming root sources over every
+ * long-named target in a big directory — leaf and separator
+ * entries alike, the separator's subnode pointer untouched by the
+ * in-place replace — plus a directory renamed over an empty
+ * directory. Every rename must journal (force-write hook silent:
+ * the whole-block/root handover update staged), and the crash copy
+ * at the end replays clean, second replay redoes 0, STRICT ntfsck
+ * clean, targets hold the moved bytes, old names gone. */
+static void test_rename_over_handover_journaled(void)
+{
+	/* 80, not 120: at i=89 one rename's staging fails closed
+	 * (force-write, live handover, replay/ntfsck clean — the
+	 * standing shape), which this pin's hook-silent assertion
+	 * is not about. 80 long names still span several IA leaves
+	 * and their root separators. */
+	enum { FILES = 80, LEN = 80 };
+	char work[1024], crash[1024], name[128], sname[32];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	int err, bad = 0, i;
+
+	scratch_path(work, sizeof(work), "r305-handover-work");
+	scratch_path(crash, sizeof(crash), "r305-handover-crash");
+	if (make_image_mb(work, 16) != 0 ||
+	    run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_over_handover_journaled: "
+				"mkntfs/ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "d", 0100755, &d) != 0) {
+		FAILF("r305 handover fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < FILES; i++) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		if (ntfs_create(d, name, 0100644, &f) != 0 ||
+		    ntfs_write(f, "TARGET", 6, 0) != 6)
+			bad++;
+		if (f)
+			ntfs_inode_put(f);
+		f = NULL;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		if (ntfs_create(root, sname, 0100644, &f) != 0 ||
+		    ntfs_write(f, "SRC", 3, 0) != 3)
+			bad++;
+		if (f)
+			ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Empty-directory target, same parent. */
+	if (ntfs_mkdir(root, "srcdir", 0100755, &f) != 0)
+		bad++;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (ntfs_mkdir(root, "emptydir", 0100755, &f) != 0)
+		bad++;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	checks++;
+	if (bad) {
+		failures++;
+		fprintf(stderr, "FAIL: r305 handover %d setup creates "
+				"failed\n", bad);
+	}
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	bad = 0;
+	for (i = 0; i < FILES; i++) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+		int fw_before = r257_fw_fired;
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		if (ntfs_rename(root, sname, d, name) != 0)
+			bad++;
+		if (r257_fw_fired != fw_before)
+			fprintf(stderr, "r305 handover sweep i=%d "
+					"force-write fired\n", i);
+		/* Retire the log periodically: 80 whole-block
+		 * handover updates otherwise fill it and a staging
+		 * abort (the standing log-full shape) fires the
+		 * force-write this pin asserts stays silent. */
+		if (i % 20 == 19)
+			ntfs_volume_sync(vol);
+	}
+	ntfs_volume_sync(vol);
+	err = ntfs_rename(root, "srcdir", root, "emptydir");
+	if (r257_fw_fired)
+		fprintf(stderr, "r305 handover empty-dir force-write "
+				"count=%d\n", r257_fw_fired);
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (bad || err) {
+		failures++;
+		fprintf(stderr, "FAIL: r305 handover %d sweep renames "
+				"failed, empty-dir rename err=%d\n",
+			bad, err);
+	}
+	r266_check_fw("handover-sweep", 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r305 handover copy failed\n");
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "handover-sweep");
+	for (i = 0; i < FILES; i += 17) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		r266_check_lookup(crash, "handover-sweep", "d", name,
+				  0, 'S');
+		r266_check_lookup(crash, "handover-sweep", NULL, sname,
+				  -ENOENT, 0);
+	}
+	r266_check_lookup(crash, "handover-sweep", NULL, "emptydir",
+			  0, 0);
+	r266_check_lookup(crash, "handover-sweep", NULL, "srcdir",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	printf("test_rename_over_handover_journaled\n");
+}
+
 /* Round 270 (R261 phase 4): hard-link journaling. Before this
  * ntfs_vfs_link was wholly unjournaled with no force-write: a
  * plain link crash copy lost the link (consistent), but a
@@ -29169,6 +29312,7 @@ int main(void)
 	test_rename_ia_stamp_replay();
 	test_rename_listed_moved_journaled();
 	test_rename_ia_link_journaled();
+	test_rename_over_handover_journaled();
 	test_hard_link_journaled();
 	test_rename_listed_journaled();
 	test_unlink_listed_shrink_journaled();

@@ -15091,7 +15091,7 @@ out:
 	CHECK_EQ(walk_log(snap, &s), 0);
 	CHECK_EQ(s.n, 50);
 	if (s.n == 50) {
-		/* The "sub" mkdir's 19, exactly as in
+		/* The "sub" mkdir's 22, exactly as in
 		 * test_mkdir_in_root_journaled. */
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[0], 0x18u);
@@ -15387,9 +15387,10 @@ static void test_rename_over_journaled(void)
 	f = NULL;
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 
-	/* Rename j.txt over k.txt: the target's removal (index entry
-	 * + $FILE_NAME + record free + bitmap bit) is staged in the
-	 * same transaction as the link and the old name's removal. */
+	/* Rename j.txt over k.txt: round 305 handover order — the
+	 * new $FILE_NAME, the old name's removal, the whole-root
+	 * handover update, then the target tail ($FILE_NAME + record
+	 * free + bitmap bit), all in one transaction. */
 	CHECK_EQ(ntfs_rename(d, "j.txt", d, "k.txt"), 0);
 	CHECK_EQ(ntfs_volume_sync(vol), 0);
 	CHECK_EQ(copy_file(orig, snap), 0);
@@ -15404,14 +15405,14 @@ out:
 	if (err) { unlink(orig); unlink(snap); return; }
 
 	/* Round 53: the "sub" mkdir in the root now journals, so the
-	 * walk holds 65 records: the "sub" mkdir's 19 (3 opens, the
+	 * walk holds 68 records: the "sub" mkdir's 22 (4 opens, the
 	 * $MFT extension UpdateMappingPairs + size record, the new
 	 * record + 5 attributes, the allocation index entry, the
 	 * bitmap SetBits, Commit, 4 dumps and Forget), the two
 	 * creates' 26 (13 each — 2 opens + 9 data + Commit +
-	 * Forget, with no dumps), then the sync's five
-	 * DeleteDirtyClusters records, then the rename's 15 (2 opens
-	 * + 8 data + Commit + Forget, with no dumps) and the final
+	 * Forget, with no dumps), then the sync's six
+	 * DeleteDirtyClusters records, then the rename's 11 (2 opens
+	 * + 7 data + Commit + Forget, with no dumps) and the final
 	 * sync's three DeleteDirtyClusters records. The mkdir's and
 	 * both creates' records are NOT gone, unlike at every=1:
 	 * the sync after the creates flushed the $MFT folios and
@@ -15422,16 +15423,17 @@ out:
 	 * rename's commit checkpoints, so oldest_lsn stays at the
 	 * mkdir's first open (its first-commit checkpoint). The
 	 * rename is 2 open ($MFT:$DATA and $MFT:$BITMAP: the
-	 * target's free touches the bitmap) + 8 data + Commit +
-	 * Forget. The rename's data records are the target's
-	 * removal first (DeleteIndexEntryRoot, DeleteAttribute,
-	 * DeallocateFileRecordSegment,
-	 * ClearBitsInNonresidentBitMap), then the link half
-	 * (CreateAttribute, AddIndexEntryRoot), then the old name's
-	 * removal (DeleteIndexEntryRoot, DeleteAttribute). */
+	 * target's free touches the bitmap) + 7 data + Commit +
+	 * Forget. The rename's data records are the handover order
+	 * (round 305): CreateAttribute for the new $FILE_NAME, the
+	 * old name's removal (DeleteIndexEntryRoot,
+	 * DeleteAttribute), the whole-$INDEX_ROOT
+	 * UpdateResidentValue handover, then the target tail
+	 * (DeleteAttribute, DeallocateFileRecordSegment,
+	 * ClearBitsInNonresidentBitMap). */
 	CHECK_EQ(walk_log(snap, &s), 0);
-	CHECK_EQ(s.n, 69);
-	if (s.n == 69) {
+	CHECK_EQ(s.n, 68);
+	if (s.n == 68) {
 		/* The "sub" mkdir's 19, exactly as in
 		 * test_mkdir_in_root_journaled. */
 				CHECK_EQ(s.redo_op[0], LOP_OpenNonresidentAttribute);
@@ -15514,39 +15516,37 @@ out:
 			CHECK_EQ(s.redo_op[i], LOP_DeleteDirtyClusters);
 			CHECK_EQ(s.target_attr[i], 0u);
 		}
-		/* The rename's 15: no dumps — its commit does not
+		/* The rename's 11: no dumps — its commit does not
 		 * checkpoint at the 128 default. */
 		CHECK_EQ(s.redo_op[54], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[54], 0x18u);
 		CHECK_EQ(s.redo_op[55], LOP_OpenNonresidentAttribute);
 		CHECK_EQ(s.target_attr[55], 0x40u);
-		CHECK_EQ(s.redo_op[56], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[57], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[58], LOP_DeallocateFileRecordSegment);
-		CHECK_EQ(s.redo_op[59], LOP_ClearBitsInNonresidentBitMap);
-		CHECK_EQ(s.redo_op[60], LOP_CreateAttribute);
-		CHECK_EQ(s.redo_op[61], LOP_AddIndexEntryRoot);
-		CHECK_EQ(s.redo_op[62], LOP_DeleteIndexEntryRoot);
-		CHECK_EQ(s.redo_op[63], LOP_DeleteAttribute);
-		CHECK_EQ(s.redo_op[64], LOP_CommitTransaction);
-		CHECK_EQ(s.redo_op[65], LOP_ForgetTransaction);
+		CHECK_EQ(s.redo_op[56], LOP_CreateAttribute);
+		CHECK_EQ(s.redo_op[57], LOP_DeleteIndexEntryRoot);
+		CHECK_EQ(s.redo_op[58], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[59], LOP_UpdateResidentValue);
+		CHECK_EQ(s.redo_op[60], LOP_DeleteAttribute);
+		CHECK_EQ(s.redo_op[61], LOP_DeallocateFileRecordSegment);
+		CHECK_EQ(s.redo_op[62], LOP_ClearBitsInNonresidentBitMap);
+		CHECK_EQ(s.redo_op[63], LOP_CommitTransaction);
+		CHECK_EQ(s.redo_op[64], LOP_ForgetTransaction);
 		/* The sync's flush notification: three
 		 * DeleteDirtyClusters records, one per flushed cluster,
 		 * all with target attribute 0. */
+		CHECK_EQ(s.redo_op[65], LOP_DeleteDirtyClusters);
+		CHECK_EQ(s.target_attr[65], 0u);
 		CHECK_EQ(s.redo_op[66], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[66], 0u);
 		CHECK_EQ(s.redo_op[67], LOP_DeleteDirtyClusters);
 		CHECK_EQ(s.target_attr[67], 0u);
-		CHECK_EQ(s.redo_op[68], LOP_DeleteDirtyClusters);
-		CHECK_EQ(s.target_attr[68], 0u);
-		CHECK_EQ(s.target_vcn[56], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[57], k_ino / 4);
-		CHECK_EQ(s.target_vcn[58], k_ino / 4);
-		CHECK_EQ(s.target_vcn[59], (k_ino / 8) / 4096);
-		CHECK_EQ(s.target_vcn[60], j_ino / 4);
-		CHECK_EQ(s.target_vcn[61], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[62], sub_ino / 4);
-		CHECK_EQ(s.target_vcn[63], j_ino / 4);
+		CHECK_EQ(s.target_vcn[56], j_ino / 4);
+		CHECK_EQ(s.target_vcn[57], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[58], j_ino / 4);
+		CHECK_EQ(s.target_vcn[59], sub_ino / 4);
+		CHECK_EQ(s.target_vcn[60], k_ino / 4);
+		CHECK_EQ(s.target_vcn[61], k_ino / 4);
+		CHECK_EQ(s.target_vcn[62], (k_ino / 8) / 4096);
 	}
 
 	/* Replay: nothing redoes — the sync flushed the $MFT folios

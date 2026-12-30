@@ -520,6 +520,12 @@ int ntfs_journal_unlink_stage_reparse(struct ntfs_journal_unlink *u,
  * stage the list growth the link add causes. On error the caller
  * aborts the transaction and proceeds unjournaled; the snapshot
  * never fails the rename. */
+/* Round 305 (R302 phase 1): the moved-file $ATTRIBUTE_LIST half of
+ * the snapshot above, for rename-over's handover order, which takes
+ * no destination-index snapshot. */
+int ntfs_journal_rename_snapshot_link_attr(struct ntfs_journal_unlink *u,
+					   struct ntfs_inode *ni);
+
 int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 				      struct ntfs_inode *ni,
 				      struct ntfs_inode *dir_ni,
@@ -537,10 +543,34 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
  * $FILE_NAME CreateAttribute. Returns -ENOENT when either half
  * cannot be described (validator-rejected split shape,
  * resident-list spill, list form/pairs change). */
+/* Round 305 (R302 phase 1): the $FILE_NAME half of the stage below,
+ * for rename-over's handover order (no destination index Add). */
+int ntfs_journal_rename_stage_link_attr(struct ntfs_journal_unlink *u,
+					struct ntfs_inode *ni,
+					struct ntfs_inode *dir_ni,
+					const __le16 *name, u8 name_len);
+
 int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 				   struct ntfs_inode *ni,
 				   struct ntfs_inode *dir_ni,
 				   const __le16 *name, u8 name_len);
+
+/* Round 305 (R302 phase 2): rename-over handover staging. Prepare
+ * captures the whole $INDEX_ROOT value / $INDEX_ALLOCATION block
+ * used portion before the live entry replace and validates the
+ * entry (key length, indexed file @target_mft_no); stage, called
+ * after the replace, stages the whole-value update (real undo, no
+ * new opcodes) and registers the stamp target. Any failure is
+ * staging-only: the caller aborts and the live handover proceeds
+ * unjournaled behind the round-257 force-write. */
+int ntfs_journal_rename_prepare_handover(struct ntfs_journal_unlink *u,
+					 struct ntfs_inode *dir_ni,
+					 const struct file_name_attr *fn,
+					 u32 fn_len, u64 target_mft_no);
+int ntfs_journal_rename_stage_handover(struct ntfs_journal_unlink *u,
+				       struct ntfs_inode *dir_ni,
+				       const struct file_name_attr *fn,
+				       u32 fn_len);
 
 /* Stage the moved file's final $ATTRIBUTE_LIST state (round
  * 271): the old-name delete's list shrink, post-link capture ->

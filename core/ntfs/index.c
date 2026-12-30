@@ -1919,6 +1919,61 @@ out:
 	return err;
 }
 
+/*
+ * ntfs_index_replace_filename - hand a directory entry to another inode
+ * @ni:		ntfs inode describing the directory
+ * @fn:		new FILE_NAME attribute value for the entry
+ * @mref:	reference of the inode which @fn describes
+ *
+ * PORT (round 305, R302 phase 2; upstream 35e041b): the entry for
+ * @fn's name already exists (it is the rename target's) and has the
+ * same key length, because the name is the same. Replace its key
+ * bytes and indexed-file reference in place — leaf or separator,
+ * root or $INDEX_ALLOCATION block — so rename-over needs no index
+ * allocation and cannot fail -ENOSPC after the target is gone. A
+ * separator keeps its subnode pointer: only the key and reference
+ * change, and the name bytes (hence the ordering) are unchanged.
+ *
+ * Return 0 on success and -errno on error. On error the on-disk
+ * entry is unchanged (an $INDEX_ALLOCATION write failure leaves the
+ * mutated in-memory block unwritten and not dirty).
+ */
+int ntfs_index_replace_filename(struct ntfs_inode *ni,
+				struct file_name_attr *fn, u64 mref)
+{
+	struct ntfs_index_context *icx;
+	int fn_size, err;
+
+	ntfs_debug("Entering\n");
+
+	if (!ni || !fn)
+		return -EINVAL;
+
+	fn_size = (fn->file_name_length * sizeof(__le16)) +
+		sizeof(struct file_name_attr);
+
+	icx = ntfs_index_ctx_get(ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+
+	err = ntfs_index_lookup(fn, fn_size, icx);
+	if (err)
+		goto out;
+	if (le16_to_cpu(icx->entry->key_length) != fn_size) {
+		err = -EIO;
+		goto out;
+	}
+	icx->entry->data.dir.indexed_file = cpu_to_le64(mref);
+	memcpy(&icx->entry->key, fn, fn_size);
+	if (icx->is_in_root)
+		mark_mft_record_dirty(icx->actx->ntfs_ino);
+	else
+		err = ntfs_icx_ib_write(icx);
+out:
+	ntfs_index_ctx_put(icx);
+	return err;
+}
+
 static int ntfs_ih_takeout(struct ntfs_index_context *icx, struct index_header *ih,
 		struct index_entry *ie, struct index_block *ib)
 {

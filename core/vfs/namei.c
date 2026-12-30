@@ -13,6 +13,7 @@
 #include "vfs.h"	/* PORT */
 #include "time.h"
 #include "index.h"
+#include "collate.h"
 #include "reparse.h"
 #include "object_id.h"
 #include "ea.h"
@@ -1295,6 +1296,72 @@ static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
 }
 
 /*
+ * ntfs_new_file_name - form the FILE_NAME attribute for a new name of an inode
+ * @ni:		ntfs inode to be named
+ * @ni_mrec:	mapped mft record of @ni
+ * @dir_ni:	ntfs inode of the directory in which the name should be placed
+ * @name:	unicode name
+ * @name_len:	length of the name in unicode characters
+ * @fn_len:	on return, size of the attribute value in bytes
+ *
+ * PORT (round 305, R302 phase 1; upstream 35e041b): split off from
+ * __ntfs_link(), byte for byte, so rename-over's handover order can
+ * build the new $FILE_NAME before any mutation and add it to the
+ * moved file before the target entry changes hands. The same value
+ * is used for the attribute copy and the index key copy, as
+ * __ntfs_link has always done.
+ *
+ * Return the attribute value, to be freed with kfree(), or an ERR_PTR().
+ */
+static struct file_name_attr *ntfs_new_file_name(struct ntfs_inode *ni,
+		const struct mft_record *ni_mrec, struct ntfs_inode *dir_ni,
+		const __le16 *name, u8 name_len, int *fn_len)
+{
+	struct inode *vi = VFS_I(ni);
+	struct file_name_attr *fn;
+	struct mft_record *dir_mrec;
+
+	*fn_len = sizeof(struct file_name_attr) + name_len * sizeof(__le16);
+
+	fn = kzalloc(*fn_len, GFP_NOFS);
+	if (!fn)
+		return ERR_PTR(-ENOMEM);
+
+	dir_mrec = map_mft_record(dir_ni);
+	if (IS_ERR(dir_mrec)) {
+		kfree(fn);
+		return ERR_PTR(-EIO);
+	}
+
+	fn->parent_directory = MK_LE_MREF(dir_ni->mft_no,
+			le16_to_cpu(dir_mrec->sequence_number));
+	unmap_mft_record(dir_ni);
+	fn->file_name_length = name_len;
+	fn->file_name_type = FILE_NAME_POSIX;
+	fn->file_attributes = ni->flags;
+	if (ni_mrec->flags & MFT_RECORD_IS_DIRECTORY) {
+		fn->file_attributes |= FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT;
+		fn->allocated_size = fn->data_size = 0;
+	} else {
+		if (NInoSparse(ni) || NInoCompressed(ni))
+			fn->allocated_size =
+				cpu_to_le64(ni->itype.compressed.size);
+		else
+			fn->allocated_size = cpu_to_le64(ni->allocated_size);
+		fn->data_size = cpu_to_le64(ni->data_size);
+	}
+	if (NVolHideDotFiles(dir_ni->vol) && name_len > 0 && name[0] == cpu_to_le16('.'))
+		fn->file_attributes |= FILE_ATTR_HIDDEN;
+
+	fn->creation_time = utc2ntfs(ni->i_crtime);
+	fn->last_data_change_time = utc2ntfs(inode_get_mtime(vi));
+	fn->last_mft_change_time = utc2ntfs(inode_get_ctime(vi));
+	fn->last_access_time = utc2ntfs(inode_get_atime(vi));
+	memcpy(fn->file_name, name, name_len * sizeof(__le16));
+	return fn;
+}
+
+/*
  * ntfs_delete - delete file or directory from ntfs volume
  * @ni:         ntfs inode for object to delte
  * @dir_ni:     ntfs inode for directory in which delete object
@@ -1306,10 +1373,26 @@ static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
  * the link count of the target inode @ni.
  *
  * Return 0 on success and -errno on error.
+ *
+ * PORT (round 305, R302 phases 1-2): @new_fn/@new_mref select the
+ * handover mode for rename-over. When @new_fn is non-NULL the
+ * directory entry is not removed: it changes hands in place to
+ * @new_mref with @new_fn as its key (ntfs_index_replace_filename),
+ * staged as a whole-value update, and the rest of the delete tail
+ * ($FILE_NAME removal, link count, $R/object-ID cleanup, record
+ * free staging) is identical. The DOS/WIN32 pair walk must not run
+ * in this mode — preflight keeps paired targets on the legacy
+ * order until R302 phase 3 — so a paired name here is -EINVAL,
+ * detected before the replace. @replaced_out, when non-NULL, is set
+ * once the entry has changed hands, so the caller can tell a
+ * pre-replace failure (restore the old name) from a tail failure
+ * after the point of no return (volume error).
  */
-static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+static int __ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 		__le16 *name, u8 name_len, bool need_lock,
-		struct ntfs_journal_unlink **jtp)
+		struct ntfs_journal_unlink **jtp,
+		struct file_name_attr *new_fn, u64 new_mref,
+		bool *replaced_out)
 {
 	struct ntfs_attr_search_ctx *actx = NULL;
 	struct file_name_attr *fn = NULL;
@@ -1412,6 +1495,12 @@ search:
 		if (ntfs_names_are_equal(fn->file_name, fn->file_name_length,
 					name, name_len, case_sensitive,
 					ni->vol->upcase, ni->vol->upcase_len)) {
+			if (new_fn &&
+			    (fn->file_name_type == FILE_NAME_WIN32 ||
+			     fn->file_name_type == FILE_NAME_DOS)) {
+				err = -EINVAL;
+				goto err_out;
+			}
 			if (fn->file_name_type == FILE_NAME_WIN32) {
 				looking_for_dos_name = true;
 				ntfs_attr_reinit_search_ctx(actx);
@@ -1439,27 +1528,70 @@ search:
 	if (err)
 		goto err_out;
 
-	/*
-	 * PORT: journal the index removal (docs/JOURNAL-DESIGN.md
-	 * Phase 3). Stage before the removal, from the live bytes:
-	 * the entry is gone afterwards. Any staging failure aborts
-	 * the transaction and the delete proceeds unjournaled.
-	 */
-	if (jt) {
-		err = ntfs_journal_unlink_stage_index(jt, dir_ni, fn,
-				le32_to_cpu(actx->attr->data.resident.value_length));
-		if (err) {
-			ntfs_journal_unlink_abort(jt);
-			jt = NULL;
-			if (jtp)
-				*jtp = NULL;
-			err = 0;
-		}
-	}
+	if (new_fn) {
+		/*
+		 * PORT (round 305, R302 phase 2): handover. Capture
+		 * the before image, replace the entry in place, then
+		 * stage the whole-value update. A staging failure
+		 * aborts the transaction and the handover proceeds
+		 * unjournaled behind the caller's force-write gate;
+		 * it never falls back to removing the entry.
+		 */
+		u32 new_fn_len = sizeof(struct file_name_attr) +
+			new_fn->file_name_length * sizeof(__le16);
 
-	err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
-	if (err)
-		goto err_out;
+		if (jt) {
+			err = ntfs_journal_rename_prepare_handover(
+				jt, dir_ni, new_fn, new_fn_len,
+				ni->mft_no);
+			if (err) {
+				ntfs_journal_unlink_abort(jt);
+				jt = NULL;
+				if (jtp)
+					*jtp = NULL;
+				err = 0;
+			}
+		}
+		err = ntfs_index_replace_filename(dir_ni, new_fn,
+						  new_mref);
+		if (err)
+			goto err_out;
+		if (replaced_out)
+			*replaced_out = true;
+		if (jt) {
+			err = ntfs_journal_rename_stage_handover(
+				jt, dir_ni, new_fn, new_fn_len);
+			if (err) {
+				ntfs_journal_unlink_abort(jt);
+				jt = NULL;
+				if (jtp)
+					*jtp = NULL;
+				err = 0;
+			}
+		}
+	} else {
+		/*
+		 * PORT: journal the index removal (docs/JOURNAL-DESIGN.md
+		 * Phase 3). Stage before the removal, from the live bytes:
+		 * the entry is gone afterwards. Any staging failure aborts
+		 * the transaction and the delete proceeds unjournaled.
+		 */
+		if (jt) {
+			err = ntfs_journal_unlink_stage_index(jt, dir_ni, fn,
+					le32_to_cpu(actx->attr->data.resident.value_length));
+			if (err) {
+				ntfs_journal_unlink_abort(jt);
+				jt = NULL;
+				if (jtp)
+					*jtp = NULL;
+				err = 0;
+			}
+		}
+
+		err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
+		if (err)
+			goto err_out;
+	}
 
 	/*
 	 * PORT: journal the $FILE_NAME removal, same rule: stage
@@ -1602,6 +1734,17 @@ err_out:
 	return err;
 }
 
+/* The ordinary delete-entry mode, unchanged for every existing
+ * caller (unlink, old-name delete, rollback deletes, legacy
+ * rename-over). */
+static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+		__le16 *name, u8 name_len, bool need_lock,
+		struct ntfs_journal_unlink **jtp)
+{
+	return __ntfs_delete(ni, dir_ni, name, name_len, need_lock, jtp,
+			     NULL, 0, NULL);
+}
+
 /*
  * __ntfs_link - create hard link for file or directory
  * @ni:		ntfs inode for object to create hard link
@@ -1635,7 +1778,7 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	struct inode *vi = VFS_I(ni);
 	struct file_name_attr *fn = NULL;
 	int fn_len, err = 0;
-	struct mft_record *dir_mrec = NULL, *ni_mrec = NULL;
+	struct mft_record *ni_mrec = NULL;
 
 	ntfs_debug("Entering.\n");
 
@@ -1655,45 +1798,13 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	}
 
 	/* Create FILE_NAME attribute. */
-	fn_len = sizeof(struct file_name_attr) + name_len * sizeof(__le16);
-
-	fn = kzalloc(fn_len, GFP_NOFS);
-	if (!fn) {
-		err = -ENOMEM;
+	fn = ntfs_new_file_name(ni, ni_mrec, dir_ni, name, name_len,
+				&fn_len);
+	if (IS_ERR(fn)) {
+		err = PTR_ERR(fn);
+		fn = NULL;
 		goto err_out;
 	}
-
-	dir_mrec = map_mft_record(dir_ni);
-	if (IS_ERR(dir_mrec)) {
-		err = -EIO;
-		goto err_out;
-	}
-
-	fn->parent_directory = MK_LE_MREF(dir_ni->mft_no,
-			le16_to_cpu(dir_mrec->sequence_number));
-	unmap_mft_record(dir_ni);
-	fn->file_name_length = name_len;
-	fn->file_name_type = FILE_NAME_POSIX;
-	fn->file_attributes = ni->flags;
-	if (ni_mrec->flags & MFT_RECORD_IS_DIRECTORY) {
-		fn->file_attributes |= FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT;
-		fn->allocated_size = fn->data_size = 0;
-	} else {
-		if (NInoSparse(ni) || NInoCompressed(ni))
-			fn->allocated_size =
-				cpu_to_le64(ni->itype.compressed.size);
-		else
-			fn->allocated_size = cpu_to_le64(ni->allocated_size);
-		fn->data_size = cpu_to_le64(ni->data_size);
-	}
-	if (NVolHideDotFiles(dir_ni->vol) && name_len > 0 && name[0] == cpu_to_le16('.'))
-		fn->file_attributes |= FILE_ATTR_HIDDEN;
-
-	fn->creation_time = utc2ntfs(ni->i_crtime);
-	fn->last_data_change_time = utc2ntfs(inode_get_mtime(vi));
-	fn->last_mft_change_time = utc2ntfs(inode_get_ctime(vi));
-	fn->last_access_time = utc2ntfs(inode_get_atime(vi));
-	memcpy(fn->file_name, name, name_len * sizeof(__le16));
 
 	/* PORT (round 266): snapshot the destination index for the
 	 * rename transaction (see the function comment). Round 271:
@@ -1753,6 +1864,173 @@ err_out:
 	if (!IS_ERR_OR_NULL(ni_mrec))
 		unmap_mft_record(ni);
 	return err;
+}
+
+/*
+ * Round 305 (R302 phase 2): rename-over handover helpers.
+ *
+ * Preflight eligibility is decided after the rename locks, before
+ * any mutation; ineligible shapes keep the legacy delete-first
+ * order. Eligible: the moved file's link count is non-zero, the
+ * target is not the moved file itself, the target carries no
+ * DOS/WIN32 name in the destination directory (paired targets stay
+ * legacy until phase 3), and the target entry is locatable in the
+ * destination index — root (including an extent-record root), IA
+ * leaf or separator — with key length equal to the new $FILE_NAME
+ * length and the indexed file pointing at the target. The journal
+ * being open, an object ID or reparse point on the target, an IA
+ * destination, and listed moved/target files are explicitly not
+ * eligibility conditions (docs/R302-RENAME-OVER-DESIGN.md §3.2).
+ */
+static bool rename_over_entry_ok(struct ntfs_inode *dir_ni,
+				 const struct file_name_attr *fn,
+				 u32 fn_len, u64 target_mft_no)
+{
+	struct ntfs_index_context *icx;
+	bool ok = false;
+
+	if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+			 fn, fn_len, fn, fn_len) == -EINVAL)
+		return false;
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return false;
+	if (!ntfs_index_lookup(fn, fn_len, icx) && icx->entry &&
+	    le16_to_cpu(icx->entry->key_length) == fn_len &&
+	    MREF_LE(icx->entry->data.dir.indexed_file) == target_mft_no)
+		ok = true;
+	ntfs_index_ctx_put(icx);
+	return ok;
+}
+
+/* Build the new $FILE_NAME and decide handover eligibility.
+ * Returns 1 eligible, 0 legacy order, or -errno when the value
+ * could not be built (nothing has mutated yet, so the caller
+ * fails the rename cleanly instead of deleting the target first).
+ * @fn_out/@fn_len_out/@old_mref_out are set whenever the value was
+ * built, eligible or not. */
+static int rename_over_prepare(struct ntfs_inode *old_ni,
+			       struct ntfs_inode *new_ni,
+			       struct ntfs_inode *new_dir_ni,
+			       __le16 *uname_new, u8 new_name_len,
+			       struct file_name_attr **fn_out,
+			       int *fn_len_out, u64 *old_mref_out)
+{
+	struct mft_record *old_mrec;
+	struct ntfs_attr_search_ctx *ctx;
+	bool named = false;
+	int err;
+
+	*fn_out = NULL;
+	*fn_len_out = 0;
+	*old_mref_out = 0;
+	old_mrec = map_mft_record(old_ni);
+	if (IS_ERR(old_mrec))
+		return -EIO;
+	*old_mref_out = MK_MREF(old_ni->mft_no,
+				le16_to_cpu(old_mrec->sequence_number));
+	*fn_out = ntfs_new_file_name(old_ni, old_mrec, new_dir_ni,
+				     uname_new, new_name_len, fn_len_out);
+	if (IS_ERR(*fn_out)) {
+		err = PTR_ERR(*fn_out);
+		*fn_out = NULL;
+		unmap_mft_record(old_ni);
+		return err;
+	}
+	if (new_ni == old_ni ||
+	    le16_to_cpu(old_mrec->link_count) == 0) {
+		unmap_mft_record(old_ni);
+		return 0;
+	}
+	unmap_mft_record(old_ni);
+
+	/* The target must carry exactly this name in this directory
+	 * and no DOS/WIN32 half there. */
+	ctx = ntfs_attr_get_search_ctx(new_ni, NULL);
+	if (!ctx)
+		return 0;
+	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+					CASE_SENSITIVE, 0, NULL, 0, ctx))) {
+		struct file_name_attr *fn =
+			(struct file_name_attr *)((u8 *)ctx->attr +
+			le16_to_cpu(ctx->attr->data.resident.value_offset));
+
+		if (MREF_LE(fn->parent_directory) != new_dir_ni->mft_no)
+			continue;
+		if (fn->file_name_type == FILE_NAME_WIN32 ||
+		    fn->file_name_type == FILE_NAME_DOS) {
+			ntfs_attr_put_search_ctx(ctx);
+			return 0;
+		}
+		if (fn->file_name_length == new_name_len &&
+		    !memcmp(fn->file_name, uname_new,
+			    new_name_len * sizeof(__le16)))
+			named = true;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (!named)
+		return 0;
+	return rename_over_entry_ok(new_dir_ni, *fn_out,
+				    (u32)*fn_len_out,
+				    new_ni->mft_no) ? 1 : 0;
+}
+
+/* Undo the handover order's attribute add: remove the new
+ * $FILE_NAME from the moved file and drop the link count back.
+ * The destination index entry was never touched, so nothing else
+ * needs undoing. */
+static int rename_over_rollback_attr(struct ntfs_inode *old_ni,
+				     struct ntfs_inode *new_dir_ni,
+				     __le16 *uname_new, u8 new_name_len)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct file_name_attr *fn;
+	struct mft_record *mrec;
+	int err;
+
+	ctx = ntfs_attr_get_search_ctx(old_ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	fn = ntfs_find_file_name(ctx, new_dir_ni, uname_new,
+				 new_name_len, 0);
+	if (IS_ERR(fn)) {
+		err = PTR_ERR(fn);
+		goto out;
+	}
+	if (fn->file_name_type != FILE_NAME_POSIX) {
+		err = -EINVAL;
+		goto out;
+	}
+	err = ntfs_attr_record_rm(ctx);
+	if (err)
+		goto out;
+	mrec = ctx->base_mrec ? ctx->base_mrec : ctx->mrec;
+	mrec->link_count = cpu_to_le16(le16_to_cpu(mrec->link_count) - 1);
+	if (!S_ISDIR(VFS_I(old_ni)->i_mode))
+		drop_nlink(VFS_I(old_ni));
+	mark_mft_record_dirty(old_ni);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+/* Restore attempt after the old name was deleted but the handover
+ * could not land (design §3.6, stronger than upstream): re-link
+ * the old name unjournaled — the caller has already aborted the
+ * transaction — then roll back the new attribute. */
+static int rename_over_restore(struct ntfs_inode *old_ni,
+			       struct ntfs_inode *old_dir_ni,
+			       __le16 *uname_old, u8 old_name_len,
+			       struct ntfs_inode *new_dir_ni,
+			       __le16 *uname_new, u8 new_name_len)
+{
+	int err = __ntfs_link(old_ni, old_dir_ni, uname_old,
+			      old_name_len, NULL);
+
+	if (err)
+		return err;
+	return rename_over_rollback_attr(old_ni, new_dir_ni,
+					 uname_new, new_name_len);
 }
 
 /* PORT: super.c installs this; the port exports nothing over NFS. */
@@ -2314,6 +2592,12 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	 * at the freed record (ntfsck 4, lookup -ENOENT). */
 	bool mutated = false;
 	bool journaled_commit = false;
+	/* Round 305 (R302 phase 2): rename-over handover state. */
+	struct file_name_attr *new_fn = NULL;
+	int new_fn_len = 0;
+	u64 old_mref = 0;
+	bool handover = false;
+	bool replaced = false;
 
 	old_ni = NTFS_I(old_inode);
 
@@ -2437,80 +2721,173 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 
 	is_dir = S_ISDIR(old_inode->i_mode);
 
-	if (new_inode) {
-		if (is_dir) {
-			struct mft_record *ni_mrec;
+	if (new_inode && is_dir) {
+		struct mft_record *ni_mrec;
 
-			ni_mrec = map_mft_record(NTFS_I(new_inode));
-			if (IS_ERR(ni_mrec)) {
-				err = -EIO;
-				goto err_out;
-			}
-			err = ntfs_check_empty_dir(NTFS_I(new_inode), ni_mrec);
-			unmap_mft_record(NTFS_I(new_inode));
-			if (err)
-				goto err_out;
+		ni_mrec = map_mft_record(NTFS_I(new_inode));
+		if (IS_ERR(ni_mrec)) {
+			err = -EIO;
+			goto err_out;
 		}
-
-		mutated = true;
-		err = ntfs_delete(new_ni, new_dir_ni, uname_new, new_name_len, false,
-				&ut);
+		err = ntfs_check_empty_dir(NTFS_I(new_inode), ni_mrec);
+		unmap_mft_record(NTFS_I(new_inode));
 		if (err)
 			goto err_out;
 	}
 
-	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len,
-			  &ut);
-	if (err)
-		goto err_out;
-	mutated = true;
-	/* Round 203: capture the ledger while it is still live. The
-	 * allocations are complete here — stage_link stages only, and
-	 * the old-name delete below is removal-only (round 202) — so
-	 * this is the count at abort. It must be captured here, not only
-	 * at err_out: the stage_link abort path ends the ledger before
-	 * err_out runs. (The round-266 snapshot abort inside
-	 * __ntfs_link ends it earlier still; the mutated-and-
-	 * unjournaled gate below covers that shape.) */
-	if (ut)
-		op_allocated = ntfs_alloc_ledger_count(vol) > 0;
-
-	/*
-	 * PORT: journal the link half (docs/JOURNAL-DESIGN.md Phase 3).
-	 * Stage after the link, from the live bytes: the new $FILE_NAME
-	 * and the new index entry exist only now. A staging failure
-	 * aborts the transaction and the rename proceeds unjournaled —
-	 * the link already happened, so the old-name delete below runs
-	 * unjournaled too.
-	 */
-	if (ut) {
-		err = ntfs_journal_rename_stage_link(ut, old_ni, new_dir_ni,
-						     uname_new, new_name_len);
-		if (err) {
-			ntfs_journal_unlink_abort(ut);
-			ut = NULL;
-			err = 0;
-		}
+	if (new_inode) {
+		/*
+		 * PORT (round 305, R302 phase 2): preflight decides
+		 * the rename-over order before any mutation. An
+		 * eligible unpaired target takes the handover order
+		 * below — every space-needing step first, the target
+		 * entry changes hands last — so a full-volume failure
+		 * leaves the target intact. Ineligible shapes (a
+		 * DOS/WIN32 paired target until phase 3, same inode,
+		 * zero link count, unlocatable entry) keep the legacy
+		 * delete-first order.
+		 */
+		err = rename_over_prepare(old_ni, new_ni, new_dir_ni,
+					  uname_new, new_name_len,
+					  &new_fn, &new_fn_len,
+					  &old_mref);
+		if (err < 0)
+			goto err_out;
+		handover = err == 1;
+		err = 0;
 	}
 
-	err = ntfs_delete(old_ni, old_dir_ni, uname_old, old_name_len, false,
-			&ut);
-	if (err) {
-		int err2;
+	if (handover) {
+		struct mft_record *old_mrec;
 
-		/* PORT (round 300, upstream 35e041b): -ENOSPC here
-		 * leaves both names in place, which the caller can
-		 * undo by deleting one; it is not a filesystem
-		 * error. */
-		if (err != -ENOSPC)
-			ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
-					old_ni->mft_no, err);
-		err2 = ntfs_delete(old_ni, new_dir_ni, uname_new, new_name_len,
-				   false, &ut);
-		if (err2 && err2 != -ENOSPC)
-			ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
-					err2);
-		goto err_out;
+		/* Snapshot the moved file's $ATTRIBUTE_LIST before
+		 * the attribute add grows it (round 271); no
+		 * destination-index snapshot — there is no index
+		 * Add to diff. */
+		if (ut && ntfs_journal_rename_snapshot_link_attr(ut,
+								old_ni)) {
+			ntfs_journal_unlink_abort(ut);
+			ut = NULL;
+		}
+		mutated = true;
+		err = ntfs_attr_add(old_ni, AT_FILE_NAME, AT_UNNAMED, 0,
+				    (u8 *)new_fn, new_fn_len);
+		if (err) {
+			/* Nothing else has mutated: the target is
+			 * intact and the source stands under its
+			 * old name. A full volume is not a
+			 * filesystem error (round 300). */
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+			goto err_out;
+		}
+		old_mrec = map_mft_record(old_ni);
+		if (IS_ERR(old_mrec)) {
+			err = -EIO;
+			if (rename_over_rollback_attr(old_ni, new_dir_ni,
+						      uname_new,
+						      new_name_len))
+				ntfs_error(sb, "Rollback failed. Leaving inconsistent metadata.\n");
+			goto err_out;
+		}
+		old_mrec->link_count =
+			cpu_to_le16(le16_to_cpu(old_mrec->link_count) + 1);
+		if (!S_ISDIR(old_inode->i_mode))
+			inc_nlink(old_inode);
+		mark_mft_record_dirty(old_ni);
+		unmap_mft_record(old_ni);
+
+		if (ut) {
+			err = ntfs_journal_rename_stage_link_attr(
+				ut, old_ni, new_dir_ni, uname_new,
+				new_name_len);
+			if (err) {
+				ntfs_journal_unlink_abort(ut);
+				ut = NULL;
+				err = 0;
+			}
+		}
+
+		err = ntfs_delete(old_ni, old_dir_ni, uname_old,
+				  old_name_len, false, &ut);
+		if (err) {
+			int err2;
+
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
+						old_ni->mft_no, err);
+			err2 = rename_over_rollback_attr(old_ni,
+							 new_dir_ni,
+							 uname_new,
+							 new_name_len);
+			if (err2)
+				ntfs_error(sb, "Rollback failed. Leaving inconsistent metadata.\n");
+			goto err_out;
+		}
+	} else {
+		if (new_inode) {
+			mutated = true;
+			err = ntfs_delete(new_ni, new_dir_ni, uname_new,
+					  new_name_len, false, &ut);
+			if (err)
+				goto err_out;
+		}
+
+		err = __ntfs_link(old_ni, new_dir_ni, uname_new,
+				  new_name_len, &ut);
+		if (err)
+			goto err_out;
+		mutated = true;
+		/* Round 203: capture the ledger while it is still live. The
+		 * allocations are complete here — stage_link stages only, and
+		 * the old-name delete below is removal-only (round 202) — so
+		 * this is the count at abort. It must be captured here, not only
+		 * at err_out: the stage_link abort path ends the ledger before
+		 * err_out runs. (The round-266 snapshot abort inside
+		 * __ntfs_link ends it earlier still; the mutated-and-
+		 * unjournaled gate below covers that shape.) */
+		if (ut)
+			op_allocated = ntfs_alloc_ledger_count(vol) > 0;
+
+		/*
+		 * PORT: journal the link half (docs/JOURNAL-DESIGN.md Phase 3).
+		 * Stage after the link, from the live bytes: the new $FILE_NAME
+		 * and the new index entry exist only now. A staging failure
+		 * aborts the transaction and the rename proceeds unjournaled —
+		 * the link already happened, so the old-name delete below runs
+		 * unjournaled too.
+		 */
+		if (ut) {
+			err = ntfs_journal_rename_stage_link(ut, old_ni,
+							     new_dir_ni,
+							     uname_new,
+							     new_name_len);
+			if (err) {
+				ntfs_journal_unlink_abort(ut);
+				ut = NULL;
+				err = 0;
+			}
+		}
+
+		err = ntfs_delete(old_ni, old_dir_ni, uname_old,
+				  old_name_len, false, &ut);
+		if (err) {
+			int err2;
+
+			/* PORT (round 300, upstream 35e041b): -ENOSPC here
+			 * leaves both names in place, which the caller can
+			 * undo by deleting one; it is not a filesystem
+			 * error. */
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
+						old_ni->mft_no, err);
+			err2 = ntfs_delete(old_ni, new_dir_ni, uname_new,
+					   new_name_len, false, &ut);
+			if (err2 && err2 != -ENOSPC)
+				ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
+						err2);
+			goto err_out;
+		}
 	}
 
 	/* Round 271: stage the moved file's final
@@ -2524,6 +2901,78 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 			ntfs_journal_unlink_abort(ut);
 			ut = NULL;
 			err = 0;
+		}
+	}
+
+	if (handover) {
+		/* Allocations are complete (attr add, old delete);
+		 * capture the ledger before the handover, whose
+		 * staging abort would end it (round 203 shape). */
+		if (ut)
+			op_allocated = ntfs_alloc_ledger_count(vol) > 0;
+		/*
+		 * Handover preflight, again after the old-name
+		 * delete (a same-directory delete can move the
+		 * target entry): the entry must still be locatable
+		 * with the right key length and indexed file. A
+		 * failure here is corruption class — locks are held
+		 * and renames serialised — so restore the old name
+		 * unjournaled and roll back the new attribute
+		 * (design §3.6).
+		 */
+		if (!rename_over_entry_ok(new_dir_ni, new_fn,
+					  (u32)new_fn_len,
+					  new_ni->mft_no)) {
+			int err2;
+
+			err = -EIO;
+			if (ut) {
+				ntfs_journal_unlink_abort(ut);
+				ut = NULL;
+			}
+			err2 = rename_over_restore(old_ni, old_dir_ni,
+						   uname_old,
+						   old_name_len,
+						   new_dir_ni,
+						   uname_new,
+						   new_name_len);
+			if (err2)
+				ntfs_error(sb, "Failed to restore old name after rename-over preflight failure. Leaving inconsistent metadata. Run chkdsk.\n");
+			goto err_out;
+		}
+		err = __ntfs_delete(new_ni, new_dir_ni, uname_new,
+				    new_name_len, false, &ut,
+				    new_fn, old_mref, &replaced);
+		if (err) {
+			if (!replaced) {
+				int err2;
+
+				if (ut) {
+					ntfs_journal_unlink_abort(ut);
+					ut = NULL;
+				}
+				err2 = rename_over_restore(old_ni,
+							   old_dir_ni,
+							   uname_old,
+							   old_name_len,
+							   new_dir_ni,
+							   uname_new,
+							   new_name_len);
+				if (err2)
+					ntfs_error(sb, "Failed to restore old name after rename-over handover failure. Leaving inconsistent metadata. Run chkdsk.\n");
+			} else {
+				/* The entry changed hands and a tail
+				 * step failed live: the rename has
+				 * effectively happened, so this is a
+				 * volume error, not a clean -errno
+				 * (design §3.6). Staging failures
+				 * never reach here — they abort
+				 * inside __ntfs_delete and the tail
+				 * succeeds unjournaled. */
+				ntfs_error(sb, "Failed to delete replaced ntfs inode(%llu) after handover, err : %d\n",
+						new_ni->mft_no, err);
+			}
+			goto err_out;
 		}
 	}
 
@@ -2550,6 +2999,7 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	inode_inc_iversion(new_dir);
 
 err_out:
+	kfree(new_fn);
 	/* Round 203: the ledger is still live here when ut is non-NULL
 	 * (only the stage_link abort path ends it early, and that path's
 	 * allocations were captured above), so this covers the

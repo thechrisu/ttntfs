@@ -782,6 +782,28 @@ abort → unjournaled handover + force-write. Negative
 control: revert namei/journal/index hunks, pins fail
 at the predicted points.
 
+**Phase 1+2 results (round 305, 2026-12-29).** Landed
+together: `ntfs_new_file_name` extraction, `stage_link`
+attr/index split with the composed helper unchanged,
+snapshot split, `__ntfs_delete` handover mode,
+`ntfs_index_replace_filename`, preflight eligibility
+(paired DOS/WIN32 targets stay legacy), the new order,
+whole-value handover staging (UpdateResidentValue /
+UpdateNonresidentValue with real undo, IB_LSN /
+root-extent stamps), rollback and restore. The phase-0
+pins flipped: the sequential full-volume sweep loses no
+target, and the attribute-add shape fails clean -ENOSPC
+with the target intact. A separator/IA sweep plus
+empty-directory target crash pin was added; cross-dir,
+held, listed moved/target shapes ride the existing
+r266/r271/r274 pins through the new order. Log-full
+staging abort is not separately pinned (no staging
+fault hook); it follows the standing abort +
+force-write rule. Pin cost trimmed: the attribute
+pin's free-one control image dropped (attribution
+measured in phase 0) and the index sweep cut 200 -> 185
+(legacy losses at 173-178, 193-197).
+
 ### Phase 3 — paired targets
 
 Unpair + stands-alone with §3.5 staging (option from

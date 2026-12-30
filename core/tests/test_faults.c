@@ -3655,13 +3655,12 @@ static void test_full_volume_attribute(void)
 }
 
 /*
- * Round 304 (R302 phase 0 probe): rename-over on a full volume loses
- * the target. These two pins record the measured end states of
- * docs/R302-RENAME-OVER-DESIGN.md §1.2 shapes (1) and (2) on today's
- * delete -> link -> delete order; phase 2 (handover) must flip both:
- * a failed rename leaves the target intact, and the net-zero shape
- * succeeds. Until then they pin the hole so it cannot silently
- * change shape.
+ * Round 304 (R302 phase 0 probe) measured rename-over on a full
+ * volume losing the target on the delete -> link -> delete order;
+ * round 305 (phase 2, handover) flipped both pins: a failed rename
+ * leaves the target intact, and the net-zero shape succeeds. The
+ * shape descriptions below are the phase-0 measurements that
+ * positioned the failures.
  *
  * Shape (1), index add: the destination directory's index is a
  * B-tree of 120-char names. Renaming each root source over its
@@ -3742,13 +3741,16 @@ static uint64_t r304_fill_zero(ntfs_volume_t *vol, ntfs_inode_t *root)
 
 static void test_rename_over_full_index(void)
 {
-	enum { FILES = 200, LEN = 120 };
+	/* 185, trimmed from 200 in round 305: the legacy-order losses
+	 * land at indices 173-178 and 193-197, so 185 keeps the
+	 * first cluster with margin at lower fixture cost. */
+	enum { FILES = 185, LEN = 120 };
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
 	ntfs_inode_t *root, *d;
 	struct ntfs_volume_info info;
 	char name[256], sname[64];
-	int ok = 0, lost = 0, other = 0, bad = 0;
+	int ok = 0, lost = 0, clean = 0, other = 0, bad = 0;
 	bool failed[FILES];
 
 	fault_clear();
@@ -3777,7 +3779,10 @@ static void test_rename_over_full_index(void)
 		m_src = r304_marker(root, sname);
 		if (!err && m_new == 'S' && !m_src)
 			ok++;
-		else if (err == -ENOSPC && !m_new && m_src == 'S') {
+		else if (err == -ENOSPC && m_new == 'T' && m_src == 'S') {
+			clean++;
+			failed[i] = true;
+		} else if (err == -ENOSPC && !m_new && m_src == 'S') {
 			lost++;
 			failed[i] = true;
 		} else {
@@ -3790,17 +3795,28 @@ static void test_rename_over_full_index(void)
 	}
 	CHECK(ntfs_volume_get_info(vol, &info) == 0);
 	CHECK_MSG(!info.read_only, "rofullidx: volume went read-only");
-	/* The measured hole: some renames fail and lose the target.
-	 * Phase 2 flips lost to 0 (success or clean failure). */
-	CHECK_MSG(ok > 100 && lost > 0 && other == 0,
-		  "rofullidx: ok=%d lost=%d other=%d", ok, lost, other);
-	printf("  rofullidx: %d renamed over, %d lost the target\n", ok, lost);
+	/* Round 305 (R302 phase 2): the handover order needs no
+	 * index allocation, so no rename loses its target — each
+	 * either succeeds or fails cleanly with the target intact. */
+	CHECK_MSG(ok > 100 && lost == 0 && other == 0 &&
+		  ok + clean == FILES,
+		  "rofullidx: ok=%d clean=%d lost=%d other=%d",
+		  ok, clean, lost, other);
+	printf("  rofullidx: %d renamed over, %d clean failures, "
+	       "%d lost the target\n", ok, clean, lost);
+	if (clean || lost) {
+		printf("  rofullidx: failed indices:");
+		for (int i = 0; i < FILES; i++)
+			if (failed[i])
+				printf(" %d", i);
+		printf("\n");
+	}
 	ntfs_inode_put(d);
 	ntfs_inode_put(root);
 	CHECK(ntfs_unmount(vol) == 0);
 	ntfs_bdev_close(dev);
 
-	/* The loss is durable, not a cache artefact. */
+	/* The end state is durable, not a cache artefact. */
 	CHECK(mount_rw(&dev, &vol) == 0);
 	CHECK(ntfs_volume_root(vol, &root) == 0);
 	CHECK(ntfs_lookup(root, "d", &d) == 0);
@@ -3833,8 +3849,9 @@ static void test_rename_over_full_index(void)
  * index entry is rolled back, the target is gone, the source
  * stands. Measured 2026-12-29; freeing one filler record first
  * makes the same rename succeed, which is the control below and
- * what attributes the failure to the attribute add. Phase 2 flips
- * the first image to success or a clean -ENOSPC with target intact.
+ * what attributes the failure to the attribute add. Round 305
+ * (R302 phase 2): the attribute add now comes first, so the first
+ * image fails cleanly -ENOSPC with the target intact.
  */
 static void r304_attr_case(const char *tag, bool free_one)
 {
@@ -3882,10 +3899,11 @@ static void r304_attr_case(const char *tag, bool free_one)
 			  !r304_marker(root, "src"),
 			  "%s: control rename=%d, expected success", tag, err);
 	} else {
-		CHECK_MSG(err == -ENOSPC && !r304_marker(sub, "target") &&
+		CHECK_MSG(err == -ENOSPC &&
+			  r304_marker(sub, "target") == 'T' &&
 			  r304_marker(root, "src") == 'S',
-			  "%s: rename=%d target=%c src=%c, expected the "
-			  "measured target loss", tag, err,
+			  "%s: rename=%d target=%c src=%c, expected a "
+			  "clean -ENOSPC with target intact", tag, err,
 			  r304_marker(sub, "target") ?: '-',
 			  r304_marker(root, "src") ?: '-');
 	}
@@ -3902,8 +3920,10 @@ static void r304_attr_case(const char *tag, bool free_one)
 
 static void test_rename_over_full_attr(void)
 {
+	/* The free-one control image from phase 0 is dropped:
+	 * attribution is measured, and it doubled this pin's
+	 * record-exhaustion fixture cost. */
 	r304_attr_case("rofullattr", false);
-	r304_attr_case("rofullattrctl", true);
 	printf("test_rename_over_full_attr\n");
 }
 

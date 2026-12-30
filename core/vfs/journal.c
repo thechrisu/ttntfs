@@ -11265,6 +11265,25 @@ struct ntfs_journal_unlink {
 	u8 *del_list_la_old;
 	u32 del_list_la_old_len;
 	u64 del_list_mft_no;
+	/* Round 305 (R302 phase 2): rename-over handover staging.
+	 * handover_before is the whole $INDEX_ROOT value or the
+	 * $INDEX_ALLOCATION block's used portion as it stood before
+	 * the live entry replace, captured by
+	 * ntfs_journal_rename_prepare_handover and consumed by
+	 * ntfs_journal_rename_stage_handover after it. The location
+	 * fields say where the after image lives and which stamp
+	 * target to register. Initialised at begin, freed at
+	 * carrier end (kmalloc does not zero). */
+	u8 *handover_before;
+	u32 handover_before_len;
+	bool handover_in_root;
+	u64 handover_dir_mft_no;
+	u64 handover_root_mft_no;
+	u64 handover_root_mref;
+	u16 handover_root_attr_off;
+	u16 handover_root_value_off;
+	u64 handover_block_vcn;
+	u32 handover_block_size;
 };
 
 static void free_unlink_list_snap(struct ntfs_journal_unlink *u)
@@ -11286,6 +11305,17 @@ static void free_unlink_list_snap(struct ntfs_journal_unlink *u)
 	u->del_list_la_old = NULL;
 	u->del_list_la_old_len = 0;
 	u->del_list_mft_no = 0;
+	kfree(u->handover_before);
+	u->handover_before = NULL;
+	u->handover_before_len = 0;
+	u->handover_in_root = false;
+	u->handover_dir_mft_no = 0;
+	u->handover_root_mft_no = 0;
+	u->handover_root_mref = 0;
+	u->handover_root_attr_off = 0;
+	u->handover_root_value_off = 0;
+	u->handover_block_vcn = 0;
+	u->handover_block_size = 0;
 }
 
 /* Defined with the xattr class below (round 111, G58): stage
@@ -11435,13 +11465,16 @@ static int snapshot_attr_list(struct ntfs_inode *ni,
 	return 0;
 }
 
-int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
-				      struct ntfs_inode *ni,
-				      struct ntfs_inode *dir_ni,
-				      const struct file_name_attr *fn,
-				      u32 fn_len)
+/* Round 305 (R302 phase 1): the moved-file $ATTRIBUTE_LIST half
+ * of the link snapshot, split out so rename-over's handover order
+ * can snapshot the list before its attribute add without taking a
+ * destination-index snapshot (the destination entry already
+ * exists and changes hands; there is no index Add to diff). The
+ * composed snapshot below is unchanged for no-target rename and
+ * hard link. */
+int ntfs_journal_rename_snapshot_link_attr(struct ntfs_journal_unlink *u,
+					   struct ntfs_inode *ni)
 {
-	struct ntfs_index_stage_ctx ctx;
 	int err;
 
 	if (!u)
@@ -11474,6 +11507,23 @@ int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
 			return err;
 		u->list_mft_no = ni->mft_no;
 	}
+	return 0;
+}
+
+int ntfs_journal_rename_snapshot_link(struct ntfs_journal_unlink *u,
+				      struct ntfs_inode *ni,
+				      struct ntfs_inode *dir_ni,
+				      const struct file_name_attr *fn,
+				      u32 fn_len)
+{
+	struct ntfs_index_stage_ctx ctx;
+	int err;
+
+	if (!u)
+		return -EINVAL;
+	err = ntfs_journal_rename_snapshot_link_attr(u, ni);
+	if (err)
+		return err;
 	rename_index_ctx(u, &ctx);
 	err = snapshot_index_root_ctx(&ctx, dir_ni);
 	if (err)
@@ -11597,6 +11647,16 @@ int ntfs_journal_unlink_begin(struct ntfs_volume *vol,
 	u->del_list_la_old = NULL;
 	u->del_list_la_old_len = 0;
 	u->del_list_mft_no = 0;
+	u->handover_before = NULL;
+	u->handover_before_len = 0;
+	u->handover_in_root = false;
+	u->handover_dir_mft_no = 0;
+	u->handover_root_mft_no = 0;
+	u->handover_root_mref = 0;
+	u->handover_root_attr_off = 0;
+	u->handover_root_value_off = 0;
+	u->handover_block_vcn = 0;
+	u->handover_block_size = 0;
 	init_index_snap(&u->idx);
 	mutex_lock(&vol->log_txn_lock);
 	err = ntfs_log_txn_begin(vol->log_writer, &u->t);
@@ -14668,25 +14728,30 @@ static const struct attr_record *find_file_name_attr(const struct mft_record *m,
 	return NULL;
 }
 
-int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
-				   struct ntfs_inode *ni,
-				   struct ntfs_inode *dir_ni,
-				   const __le16 *name, u8 name_len)
+/* Round 305 (R302 phase 1): the $FILE_NAME half of stage_link,
+ * split out so rename-over's handover order can stage the new
+ * attribute without staging a destination index Add (there is
+ * none — the target entry changes hands). On success @fn_out is a
+ * kmalloc'd copy of the staged $FILE_NAME value for the index
+ * half; the composed helper below is unchanged for no-target
+ * rename and hard link. */
+static int stage_link_attr(struct ntfs_journal_unlink *u,
+			   struct ntfs_inode *ni,
+			   struct ntfs_inode *dir_ni,
+			   const __le16 *name, u8 name_len,
+			   struct file_name_attr **fn_out, u32 *fn_len_out)
 {
-	struct mft_record *ni_mrec, *dir_mrec;
-	const struct attr_record *a, *a_root = NULL;
-	const struct mft_record *root_mrec;
-	struct ntfs_attr_search_ctx *root_ctx = NULL;
-	const struct index_entry *e = NULL;
+	struct mft_record *ni_mrec;
+	const struct attr_record *a;
 	const struct file_name_attr *fn;
 	u32 fn_len;
-	u16 off = 0, attr_off = 0, entry_off = 0;
-	u32 len = 0;
-	u8 *copy = NULL;
-	u64 vcn, page_lcn, root_mft_no = 0, root_mref = 0;
+	u16 off = 0;
+	u64 vcn, page_lcn;
 	u16 cluster_off;
 	int err;
 
+	*fn_out = NULL;
+	*fn_len_out = 0;
 	if (!u)
 		return -EINVAL;
 	/*
@@ -14783,11 +14848,57 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 		if (err)
 			goto out_ni;
 	}
+	*fn_out = kmemdup(fn, fn_len, GFP_NOFS);
+	if (!*fn_out) {
+		err = -ENOMEM;
+		goto out_ni;
+	}
+	*fn_len_out = fn_len;
+	err = 0;
+out_ni:
+	unmap_mft_record(ni);
+	return err;
+}
+
+int ntfs_journal_rename_stage_link_attr(struct ntfs_journal_unlink *u,
+					struct ntfs_inode *ni,
+					struct ntfs_inode *dir_ni,
+					const __le16 *name, u8 name_len)
+{
+	struct file_name_attr *fn = NULL;
+	u32 fn_len = 0;
+	int err = stage_link_attr(u, ni, dir_ni, name, name_len,
+				  &fn, &fn_len);
+
+	kfree(fn);
+	return err;
+}
+
+/* Round 305 (R302 phase 1): the destination-index half of
+ * stage_link, split out unchanged. @fn is the new $FILE_NAME
+ * value staged by stage_link_attr. */
+static int stage_link_index(struct ntfs_journal_unlink *u,
+			    struct ntfs_inode *dir_ni,
+			    const struct file_name_attr *fn, u32 fn_len)
+{
+	struct mft_record *dir_mrec;
+	const struct attr_record *a_root = NULL;
+	const struct mft_record *root_mrec;
+	struct ntfs_attr_search_ctx *root_ctx = NULL;
+	const struct index_entry *e = NULL;
+	u16 attr_off = 0, entry_off = 0;
+	u32 len = 0;
+	u8 *copy = NULL;
+	u64 vcn, page_lcn, root_mft_no = 0, root_mref = 0;
+	u16 cluster_off;
+	int err;
+
+	if (!u)
+		return -EINVAL;
 	/*
 	 * The index half (round 266, R261 phase 1): the entry whose
 	 * key is that $FILE_NAME value, in the new parent's index.
-	 * The moved record stays mapped while the entry is found, so
-	 * @fn stays valid. Resolve the $INDEX_ROOT through the
+	 * Resolve the $INDEX_ROOT through the
 	 * $ATTRIBUTE_LIST first — it may live in an extent record —
 	 * and search the holding record. A root hit stages
 	 * AddIndexEntryRoot against that record (recording the
@@ -14803,10 +14914,8 @@ int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
 	 * force-write.
 	 */
 	dir_mrec = map_mft_record(dir_ni);
-	if (IS_ERR(dir_mrec)) {
-		err = -ENOENT;
-		goto out_ni;
-	}
+	if (IS_ERR(dir_mrec))
+		return -ENOENT;
 	err = resolve_index_root(dir_ni, dir_mrec, &a_root, &attr_off,
 				 &root_mft_no, &root_ctx);
 	if (err)
@@ -14899,9 +15008,306 @@ out_dir:
 	if (root_ctx)
 		ntfs_attr_put_search_ctx(root_ctx);
 	unmap_mft_record(dir_ni);
-out_ni:
-	unmap_mft_record(ni);
 	return err;
+}
+
+int ntfs_journal_rename_stage_link(struct ntfs_journal_unlink *u,
+				   struct ntfs_inode *ni,
+				   struct ntfs_inode *dir_ni,
+				   const __le16 *name, u8 name_len)
+{
+	struct file_name_attr *fn = NULL;
+	u32 fn_len = 0;
+	int err;
+
+	err = stage_link_attr(u, ni, dir_ni, name, name_len,
+			      &fn, &fn_len);
+	if (!err)
+		err = stage_link_index(u, dir_ni, fn, fn_len);
+	kfree(fn);
+	return err;
+}
+
+/*
+ * Round 305 (R302 phase 2): rename-over handover staging.
+ *
+ * The target entry changes hands in place (ntfs_index_replace_filename),
+ * so there is no index Add/Delete pair to stage. The whole holding
+ * value is staged instead: UpdateResidentValue over the whole
+ * $INDEX_ROOT value, or UpdateNonresidentValue with a real undo over
+ * the $INDEX_ALLOCATION block's used portion — the split staging's
+ * whole-block convention, no new replay opcodes. Prepare captures
+ * the before image and validates the entry (key length, indexed
+ * file) immediately before the live replace; stage re-locates the
+ * same root/block after it, validates it is the same location, and
+ * stages before -> after, registering the IB_LSN / root-extent
+ * MR_LSN stamp target the rename commit already stamps. A separator
+ * entry is covered as-is: its subnode pointer is inside both images
+ * and unchanged by the replace.
+ *
+ * Any failure here is a staging failure only: the caller aborts the
+ * transaction and the live handover proceeds unjournaled behind the
+ * round-257 force-write. It never falls back to the legacy
+ * delete-first order — preflight already chose handover, and the
+ * target is still intact at prepare time.
+ */
+int ntfs_journal_rename_prepare_handover(struct ntfs_journal_unlink *u,
+					 struct ntfs_inode *dir_ni,
+					 const struct file_name_attr *fn,
+					 u32 fn_len, u64 target_mft_no)
+{
+	struct ntfs_index_context *icx;
+	int err;
+
+	if (!u || !fn)
+		return -EINVAL;
+	kfree(u->handover_before);
+	u->handover_before = NULL;
+	u->handover_before_len = 0;
+	u->handover_in_root = false;
+	u->handover_dir_mft_no = dir_ni->mft_no;
+	u->handover_root_mft_no = 0;
+	u->handover_root_mref = 0;
+	u->handover_root_attr_off = 0;
+	u->handover_root_value_off = 0;
+	u->handover_block_vcn = 0;
+	u->handover_block_size = 0;
+	/* Collation pre-check, as in the IA unlink staging: a name
+	 * the filename collation rejects makes ntfs_index_lookup
+	 * call ntfs_error and remount the volume read-only. */
+	if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+			 fn, fn_len, fn, fn_len) == -EINVAL)
+		return -ENOENT;
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+	err = ntfs_index_lookup(fn, fn_len, icx);
+	if (err)
+		goto out;
+	if (!icx->entry ||
+	    le16_to_cpu(icx->entry->key_length) != fn_len ||
+	    MREF_LE(icx->entry->data.dir.indexed_file) != target_mft_no) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (icx->is_in_root) {
+		struct mft_record *dir_mrec;
+		const struct attr_record *a_root = NULL;
+		struct ntfs_attr_search_ctx *root_ctx = NULL;
+		u16 attr_off = 0;
+		u64 root_mft_no = 0;
+		u32 vlen;
+
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec)) {
+			err = -ENOENT;
+			goto out;
+		}
+		err = resolve_index_root(dir_ni, dir_mrec, &a_root,
+					 &attr_off, &root_mft_no,
+					 &root_ctx);
+		if (!err && (!a_root || a_root->non_resident))
+			err = -ENOENT;
+		if (!err) {
+			vlen = le32_to_cpu(
+				a_root->data.resident.value_length);
+			if (!vlen || vlen > 0xffff)
+				err = -ENOENT;
+			else if (root_mft_no != dir_ni->mft_no &&
+				 !(root_ctx && root_ctx->al_entry))
+				/* Extent root with no full reference
+				 * to stamp: staging unstamped would
+				 * let replay re-apply the update
+				 * onto the flushed extent. */
+				err = -ENOENT;
+			else {
+				u->handover_before = kmemdup(
+					(const u8 *)a_root +
+					le16_to_cpu(a_root->data.resident.value_offset),
+					vlen, GFP_NOFS);
+				if (!u->handover_before)
+					err = -ENOMEM;
+				else {
+					u->handover_before_len = vlen;
+					u->handover_in_root = true;
+					u->handover_root_mft_no = root_mft_no;
+					u->handover_root_attr_off = attr_off;
+					u->handover_root_value_off =
+						le16_to_cpu(a_root->data.resident.value_offset);
+					if (root_ctx && root_ctx->al_entry)
+						u->handover_root_mref =
+							le64_to_cpu(root_ctx->al_entry->mft_reference);
+				}
+			}
+		}
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		unmap_mft_record(dir_ni);
+	} else {
+		u32 used;
+
+		if (!icx->ib || !icx->ia_ni || !icx->block_size) {
+			err = -ENOENT;
+			goto out;
+		}
+		used = (u32)offsetof(struct index_block, index) +
+			le32_to_cpu(icx->ib->index.index_length);
+		if (le32_to_cpu(icx->ib->magic) != LFS_MAGIC_INDX ||
+		    used > icx->block_size ||
+		    le32_to_cpu(icx->ib->index.index_length) <
+		    le32_to_cpu(icx->ib->index.entries_offset)) {
+			err = -ENOENT;
+			goto out;
+		}
+		u->handover_before = kmemdup(icx->ib, used, GFP_NOFS);
+		if (!u->handover_before) {
+			err = -ENOMEM;
+			goto out;
+		}
+		u->handover_before_len = used;
+		u->handover_block_vcn =
+			le64_to_cpu(icx->ib->index_block_vcn);
+		u->handover_block_size = icx->block_size;
+	}
+out:
+	ntfs_index_ctx_put(icx);
+	if (err) {
+		kfree(u->handover_before);
+		u->handover_before = NULL;
+		u->handover_before_len = 0;
+	}
+	return err;
+}
+
+int ntfs_journal_rename_stage_handover(struct ntfs_journal_unlink *u,
+				       struct ntfs_inode *dir_ni,
+				       const struct file_name_attr *fn,
+				       u32 fn_len)
+{
+	int err;
+
+	if (!u || !fn || !u->handover_before ||
+	    u->handover_dir_mft_no != dir_ni->mft_no)
+		return -EINVAL;
+	if (u->handover_in_root) {
+		struct mft_record *dir_mrec;
+		const struct attr_record *a_root = NULL;
+		struct ntfs_attr_search_ctx *root_ctx = NULL;
+		u16 attr_off = 0;
+		u64 root_mft_no = 0, vcn, page_lcn;
+		u16 cluster_off;
+		u32 vlen;
+
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec))
+			return -ENOENT;
+		err = resolve_index_root(dir_ni, dir_mrec, &a_root,
+					 &attr_off, &root_mft_no,
+					 &root_ctx);
+		if (!err && (!a_root || a_root->non_resident))
+			err = -ENOENT;
+		if (!err) {
+			vlen = le32_to_cpu(
+				a_root->data.resident.value_length);
+			if (root_mft_no != u->handover_root_mft_no ||
+			    attr_off != u->handover_root_attr_off ||
+			    le16_to_cpu(a_root->data.resident.value_offset) !=
+			    u->handover_root_value_off ||
+			    vlen != u->handover_before_len)
+				err = -ENOENT;
+		}
+		if (!err) {
+			err = mft_coords(u->vol, root_mft_no, &vcn,
+					 &cluster_off, &page_lcn);
+			if (!err)
+				err = ntfs_log_txn_update_resident(
+					u->t, u->vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					attr_off,
+					u->handover_root_value_off,
+					(const u8 *)a_root +
+					u->handover_root_value_off,
+					(u16)vlen,
+					u->handover_before,
+					(u16)u->handover_before_len);
+		}
+		if (!err && u->handover_root_mref)
+			record_root_stamp(u, dir_ni->mft_no,
+					  u->handover_root_mref);
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		unmap_mft_record(dir_ni);
+		return err;
+	}
+	{
+		struct ntfs_index_context *icx;
+		struct ntfs_index_stage_ctx ctx;
+		struct mft_record *dir_mrec;
+		u64 blk_lcns[16];
+		u16 ncl;
+		u32 attr_id, used;
+
+		if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+				 fn, fn_len, fn, fn_len) == -EINVAL)
+			return -ENOENT;
+		icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+		if (!icx)
+			return -ENOMEM;
+		err = ntfs_index_lookup(fn, fn_len, icx);
+		if (err)
+			goto out_icx;
+		if (icx->is_in_root || !icx->ib || !icx->ia_ni ||
+		    le64_to_cpu(icx->ib->index_block_vcn) !=
+		    u->handover_block_vcn ||
+		    icx->block_size != u->handover_block_size) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		used = (u32)offsetof(struct index_block, index) +
+			le32_to_cpu(icx->ib->index.index_length);
+		if (used != u->handover_before_len) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		ncl = (u16)(icx->block_size >>
+			    u->vol->cluster_size_bits);
+		if (!ncl || ncl > 16) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec)) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		err = ntfs_log_writer_open_attr(u->vol->log_writer,
+						AT_INDEX_ALLOCATION,
+						dir_ni->mft_no,
+						le16_to_cpu(dir_mrec->sequence_number),
+						I30, 4, &attr_id);
+		unmap_mft_record(dir_ni);
+		if (err)
+			goto out_icx;
+		err = ntfs_log_writer_set_bytes_per_index(
+			u->vol->log_writer, attr_id, icx->block_size);
+		if (err)
+			goto out_icx;
+		rename_index_ctx(u, &ctx);
+		err = stage_index_block_bytes(&ctx, attr_id, icx, ncl,
+					      u->handover_block_vcn,
+					      (const u8 *)icx->ib,
+					      (u16)used,
+					      u->handover_before,
+					      (u16)u->handover_before_len,
+					      blk_lcns);
+		if (!err)
+			record_unlink_stamp_ib(u, dir_ni->mft_no,
+					       u->handover_block_vcn,
+					       icx->block_size);
+out_icx:
+		ntfs_index_ctx_put(icx);
+		return err;
+	}
 }
 
 /*
