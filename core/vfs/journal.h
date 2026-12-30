@@ -572,6 +572,24 @@ int ntfs_journal_rename_stage_handover(struct ntfs_journal_unlink *u,
 				       const struct file_name_attr *fn,
 				       u32 fn_len);
 
+/* Round 306 (R302 phase 3): stage the DOS/WIN32 survivor type
+ * flip of a paired rename-over target (design §3.5 option (b),
+ * explicit staging, ordered before the partner-delete staging
+ * so undo runs flip-last). @fn is the surviving name's
+ * $FILE_NAME value (WIN32 or DOS type); the entry whole-value
+ * update (root UpdateResidentValue / IA block
+ * UpdateNonresidentValue, synthesized after-image with the type
+ * byte flipped to POSIX) and the attribute type byte
+ * (UpdateResidentValue on the target record) are staged before
+ * either mutates live. Any failure is staging-only: the caller
+ * aborts and the unpair proceeds unjournaled behind the
+ * round-257 force-write. */
+int ntfs_journal_rename_stage_name_flip(struct ntfs_journal_unlink *u,
+					struct ntfs_inode *ni,
+					struct ntfs_inode *dir_ni,
+					const struct file_name_attr *fn,
+					u32 fn_len);
+
 /* Stage the moved file's final $ATTRIBUTE_LIST state (round
  * 271): the old-name delete's list shrink, post-link capture ->
  * live. Call after the old-name delete succeeds, before the

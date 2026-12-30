@@ -213,9 +213,16 @@ if(NTFS_BUILD_TESTS)
   target_include_directories(test_faults PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/core/include
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
-  add_test(NAME faults COMMAND test_faults)
-  set_tests_properties(faults PROPERTIES
-    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_reparse.py")
+  # Round 306: one faults entry hit the 300 s ASan timeout in both
+  # CI runs of rounds 304-305; measured plain 228 s total, the cost
+  # in enospc_deleted_list/ea and enospc_names (171 s), so split
+  # into three parts like journal (round 153): ~55/126/54 s plain.
+  # Scratch image paths embed getpid, so the parts are parallel-safe.
+  foreach(part 1 2 3)
+    add_test(NAME faults-${part} COMMAND test_faults ${part})
+    set_tests_properties(faults-${part} PROPERTIES
+      ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;NTFS_NTFSINFO=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/bin/ntfsinfo;NTFS_PATCH_REPARSE=${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfixtures/patch_reparse.py")
+  endforeach()
 
   # Crash consistency: the write ordering in platform/src/inode.c is the only
   # thing between an interrupted operation and a volume whose next allocation

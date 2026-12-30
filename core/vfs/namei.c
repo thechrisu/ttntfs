@@ -1361,6 +1361,13 @@ static struct file_name_attr *ntfs_new_file_name(struct ntfs_inode *ni,
 	return fn;
 }
 
+/* Round 306 (R302 phase 3): defined with the rename-over
+ * helpers below; __ntfs_delete's pair error path uses it. */
+static int ntfs_name_stands_alone(struct ntfs_inode *ni,
+				  struct ntfs_inode *dir_ni,
+				  const struct file_name_attr *fn,
+				  u32 fn_len);
+
 /*
  * ntfs_delete - delete file or directory from ntfs volume
  * @ni:         ntfs inode for object to delte
@@ -1381,9 +1388,10 @@ static struct file_name_attr *ntfs_new_file_name(struct ntfs_inode *ni,
  * staged as a whole-value update, and the rest of the delete tail
  * ($FILE_NAME removal, link count, $R/object-ID cleanup, record
  * free staging) is identical. The DOS/WIN32 pair walk must not run
- * in this mode — preflight keeps paired targets on the legacy
- * order until R302 phase 3 — so a paired name here is -EINVAL,
- * detected before the replace. @replaced_out, when non-NULL, is set
+ * in this mode — unpair (round 306, phase 3) has already reduced
+ * a paired target to one POSIX name — so a paired name here is
+ * -EINVAL, detected before the replace. @replaced_out, when
+ * non-NULL, is set
  * once the entry has changed hands, so the caller can tell a
  * pre-replace failure (restore the old name) from a tail failure
  * after the point of no return (volume error).
@@ -1588,9 +1596,38 @@ search:
 			}
 		}
 
-		err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
-		if (err)
+		if (looking_for_win32_name &&
+		    ntfs_test_fail_delete_win32_remove) {
+			ntfs_test_fail_delete_win32_remove = 0;
+			err = -ENOSPC;
+		} else {
+			err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
+		}
+		if (err) {
+			/*
+			 * Round 306 (R302 phase 3): the DOS half is
+			 * already gone and the WIN32 index remove
+			 * failed (separator promotion needing a
+			 * cluster on a full volume is the shape).
+			 * A lone WIN32 name is undeletable through
+			 * the pair walk above, so flip the survivor
+			 * to POSIX before reporting the failure
+			 * (upstream 35e041b's delete error path).
+			 * Live only: the caller aborts the
+			 * transaction and force-writes the landed
+			 * state. A crash in between replays the
+			 * DOS delete's undo beside the POSIX
+			 * survivor — a consistent extra name, not
+			 * corruption.
+			 */
+			if (looking_for_win32_name &&
+			    ntfs_name_stands_alone(ni, dir_ni, fn,
+					le32_to_cpu(actx->attr->data.resident.value_length)))
+				ntfs_error(sb,
+					   "Failed to make ntfs inode(%llu) name stand alone. Leaving inconsistent metadata. Run chkdsk.\n",
+					   ni->mft_no);
 			goto err_out;
+		}
 	}
 
 	/*
@@ -1872,15 +1909,19 @@ err_out:
  * Preflight eligibility is decided after the rename locks, before
  * any mutation; ineligible shapes keep the legacy delete-first
  * order. Eligible: the moved file's link count is non-zero, the
- * target is not the moved file itself, the target carries no
- * DOS/WIN32 name in the destination directory (paired targets stay
- * legacy until phase 3), and the target entry is locatable in the
- * destination index — root (including an extent-record root), IA
- * leaf or separator — with key length equal to the new $FILE_NAME
- * length and the indexed file pointing at the target. The journal
- * being open, an object ID or reparse point on the target, an IA
- * destination, and listed moved/target files are explicitly not
- * eligibility conditions (docs/R302-RENAME-OVER-DESIGN.md §3.2).
+ * target is not the moved file itself, the target carries exactly
+ * the named name in the destination directory plus at most its
+ * DOS/WIN32 pair partner there (round 306, phase 3: unpair
+ * reduces a paired target to one POSIX name before the
+ * handover; any other name in the directory keeps the legacy
+ * order, whose delete leaves the other names standing), and the
+ * target entry is locatable in the destination index — root
+ * (including an extent-record root), IA leaf or separator — with
+ * key length equal to the new $FILE_NAME length and the indexed
+ * file pointing at the target. The journal being open, an object
+ * ID or reparse point on the target, an IA destination, and
+ * listed moved/target files are explicitly not eligibility
+ * conditions (docs/R302-RENAME-OVER-DESIGN.md §3.2).
  */
 static bool rename_over_entry_ok(struct ntfs_inode *dir_ni,
 				 const struct file_name_attr *fn,
@@ -1944,32 +1985,46 @@ static int rename_over_prepare(struct ntfs_inode *old_ni,
 	}
 	unmap_mft_record(old_ni);
 
-	/* The target must carry exactly this name in this directory
-	 * and no DOS/WIN32 half there. */
+	/* The target must carry exactly this name in this directory,
+	 * plus at most its DOS/WIN32 pair partner there. */
 	ctx = ntfs_attr_get_search_ctx(new_ni, NULL);
 	if (!ctx)
 		return 0;
-	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
-					CASE_SENSITIVE, 0, NULL, 0, ctx))) {
-		struct file_name_attr *fn =
-			(struct file_name_attr *)((u8 *)ctx->attr +
-			le16_to_cpu(ctx->attr->data.resident.value_offset));
+	{
+		int named_type = -1, partner_type = -1, names = 0;
 
-		if (MREF_LE(fn->parent_directory) != new_dir_ni->mft_no)
-			continue;
-		if (fn->file_name_type == FILE_NAME_WIN32 ||
-		    fn->file_name_type == FILE_NAME_DOS) {
-			ntfs_attr_put_search_ctx(ctx);
-			return 0;
+		while (!(err = ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED,
+						0, CASE_SENSITIVE, 0, NULL,
+						0, ctx))) {
+			struct file_name_attr *fn =
+				(struct file_name_attr *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->data.resident.value_offset));
+
+			if (MREF_LE(fn->parent_directory) !=
+			    new_dir_ni->mft_no)
+				continue;
+			names++;
+			if (fn->file_name_length == new_name_len &&
+			    !memcmp(fn->file_name, uname_new,
+				    new_name_len * sizeof(__le16))) {
+				named = true;
+				named_type = fn->file_name_type;
+			} else {
+				partner_type = fn->file_name_type;
+			}
 		}
-		if (fn->file_name_length == new_name_len &&
-		    !memcmp(fn->file_name, uname_new,
-			    new_name_len * sizeof(__le16)))
-			named = true;
+		ntfs_attr_put_search_ctx(ctx);
+		if (!named)
+			return 0;
+		if (names == 2 &&
+		    !((named_type == FILE_NAME_WIN32 &&
+		       partner_type == FILE_NAME_DOS) ||
+		      (named_type == FILE_NAME_DOS &&
+		       partner_type == FILE_NAME_WIN32)))
+			return 0;
+		if (names > 2)
+			return 0;
 	}
-	ntfs_attr_put_search_ctx(ctx);
-	if (!named)
-		return 0;
 	return rename_over_entry_ok(new_dir_ni, *fn_out,
 				    (u32)*fn_len_out,
 				    new_ni->mft_no) ? 1 : 0;
@@ -2033,6 +2088,295 @@ static int rename_over_restore(struct ntfs_inode *old_ni,
 					 uname_new, new_name_len);
 }
 
+/*
+ * Round 306 (R302 phase 3): paired DOS/WIN32 targets.
+ *
+ * ntfs_name_stands_alone flips one WIN32/DOS name to POSIX in
+ * both the index entry key and the $FILE_NAME attribute (live
+ * only; journal staging of the flip is
+ * ntfs_journal_rename_stage_name_flip, called by unpair before
+ * anything mutates). A lone WIN32 name is undeletable through
+ * ntfs_delete's pair walk — it searches for the DOS partner
+ * first and fails -ENOENT — so every path that removes one half
+ * of a pair and then fails must leave the survivor POSIX:
+ * unpair on success and on partner-attr failure, and
+ * __ntfs_delete when the WIN32 index remove fails after the DOS
+ * half went. Takes no space: the entry replace is in place
+ * (collation ignores the type byte, so the lookup finds the
+ * WIN32/DOS entry by name). Locks: caller holds ni and dir_ni
+ * mrec_locks. @fn is the survivor's $FILE_NAME value.
+ */
+static int ntfs_set_name_type(struct ntfs_inode *ni,
+			      struct ntfs_inode *dir_ni,
+			      const struct file_name_attr *fn,
+			      u32 fn_len, u8 type)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct file_name_attr *copy;
+	struct mft_record *mrec;
+	int err;
+
+	copy = kmemdup(fn, fn_len, GFP_NOFS);
+	if (!copy)
+		return -ENOMEM;
+	copy->file_name_type = type;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		kfree(copy);
+		return -EIO;
+	}
+	err = ntfs_index_replace_filename(dir_ni, copy,
+			MK_MREF(ni->mft_no,
+				le16_to_cpu(mrec->sequence_number)));
+	unmap_mft_record(ni);
+	kfree(copy);
+	if (err)
+		return err;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	err = -ENOENT;
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+				 CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+		struct file_name_attr *afn =
+			(struct file_name_attr *)((u8 *)ctx->attr +
+			le16_to_cpu(ctx->attr->data.resident.value_offset));
+
+		if (MREF_LE(afn->parent_directory) != dir_ni->mft_no ||
+		    afn->file_name_type != fn->file_name_type ||
+		    afn->file_name_length != fn->file_name_length ||
+		    memcmp(afn->file_name, fn->file_name,
+			   fn->file_name_length * sizeof(__le16)))
+			continue;
+		afn->file_name_type = type;
+		mark_mft_record_dirty(ni);
+		err = 0;
+		break;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+static int ntfs_name_stands_alone(struct ntfs_inode *ni,
+				  struct ntfs_inode *dir_ni,
+				  const struct file_name_attr *fn,
+				  u32 fn_len)
+{
+	if (fn->file_name_type != FILE_NAME_WIN32 &&
+	    fn->file_name_type != FILE_NAME_DOS)
+		return 0;
+	return ntfs_set_name_type(ni, dir_ni, fn, fn_len,
+				  FILE_NAME_POSIX);
+}
+
+/* Round 306 test hooks (see vfs.h). */
+int ntfs_test_fail_unpair_partner_remove = 0;
+int ntfs_test_fail_delete_win32_remove = 0;
+
+/*
+ * ntfs_unpair_name - reduce a paired rename-over target to one
+ * POSIX name (upstream 35e041b, journal-aware).
+ *
+ * If the named $FILE_NAME is WIN32 or DOS, stage the survivor
+ * type flip first (design §3.5 option (b): explicit staging,
+ * ordered before the partner-delete staging so undo runs
+ * flip-last), then remove the partner's index entry and
+ * $FILE_NAME (the only space-needing step, staged with the
+ * existing unlink helpers), drop the link count, and flip the
+ * survivor to POSIX live. Returns 0 also when the named name
+ * is already POSIX/WIN32_AND_DOS. Preflight has already
+ * established the target carries exactly the named name plus
+ * at most its partner in this directory.
+ *
+ * Failure: partner index remove -ENOSPC leaves the pair intact
+ * (the flip is staged but not live; the caller aborts the
+ * transaction and rolls back the moved file's attribute add).
+ * Partner attribute remove failure after its entry went flips
+ * the survivor first, so the target keeps one POSIX name —
+ * deletable, rename failed, moved file untouched. Staging
+ * failures abort the transaction and the unpair proceeds
+ * unjournaled behind the caller's force-write gate.
+ *
+ * Locks: caller holds ni and dir_ni mrec_locks (rename's D15
+ * set). The empty-directory check already ran in the rename,
+ * so no ntfs_check_unlinkable_dir here.
+ */
+static int ntfs_unpair_name(struct ntfs_inode *ni,
+			    struct ntfs_inode *dir_ni,
+			    __le16 *name, u8 name_len,
+			    struct ntfs_journal_unlink **jtp)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct file_name_attr *named = NULL, *partner = NULL;
+	u32 named_len = 0, partner_len = 0;
+	struct ntfs_journal_unlink *jt = jtp ? *jtp : NULL;
+	int err = 0;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+				 CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+		struct file_name_attr *fn =
+			(struct file_name_attr *)((u8 *)ctx->attr +
+			le16_to_cpu(ctx->attr->data.resident.value_offset));
+		u32 fn_len = le32_to_cpu(ctx->attr->data.resident.value_length);
+
+		if (MREF_LE(fn->parent_directory) != dir_ni->mft_no)
+			continue;
+		if (fn->file_name_length == name_len &&
+		    !memcmp(fn->file_name, name,
+			    name_len * sizeof(__le16))) {
+			named = kmemdup(fn, fn_len, GFP_NOFS);
+			named_len = fn_len;
+			if (!named)
+				err = -ENOMEM;
+		} else {
+			partner = kmemdup(fn, fn_len, GFP_NOFS);
+			partner_len = fn_len;
+			if (!partner)
+				err = -ENOMEM;
+		}
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (!named) {
+		kfree(partner);
+		return err ? err : -ENOENT;
+	}
+	if (named->file_name_type != FILE_NAME_WIN32 &&
+	    named->file_name_type != FILE_NAME_DOS) {
+		kfree(named);
+		kfree(partner);
+		return 0;
+	}
+	if (partner &&
+	    ((named->file_name_type == FILE_NAME_WIN32 &&
+	      partner->file_name_type != FILE_NAME_DOS) ||
+	     (named->file_name_type == FILE_NAME_DOS &&
+	      partner->file_name_type != FILE_NAME_WIN32))) {
+		/* Preflight rejects this; corruption if reached. */
+		kfree(named);
+		kfree(partner);
+		return -EINVAL;
+	}
+
+	/* Stage the flip before the partner-delete staging
+	 * (option (b)); a staging failure aborts and the unpair
+	 * proceeds unjournaled. */
+	if (jt) {
+		err = ntfs_journal_rename_stage_name_flip(jt, ni, dir_ni,
+							  named,
+							  named_len);
+		if (err) {
+			ntfs_journal_unlink_abort(jt);
+			jt = NULL;
+			if (jtp)
+				*jtp = NULL;
+			err = 0;
+		}
+	}
+
+	if (partner) {
+		struct mft_record *ni_mrec = NULL;
+
+		if (jt) {
+			err = ntfs_journal_unlink_stage_index(jt, dir_ni,
+							      partner,
+							      partner_len);
+			if (err) {
+				ntfs_journal_unlink_abort(jt);
+				jt = NULL;
+				if (jtp)
+					*jtp = NULL;
+				err = 0;
+			}
+		}
+		if (ntfs_test_fail_unpair_partner_remove) {
+			ntfs_test_fail_unpair_partner_remove = 0;
+			err = -ENOSPC;
+		} else {
+			err = ntfs_index_remove(dir_ni, partner,
+						partner_len);
+		}
+		if (err)
+			goto out;
+		/* Partner entry gone: remove its $FILE_NAME. */
+		ctx = ntfs_attr_get_search_ctx(ni, NULL);
+		if (!ctx) {
+			err = -ENOMEM;
+			goto flip_out;
+		}
+		err = -ENOENT;
+		while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+					 CASE_SENSITIVE, 0, NULL, 0,
+					 ctx)) {
+			struct file_name_attr *fn =
+				(struct file_name_attr *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->data.resident.value_offset));
+
+			if (MREF_LE(fn->parent_directory) !=
+				    dir_ni->mft_no ||
+			    fn->file_name_type != partner->file_name_type ||
+			    fn->file_name_length !=
+				    partner->file_name_length ||
+			    memcmp(fn->file_name, partner->file_name,
+				   partner->file_name_length *
+					   sizeof(__le16)))
+				continue;
+			if (jt) {
+				int serr = ntfs_journal_unlink_stage_attr(
+						jt, ni, ctx);
+
+				if (serr) {
+					ntfs_journal_unlink_abort(jt);
+					jt = NULL;
+					if (jtp)
+						*jtp = NULL;
+				}
+			}
+			err = ntfs_attr_record_rm(ctx);
+			if (!err) {
+				ni_mrec = ctx->base_mrec ?
+					ctx->base_mrec : ctx->mrec;
+				ni_mrec->link_count = cpu_to_le16(
+					le16_to_cpu(ni_mrec->link_count) - 1);
+				if (!S_ISDIR(VFS_I(ni)->i_mode))
+					drop_nlink(VFS_I(ni));
+				mark_mft_record_dirty(ni);
+			}
+			break;
+		}
+		ntfs_attr_put_search_ctx(ctx);
+		if (err)
+			goto flip_out;
+		if (jt && ni_mrec->link_count) {
+			err = ntfs_journal_unlink_stage_list_shrink(jt,
+								    ni);
+			if (err) {
+				ntfs_journal_unlink_abort(jt);
+				jt = NULL;
+				if (jtp)
+					*jtp = NULL;
+				err = 0;
+			}
+		}
+	}
+	err = ntfs_name_stands_alone(ni, dir_ni, named, named_len);
+	goto out;
+flip_out:
+	/* Partner entry gone but its attribute stands: flip the
+	 * survivor so the target keeps one POSIX name, then
+	 * report the failure. */
+	if (ntfs_name_stands_alone(ni, dir_ni, named, named_len))
+		ntfs_error(dir_ni->vol->sb,
+			   "Failed to make ntfs inode(%llu) name stand alone. Leaving inconsistent metadata. Run chkdsk.\n",
+			   ni->mft_no);
+out:
+	kfree(named);
+	kfree(partner);
+	return err;
+}
+
 /* PORT: super.c installs this; the port exports nothing over NFS. */
 const struct export_operations ntfs_export_ops = { 0 };
 
@@ -2084,6 +2428,64 @@ static int ntfs_vfs_uname(struct ntfs_volume *vol, const char *name, int len,
 		}
 	}
 	return uname_len;
+}
+
+/*
+ * Round 306 test hook (see vfs.h): flip one existing name's
+ * $FILE_NAME type in place so a test can build a WIN32+DOS
+ * pair from two hard links. Unjournaled; the test syncs after.
+ */
+int ntfs_test_set_name_type(struct inode *dir, const char *name,
+			    int len, int type)
+{
+	struct ntfs_volume *vol = NTFS_SB(dir->i_sb);
+	struct inode *vi;
+	struct ntfs_attr_search_ctx *ctx;
+	__le16 *uname;
+	int uname_len, err;
+
+	uname_len = ntfs_vfs_uname(vol, name, len, &uname, false);
+	if (uname_len < 0)
+		return uname_len;
+	vi = ntfs_lookup_uname(dir, uname, uname_len);
+	if (IS_ERR(vi)) {
+		kmem_cache_free(ntfs_name_cache, uname);
+		return PTR_ERR(vi);
+	}
+	mutex_lock_nested(&NTFS_I(vi)->mrec_lock,
+			  NTFS_INODE_MUTEX_NORMAL);
+	ntfs_parent_mrec_lock(NTFS_I(dir), NTFS_INODE_MUTEX_PARENT);
+	ctx = ntfs_attr_get_search_ctx(NTFS_I(vi), NULL);
+	err = -ENOENT;
+	if (ctx) {
+		while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+					 CASE_SENSITIVE, 0, NULL, 0,
+					 ctx)) {
+			struct file_name_attr *fn =
+				(struct file_name_attr *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->data.resident.value_offset));
+
+			if (MREF_LE(fn->parent_directory) !=
+				    NTFS_I(dir)->mft_no ||
+			    fn->file_name_length != uname_len ||
+			    memcmp(fn->file_name, uname,
+				   uname_len * sizeof(__le16)))
+				continue;
+			err = ntfs_set_name_type(NTFS_I(vi), NTFS_I(dir),
+					fn,
+					le32_to_cpu(ctx->attr->data.resident.value_length),
+					(u8)type);
+			break;
+		}
+		ntfs_attr_put_search_ctx(ctx);
+	} else {
+		err = -ENOMEM;
+	}
+	ntfs_parent_mrec_unlock(NTFS_I(dir));
+	mutex_unlock(&NTFS_I(vi)->mrec_lock);
+	iput(vi);
+	kmem_cache_free(ntfs_name_cache, uname);
+	return err;
 }
 
 static void ntfs_vfs_set_dirty(struct ntfs_volume *vol)
@@ -2250,6 +2652,12 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	 * rename gate's shape (round 257); without it a crash
 	 * after the unlink returned replayed to ntfsck 4. */
 	bool unjournaled = false;
+	/* Round 306: ntfs_delete failed after possibly mutating
+	 * (the DOS half of a pair gone, the WIN32 survivor flipped
+	 * to POSIX by stands-alone) with the transaction aborted —
+	 * force-write lands the live state, the rename gate's
+	 * mutated-and-unjournaled shape. */
+	bool delete_failed = false;
 	bool file_locked = false;
 
 	if (NVolShutdown(vol))
@@ -2326,6 +2734,7 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	err = ntfs_delete(NTFS_I(vi), NTFS_I(dir), uname, uname_len, false,
 			  &ut);
 	if (err) {
+		delete_failed = true;
 		if (ut)
 			ntfs_journal_unlink_abort(ut);
 		goto out_unlock;
@@ -2362,7 +2771,7 @@ out_unlock:
 	mutex_unlock(&NTFS_I(vi)->mrec_lock);
 	/* Attribute inodes go after the mrec_locks (upstream 21856f2). */
 	ntfs_cleanup_deleted_inode(NTFS_I(vi));
-	if (!err && unjournaled) {
+	if ((!err && unjournaled) || delete_failed) {
 		if (ntfs_test_pre_force_write_hook)
 			ntfs_test_pre_force_write_hook();
 		ntfs_rename_force_write(vol, vi, dir, NULL, NULL);
@@ -2376,7 +2785,7 @@ out:
 	 * the bitmap clears; flush them again (round 257's shape).
 	 * A target still open elsewhere evicts later, outside this
 	 * flush — a leak-only window, as in rename. */
-	if (!err && unjournaled)
+	if ((!err && unjournaled) || delete_failed)
 		ntfs_rename_force_write(vol, NULL, NULL, NULL, NULL);
 	return err;
 }
@@ -2737,14 +3146,15 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 
 	if (new_inode) {
 		/*
-		 * PORT (round 305, R302 phase 2): preflight decides
-		 * the rename-over order before any mutation. An
-		 * eligible unpaired target takes the handover order
-		 * below — every space-needing step first, the target
-		 * entry changes hands last — so a full-volume failure
-		 * leaves the target intact. Ineligible shapes (a
-		 * DOS/WIN32 paired target until phase 3, same inode,
-		 * zero link count, unlocatable entry) keep the legacy
+		 * PORT (round 305, R302 phase 2; paired targets
+		 * round 306, phase 3): preflight decides the
+		 * rename-over order before any mutation. An
+		 * eligible target takes the handover order below —
+		 * every space-needing step first, the target entry
+		 * changes hands last — so a full-volume failure
+		 * leaves the target intact. Ineligible shapes (same
+		 * inode, zero link count, unlocatable entry, other
+		 * names in the directory) keep the legacy
 		 * delete-first order.
 		 */
 		err = rename_over_prepare(old_ni, new_ni, new_dir_ni,
@@ -2806,6 +3216,26 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 				ut = NULL;
 				err = 0;
 			}
+		}
+
+		/* Round 306 (R302 phase 3): reduce a paired target
+		 * to one POSIX name — partner removal is the last
+		 * space-needing step, and it runs while the target
+		 * entry still stands. A failure here rolls back
+		 * the attribute add; partner loss on a later
+		 * failure is accepted upstream semantics, the
+		 * survivor standing POSIX and deletable. */
+		err = ntfs_unpair_name(new_ni, new_dir_ni, uname_new,
+				       new_name_len, &ut);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to unpair replaced ntfs inode(%llu), err : %d\n",
+						new_ni->mft_no, err);
+			if (rename_over_rollback_attr(old_ni, new_dir_ni,
+						      uname_new,
+						      new_name_len))
+				ntfs_error(sb, "Rollback failed. Leaving inconsistent metadata.\n");
+			goto err_out;
 		}
 
 		err = ntfs_delete(old_ni, old_dir_ni, uname_old,

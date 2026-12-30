@@ -165,6 +165,26 @@ extern void (*ntfs_test_pre_force_write_hook)(void);
 extern int ntfs_test_fail_create_force_write_layout;
 
 /*
+ * DOS/WIN32 pair test hooks (round 306, R302 phase 3). The
+ * driver only ever creates POSIX names, so a paired target —
+ * the shape Windows volumes carry — cannot be positioned
+ * through the public surface. ntfs_test_set_name_type flips
+ * one existing name's $FILE_NAME type (index entry key and
+ * attribute) in place, letting a test build a WIN32+DOS pair
+ * from two hard links. The fail counters simulate the two
+ * -ENOSPC points phase 0 could not position on a full volume
+ * (partner index remove in unpair; WIN32 index remove after
+ * the DOS half went in ntfs_delete): when set, the next such
+ * remove returns -ENOSPC without mutating, and the counter
+ * clears. 0 by default: no behaviour change when unset.
+ * Defined in namei.c.
+ */
+int ntfs_test_set_name_type(struct inode *dir, const char *name,
+			    int len, int type);
+extern int ntfs_test_fail_unpair_partner_remove;
+extern int ntfs_test_fail_delete_win32_remove;
+
+/*
  * Dirty-bitmap-folio test hook (round 289): marks the
  * $MFT:$BITMAP folio holding the record's bit dirty without
  * changing its contents. Defined in journal.c.

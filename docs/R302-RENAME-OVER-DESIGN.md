@@ -814,6 +814,38 @@ deletable, crash/replay compositions. Decide here
 whether plain unlink takes the stands-alone error
 path too; if yes, pin pair-delete failure separately.
 
+**Phase 3 results (round 306, 2026-12-30).** Landed
+with §3.5 option (b), explicit staging:
+`ntfs_journal_rename_stage_name_flip` stages the
+survivor flip as a whole-value entry update with a
+synthesized after-image (type byte POSIX) plus a
+one-byte resident update of the $FILE_NAME type,
+ordered before the partner-delete staging so undo
+runs flip-last; `ntfs_unpair_name` then removes the
+partner (existing unlink staging) and flips the
+survivor live; `ntfs_name_stands_alone` is the live
+flip. Preflight now accepts exactly the named name
+plus at most its pair partner in the destination
+directory; any other name there keeps the legacy
+order, whose delete leaves the other names standing.
+Plain unlink took the stands-alone error path too
+(the §11.4 decision): a WIN32 index-remove failure
+after the DOS half went flips the survivor to POSIX,
+and `ntfs_vfs_unlink` force-writes after a failed
+delete that may have mutated. Pins: paired
+full-volume attribute-add shape fails clean -ENOSPC
+with the pair whole; partner-remove failure (test
+hook) leaves the pair intact and the rename
+retryable; pair-delete failure (test hook) leaves a
+POSIX survivor a second unlink deletes; IA sweep of
+40 paired targets plus a root pair renamed over its
+DOS name journals throughout (force-write hook
+silent), crash copy replays clean, second replay
+redoes 0, STRICT ntfsck clean. Test pairs are built
+from two hard links with types flipped in place by
+`ntfs_test_set_name_type` (the driver creates POSIX
+names only; no DOS-pair fixture existed).
+
 ### Phase 4 — evaluate only
 
 Measure preflight rejection rate and unjournaled rate
@@ -822,6 +854,26 @@ legacy order can be deleted or stays as the permanent
 fail-closed net; update the triage doc tally
 (`35e041b` ported, or partly ported with the residual
 named). No gate narrowing without its own evidence.
+
+**Phase 4 verdict (round 306, 2026-12-30).** Legacy
+order stays as the permanent fail-closed net; it is
+not dead code. After phase 3 the preflight rejects
+only: same-inode rename (case-only, the .ntfstmp
+dance), zero-link-count target, a target carrying
+other names in the destination directory (a
+legitimate hard-link shape whose other names the
+legacy delete leaves standing — handover would need
+its own design and pins to preserve them), and an
+unlocatable or mismatched entry (corruption). Every
+rename-over shape in the suite takes the handover
+order and journals (force-write hook silent in the
+phase 2/3 pins); the unjournaled path remains the
+staging-failure abort behind the force-write gate.
+Deleting legacy would buy nothing measurable and
+lose the fail-closed net for corruption shapes.
+Triage tally: `35e041b` ported, with the upstream
+case-rename rework not taken by design (§2) and
+`ntfs_ir_make_space()` read-only still open upstream.
 
 ## 10. Out of scope
 

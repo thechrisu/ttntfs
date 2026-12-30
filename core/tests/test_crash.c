@@ -18862,6 +18862,161 @@ static void test_rename_over_handover_journaled(void)
 	printf("test_rename_over_handover_journaled\n");
 }
 
+/* ---- round 306: rename-over paired DOS/WIN32 targets ---- */
+
+extern int ntfs_test_set_name_type(void *dir, const char *name, int len,
+				   int type);
+
+/* Build a WIN32+DOS pair: two hard links, types flipped in
+ * place by the test hook (the driver creates POSIX names only). */
+static int r306_mkpair(ntfs_inode_t *dir, const char *win32,
+		       const char *dos)
+{
+	ntfs_inode_t *f = NULL;
+	int err;
+
+	err = ntfs_create(dir, win32, 0100644, &f);
+	if (!err && ntfs_write(f, "TARGET", 6, 0) != 6)
+		err = -EIO;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	if (err)
+		return err;
+	if (ntfs_lookup(dir, win32, &f))
+		return -ENOENT;
+	err = ntfs_link(f, dir, dos);
+	ntfs_inode_put(f);
+	if (err)
+		return err;
+	err = ntfs_test_set_name_type(dir, win32, (int)strlen(win32), 1);
+	if (err)
+		return err;
+	return ntfs_test_set_name_type(dir, dos, (int)strlen(dos), 2);
+}
+
+/* R302 phase 3: paired targets take the handover order. A sweep
+ * renaming root sources over paired long-named targets in a big
+ * directory (unpair: flip staging, partner removal, survivor
+ * flip, then handover) plus a root pair renamed over its DOS
+ * name. Every rename must journal (force-write hook silent),
+ * and the crash copy replays clean, second replay redoes 0,
+ * STRICT ntfsck clean, targets hold the moved bytes, partner
+ * and old names gone. */
+static void test_rename_over_paired_journaled(void)
+{
+	enum { FILES = 40, LEN = 80 };
+	char work[1024], crash[1024], name[128], dos[32], sname[32];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	int err, bad = 0, i;
+
+	scratch_path(work, sizeof(work), "r306-paired-work");
+	scratch_path(crash, sizeof(crash), "r306-paired-crash");
+	if (make_image_mb(work, 16) != 0 ||
+	    run_ntfsck(work, NULL, 0) == V_SKIPPED) {
+		fprintf(stderr, "SKIP test_rename_over_paired_journaled: "
+			"mkntfs/ntfsck unavailable\n");
+		unlink(work);
+		return;
+	}
+	if (lc_mount(work, &dev, &vol) != 0 ||
+	    ntfs_volume_root(vol, &root) != 0 ||
+	    ntfs_mkdir(root, "d", 0100755, &d) != 0) {
+		FAILF("r306 paired fixture failed\n");
+		unlink(work);
+		return;
+	}
+	for (i = 0; i < FILES; i++) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		snprintf(dos, sizeof(dos), "F%05d~1", i);
+		if (r306_mkpair(d, name, dos))
+			bad++;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		if (ntfs_create(root, sname, 0100644, &f) != 0 ||
+		    ntfs_write(f, "SRC", 3, 0) != 3)
+			bad++;
+		if (f)
+			ntfs_inode_put(f);
+		f = NULL;
+	}
+	if (r306_mkpair(root, "LongNameFile.txt", "LONGNA~1.TXT"))
+		bad++;
+	if (ntfs_create(root, "srcdos", 0100644, &f) != 0 ||
+	    ntfs_write(f, "SRC", 3, 0) != 3)
+		bad++;
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	checks++;
+	if (bad) {
+		failures++;
+		fprintf(stderr, "FAIL: r306 paired %d setup creates "
+			"failed\n", bad);
+	}
+	ntfs_volume_sync(vol);
+	r257_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r257_fw_hook;
+	bad = 0;
+	for (i = 0; i < FILES; i++) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		if (ntfs_rename(root, sname, d, name) != 0)
+			bad++;
+		if (i % 20 == 19)
+			ntfs_volume_sync(vol);
+	}
+	ntfs_volume_sync(vol);
+	err = ntfs_rename(root, "srcdos", root, "LONGNA~1.TXT");
+	ntfs_test_pre_force_write_hook = NULL;
+	checks++;
+	if (bad || err) {
+		failures++;
+		fprintf(stderr, "FAIL: r306 paired %d sweep renames "
+			"failed, DOS-name rename err=%d\n", bad, err);
+	}
+	r266_check_fw("paired-sweep", 0);
+	if (copy_file(work, crash) != 0)
+		FAILF("r306 paired copy failed\n");
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	lc_umount(dev, vol);
+	r266_replay_clean(crash, "paired-sweep");
+	for (i = 0; i < FILES; i += 13) {
+		int n = snprintf(name, sizeof(name), "f%05d", i);
+
+		while (n < LEN)
+			name[n++] = 'x';
+		name[n] = 0;
+		snprintf(dos, sizeof(dos), "F%05d~1", i);
+		snprintf(sname, sizeof(sname), "s%05d", i);
+		r266_check_lookup(crash, "paired-sweep", "d", name,
+				  0, 'S');
+		r266_check_lookup(crash, "paired-sweep", "d", dos,
+				  -ENOENT, 0);
+		r266_check_lookup(crash, "paired-sweep", NULL, sname,
+				  -ENOENT, 0);
+	}
+	r266_check_lookup(crash, "paired-sweep", NULL, "LONGNA~1.TXT",
+			  0, 'S');
+	r266_check_lookup(crash, "paired-sweep", NULL,
+			  "LongNameFile.txt", -ENOENT, 0);
+	r266_check_lookup(crash, "paired-sweep", NULL, "srcdos",
+			  -ENOENT, 0);
+	unlink(work);
+	unlink(crash);
+	printf("test_rename_over_paired_journaled\n");
+}
+
 /* Round 270 (R261 phase 4): hard-link journaling. Before this
  * ntfs_vfs_link was wholly unjournaled with no force-write: a
  * plain link crash copy lost the link (consistent), but a
@@ -29313,6 +29468,7 @@ int main(void)
 	test_rename_listed_moved_journaled();
 	test_rename_ia_link_journaled();
 	test_rename_over_handover_journaled();
+	test_rename_over_paired_journaled();
 	test_hard_link_journaled();
 	test_rename_listed_journaled();
 	test_unlink_listed_shrink_journaled();

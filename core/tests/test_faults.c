@@ -3853,7 +3853,33 @@ static void test_rename_over_full_index(void)
  * (R302 phase 2): the attribute add now comes first, so the first
  * image fails cleanly -ENOSPC with the target intact.
  */
-static void r304_attr_case(const char *tag, bool free_one)
+extern int ntfs_test_set_name_type(void *dir, const char *name, int len,
+				   int type);
+extern int ntfs_test_fail_unpair_partner_remove;
+extern int ntfs_test_fail_delete_win32_remove;
+
+/* WIN32+DOS pair from two hard links (round 306). */
+static int r306_mkpair(ntfs_inode_t *dir, const char *win32,
+		       const char *dos)
+{
+	ntfs_inode_t *f;
+	int err = r304_mkfile(dir, win32, "TARGET");
+
+	if (err)
+		return err;
+	if (ntfs_lookup(dir, win32, &f))
+		return -ENOENT;
+	err = ntfs_link(f, dir, dos);
+	ntfs_inode_put(f);
+	if (err)
+		return err;
+	err = ntfs_test_set_name_type(dir, win32, (int)strlen(win32), 1);
+	if (err)
+		return err;
+	return ntfs_test_set_name_type(dir, dos, (int)strlen(dos), 2);
+}
+
+static void r304_attr_case(const char *tag, bool free_one, bool paired)
 {
 	struct ntfs_bdev *dev;
 	ntfs_volume_t *vol;
@@ -3870,7 +3896,10 @@ static void r304_attr_case(const char *tag, bool free_one)
 	CHECK(ntfs_mkdir(root, "links", 040755, &d) == 0);
 	CHECK(ntfs_mkdir(root, "sub", 040755, &sub) == 0);
 	CHECK(r304_mkfile(root, "src", "SRC") == 0);
-	CHECK(r304_mkfile(sub, "target", "TARGET") == 0);
+	if (paired)
+		CHECK(r306_mkpair(sub, "target", "TARGET~1") == 0);
+	else
+		CHECK(r304_mkfile(sub, "target", "TARGET") == 0);
 	CHECK(ntfs_lookup(root, "src", &src) == 0);
 	r304_longname(name, sizeof(name), 'l', 0, 200);
 	CHECK(ntfs_link(src, d, name) == 0);
@@ -3901,10 +3930,14 @@ static void r304_attr_case(const char *tag, bool free_one)
 	} else {
 		CHECK_MSG(err == -ENOSPC &&
 			  r304_marker(sub, "target") == 'T' &&
-			  r304_marker(root, "src") == 'S',
-			  "%s: rename=%d target=%c src=%c, expected a "
-			  "clean -ENOSPC with target intact", tag, err,
+			  r304_marker(root, "src") == 'S' &&
+			  (!paired ||
+			   r304_marker(sub, "TARGET~1") == 'T'),
+			  "%s: rename=%d target=%c partner=%c src=%c, "
+			  "expected a clean -ENOSPC with target intact",
+			  tag, err,
 			  r304_marker(sub, "target") ?: '-',
+			  r304_marker(sub, "TARGET~1") ?: '-',
 			  r304_marker(root, "src") ?: '-');
 	}
 	CHECK(ntfs_volume_get_info(vol, &info) == 0);
@@ -3923,8 +3956,84 @@ static void test_rename_over_full_attr(void)
 	/* The free-one control image from phase 0 is dropped:
 	 * attribution is measured, and it doubled this pin's
 	 * record-exhaustion fixture cost. */
-	r304_attr_case("rofullattr", false);
+	r304_attr_case("rofullattr", false, false);
 	printf("test_rename_over_full_attr\n");
+}
+
+/* R302 phase 3: the attr-add shape with a paired target. The
+ * attribute add fails before unpair runs, so the pair stands
+ * whole; the legacy order deleted both names first and lost
+ * the target. */
+static void test_rename_over_paired_full_attr(void)
+{
+	r304_attr_case("rofullpair", false, true);
+	printf("test_rename_over_paired_full_attr\n");
+}
+
+/* R302 phase 3 failure shapes, driven by the test hooks:
+ * partner index remove -ENOSPC leaves the pair intact and the
+ * rename retryable; a plain unlink whose WIN32 remove fails
+ * after the DOS half went leaves a POSIX survivor that a
+ * second unlink deletes. */
+static void test_unpair_failure_shapes(void)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root;
+	struct ntfs_volume_info info;
+	int err;
+
+	fault_clear();
+	if (make_image("unpairfail", 16) != 0)
+		return;
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(r306_mkpair(root, "LongNameFile.txt", "LONGNA~1.TXT") == 0);
+	CHECK(r304_mkfile(root, "src", "SRC") == 0);
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_unpair_partner_remove = 1;
+	err = ntfs_rename(root, "src", root, "LongNameFile.txt");
+	CHECK_MSG(err == -ENOSPC &&
+		  r304_marker(root, "LongNameFile.txt") == 'T' &&
+		  r304_marker(root, "LONGNA~1.TXT") == 'T' &&
+		  r304_marker(root, "src") == 'S',
+		  "unpairfail: rename=%d win32=%c dos=%c src=%c, "
+		  "expected -ENOSPC with pair intact", err,
+		  r304_marker(root, "LongNameFile.txt") ?: '-',
+		  r304_marker(root, "LONGNA~1.TXT") ?: '-',
+		  r304_marker(root, "src") ?: '-');
+	err = ntfs_rename(root, "src", root, "LongNameFile.txt");
+	CHECK_MSG(err == 0 &&
+		  r304_marker(root, "LongNameFile.txt") == 'S' &&
+		  !r304_marker(root, "LONGNA~1.TXT") &&
+		  !r304_marker(root, "src"),
+		  "unpairfail: retry rename=%d win32=%c dos=%c src=%c",
+		  err, r304_marker(root, "LongNameFile.txt") ?: '-',
+		  r304_marker(root, "LONGNA~1.TXT") ?: '-',
+		  r304_marker(root, "src") ?: '-');
+	CHECK(r306_mkpair(root, "SecondLongName.txt", "SECOND~1.TXT") == 0);
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_delete_win32_remove = 1;
+	err = ntfs_unlink(root, "SecondLongName.txt");
+	CHECK_MSG(err == -ENOSPC &&
+		  r304_marker(root, "SecondLongName.txt") == 'T' &&
+		  !r304_marker(root, "SECOND~1.TXT"),
+		  "unpairfail: unlink=%d win32=%c dos=%c, expected "
+		  "-ENOSPC, DOS gone, survivor standing", err,
+		  r304_marker(root, "SecondLongName.txt") ?: '-',
+		  r304_marker(root, "SECOND~1.TXT") ?: '-');
+	err = ntfs_unlink(root, "SecondLongName.txt");
+	CHECK_MSG(err == 0 && !r304_marker(root, "SecondLongName.txt"),
+		  "unpairfail: survivor unlink=%d win32=%c", err,
+		  r304_marker(root, "SecondLongName.txt") ?: '-');
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(!info.read_only, "unpairfail: volume went read-only");
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image("unpairfail");
+	drop_image();
+	printf("test_unpair_failure_shapes\n");
 }
 
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
@@ -4040,9 +4149,25 @@ static void test_full_volume_list_names(void)
 	printf("test_full_volume_list_names\n");
 }
 
-int main(void)
+/*
+ * Round 306: split into three ctest parts like test_journal
+ * (round 153), because the single ASan faults entry hit the
+ * 300 s ctest timeout in both CI runs of rounds 304-305.
+ * Measured plain on the 1.5-CPU cell (30 Dec 2026): total
+ * 228 s, of which enospc_deleted_list 44.5 s,
+ * enospc_deleted_ea 76.2 s, enospc_names 50.1 s,
+ * failed_create_record_reuse 34.2 s, the rename-over pins
+ * 7 s combined. Parts: 1 = through deleted_list (~55 s),
+ * 2 = deleted_ea + enospc_names (~126 s), 3 = the rest
+ * (~54 s). No argument runs all parts (local use).
+ */
+int main(int argc, char **argv)
 {
+	int part = argc > 1 ? atoi(argv[1]) : 0;
+
 	atexit(cleanup);
+	if (part && part != 1)
+		goto part2;
 	test_injector_is_transparent();
 	test_read_fail_mount();
 	test_not_ntfs_is_einval();
@@ -4062,8 +4187,16 @@ int main(void)
 	test_enospc();
 	test_enospc_journaled_log();
 	test_enospc_deleted_list();
+	if (part == 1)
+		goto done;
+part2:
+	if (part && part != 2)
+		goto part3;
 	test_enospc_deleted_ea();
 	test_enospc_names();
+	if (part == 2)
+		goto done;
+part3:
 	test_failed_create_record_reuse();
 	test_failed_mapping_pairs_update();
 	test_full_volume_small_clusters();
@@ -4071,6 +4204,9 @@ int main(void)
 	test_full_volume_list_names();
 	test_rename_over_full_index();
 	test_rename_over_full_attr();
+	test_rename_over_paired_full_attr();
+	test_unpair_failure_shapes();
+done:
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

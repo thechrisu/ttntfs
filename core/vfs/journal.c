@@ -15311,6 +15311,254 @@ out_icx:
 }
 
 /*
+ * Round 306 (R302 phase 3): stage the DOS/WIN32 survivor type
+ * flip, design §3.5 option (b). The flip is staged explicitly —
+ * whole-value update of the survivor entry's root/block plus a
+ * one-byte UpdateResidentValue on the target record's
+ * $FILE_NAME type — and ordered before the partner-delete
+ * staging, so replay undo re-adds the partner first and unflips
+ * last, never leaving a POSIX survivor beside a re-added DOS
+ * partner as the final state. The after-images are synthesized
+ * (type byte flipped in a copy): live, the partner removal runs
+ * first (the only space-needing step) and the flip after it, so
+ * no live state ever holds the staged after-image when the
+ * partner shares the survivor's block. Composition: redo applies
+ * the flip image (partner still present, its entry bytes and
+ * offset unchanged by the one-byte flip), then the partner
+ * DeleteIndexEntry at its captured offset; undo re-adds the
+ * partner (entry bytes, not whole value, so the flipped survivor
+ * byte is untouched), then the flip before-image restores the
+ * WIN32/DOS survivor beside its partner. The attribute flip
+ * addresses the survivor $FILE_NAME at its pre-partner-removal
+ * offset, valid at its position in both directions for the same
+ * reason. A survivor $FILE_NAME in an extent record fails
+ * closed, as stage_attr does.
+ *
+ * Any failure here is a staging failure only: the caller aborts
+ * the transaction and the unpair proceeds unjournaled behind
+ * the round-257 force-write.
+ */
+int ntfs_journal_rename_stage_name_flip(struct ntfs_journal_unlink *u,
+					struct ntfs_inode *ni,
+					struct ntfs_inode *dir_ni,
+					const struct file_name_attr *fn,
+					u32 fn_len)
+{
+	struct ntfs_index_context *icx;
+	u8 *before = NULL, *after = NULL;
+	int err;
+
+	if (!u || !fn ||
+	    (fn->file_name_type != FILE_NAME_WIN32 &&
+	     fn->file_name_type != FILE_NAME_DOS))
+		return -EINVAL;
+	/* Collation pre-check, as in the handover prepare. */
+	if (ntfs_collate(dir_ni->vol, COLLATION_FILE_NAME,
+			 fn, fn_len, fn, fn_len) == -EINVAL)
+		return -ENOENT;
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+	err = ntfs_index_lookup(fn, fn_len, icx);
+	if (err)
+		goto out_icx;
+	if (!icx->entry ||
+	    le16_to_cpu(icx->entry->key_length) != fn_len ||
+	    MREF_LE(icx->entry->data.dir.indexed_file) != ni->mft_no ||
+	    ((const struct file_name_attr *)((const u8 *)icx->entry + 16))
+		    ->file_name_type != fn->file_name_type) {
+		err = -ENOENT;
+		goto out_icx;
+	}
+	if (icx->is_in_root) {
+		struct mft_record *dir_mrec;
+		const struct attr_record *a_root = NULL;
+		struct ntfs_attr_search_ctx *root_ctx = NULL;
+		const struct index_entry *e = NULL;
+		u16 attr_off = 0, entry_off = 0;
+		u64 root_mft_no = 0, vcn, page_lcn;
+		u16 cluster_off;
+		u32 vlen, type_off;
+
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec)) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		err = resolve_index_root(dir_ni, dir_mrec, &a_root,
+					 &attr_off, &root_mft_no,
+					 &root_ctx);
+		if (!err && (!a_root || a_root->non_resident))
+			err = -ENOENT;
+		if (!err &&
+		    find_index_entry_by_key(
+			    root_ctx ? root_ctx->mrec : dir_mrec,
+			    fn, fn_len, &attr_off, &entry_off,
+			    NULL, &e))
+			err = -ENOENT;
+		if (!err) {
+			vlen = le32_to_cpu(
+				a_root->data.resident.value_length);
+			type_off = entry_off -
+				le16_to_cpu(a_root->data.resident.value_offset) +
+				16 + offsetof(struct file_name_attr,
+					      file_name_type);
+			if (!vlen || vlen > 0xffff || type_off >= vlen ||
+			    (root_mft_no != dir_ni->mft_no &&
+			     !(root_ctx && root_ctx->al_entry)))
+				err = -ENOENT;
+			else {
+				before = kmemdup(
+					(const u8 *)a_root +
+					le16_to_cpu(a_root->data.resident.value_offset),
+					vlen, GFP_NOFS);
+				after = before ? kmemdup(before, vlen,
+							 GFP_NOFS) : NULL;
+				if (!before || !after ||
+				    before[type_off] != fn->file_name_type)
+					err = before && after ?
+						-ENOENT : -ENOMEM;
+				else {
+					after[type_off] = FILE_NAME_POSIX;
+					err = mft_coords(u->vol,
+							 root_mft_no,
+							 &vcn, &cluster_off,
+							 &page_lcn);
+					if (!err)
+						err = ntfs_log_txn_update_resident(
+							u->t,
+							u->vol->log_mft_data_attr,
+							vcn, cluster_off,
+							page_lcn, attr_off,
+							le16_to_cpu(a_root->data.resident.value_offset),
+							after, (u16)vlen,
+							before, (u16)vlen);
+					if (!err && root_ctx &&
+					    root_ctx->al_entry)
+						record_root_stamp(u,
+							dir_ni->mft_no,
+							le64_to_cpu(root_ctx->al_entry->mft_reference));
+				}
+			}
+		}
+		if (root_ctx)
+			ntfs_attr_put_search_ctx(root_ctx);
+		unmap_mft_record(dir_ni);
+	} else {
+		struct ntfs_index_stage_ctx ctx;
+		struct mft_record *dir_mrec;
+		u64 blk_lcns[16];
+		u16 ncl;
+		u32 attr_id, used, type_off;
+
+		if (!icx->ib || !icx->ia_ni || !icx->block_size) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		used = (u32)offsetof(struct index_block, index) +
+			le32_to_cpu(icx->ib->index.index_length);
+		type_off = (u32)((const u8 *)icx->entry -
+				 (const u8 *)icx->ib) + 16 +
+			offsetof(struct file_name_attr, file_name_type);
+		ncl = (u16)(icx->block_size >>
+			    u->vol->cluster_size_bits);
+		if (le32_to_cpu(icx->ib->magic) != LFS_MAGIC_INDX ||
+		    used > icx->block_size || type_off >= used ||
+		    !ncl || ncl > 16) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		before = kmemdup(icx->ib, used, GFP_NOFS);
+		after = before ? kmemdup(before, used, GFP_NOFS) : NULL;
+		if (!before || !after ||
+		    before[type_off] != fn->file_name_type) {
+			err = before && after ? -ENOENT : -ENOMEM;
+			goto out_icx;
+		}
+		after[type_off] = FILE_NAME_POSIX;
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec)) {
+			err = -ENOENT;
+			goto out_icx;
+		}
+		err = ntfs_log_writer_open_attr(u->vol->log_writer,
+						AT_INDEX_ALLOCATION,
+						dir_ni->mft_no,
+						le16_to_cpu(dir_mrec->sequence_number),
+						I30, 4, &attr_id);
+		unmap_mft_record(dir_ni);
+		if (err)
+			goto out_icx;
+		err = ntfs_log_writer_set_bytes_per_index(
+			u->vol->log_writer, attr_id, icx->block_size);
+		if (err)
+			goto out_icx;
+		rename_index_ctx(u, &ctx);
+		err = stage_index_block_bytes(&ctx, attr_id, icx, ncl,
+					      le64_to_cpu(icx->ib->index_block_vcn),
+					      after, (u16)used,
+					      before, (u16)used,
+					      blk_lcns);
+		if (!err)
+			record_unlink_stamp_ib(u, dir_ni->mft_no,
+					       le64_to_cpu(icx->ib->index_block_vcn),
+					       icx->block_size);
+	}
+out_icx:
+	ntfs_index_ctx_put(icx);
+	kfree(before);
+	kfree(after);
+	if (err)
+		return err;
+	/* The attribute half: one byte in the target record. */
+	{
+		struct ntfs_attr_search_ctx *actx;
+		u8 posix = FILE_NAME_POSIX, old_type = fn->file_name_type;
+		u64 vcn, page_lcn;
+		u16 cluster_off;
+
+		actx = ntfs_attr_get_search_ctx(ni, NULL);
+		if (!actx)
+			return -ENOMEM;
+		err = -ENOENT;
+		while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+					 CASE_SENSITIVE, 0, NULL, 0,
+					 actx)) {
+			const struct file_name_attr *afn =
+				(const struct file_name_attr *)
+				((const u8 *)actx->attr +
+				 le16_to_cpu(actx->attr->data.resident.value_offset));
+
+			if (MREF_LE(afn->parent_directory) !=
+				    dir_ni->mft_no ||
+			    afn->file_name_type != fn->file_name_type ||
+			    afn->file_name_length != fn->file_name_length ||
+			    memcmp(afn->file_name, fn->file_name,
+				   fn->file_name_length *
+					   sizeof(__le16)))
+				continue;
+			if (actx->ntfs_ino != ni)
+				break;
+			err = mft_coords(u->vol, ni->mft_no, &vcn,
+					 &cluster_off, &page_lcn);
+			if (!err)
+				err = ntfs_log_txn_update_resident(
+					u->t, u->vol->log_mft_data_attr,
+					vcn, cluster_off, page_lcn,
+					(u16)((const u8 *)actx->attr -
+					      (const u8 *)actx->mrec),
+					le16_to_cpu(actx->attr->data.resident.value_offset) +
+						offsetof(struct file_name_attr,
+							 file_name_type),
+					&posix, 1, &old_type, 1);
+			break;
+		}
+		ntfs_attr_put_search_ctx(actx);
+		return err;
+	}
+}
+
+/*
  * Round 271: stage the moved file's final $ATTRIBUTE_LIST
  * state after the old-name delete shrank it (post-link list
  * captured in stage_link -> live list). Call after
