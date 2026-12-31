@@ -14632,6 +14632,131 @@ out:
 	unlink(hookc);
 }
 
+/* Round 309 (round-177 follow-up (a)): a mixed cascade split —
+ * one level reuses a freed vcn, another extends the $INDEX_ALLOCATION
+ * — is journaled. Pre-fix pairs_grew_by_runs reported only the
+ * extending block, so staging aborted on the entry/block-count
+ * checks and the create went unjournaled behind the force-write
+ * (fail-closed, no tear in either crash window; journaling lost).
+ * Fixture: sequential long names in the root (f%05d_ + 50 x's);
+ * cascades (leaf + parent split) land every 110 creates. After
+ * 440 creates the next create is a cascade; unlinking f00000..
+ * f00019 first frees exactly one leaf vcn (bit clear, clusters
+ * still mapped), so the cascade's leaf half reuses it and the
+ * parent half extends. Pins: repack counter +1, zero split
+ * aborts, no force-write on the trigger create, crash snapshot
+ * replays with trigger/control present, ntfsck clean beyond
+ * bitmap lag, second replay a no-op. */
+static void r309_name(char *out, size_t n, int i)
+{
+	int m;
+
+	snprintf(out, n, "f%05d_", i);
+	for (m = 0; m < 50 && strlen(out) < n - 2; m++)
+		strcat(out, "x");
+}
+
+static void test_r309_mixed_cascade_repack_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	char name[256], trigger[256], control[256];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	unsigned long ab0, rp0;
+	int err = 0, i;
+
+	printf("test_r309_mixed_cascade_repack_journaled\n");
+	scratch_path(orig, sizeof(orig), "r309orig");
+	scratch_path(snap, sizeof(snap), "r309snap");
+	scratch_path(snap1, sizeof(snap1), "r309snap1");
+	if (make_image_mb(orig, 64) != 0) {
+		fprintf(stderr, "SKIP test_r309: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev);
+		     unlink(orig); return; }
+	for (i = 0; i < 440; i++) {
+		r309_name(name, sizeof(name), i);
+		err = ntfs_create(root, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+		ntfs_inode_put(f);
+		f = NULL;
+	}
+	/* Free exactly one leaf vcn, far from the tail. */
+	for (i = 0; i < 20; i++) {
+		r309_name(name, sizeof(name), i);
+		err = ntfs_unlink(root, name);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+	}
+	CHECK_EQ(ntfs_volume_sync(vol), 0);
+	/* The mixed cascade trigger, then a control create. */
+	r309_name(trigger, sizeof(trigger), 440);
+	r309_name(control, sizeof(control), 441);
+	ab0 = ntfs_test_split_aborts;
+	rp0 = ntfs_test_split_repack_journaled;
+	r266_fw_fired = 0;
+	ntfs_test_pre_force_write_hook = r266_fw_hook;
+	err = ntfs_create(root, trigger, 0100644, &f);
+	ntfs_test_pre_force_write_hook = NULL;
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(ntfs_test_split_aborts, ab0);
+	CHECK_EQ(ntfs_test_split_repack_journaled, rp0 + 1);
+	CHECK_EQ(r266_fw_fired, 0);
+	err = ntfs_create(root, control, 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	err = ntfs_create(root, "r309after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+out:
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, trigger), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, control), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, "r309after"), 0);
+	r309_name(name, sizeof(name), 100);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, name), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap1, NULL, trigger), 0);
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 static void test_g66_create_split_first_segment_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -32885,6 +33010,7 @@ static void run_journal_part2(void)
 	test_r308_rename_list_conversion_crossing();
 	test_r293_repack_nonresident_bitmap_journaled();
 	test_r294_create_segment_split_bitmap_flush();
+	test_r309_mixed_cascade_repack_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();

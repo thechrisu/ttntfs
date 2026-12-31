@@ -7117,14 +7117,12 @@ static int r95_validate_ia_segment_change(struct ntfs_index_stage_ctx *ctx,
 	if (err) {
 		goto out;
 	}
-	if (!n_new) {
-		/* Pure re-pack: the split reused an already-mapped
-		 * block, so no new clusters exist to stage — and
-		 * the reused block's content has no snapshot undo.
-		 * Abort to unjournaled. */
-		err = -ENOENT;
-		goto out;
-	}
+	/* Round 309: n_new == 0 here is a pure re-pack combined
+	 * with the segment move — the caller merges the reused
+	 * blocks from the bitmap diff (strictly, since no
+	 * pairs-found block exists) and aborts if none is found.
+	 * The reused block's content stages whole-value with a
+	 * Noop undo, as in the round-177 pure re-pack. */
 	*n_new_out = n_new;
 	err = 0;
 out:
@@ -8303,8 +8301,9 @@ static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
  */
 
 /*
- * r177_repack_new_blocks - resolve the new blocks of a split that
- * reused freed vcns (round 177, G48, pure re-pack shape).
+ * r177_repack_new_blocks - resolve the reused blocks of a split
+ * that reused freed vcns (round 177, G48, pure re-pack shape;
+ * round 309, the mixed cascade and segment-move shapes).
  *
  * A freed leaf's clusters stay mapped in the $INDEX_ALLOCATION
  * pairs — ntfs_index_rm_leaf clears only the $IA $BITMAP bit — so
@@ -8330,8 +8329,17 @@ static int r145_diff_split_level(const u8 *live_old, u32 live_old_used,
  * (ntfsck exit 4, round-293 probe). A pre-existing non-resident
  * bitmap that grew still aborts (its data_size header change
  * is not staged by step 0c), as does a shrunk bitmap.
- * Returns 0 with @n_new_out filled, or -ENOENT (abort to
- * unjournaled, as before) when the shape is not a pure re-pack:
+ * Round 309: @n_new_out carries the pairs-found blocks in (a
+ * mixed cascade — one level reuses, another extends — or a
+ * segment move whose validator compared the whole mapping, in
+ * which case @check_pairs_unchanged is false); the reused
+ * candidates are the flipped bits that are not pairs-found, and
+ * they are appended marked reused. With pairs-found blocks the
+ * merge is best-effort (an anomaly returns 0 unchanged and the
+ * caller's entry/block-count checks abort as before); with none
+ * it is strict. Returns 0 with @n_new_out filled, or -ENOENT
+ * (abort to unjournaled, as before) when the shape is not a
+ * describable re-pack:
  * no snapshot bitmap, pairs changed or undecodable, a bitmap
  * that shrank (or grew in the pre-existing non-resident form),
  * any bit flipped 1 -> 0 (a block was freed in this
@@ -8365,6 +8373,7 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 				  struct ntfs_index_context *icx,
 				  u64 old_vcn, u16 ncl,
 				  const u8 *live_pairs, u16 live_pairs_len,
+				  bool check_pairs_unchanged,
 				  u64 *new_vcns, u64 *new_lcns,
 				  bool *new_extends, bool *new_reused,
 				  int *n_new_out)
@@ -8377,31 +8386,42 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 	const u8 *bmp_val;
 	u8 *bmp_live = NULL;
 	u32 bmp_len;
-	int ns, nl, i, n_new = 0;
+	int ns, nl, i, n_existing = *n_new_out, n_cand = 0;
+	u64 cand_vcns[R145_MAX_NEW];
 	int err = -ENOENT;
 
+	/* Round 309: with pairs-found blocks already in the arrays
+	 * (a mixed cascade: one level reuses a freed vcn, another
+	 * extends), merging the reused blocks is best-effort — any
+	 * anomaly leaves the arrays unchanged and the caller's
+	 * entry/block-count checks abort exactly as before this
+	 * round, so a plain split never regresses. With no
+	 * pairs-found blocks (pure re-pack) the shape must prove
+	 * itself strictly, as before. */
 	if (!ctx->snap->snap_split_bmp || !ctx->snap->snap_split_bmp_len)
-		return -ENOENT;
+		return n_existing ? 0 : -ENOENT;
 	s_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*s_runs), GFP_NOFS);
 	l_runs = kmalloc_array(PAIRS_MAX_RUNS, sizeof(*l_runs), GFP_NOFS);
 	if (!s_runs || !l_runs) {
 		err = -ENOMEM;
 		goto out;
 	}
-	ns = pairs_decode_runs(ctx->snap->snap_split_ia.pairs,
-			       ctx->snap->snap_split_ia.pairs_len,
-			       ctx->snap->snap_split_ia.lowest_vcn,
-			       s_runs, PAIRS_MAX_RUNS, NULL);
-	nl = pairs_decode_runs(live_pairs, live_pairs_len,
-			       ctx->snap->snap_split_ia.lowest_vcn,
-			       l_runs, PAIRS_MAX_RUNS, NULL);
-	if (ns < 0 || nl < 0 || ns != nl)
-		goto out;
-	for (i = 0; i < ns; i++) {
-		if (s_runs[i].vcn != l_runs[i].vcn ||
-		    s_runs[i].len != l_runs[i].len ||
-		    s_runs[i].lcn != l_runs[i].lcn)
+	if (check_pairs_unchanged) {
+		ns = pairs_decode_runs(ctx->snap->snap_split_ia.pairs,
+				       ctx->snap->snap_split_ia.pairs_len,
+				       ctx->snap->snap_split_ia.lowest_vcn,
+				       s_runs, PAIRS_MAX_RUNS, NULL);
+		nl = pairs_decode_runs(live_pairs, live_pairs_len,
+				       ctx->snap->snap_split_ia.lowest_vcn,
+				       l_runs, PAIRS_MAX_RUNS, NULL);
+		if (ns < 0 || nl < 0 || ns != nl)
 			goto out;
+		for (i = 0; i < ns; i++) {
+			if (s_runs[i].vcn != l_runs[i].vcn ||
+			    s_runs[i].len != l_runs[i].len ||
+			    s_runs[i].lcn != l_runs[i].lcn)
+				goto out;
+		}
 	}
 	if (!resolve_index_bitmap(dir_ni, dir_mrec, &a_bmp, &bmp_off,
 				  &bmp_mft_no, &bmp_ctx)) {
@@ -8465,16 +8485,33 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 		if (cleared)
 			goto out;
 		for (b = 0; b < 8; b++) {
+			u64 cand;
+			int j;
+			bool known = false;
+
 			if (!(set & (1u << b)))
 				continue;
-			if (n_new >= R145_MAX_NEW)
+			cand = (u64)i * 8 + (u64)b;
+			/* Round 309: a pairs-found block's bit also
+			 * flipped; it is not a reused candidate. */
+			for (j = 0; j < n_existing; j++) {
+				if (new_vcns[j] == cand)
+					known = true;
+			}
+			if (known)
+				continue;
+			if (n_existing + n_cand >= R145_MAX_NEW)
 				goto out;
-			new_vcns[n_new] = (u64)i * 8 + (u64)b;
-			n_new++;
+			cand_vcns[n_cand++] = cand;
 		}
 	}
-	if (!n_new)
+	if (!n_cand) {
+		/* Plain split (pairs-found blocks only), or a pure
+		 * re-pack that flipped nothing — the latter is not
+		 * this shape. */
+		err = n_existing ? 0 : -ENOENT;
 		goto out;
+	}
 	/* Shape-A discriminator: every reused vcn must already
 	 * be mapped in the SNAPSHOT pairs of its segment. A
 	 * hole-fill re-adds a run to a non-last segment's pairs,
@@ -8484,8 +8521,8 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 	 * too. Reuses s_runs, decoded per segment. */
 	if (ctx->snap->snap_split_ia_nsegs <= 0)
 		goto out;
-	for (i = 0; i < n_new; i++) {
-		u64 first_clu = new_vcns[i] * (u64)ncl;
+	for (i = 0; i < n_cand; i++) {
+		u64 first_clu = cand_vcns[i] * (u64)ncl;
 		u64 last_clu = first_clu + (u64)ncl;
 		int seg, r, nseg_runs;
 		bool covered = false;
@@ -8518,26 +8555,32 @@ static int r177_repack_new_blocks(struct ntfs_index_stage_ctx *ctx,
 		if (!covered)
 			goto out;
 	}
-	for (i = 0; i < n_new; i++) {
+	for (i = 0; i < n_cand; i++) {
 		u64 blk_vcn, page_lcn;
 		u16 cluster_off;
 		int aerr;
 
-		if (new_vcns[i] == old_vcn)
+		if (cand_vcns[i] == old_vcn)
 			goto out;
 		aerr = attr_coords(ctx->vol, icx->ia_ni,
-				   new_vcns[i] * (u64)icx->block_size,
+				   cand_vcns[i] * (u64)icx->block_size,
 				   &blk_vcn, &cluster_off, &page_lcn);
-		if (aerr || blk_vcn != new_vcns[i] * (u64)ncl)
+		if (aerr || blk_vcn != cand_vcns[i] * (u64)ncl)
 			goto out;
-		new_lcns[i] = page_lcn;
-		new_extends[i] = false;
-		new_reused[i] = true;
+		new_vcns[n_existing + i] = cand_vcns[i];
+		new_lcns[n_existing + i] = page_lcn;
+		new_extends[n_existing + i] = false;
+		new_reused[n_existing + i] = true;
 	}
-	*n_new_out = n_new;
+	*n_new_out = n_existing + n_cand;
 	err = 0;
 	ntfs_test_split_repack_journaled++;
 out:
+	/* Round 309 best-effort merge: an anomaly with pairs-found
+	 * blocks present leaves *n_new_out unchanged; the caller's
+	 * checks abort a truly mixed split exactly as before. */
+	if (err == -ENOENT && n_existing)
+		err = 0;
 	kfree(bmp_live);
 	if (bmp_ctx)
 		ntfs_attr_put_search_ctx(bmp_ctx);
@@ -9041,16 +9084,45 @@ static int stage_index_split(struct ntfs_index_stage_ctx *ctx,
 		 * A genuine pairs failure returns -ENOENT. Either
 		 * way, resolve the reused blocks from the bitmap
 		 * diff instead of aborting; the helper rejects any
-		 * shape that is not a pure re-pack. */
+		 * shape that is not a pure re-pack. Round 309: with
+		 * pairs-found blocks present the cascade may still
+	 * be mixed (one level reused a freed vcn, another
+		 * extended) — merge the reused blocks too, without
+		 * the pairs-unchanged check the pairs growth just
+	 * disproved. */
 		if (err == -ENOENT || (!err && !n_new)) {
+			n_new = 0;
 			err = r177_repack_new_blocks(
 				ctx, dir_ni, dir_mrec, icx, old_vcn, ncl,
-				live_pairs, live_pairs_len,
+				live_pairs, live_pairs_len, true,
+				new_vcns, new_lcns, new_extends, new_reused,
+				&n_new);
+		} else if (!err) {
+			err = r177_repack_new_blocks(
+				ctx, dir_ni, dir_mrec, icx, old_vcn, ncl,
+				live_pairs, live_pairs_len, false,
 				new_vcns, new_lcns, new_extends, new_reused,
 				&n_new);
 		}
 		if (err)
 			goto out;
+	} else {
+		/* Round 309: segment move (append/shrink/last-split)
+		 * combined with a re-pack — pure (the r95 validator
+		 * found no pairs-grown block) or mixed. The validator
+		 * already compared the whole mapping, so no
+		 * pairs-unchanged check; merge the reused blocks from
+		 * the bitmap diff. No reused block and no pairs-found
+		 * block is not a split this staging describes. */
+		err = r177_repack_new_blocks(
+			ctx, dir_ni, dir_mrec, icx, old_vcn, ncl,
+			live_pairs, live_pairs_len, false,
+			new_vcns, new_lcns, new_extends, new_reused,
+			&n_new);
+		if (err || !n_new) {
+			err = -ENOENT;
+			goto out;
+		}
 	}
 	for (i = 0; i < (u16)n_new; i++) {
 		if (new_vcns[i] == old_vcn) {
