@@ -14757,6 +14757,145 @@ out:
 	unlink(snap1);
 }
 
+/* Round 310: segment-append boundary adjacent to a mixed
+ * cascade. Sequential f%05d_ + 170 x's creates in a subdir
+ * (8192-byte data each) append an $INDEX_ALLOCATION segment
+ * in a three-level cascade at k=999. Freeing two leaf vcns
+ * at k=990 turns that cascade mixed (one level reuses a
+ * freed vcn, two extend): it journals, and the segment
+ * append moves to the next extending split at k=1004, which
+ * also journals. The combined segment+repack shape itself
+ * was not positioned organically (see REPORT round 310):
+ * the append threshold is crossed by cumulative mapping
+ * pairs growth, and reuse subtracts exactly the growth
+ * that would have crossed it. This pin locks the adjacent
+ * behaviour: no abort, no force-write, crash replay clean
+ * across both splits. */
+static void r310_name(char *out, size_t n, int i)
+{
+	int m;
+
+	snprintf(out, n, "f%05d_", i);
+	for (m = 0; m < 170 && strlen(out) < n - 2; m++)
+		strcat(out, "x");
+}
+
+static void test_r310_segment_boundary_mixed_cascade_journaled(void)
+{
+	char orig[1024], snap[1024], snap1[1024];
+	char name[256], trigger[256], control[256];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol = NULL;
+	ntfs_inode_t *root = NULL, *d = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	unsigned long ab0, rp0, seg0;
+	uint8_t wbuf[8192];
+	int err = 0, i;
+
+	printf("test_r310_segment_boundary_mixed_cascade_journaled\n");
+	scratch_path(orig, sizeof(orig), "r310orig");
+	scratch_path(snap, sizeof(snap), "r310snap");
+	scratch_path(snap1, sizeof(snap1), "r310snap1");
+	if (make_image_mb(orig, 512) != 0) {
+		fprintf(stderr, "SKIP test_r310: mkntfs unavailable\n");
+		return;
+	}
+	dev = ntfs_bdev_open_path(orig, false);
+	CHECK(dev != NULL);
+	if (!dev) { unlink(orig); return; }
+	err = ntfs_mount(dev, &mopts, &vol);
+	CHECK_EQ(err, 0);
+	if (err) { ntfs_bdev_close(dev); unlink(orig); return; }
+	CHECK_EQ(ntfs_volume_root(vol, &root), 0);
+	if (!root) { ntfs_unmount(vol); ntfs_bdev_close(dev);
+		     unlink(orig); return; }
+	err = ntfs_mkdir(root, "big", 0100755, &d);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	memset(wbuf, 0xAB, sizeof(wbuf));
+	for (i = 0; i < 1005; i++) {
+		if (i == 990) {
+			int u;
+
+			for (u = 0; u < 12; u++) {
+				r310_name(name, sizeof(name), u);
+				err = ntfs_unlink(d, name);
+				CHECK_EQ(err, 0);
+				if (err)
+					goto out;
+			}
+			CHECK_EQ(ntfs_volume_sync(vol), 0);
+			ab0 = ntfs_test_split_aborts;
+			rp0 = ntfs_test_split_repack_journaled;
+			seg0 = ntfs_test_split_aborts_ia_segment;
+			r266_fw_fired = 0;
+			ntfs_test_pre_force_write_hook = r266_fw_hook;
+		}
+		r310_name(name, sizeof(name), i);
+		err = ntfs_create(d, name, 0100644, &f);
+		CHECK_EQ(err, 0);
+		if (err)
+			goto out;
+		err = (ntfs_write(f, wbuf, 8192, 0) == 8192) ? 0 : -EIO;
+		CHECK_EQ(err, 0);
+		ntfs_inode_put(f);
+		f = NULL;
+		if (err)
+			goto out;
+		if (i == 999) {
+			/* Mixed cascade at the segment boundary:
+			 * journals via the re-pack merge, no
+			 * force-write, segment not yet appended. */
+			CHECK_EQ(ntfs_test_split_aborts, ab0);
+			CHECK_EQ(ntfs_test_split_repack_journaled,
+				 rp0 + 2);
+			CHECK_EQ(ntfs_test_split_aborts_ia_segment,
+				 seg0);
+			CHECK_EQ(r266_fw_fired, 0);
+		}
+	}
+	ntfs_test_pre_force_write_hook = NULL;
+	/* k=1004 appended the segment and journaled. */
+	CHECK_EQ(ntfs_test_split_aborts, ab0);
+	CHECK_EQ(ntfs_test_split_aborts_ia_segment, seg0);
+	CHECK_EQ(r266_fw_fired, 0);
+	r310_name(trigger, sizeof(trigger), 999);
+	r310_name(control, sizeof(control), 1004);
+	err = ntfs_create(d, "r310after", 0100644, &f);
+	CHECK_EQ(err, 0);
+	if (err)
+		goto out;
+	ntfs_inode_put(f);
+	f = NULL;
+	CHECK_EQ(copy_file(orig, snap), 0);
+out:
+	ntfs_test_pre_force_write_hook = NULL;
+	if (f) { ntfs_inode_put(f); f = NULL; }
+	if (d) { ntfs_inode_put(d); d = NULL; }
+	if (root) { ntfs_inode_put(root); root = NULL; }
+	if (vol) { ntfs_unmount(vol); vol = NULL; }
+	if (dev) { ntfs_bdev_close(dev); dev = NULL; }
+	if (err) { unlink(orig); unlink(snap); unlink(snap1); return; }
+	CHECK_EQ(copy_file(snap, snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK(!an.needs_chkdsk);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", trigger), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", control), 0);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", "r310after"), 0);
+	r310_name(name, sizeof(name), 500);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", name), 0);
+	CHECK_EQ(run_ntfsck_allow_bitmap_lag(snap1), 0);
+	memset(&an, 0, sizeof(an));
+	CHECK_EQ(replay_path(snap1, &an), 0);
+	CHECK_EQ(an.records_redone, 0u);
+	CHECK_EQ(lookup_nested_after_mount(snap1, "big", trigger), 0);
+	unlink(orig);
+	unlink(snap);
+	unlink(snap1);
+}
+
 static void test_g66_create_split_first_segment_journaled(void)
 {
 	char orig[1024], snap[1024], snap1[1024];
@@ -33011,6 +33150,7 @@ static void run_journal_part2(void)
 	test_r293_repack_nonresident_bitmap_journaled();
 	test_r294_create_segment_split_bitmap_flush();
 	test_r309_mixed_cascade_repack_journaled();
+	test_r310_segment_boundary_mixed_cascade_journaled();
 	test_g141_separator_unlink_root_promotion_journaled();
 	test_g142_separator_unlink_root_at_rest_journaled();
 	test_g66_create_split_first_segment_journaled();
