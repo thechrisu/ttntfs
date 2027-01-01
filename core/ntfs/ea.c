@@ -20,6 +20,15 @@
 #include "ea.h"
 #include "../vfs/journal.h"	/* PORT: Phase 3 EA journaling */
 
+/* Round 311 test hook: when > 0, the next $EA_INFORMATION write
+ * through ntfs_write_ea fails -EIO and the counter decrements —
+ * modelling the final info-write failure of round-224 follow-up
+ * (b) (resident 8-byte write; fails in production only on OOM /
+ * I/O error). One-shot by count so a restore write after the
+ * failure can still land. 0 by default: no behaviour change when
+ * unset. Defined in ea.c. */
+int ntfs_test_fail_ea_info_write = 0;
+
 /*
  * G64 (round 123): @locked is true when the caller already holds
  * the base record's mrec_lock — the pwrite then takes no lock.
@@ -30,6 +39,11 @@ static int ntfs_write_ea(struct ntfs_inode *ni, __le32 type, char *value, s64 ea
 	struct inode *ea_vi;
 	int err = 0;
 	s64 written;
+
+	if (type == AT_EA_INFORMATION && ntfs_test_fail_ea_info_write > 0) {
+		ntfs_test_fail_ea_info_write--;
+		return -EIO;
+	}
 
 	ea_vi = ntfs_attr_iget(VFS_I(ni), type, AT_UNNAMED, 0);
 	if (IS_ERR(ea_vi))
@@ -238,7 +252,7 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 	 * a pre-existing one (leave it alone). */
 	bool added_ea_info = false;
 	size_t new_ea_size = ALIGN(struct_size(p_ea, ea_name, 1 + name_len + val_size), 4);
-	s64 ea_off, ea_info_size, all_ea_size, ea_size;
+	s64 ea_off, ea_info_size, all_ea_size = 0, ea_size;
 
 	if (name_len > 255)
 		return -ENAMETOOLONG;
@@ -354,6 +368,25 @@ create_ea_info:
 		goto out;
 	}
 
+	/* Round 311 (round-224 follow-up (b)): snapshot the standing
+	 * pair before any mutation, so a failure after the new $EA
+	 * stream has landed — the final $EA_INFORMATION write below —
+	 * can restore it instead of leaving the old info against the
+	 * new stream (measured: create leaves qlen 0 against a full
+	 * $EA, the entry invisible and silently overwritten by the
+	 * next set; append loses the new entry the same way;
+	 * replace-grow destroys the old value and hides the new
+	 * one, durable across remount, ntfsck clean). The removal
+	 * path below already restored from its own snapshot; this
+	 * snapshot serves both. */
+	old_ea_info = *p_ea_info;
+	old_ea_buf = kvzalloc(all_ea_size ? all_ea_size : 1, GFP_NOFS);
+	if (!old_ea_buf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(old_ea_buf, ea_buf, all_ea_size);
+
 	err = ntfs_ea_lookup(ea_buf, ea_info_qsize, name, name_len, &ea_off,
 			&ea_size);
 	if (ea_info_qsize && !err) {
@@ -362,19 +395,10 @@ create_ea_info:
 			goto out;
 		}
 
-		/* PORT: upstream 41e1cf4ec10d: snapshot the stream
-		 * before removing the old entry, so a failed metadata
-		 * update below can restore it. kvmemdup does not
-		 * exist in the port; kvzalloc + memcpy is the same. */
-		if ((flags & XATTR_REPLACE) && !val_size) {
-			old_ea_info = *p_ea_info;
-			old_ea_buf = kvzalloc(all_ea_size, GFP_NOFS);
-			if (!old_ea_buf) {
-				err = -ENOMEM;
-				goto out;
-			}
-			memcpy(old_ea_buf, ea_buf, all_ea_size);
-		}
+		/* PORT: upstream 41e1cf4ec10d: the stream snapshot
+		 * taken above (round 311 hoisted it out of this
+		 * removal-only branch) lets a failed metadata update
+		 * below restore the standing pair. */
 
 		/* PORT: upstream 650a2751c9ae: check the final $EA size
 		 * before removing the old entry. The old code only checked
@@ -542,8 +566,39 @@ alloc_new_ea:
 
 	err = ntfs_write_ea(ni, AT_EA_INFORMATION, (char *)p_ea_info, 0,
 			sizeof(struct ea_information), false, locked);
-	if (err)
+	if (err) {
+		/* Round 311 (round-224 follow-up (b)): the $EA stream
+		 * landed but its info did not — the pair is torn
+		 * (old/zero info against the new stream; see the
+		 * snapshot above for the measured shapes). Restore
+		 * the standing pair, mirroring the removal path:
+		 * on the create path there was no pair, so tear the
+		 * just-created one down whole (the round-224 out:
+		 * cleanup alone would keep the $EA, since it fires
+		 * only when the $EA is absent); otherwise write the
+		 * old stream back first — the info still holds the
+		 * old values, so the pair is consistent again even
+		 * if the info restore write also fails — then the
+		 * old info. Best effort, as on the removal path: a
+		 * restore failure leaves the tear, no worse than
+		 * before. The handler's abort/force-write handling
+		 * is untouched: allocations the teardown/restore
+		 * frees are covered by the abort-append undo's
+		 * conditional ownership (round 286), and the
+		 * force-write gate lands the restored state. */
+		if (added_ea_info) {
+			ntfs_attr_remove(ni, AT_EA, AT_UNNAMED, 0);
+			ntfs_attr_remove(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
+			added_ea_info = false;
+		} else if (old_ea_buf) {
+			ntfs_write_ea(ni, AT_EA, old_ea_buf, 0,
+				      all_ea_size, true, locked);
+			ntfs_write_ea(ni, AT_EA_INFORMATION,
+				      (char *)&old_ea_info, 0,
+				      sizeof(old_ea_info), false, locked);
+		}
 		goto out;
+	}
 
 	if (packed_ea_size)
 		*packed_ea_size = p_ea_info->ea_length;
