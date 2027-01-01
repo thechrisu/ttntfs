@@ -86,6 +86,38 @@ static const char *scratch_dir(void)
 
 
 static int failures, checks;
+
+/*
+ * Round 312: the extent-inode refcount pin. An extent inode's count
+ * starts at 1 (the base inode's extent array owns it); every
+ * map_mft_record() adds one and every unmap drops one, so eviction
+ * must destroy it at exactly 1 -- ntfs_destroy_extent_inode() WARNs
+ * otherwise, and frees the inode under whoever still holds the extra
+ * reference. That WARN fired in this suite in Dec 2026 (the E17 and
+ * G45 full-volume shapes, round-171 follow-up (b), later lists
+ * mislabelled it round 154), with "inode 5 still referenced" /
+ * "sb_free: busy inodes remain" beside it in the discard shape. It
+ * no longer fires on any shape here, including the original probe
+ * replayed with forced LRU eviction and with the volume forced
+ * read-only. Count all three messages for the whole run and assert
+ * none: a count leak anywhere in these shapes fails the suite
+ * instead of scrolling past in the log.
+ */
+static int extent_count_warns, busy_inode_warns;
+
+static void log_counting_warns(int level, const char *msg, void *ctx)
+{
+	static const char *const names[] = { "err", "warn", "info", "debug" };
+
+	(void)ctx;
+	if (strstr(msg, "ntfs_destroy_extent_inode"))
+		extent_count_warns++;
+	if (strstr(msg, "still referenced") || strstr(msg, "busy inodes"))
+		busy_inode_warns++;
+	if (level >= NTFS_LOG_ERROR && level <= NTFS_LOG_INFO)
+		fprintf(stderr, "ntfs[%s]: %s\n", names[level], msg);
+}
+
 #define CHECK(cond) do {						\
 	checks++;							\
 	if (!(cond)) {							\
@@ -3056,6 +3088,8 @@ int main(void)
 			"file, will not run (tools/build-ntfsprogs-plus.sh)\n",
 			tool_path("NTFS_NTFSCK", "tools/.local-plus/sbin/ntfsck"));
 
+	ntfs_set_logger(log_counting_warns, NULL);
+
 	snprintf(base_img, sizeof(base_img), "%s/ttntfs-bigdir-%d-base.img", scratch_dir(), (int)getpid());
 	if (make_image(base_img, 64) != 0) {
 		fprintf(stderr, "SKIP test_bigdir: mkntfs failed on %s\n", base_img);
@@ -3077,6 +3111,16 @@ int main(void)
 	test_collation_shapes();
 	test_names_out_of_order();
 	test_names_twice();
+
+	/* Round 312 pin (see log_counting_warns): no extent inode was
+	 * destroyed with a leaked map reference, and no inode outlived
+	 * its unmount, anywhere above. */
+	CHECKF(extent_count_warns == 0,
+	       "%d ntfs_destroy_extent_inode count WARN(s) in this run",
+	       extent_count_warns);
+	CHECKF(busy_inode_warns == 0,
+	       "%d busy/still-referenced inode WARN(s) in this run",
+	       busy_inode_warns);
 
 	cleanup_image(base_img);
 	printf("%d checks, %d failures\n", checks, failures);
