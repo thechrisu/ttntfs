@@ -1017,14 +1017,12 @@ void evict_inodes(struct super_block *sb)
 			break;
 		}
 		lru_remove(victim);
-		if (!evict_unreferenced_locked(victim, victim->i_nlink != 0,
-					       true))
-			/* Deferred (round 159): the inode is revived and
-			 * stays for sb_free() to report. End the pass
-			 * rather than re-claiming it in a loop; a deferral
-			 * here means a transaction is still open at unmount,
-			 * which is a bug elsewhere. */
-			break;
+		/* force=true: eviction at unmount never defers (round
+		 * 232), so this always evicts; the round-159 deferral
+		 * is live-volume only (shrink_inode_cache, iput on an
+		 * active super block). */
+		(void)evict_unreferenced_locked(victim, victim->i_nlink != 0,
+						true);
 	}
 }
 

@@ -1082,9 +1082,11 @@ NOT inside `ntfs_set_ea`: that function is also called from inside
 the ambient create/setattr transactions, which stage $LX* through
 their own carriers, and a begin inside it would nest the WAL gate
 and the `log_txn_lock`. The handler's flags path
-(system.ntfs_attrib / system.ntfs_dos_attrib) is NOT journaled
+(system.ntfs_attrib / system.ntfs_dos_attrib) was NOT journaled
 here — it changes $SI flags only, no $EA, and belongs to the
-setattr class. ACL is compiled out (`CONFIG_NTFS_FS_POSIX_ACL`
+setattr class; round 60 (sweep B6, commit 38a2ec76) later
+journaled it in the handler by reusing the setattr transaction
+(docs/B6-EA-FLAGS-DESIGN.md). ACL is compiled out (`CONFIG_NTFS_FS_POSIX_ACL`
 never defined, no `ntfs_set_acl` symbols in the archive), so there
 is no ACL hook; §2.2 will need one when ACLs are enabled. Begin
 snapshots the $SI 36 bytes from in-memory state (the setattr form,
@@ -1121,8 +1123,8 @@ transactions run without a sync between them — CLOSED by round 72
 (sweep C11, 2026-12-02): ntfs_journal_xattr_begin now builds the $SI
 snapshot from in-memory state via si_build(), the setattr form, so a
 second xattr transaction's undo image is the post-first-transaction
-$SI (commit 5c7078e105c4); the handler's flags path is still
-unjournaled.
+$SI (commit 5c7078e105c4); the handler's flags path was
+journaled by round 60 (sweep B6, commit 38a2ec76).
 Phase 3, reparse (unlink half) — glue landed 2026-11-27 (commit,
 this round): unlinking a reparse point is now one journaled
 transaction. `ntfs_journal_unlink_check` no longer refuses reparse

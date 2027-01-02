@@ -1509,10 +1509,10 @@ static int ntfs_setxattr(const struct xattr_handler *handler,
 	/* PORT: Phase 3 EA journaling — the whole handler runs under
 	 * inode_lock (the api.c ntfs_setxattr convention; no caller
 	 * holds it when entering the handler, which only the tests
-	 * drive). The transaction below is begun on the $EA path
-	 * only: the flags path above (system.ntfs_attrib /
-	 * system.ntfs_dos_attrib) changes $SI flags, no $EA, and
-	 * belongs to the setattr class. */
+	 * drive). The $EA path below begins an EA transaction; the
+	 * flags path (system.ntfs_attrib / system.ntfs_dos_attrib)
+	 * changes $SI flags only and begins a setattr transaction
+	 * instead (round 60, sweep B6). */
 	inode_lock(inode);
 
 	/* Round 194: the op-end force-write trigger (the xattr
