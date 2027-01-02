@@ -38,6 +38,7 @@
 #define ntfs_getattr ntfs_getattr_internal
 #define ntfs_setattr ntfs_setattr_internal
 #include "ntfs.h"
+#include "attrib.h"
 #include "logfile.h"
 #include "dir.h"
 #include "vfs.h"
@@ -352,6 +353,43 @@ static int ntfs_glue_make_rw(struct ntfs_volume *vol)
 		platform_log(PLATFORM_LOG_WARN, "ntfs: %s: rw refused: vol_flags 0x%x",
 			     sb->s_id, (unsigned)le16_to_cpu(vol->vol_flags));
 		return -EROFS;
+	}
+	/*
+	 * Round 315: a resident $MFT:$BITMAP (a foreign/small-volume
+	 * shape Windows and mkntfs do not create) cannot be journaled
+	 * -- every carrier's begin snapshot requires the non-resident
+	 * form, so creates ran unjournaled -- and its first extension
+	 * failed -EIO in ntfs_mft_bitmap_extend_allocation_nolock(),
+	 * remounting the volume read-only. Convert it to the normal
+	 * non-resident form here, on the clean read-write transition
+	 * and before the journal writer opens, then flush the bitmap
+	 * cluster, record 0 and the cluster-allocation bit in that
+	 * order so a crash cannot leave record 0 pointing at an
+	 * unwritten cluster. Failure stays read-only (fail closed)
+	 * rather than bricking later at extension time.
+	 */
+	if (vol->mftbmp_ino &&
+	    !NInoNonResident(NTFS_I(vol->mftbmp_ino))) {
+		s64 bmp_size = i_size_read(vol->mftbmp_ino);
+		int cerr;
+
+		if (bmp_size < 0 || bmp_size > U32_MAX)
+			return -EROFS;
+		cerr = ntfs_attr_make_non_resident(
+				NTFS_I(vol->mftbmp_ino), (u32)bmp_size);
+		if (cerr) {
+			platform_log(PLATFORM_LOG_WARN,
+				     "ntfs: %s: rw refused: resident $MFT:$BITMAP conversion failed (%d)",
+				     sb->s_id, cerr);
+			return -EROFS;
+		}
+		write_inode_now(vol->mftbmp_ino, 1);
+		ntfs_commit_inode(vol->mft_ino);
+		if (vol->lcnbmp_ino)
+			write_inode_now(vol->lcnbmp_ino, 1);
+		platform_log(PLATFORM_LOG_WARN,
+			     "ntfs: %s: converted resident $MFT:$BITMAP to non-resident",
+			     sb->s_id);
 	}
 	/*
 	 * Attach the $LogFile writer instead of retiring the journal, so

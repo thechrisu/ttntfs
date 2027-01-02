@@ -30091,6 +30091,258 @@ out:
 	printf("test_closed_file\n");
 }
 
+/*
+ * Round 315: resident $MFT:$BITMAP (foreign/small-volume shape;
+ * Windows and mkntfs always create it non-resident). Pre-fix every
+ * journal carrier's begin snapshot required the non-resident form,
+ * so creates ran unjournaled and a crash lost them, and the first
+ * bitmap extension failed -EIO and remounted the volume read-only
+ * (create 33 on this fixture). The read-write transition now
+ * converts it to non-resident and flushes cluster/record/$Bitmap.
+ * Pin: crafted resident image is ntfsck-clean, a journaled create
+ * survives crash+replay, and 100 creates (past the 64-record
+ * resident capacity) all succeed with ntfsck clean.
+ */
+static void r315_put_le(uint8_t *p, uint64_t v, int n)
+{
+	while (n--) {
+		*p++ = (uint8_t)v;
+		v >>= 8;
+	}
+}
+
+static int r315_pwrite(const char *path, const void *buf, size_t len,
+		       uint64_t off)
+{
+	int fd = open(path, O_RDWR);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = pwrite(fd, buf, len, (off_t)off);
+	close(fd);
+	return n == (ssize_t)len ? 0 : -1;
+}
+
+/* First run's LCN of a non-resident attribute, or -1. */
+static int64_t r315_first_lcn(const uint8_t *rec, uint32_t off)
+{
+	uint32_t mp = (uint32_t)r185_le(rec + off + 0x20, 2);
+	const uint8_t *p = rec + off + mp;
+	int ls, os;
+
+	if (!*p)
+		return -1;
+	ls = *p & 0xf;
+	os = *p >> 4;
+	if (!os || os > 8)
+		return -1;
+	return (int64_t)r185_le(p + 1 + ls, os) <<
+	       (64 - 8 * os) >> (64 - 8 * os);
+}
+
+static int r315_craft_resident_mft_bitmap(const char *path)
+{
+	uint8_t bs[512], rec[1024], rec6[1024], val[64], byte;
+	uint32_t cluster_size, rec_size, off, len, bmp_off = 0, data_off = 0;
+	uint64_t mft_lcn, mirr_lcn, bmp_lcn, vol_lcn, data_size;
+	uint32_t usa, n, i;
+	int8_t cpr;
+
+	if (r185_img_pread(path, bs, sizeof(bs), 0))
+		return -1;
+	cluster_size = (uint32_t)r185_le(bs + 0x0b, 2) * bs[0x0d];
+	mft_lcn = r185_le(bs + 0x30, 8);
+	mirr_lcn = r185_le(bs + 0x38, 8);
+	cpr = (int8_t)bs[0x40];
+	rec_size = cpr > 0 ? (uint32_t)cpr * cluster_size : 1u << -cpr;
+	if (rec_size != 1024 || !cluster_size)
+		return -1;
+	if (r185_read_record0(path, rec, &rec_size))
+		return -1;
+	for (off = (uint32_t)r185_le(rec + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec + off, 4);
+
+		len = (uint32_t)r185_le(rec + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0xb0 && rec[off + 8])
+			bmp_off = off;
+	}
+	if (!bmp_off)
+		return -1;
+	data_size = r185_le(rec + bmp_off + 0x30, 8);
+	if (!data_size || data_size > sizeof(val))
+		return -1;
+	bmp_lcn = (uint64_t)r315_first_lcn(rec, bmp_off);
+	if ((int64_t)bmp_lcn < 0 ||
+	    r185_img_pread(path, val, (size_t)data_size,
+			   bmp_lcn * cluster_size))
+		return -1;
+	/* Replace the 72-byte non-resident header with a 32-byte
+	 * resident one carrying the same value; move the end marker. */
+	{
+		uint8_t end[8], inst[2];
+
+		memcpy(end, rec + bmp_off + 72, 8);
+		memcpy(inst, rec + bmp_off + 14, 2);
+		memset(rec + bmp_off, 0, rec_size - bmp_off);
+		r315_put_le(rec + bmp_off, 0xb0, 4);
+		r315_put_le(rec + bmp_off + 4, 32, 4);
+		r315_put_le(rec + bmp_off + 10, 24, 2);
+		memcpy(rec + bmp_off + 14, inst, 2);
+		r315_put_le(rec + bmp_off + 16, data_size, 4);
+		r315_put_le(rec + bmp_off + 20, 24, 2);
+		memcpy(rec + bmp_off + 24, val, (size_t)data_size);
+		memcpy(rec + bmp_off + 32, end, 8);
+		r315_put_le(rec + 0x18, bmp_off + 40, 4);
+	}
+	/* Re-apply the update sequence array. */
+	usa = (uint32_t)r185_le(rec + 4, 2);
+	n = (uint32_t)r185_le(rec + 6, 2);
+	for (i = 1; i < n && i * 512 <= rec_size; i++) {
+		memcpy(rec + usa + 2 * i, rec + i * 512 - 2, 2);
+		memcpy(rec + i * 512 - 2, rec + usa, 2);
+	}
+	if (r315_pwrite(path, rec, rec_size, mft_lcn * cluster_size) ||
+	    r315_pwrite(path, rec, rec_size, mirr_lcn * cluster_size))
+		return -1;
+	/* Free the old bitmap cluster in the volume $Bitmap (record 6,
+	 * contiguous on a fresh mkntfs image). */
+	if (r185_img_pread(path, rec6, rec_size,
+			   mft_lcn * cluster_size + 6 * rec_size))
+		return -1;
+	usa = (uint32_t)r185_le(rec6 + 4, 2);
+	n = (uint32_t)r185_le(rec6 + 6, 2);
+	for (i = 1; i < n && i * 512 <= rec_size; i++)
+		memcpy(rec6 + i * 512 - 2, rec6 + usa + 2 * i, 2);
+	for (off = (uint32_t)r185_le(rec6 + 0x14, 2);
+	     off + 0x18 <= rec_size; off += len) {
+		uint32_t t = (uint32_t)r185_le(rec6 + off, 4);
+
+		len = (uint32_t)r185_le(rec6 + off + 4, 4);
+		if (t == 0xffffffff || len < 0x18 || off + len > rec_size)
+			break;
+		if (t == 0x80 && rec6[off + 8])
+			data_off = off;
+	}
+	if (!data_off)
+		return -1;
+	vol_lcn = (uint64_t)r315_first_lcn(rec6, data_off);
+	if ((int64_t)vol_lcn < 0 ||
+	    r185_img_pread(path, &byte, 1,
+			   vol_lcn * cluster_size + bmp_lcn / 8))
+		return -1;
+	byte &= (uint8_t)~(1u << (bmp_lcn % 8));
+	return r315_pwrite(path, &byte, 1,
+			   vol_lcn * cluster_size + bmp_lcn / 8);
+}
+
+static void test_resident_mft_bitmap_converted(void)
+{
+	char base[1024], work[1024], msg[512];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_logfile_analysis an;
+	int err, i, ok;
+
+	scratch_path(base, sizeof(base), "r315base");
+	scratch_path(work, sizeof(work), "r315work");
+	if (make_image(base) != 0 ||
+	    r315_craft_resident_mft_bitmap(base) != 0) {
+		FAILF("r315 fixture craft failed\n");
+		unlink(base);
+		return;
+	}
+	checks++;
+	if (run_ntfsck(base, msg, sizeof(msg)) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL r315: crafted resident image not "
+			"ntfsck-clean: %s\n", msg);
+	}
+	if (copy_file(base, work) != 0) {
+		FAILF("r315 copy failed\n");
+		unlink(base);
+		return;
+	}
+	/* Journaled create must survive crash + replay. */
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("r315 mount failed\n");
+		goto out;
+	}
+	ntfs_volume_root(vol, &root);
+	err = ntfs_create(root, "hello.txt", 0100644, &f);
+	CHECK(err == 0);
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	ntfs_test_cancel_precalc(
+		((struct ntfs_volume_handle_test *)vol)->vol);
+	ntfs_bdev_close(dev);
+	ntfs_test_discard_mount(vol);
+	err = replay_image(work, &an);
+	CHECK(err == 0);
+	CHECK(an.records_redone > 0);
+	CHECK(!an.needs_chkdsk);
+	checks++;
+	if (run_ntfsck(work, msg, sizeof(msg)) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL r315: replayed image not clean: %s\n",
+			msg);
+	}
+	if (lc_mount(work, &dev, &vol) != 0) {
+		FAILF("r315 remount failed\n");
+		goto out;
+	}
+	ntfs_volume_root(vol, &root);
+	err = ntfs_lookup(root, "hello.txt", &f);
+	CHECK(err == 0);
+	if (f)
+		ntfs_inode_put(f);
+	f = NULL;
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	/* Past the resident capacity: extension must not brick.
+	 * Fresh copy: the post-replay remount above is read-only
+	 * (dirty), as on any crash image. */
+	if (copy_file(base, work) != 0 ||
+	    lc_mount(work, &dev, &vol) != 0) {
+		FAILF("r315 fresh mount failed\n");
+		goto out;
+	}
+	ntfs_volume_root(vol, &root);
+	ok = 0;
+	for (i = 0; i < 100; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "f%03d.txt", i);
+		if (ntfs_create(root, name, 0100644, &f) == 0) {
+			ok++;
+			ntfs_inode_put(f);
+			f = NULL;
+		}
+	}
+	CHECK(ok == 100);
+	ntfs_inode_put(root);
+	root = NULL;
+	lc_umount(dev, vol);
+	checks++;
+	if (run_ntfsck(work, msg, sizeof(msg)) != V_CLEAN) {
+		failures++;
+		fprintf(stderr, "FAIL r315: post-100-creates not clean: %s\n",
+			msg);
+	}
+out:
+	unlink(base);
+	unlink(work);
+	printf("test_resident_mft_bitmap_converted\n");
+}
+
 int main(void)
 {
 	tool_paths();
@@ -30197,6 +30449,7 @@ int main(void)
 	test_ea_cluster_only_abort_forget();
 	test_setattr_sd_alloc_abort();
 	test_closed_file();
+	test_resident_mft_bitmap_converted();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
