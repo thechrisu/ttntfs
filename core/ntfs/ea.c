@@ -29,6 +29,15 @@
  * unset. Defined in ea.c. */
 int ntfs_test_fail_ea_info_write = 0;
 
+/* Round 314 test hook: when >= 0, the next $EA stream write
+ * through ntfs_write_ea lands only that many bytes (a partial
+ * folio write) and then fails -EIO, one-shot (reset to -1) so a
+ * restore write after the failure can still land whole. Models
+ * the $EA stream write failure itself (round-311 follow-up (b)):
+ * in production the pwrite fails part-way only on OOM / I/O
+ * error. -1 by default: no behaviour change when unset. */
+s64 ntfs_test_fail_ea_stream_write_after = -1;
+
 /*
  * G64 (round 123): @locked is true when the caller already holds
  * the base record's mrec_lock — the pwrite then takes no lock.
@@ -48,6 +57,24 @@ static int ntfs_write_ea(struct ntfs_inode *ni, __le32 type, char *value, s64 ea
 	ea_vi = ntfs_attr_iget(VFS_I(ni), type, AT_UNNAMED, 0);
 	if (IS_ERR(ea_vi))
 		return PTR_ERR(ea_vi);
+
+	if (type == AT_EA && ntfs_test_fail_ea_stream_write_after >= 0) {
+		s64 partial = ntfs_test_fail_ea_stream_write_after;
+
+		ntfs_test_fail_ea_stream_write_after = -1;
+		if (partial > ea_size)
+			partial = ea_size;
+		if (partial > 0) {
+			if (locked)
+				ntfs_inode_attr_pwrite_locked(ea_vi, ea_off,
+						partial, value, false);
+			else
+				ntfs_inode_attr_pwrite(ea_vi, ea_off, partial,
+						value, false);
+		}
+		iput(ea_vi);
+		return -EIO;
+	}
 
 	if (locked)
 		written = ntfs_inode_attr_pwrite_locked(ea_vi, ea_off, ea_size,
@@ -519,7 +546,10 @@ alloc_new_ea:
 	memcpy(p_ea->ea_name, name, name_len);
 	p_ea->ea_name_length = name_len;
 	p_ea->ea_name[name_len] = 0;
-	memcpy(p_ea->ea_name + name_len + 1, value, val_size);
+	/* Round 314: value may be NULL for a zero-length set;
+	 * memcpy with a NULL source is UB even at size 0 (UBSan). */
+	if (val_size)
+		memcpy(p_ea->ea_name + name_len + 1, value, val_size);
 	p_ea->ea_value_length = cpu_to_le16(val_size);
 	p_ea->next_entry_offset = cpu_to_le32(new_ea_size);
 
@@ -549,7 +579,18 @@ alloc_new_ea:
 		err = ntfs_write_ea(ni, AT_EA, ea_buf, 0,
 				    ea_info_qsize + new_ea_size, true, locked);
 		if (err)
-			goto out;
+			/* Round 314 (round-311 follow-up (b)): a
+			 * partial stream write has already landed
+			 * part of the new stream over the standing
+			 * one — restore the snapshot pair exactly
+			 * as on the info-write failure below
+			 * (measured pre-fix: replace-grow destroys
+			 * the old value and the next successful set
+			 * silently loses its own entry against the
+			 * torn stream; non-resident replace leaves
+			 * a mixed old/new value, durable across
+			 * remount). */
+			goto restore_pair;
 	}
 
 	/* Keep the local size in sync with the $EA_INFORMATION just
@@ -567,6 +608,7 @@ alloc_new_ea:
 	err = ntfs_write_ea(ni, AT_EA_INFORMATION, (char *)p_ea_info, 0,
 			sizeof(struct ea_information), false, locked);
 	if (err) {
+	restore_pair:
 		/* Round 311 (round-224 follow-up (b)): the $EA stream
 		 * landed but its info did not — the pair is torn
 		 * (old/zero info against the new stream; see the

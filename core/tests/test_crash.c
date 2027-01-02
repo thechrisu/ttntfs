@@ -25433,6 +25433,366 @@ static void test_ea_info_write_failure_restores_pair(void)
 	printf("test_ea_info_write_failure_restores_pair\n");
 }
 
+/* ---- round 314: partial $EA stream write failure restores pair -- */
+
+/* Round 314 (round-311 follow-up (b)): the $EA stream write itself
+ * can fail part-way (partial folio write; production failure is
+ * OOM / I/O error only, modelled here by the one-shot
+ * ntfs_test_fail_ea_stream_write_after hook, which lands N bytes
+ * of the stream pwrite then fails -EIO). Pre-fix the alloc path
+ * went straight to out: with part of the new stream landed over
+ * the standing one and no restore (the removal path already
+ * restored). Measured pre-fix (probe_r314): append leaves latent
+ * torn bytes beyond the stale qlen; replace-grow destroys the old
+ * value (-ENODATA) and the next successful set silently loses its
+ * own entry against the torn stream; replace with a second entry
+ * standing loses the replaced entry and the next set reports
+ * success with its entry invisible; non-resident replace leaves a
+ * mixed old/new value (A=3209 B=4983 of 8192), all durable across
+ * sync+remount. The fix restores the round-311 snapshot pair on
+ * the stream-write failure too. Pins, per shape: the failed set
+ * returns -EIO, the standing state is intact live and after
+ * remount, and the next set succeeds visibly. Shape E is the
+ * removal control (already restored pre-fix). */
+extern s64 ntfs_test_fail_ea_stream_write_after;
+
+static void r314_check_big(ntfs_inode_t *f, char want, const char *shape)
+{
+	static char buf[16384];
+	int n = ea_crash_get(f, "user.big", buf, sizeof(buf));
+	int i, bad = 0;
+
+	for (i = 0; i < n; i++)
+		if (buf[i] != want)
+			bad++;
+	checks++;
+	if (n != 8192 || bad) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 %s get user.big: n=%d "
+				"bad=%d, want 8192 all '%c'\n",
+			shape, n, bad, want);
+	}
+}
+
+static void test_ea_stream_write_failure_restores_pair(void)
+{
+	char work[1024];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	static char big[8192];
+	int err;
+
+	memset(big, 'A', sizeof(big));
+
+	/* A: append, partial lands 4 bytes into the new entry
+	 * (standing user.a=old entry is 20 bytes). Visible state
+	 * is the same pre/post fix; the tear is latent bytes
+	 * beyond the stale qlen. */
+	if (r311_setup("r314a", work, sizeof(work), &dev, &vol, &root, &f)) {
+		fprintf(stderr, "SKIP test_ea_stream_write_failure_"
+				"restores_pair: setup A failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.a", "old", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 A set user.a err=%d, want 0\n",
+			err);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_ea_stream_write_after = 24;
+	err = ea_crash_set(f, "user.b", "new", 3);
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 A set user.b err=%d, want "
+				"-EIO\n", err);
+	}
+	r311_check_get(f, "user.a", "old", "A");
+	r311_check_get(f, "user.b", NULL, "A");
+	err = ea_crash_set(f, "user.c", "see", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 A set user.c err=%d, want 0\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "A");
+	r311_check_get(f, "user.c", "see", "A");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r311_check_get(f, "user.a", "old", "A remount");
+		r311_check_get(f, "user.b", NULL, "A remount");
+		r311_check_get(f, "user.c", "see", "A remount");
+		r311_teardown(dev, vol, root, f, work);
+		root = NULL;
+		f = NULL;
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 A remount failed\n");
+		unlink(work);
+	}
+
+	/* B: replace-grow, partial lands mid new value (value
+	 * starts at byte 15) — pre-fix the old value was destroyed
+	 * and the next set's entry silently lost. */
+	if (r311_setup("r314b", work, sizeof(work), &dev, &vol, &root, &f)) {
+		FAILF("r314 setup B failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.a", "old", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 B set user.a err=%d, want 0\n",
+			err);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_ea_stream_write_after = 18;
+	err = ea_crash_set(f, "user.a", "newlongervalue", 14);
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 B replace err=%d, want -EIO\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "B");
+	err = ea_crash_set(f, "user.b", "bee", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 B set user.b err=%d, want 0\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "B");
+	r311_check_get(f, "user.b", "bee", "B");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r311_check_get(f, "user.a", "old", "B remount");
+		r311_check_get(f, "user.b", "bee", "B remount");
+		r311_teardown(dev, vol, root, f, work);
+		root = NULL;
+		f = NULL;
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 B remount failed\n");
+		unlink(work);
+	}
+
+	/* C: replace-grow with user.b standing; the new stream is
+	 * [b entry][a new entry] and the partial lands inside a's
+	 * header, within the old qlen — pre-fix a was lost and
+	 * the next set's entry invisible despite success. */
+	if (r311_setup("r314c", work, sizeof(work), &dev, &vol, &root, &f)) {
+		FAILF("r314 setup C failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.a", "old", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 C set user.a err=%d, want 0\n",
+			err);
+	}
+	err = ea_crash_set(f, "user.b", "keep", 4);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 C set user.b err=%d, want 0\n",
+			err);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_ea_stream_write_after = 28;
+	err = ea_crash_set(f, "user.a", "newlongervalue", 14);
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 C replace err=%d, want -EIO\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "C");
+	r311_check_get(f, "user.b", "keep", "C");
+	err = ea_crash_set(f, "user.c", "see", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 C set user.c err=%d, want 0\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "C");
+	r311_check_get(f, "user.b", "keep", "C");
+	r311_check_get(f, "user.c", "see", "C");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r311_check_get(f, "user.a", "old", "C remount");
+		r311_check_get(f, "user.b", "keep", "C remount");
+		r311_check_get(f, "user.c", "see", "C remount");
+		r311_teardown(dev, vol, root, f, work);
+		root = NULL;
+		f = NULL;
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 C remount failed\n");
+		unlink(work);
+	}
+
+	/* D: non-resident replace, partial across folios — pre-fix
+	 * a mixed old/new value stood durable. */
+	if (r311_setup("r314d", work, sizeof(work), &dev, &vol, &root, &f)) {
+		FAILF("r314 setup D failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 D set user.big err=%d, want "
+				"0\n", err);
+	}
+	ntfs_volume_sync(vol);
+	memset(big, 'B', sizeof(big));
+	ntfs_test_fail_ea_stream_write_after = 5000;
+	err = ea_crash_set(f, "user.big", big, sizeof(big));
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 D replace err=%d, want -EIO\n",
+			err);
+	}
+	r314_check_big(f, 'A', "D");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r314_check_big(f, 'A', "D remount");
+		r311_teardown(dev, vol, root, f, work);
+		root = NULL;
+		f = NULL;
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 D remount failed\n");
+		unlink(work);
+	}
+
+	/* E: removal partial — control, the removal path already
+	 * restored pre-fix. (ea_crash_remove, XATTR_REPLACE: a
+	 * NULL-value ea_crash_set is flags=0, an empty-value set
+	 * through the alloc path — shape F below.) */
+	if (r311_setup("r314e", work, sizeof(work), &dev, &vol, &root, &f)) {
+		FAILF("r314 setup E failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.a", "old", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 E set user.a err=%d, want 0\n",
+			err);
+	}
+	err = ea_crash_set(f, "user.b", "keep", 4);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 E set user.b err=%d, want 0\n",
+			err);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_ea_stream_write_after = 10;
+	err = ea_crash_remove(f, "user.a");
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 E remove err=%d, want -EIO\n",
+			err);
+	}
+	r311_check_get(f, "user.a", "old", "E");
+	r311_check_get(f, "user.b", "keep", "E");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r311_check_get(f, "user.a", "old", "E remount");
+		r311_check_get(f, "user.b", "keep", "E remount");
+		r311_teardown(dev, vol, root, f, work);
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 E remount failed\n");
+		unlink(work);
+	}
+	/* F: empty-value set (flags=0, alloc path): the compacted
+	 * stream plus a zero-length entry; partial lands inside
+	 * the compacted header — pre-fix user.a's value_length
+	 * was left as user.b's (get returned 4, not 3). */
+	if (r311_setup("r314f", work, sizeof(work), &dev, &vol, &root, &f)) {
+		FAILF("r314 setup F failed\n");
+		return;
+	}
+	err = ea_crash_set(f, "user.a", "old", 3);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 F set user.a err=%d, want 0\n",
+			err);
+	}
+	err = ea_crash_set(f, "user.b", "keep", 4);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 F set user.b err=%d, want 0\n",
+			err);
+	}
+	ntfs_volume_sync(vol);
+	ntfs_test_fail_ea_stream_write_after = 10;
+	err = ea_crash_set(f, "user.a", NULL, 0);
+	checks++;
+	if (err != -EIO) {
+		failures++;
+		fprintf(stderr, "FAIL: r314 F empty set err=%d, want "
+				"-EIO\n", err);
+	}
+	r311_check_get(f, "user.a", "old", "F");
+	r311_check_get(f, "user.b", "keep", "F");
+	ntfs_volume_sync(vol);
+	r311_teardown(dev, vol, root, f, NULL);
+	root = NULL;
+	f = NULL;
+	if (lc_mount(work, &dev, &vol) == 0 &&
+	    ntfs_volume_root(vol, &root) == 0 &&
+	    ntfs_lookup(root, "f.txt", &f) == 0) {
+		r311_check_get(f, "user.a", "old", "F remount");
+		r311_check_get(f, "user.b", "keep", "F remount");
+		r311_teardown(dev, vol, root, f, work);
+	} else {
+		failures++;
+		fprintf(stderr, "FAIL: r314 F remount failed\n");
+		unlink(work);
+	}
+	printf("test_ea_stream_write_failure_restores_pair\n");
+}
+
 /* ---- round 226: failed big EA set on a full volume must not take
  * the volume read-only ------------------------------------------- */
 
@@ -29821,6 +30181,7 @@ int main(void)
 	test_attr_add_failed_big_ea_cleanup();
 	test_ea_failed_big_set_no_half_pair();
 	test_ea_info_write_failure_restores_pair();
+	test_ea_stream_write_failure_restores_pair();
 	test_ea_failed_big_set_stays_read_write();
 	test_ea_resident_add_no_remount_on_full_disk();
 	test_ea_empty_half_pair_on_disk_tolerated();
