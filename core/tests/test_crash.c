@@ -16337,17 +16337,17 @@ static void r255_failed_ea_shape(void)
 	forget_tid = ntfs_test_forget_comp_tid();
 	free_after = ntfs_test_volume_free_clusters(vcore);
 	checks++;
-	if (err != -EIO || r254_mut_fired < 1 || r254_mut_rec < 24 ||
+	if (err != -ENOSPC || r254_mut_fired < 1 || r254_mut_rec < 24 ||
 	    ntfs_test_record_free_deferred <= deferred_before) {
 		failures++;
 		fprintf(stderr, "FAIL: r255c ea_set err=%d mut_fired=%d "
 				"mut_rec=%llu deferred %lu -> %lu, "
-				"want -EIO/>=1/>=24/moved "
+				"want -ENOSPC/>=1/>=24/moved (round 313 errno) "
 				"(alloc-rollback free deferred)\n",
 				err, r254_mut_fired, r254_mut_rec,
 				deferred_before,
 				ntfs_test_record_free_deferred);
-		if (err != -EIO || r254_mut_fired < 1)
+		if (err != -ENOSPC || r254_mut_fired < 1)
 			goto out_unmount;
 	}
 	checks++;
@@ -24884,10 +24884,11 @@ static void test_attr_add_failed_big_ea_cleanup(void)
 	/* 48 KiB value needs 12 clusters; at most 4 are free. */
 	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
 	checks++;
-	if (err != -EIO) {
+	if (err != -ENOSPC) {
 		failures++;
 		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
-				"want -EIO\n", err);
+				"want -ENOSPC (round 313: truthful errno "
+				"on a plain full disk)\n", err);
 		goto out_unmount;
 	}
 	free_after = ntfs_test_volume_free_clusters(vcore);
@@ -25064,10 +25065,11 @@ static void test_ea_failed_big_set_no_half_pair(void)
 	/* 48 KiB value needs 12 clusters; at most 4 are free. */
 	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
 	checks++;
-	if (err != -EIO) {
+	if (err != -ENOSPC) {
 		failures++;
 		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
-				"want -EIO\n", err);
+				"want -ENOSPC (round 313: truthful errno "
+				"on a plain full disk)\n", err);
 		goto out_unmount;
 	}
 	/* THE pin: the failed create must not leave a half-created
@@ -25459,10 +25461,11 @@ static void test_ea_info_write_failure_restores_pair(void)
  * it and the run continues to the kept pins. No ntfsck: as in
  * rounds 223/224 the image is left dirty-by-design.
  *
- * Kept pins from rounds 223/224, unchanged: the big set still
- * fails -EIO (the fix does not change the returned error), free
- * clusters are unchanged, ea_get user.big is -ENODATA, the pair
- * after the failed set is 0, and the probe set succeeds. */
+ * Kept pins from rounds 223/224: free clusters are unchanged,
+ * ea_get user.big is -ENODATA, the pair after the failed set is
+ * 0, and the probe set succeeds. Round 313 flipped the returned
+ * error pin from -EIO to the truthful -ENOSPC and added the
+ * retry-after-freeing-space pin at the end. */
 static void test_ea_failed_big_set_stays_read_write(void)
 {
 	char work[1024];
@@ -25591,10 +25594,11 @@ static void test_ea_failed_big_set_stays_read_write(void)
 	/* 48 KiB value needs 12 clusters; at most 4 are free. */
 	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
 	checks++;
-	if (err != -EIO) {
+	if (err != -ENOSPC) {
 		failures++;
 		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
-				"want -EIO\n", err);
+				"want -ENOSPC (round 313: truthful errno "
+				"on a plain full disk)\n", err);
 		goto out_unmount;
 	}
 	/* THE pin: a plain ENOSPC must fail this operation only, not
@@ -25663,6 +25667,45 @@ static void test_ea_failed_big_set_stays_read_write(void)
 		failures++;
 		fprintf(stderr, "FAIL: pair after probe set: %d, want 3\n",
 			pair);
+	}
+	/* Round 313: the -ENOSPC is actionable — free space and the
+	 * same big set succeeds on the same mount, value intact. */
+	err = ntfs_truncate(fill, 0);
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: truncate fill to 0: err=%d, "
+				"want 0\n", err);
+		goto out_unmount;
+	}
+	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
+	checks++;
+	if (err != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: ea_set user.big 48K retry after "
+				"freeing space: err=%d, want 0\n", err);
+		goto out_unmount;
+	}
+	{
+		static char bigbuf[49152];
+
+		err = ea_crash_get(f, "user.big", bigbuf, sizeof(bigbuf));
+		checks++;
+		if (err != (int)sizeof(bigbuf) ||
+		    memcmp(bigbuf, bigval, sizeof(bigbuf)) != 0) {
+			failures++;
+			fprintf(stderr, "FAIL: ea_get user.big after "
+					"retry: err=%d, want %zu and "
+					"value intact\n", err,
+				sizeof(bigbuf));
+		}
+	}
+	readonly = ntfs_test_volume_is_readonly(vcore);
+	checks++;
+	if (readonly != 0) {
+		failures++;
+		fprintf(stderr, "FAIL: volume read-only after retry: "
+				"%d, want 0\n", readonly);
 	}
 	printf("test_ea_failed_big_set_stays_read_write\n");
 	goto out_unmount;
@@ -25869,17 +25912,19 @@ static void test_ea_resident_add_no_remount_on_full_disk(void)
 	}
 	memset(bigval, 'B', sizeof(bigval));
 	/* S1: 48 KiB value needs 12 clusters; at most 4 are free.
-	 * Kept round-226 pin: the big set fails -EIO and the volume
-	 * stays read-write. Deliberately no bail-out on a wrong return
+	 * Kept round-226 pin, errno flipped round 313: the big set
+	 * fails -ENOSPC and the volume stays read-write. Deliberately
+	 * no bail-out on a wrong return
 	 * code: the pins below must still run in the negative control
 	 * (where the set fails -ENOSPC at the resident-add site and the
 	 * volume is already read-only). */
 	err = ea_crash_set(f, "user.big", bigval, sizeof(bigval));
 	checks++;
-	if (err != -EIO) {
+	if (err != -ENOSPC) {
 		failures++;
 		fprintf(stderr, "FAIL: ea_set user.big 48K err=%d, "
-				"want -EIO\n", err);
+				"want -ENOSPC (round 313: truthful errno "
+				"on a plain full disk)\n", err);
 	}
 	readonly = ntfs_test_volume_is_readonly(vcore);
 	checks++;

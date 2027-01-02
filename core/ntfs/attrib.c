@@ -2989,12 +2989,20 @@ add_non_resident:
 			 * must not trip it; fail this operation only. Any
 			 * other failure (truncate -EIO, short pwrite) is
 			 * a genuine I/O error and keeps the ntfs_error.
-			 * The returned error stays -EIO, the value the
-			 * round-223/224 pins assert. Precedent: the
-			 * expand path below guards its own ntfs_error
+			 * Round 313 (round-226 follow-up (i), approved
+			 * by Chris 1 Jan 2027): the returned error is
+			 * the truthful -ENOSPC on a plain full disk, so
+			 * callers can free space and retry instead of
+			 * treating it as a dying disk; genuine failures
+			 * still return -EIO. Caller audit: every caller
+			 * that special-cases -ENOSPC (index.c bitmap /
+			 * index-allocation adds, namei.c FILE_NAME adds)
+			 * treats it as benign (debug, no ntfs_error);
+			 * the EA path propagates it unchanged. Precedent:
+			 * the expand path below guards its own ntfs_error
 			 * with err != -ENOSPC for the same reason.
 			 */
-			err = -EIO;
+			err = init_err == -ENOSPC ? -ENOSPC : -EIO;
 			if (init_err != -ENOSPC)
 				ntfs_error(sb,
 					   "Failed to initialize just added attribute");
